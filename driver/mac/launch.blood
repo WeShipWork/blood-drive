@@ -1,0 +1,176 @@
+namespace drive
+
+/// Starts apps through NSWorkspace. The settings, the two Apple events and the second request to an app without a window
+/// come from Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/apps/nsworkspace.rs, launch_env.rs).
+shareable extern service Launch {
+    fn event(to: u64, sel: u64, class: u32, id: u32, target: u64, reply: i16, transaction: i32) -> u64 = "objc_msgSend"
+    fn open(to: u64, sel: u64, app: u64, config: u64, block: u64) = "objc_msgSend"
+    fn open_with(to: u64, sel: u64, urls: u64, app: u64, config: u64, block: u64) = "objc_msgSend"
+    fn set(to: u64, sel: u64, yes: u8) = "objc_msgSend"
+    fn account(uid: u32) -> u64 = "getpwuid"
+    fn system_text(name: i32, @ptr mut out: [u8], size: u64) -> u64 = "confstr"
+    fn read_text(alloc: u64, from: u64, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    @c_symbol("drive_started") fn started_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+}
+
+@c_fn("drive_started")
+fn started(block: u64, app: u64, error: u64) needs { Mac } {
+    // The linker of Windows wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .MacOs {
+        if app != 0 { let _ = Mac.store(block + 32, [Mac.retain(app)], 8) }
+        if error != 0 { let _ = Mac.store(block + 40, [Mac.retain(error)], 8) }
+        let ready: u64 = 0
+        let _ = Mac.load(mut ready, block + 48, 8)
+        let _ = Mac.signal(ready)
+    }
+}
+
+/// What macOS says about a start: the process, or why there is none.
+struct Started { pid: i32 = 0, began: bool = false, code: str = "", why: str = "" }
+
+/// Sends one request and waits for the answer. The block stays allocated, as in `Answer`.
+priv fn request(app: u64, urls: Vec<str>, config: u64) -> Started needs { Mac, Launch } {
+    let ready = Mac.semaphore(0)
+    let shape = Mac.cell(1, 16)
+    let _ = Mac.store(shape, [0, 56], 16)
+    let block = Mac.cell(1, 56)
+    let _ = Mac.store(block, [Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"_NSConcreteGlobalBlock"), 0x10000000, Launch.started_fn().raw(), shape, 0, 0, ready], 56)
+    let space = Mac.send(Mac.class(c"NSWorkspace"), Mac.sel(c"sharedWorkspace"))
+    if urls.is_empty() { Launch.open(space, Mac.sel(c"openApplicationAtURL:configuration:completionHandler:"), app, config, block) } else {
+        let list: Vec<u64> = []
+        for one in urls {
+            let url = url_of(one)
+            if url == 0 { return Started { code: "app_url_invalid", why: "$one is not a path and not a URL." } }
+            list.push(url)
+        }
+        let array = cf_list(list)
+        Launch.open_with(space, Mac.sel(c"openURLs:withApplicationAtURL:configuration:completionHandler:"), array, app, config, block)
+    }
+    if Mac.wait(ready, Mac.after(0, 30_000_000_000)) != 0 { return Started { code: "launch_callback_timeout", why: "macOS did not answer in 30 seconds." } }
+    let running: u64 = 0
+    let _ = Mac.load(mut running, block + 32, 8)
+    if running != 0 { return Started { pid: Mac.send_i32(running, Mac.sel(c"processIdentifier")) } }
+    let error: u64 = 0
+    let _ = Mac.load(mut error, block + 40, 8)
+    if error == 0 { return Started { code: "launch_result_missing", why: "macOS gave no app and no reason." } }
+    Started { code: "launch_rejected", why: text_of(Mac.send(error, Mac.sel(c"localizedDescription"))) }
+}
+
+/// The NSURL of a path or of a text with a scheme, or 0.
+priv fn url_of(target: str) -> u64 needs { Mac } {
+    let text = cf(target)
+    defer { Mac.release(text) }
+    Mac.send1(Mac.class(c"NSURL"), if target.starts_with("/") { Mac.sel(c"fileURLWithPath:") } else { Mac.sel(c"URLWithString:") }, text)
+}
+
+const OPEN_EVENT: u32 = 0x6F617070
+const REOPEN_EVENT: u32 = 0x72617070
+
+/// The settings of a start in the background. `event` asks the app for its first window, or for a window again.
+priv fn background(a: Args, event: u32) -> u64 needs { Mac, Launch } {
+    let config = Mac.send(Mac.class(c"NSWorkspaceOpenConfiguration"), Mac.sel(c"configuration"))
+    Launch.set(config, Mac.sel(c"setActivates:"), 0)
+    Launch.set(config, Mac.sel(c"setAddsToRecentItems:"), 0)
+    if a.flag("fresh", false) { Launch.set(config, Mac.sel(c"setCreatesNewApplicationInstance:"), 1) }
+    let words = [cf(w) for w in a.texts("arguments")]
+    if !words.is_empty() { let _ = Mac.send1(config, Mac.sel(c"setArguments:"), cf_list(words)) }
+    let settings = Mac.send(Mac.class(c"NSMutableDictionary"), Mac.sel(c"dictionary"))
+    for one in a.texts("environment") {
+        let at = one.find("=") ?? continue
+        let _ = Mac.send2(settings, Mac.sel(c"setObject:forKey:"), cf(one[at + 1..one.len()]), cf(one[0..at]))
+    }
+    let _ = Mac.send1(config, Mac.sel(c"setEnvironment:"), settings)
+    if event != 0 && !a.text("id").is_empty() {
+        let kind = Mac.class(c"NSAppleEventDescriptor")
+        let to = Mac.send1(kind, Mac.sel(c"descriptorWithBundleIdentifier:"), cf(a.text("id")))
+        let one = Launch.event(kind, Mac.sel(c"appleEventWithEventClass:eventID:targetDescriptor:returnID:transactionID:"), 0x61657674, event, to, -1, 0)
+        let _ = Mac.send1(config, Mac.sel(c"setAppleEvent:"), one)
+    }
+    config
+}
+
+/// Starts one app and returns JSON with `pid`, or with `code` and `why`. Runs in a process of its own, with nothing in
+/// its environment but what the app shall get. It ends right after, so it releases nothing.
+pub fn start_app(json: str) -> str needs { Mac, Launch, Shelf, std.sys.Clock } {
+    let a = Args.parse(json) catch { std.json.Bad { .. } => return "{\"code\":\"launch_helper_failed\",\"why\":\"The request is not JSON.\"}" }
+    let id = a.text("id")
+    // The URL that macOS keeps for an id opens apps that a path cannot open, such as Safari.
+    let app = if a.flag("by_id", false) { Mac.send1(Mac.send(Mac.class(c"NSWorkspace"), Mac.sel(c"sharedWorkspace")), Mac.sel(c"URLForApplicationWithBundleIdentifier:"), cf(id)) } else { url_of(a.text("path")) }
+    if app == 0 { return report(Started { code: "app_not_installed", why: "macOS knows no app with the id $id." }) }
+    let urls = a.texts("urls")
+    let again = !a.flag("fresh", false) && !id.is_empty() && instances(id) > 0
+    let event = if !urls.is_empty() { 0u32 } else if again { REOPEN_EVENT } else { OPEN_EVENT }
+    let settings = background(a, event)
+    // The numbers from right before the request tell a new process from one that the person or another agent started.
+    let old = all_pids()
+    let got = request(app, urls, settings)
+    if got.pid <= 0 { return report(got) }
+    got.began = !old.contains(got.pid)
+    if again {
+        let it = running_app(got.pid)
+        if it != 0 && Mac.send_u8(it, Mac.sel(c"isHidden")) != 0 { let _ = Mac.send_u8(it, Mac.sel(c"unhide")) }
+    } else if urls.is_empty() && !a.flag("fresh", false) && lacks_window(got.pid) && instances(id) == 1 {
+        // An app that restores its windows can come up with none. The second event asks for one.
+        let _ = request(app, urls, background(a, REOPEN_EVENT))
+    }
+    report(got)
+}
+
+priv fn instances(id: str) -> i64 needs { Mac } {
+    let name = cf(id)
+    defer { Mac.release(name) }
+    Mac.count(Mac.send1(Mac.class(c"NSRunningApplication"), Mac.sel(c"runningApplicationsWithBundleIdentifier:"), name))
+}
+
+/// Whether a normal app is ready and still shows nothing half a second later.
+priv fn lacks_window(pid: i32) -> bool needs { Mac, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 2_500_000_000
+    let quiet: u64 = 0
+    while std.sys.Clock.now() < until {
+        let app = running_app(pid)
+        if app == 0 || windows().any({ w => w.pid == pid && w.visible && w.is_normal() }) { return false }
+        if Mac.send_u8(app, Mac.sel(c"isFinishedLaunching")) != 0 {
+            if Mac.send(app, Mac.sel(c"activationPolicy")) != 0 { return false }
+            quiet += 1
+            if quiet > 10 { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn report(s: Started) -> str {
+    let o = Out.new()
+    o.object("")
+    // macOS gives -1 for an app that ended before the answer came.
+    if s.pid > 0 { o.int("pid", s.pid.to_i64()); o.flag("began", s.began) } else { o.put("code", if s.code.is_empty() { "launch_failed" } else { s.code.clone() }); o.put("why", if s.why.is_empty() { "it started and ended at once" } else { s.why.clone() }) }
+    o.end_object()
+    o.done()
+}
+
+/// The environment that Finder gives an app: the account of the person and the standard paths. Nothing of the
+/// environment of Blood Drive, which can hold keys, goes to an app.
+pub fn clean_environment() -> Vec<str> needs { Mac, Launch } {
+    let out: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    let account = Launch.account(Mac.uid())
+    if account != 0 {
+        // The places of the name, the home folder and the shell in `struct passwd` of macOS.
+        let name = text_at(account)
+        for one in ["USER=$name", "LOGNAME=$name", "HOME=${text_at(account + 48)}", "SHELL=${text_at(account + 56)}"] { if !one.ends_with("=") { out.push(one.clone()) } }
+    }
+    let raw: Vec<u8> = std.Vec.filled(1024, 0u8)
+    let n = Launch.system_text(65537, mut raw, 1024)
+    if n > 1 && n <= 1024 { out.push("TMPDIR=${std.text.from_utf8_lossy(raw[0..n - 1])}") }
+    out
+}
+
+/// The text behind a pointer that is stored at an address.
+priv fn text_at(place: u64) -> str needs { Mac, Launch } {
+    let from: u64 = 0
+    let _ = Mac.load(mut from, place, 8)
+    if from == 0 { return "" }
+    let text = Launch.read_text(0, from, UTF8)
+    if text == 0 { return "" }
+    defer { Mac.release(text) }
+    text_of(text)
+}

@@ -1,0 +1,81 @@
+namespace drive
+
+shareable extern service Frame { fn value(kind: u32, @ptr pair: [f64]) -> u64 = "AXValueCreate" }
+
+/// Moves and resizes a window through the accessibility of its app. How often it reads and when it asks again follows Cua Driver 0.85
+/// (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/tools/set_window_frame.rs).
+pub fn frame_on_mac(d: Desk, w: Window, want: Rect) -> Framed needs { World } fails { Refused } {
+    let id = w.id
+    if d.shut_out(w.pid) is .Some(no) { fail Refused { reply: no } }
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 1.0)
+    let el = window_anywhere(app, w.pid, id)
+    if el == 0 && !in_this_space(id) { el = d.queue("app ${w.pid}") { d.behind(w.pid) { unseen_window(d, app, w.pid, id) } } }
+    if el == 0 { fail Refused { reply: refuse("ax_window_unresolved", "${w.app} does not offer window $id now. The app can be busy, or the window is in another Space and the person works in this app.", "Try again, or call bring_to_front first.") } }
+    defer { Mac.release(el) }
+    let _ = Mac.ax_timeout(el, 1.0)
+    if attribute_text(el, "AXFullScreen") == "true" { fail Refused { reply: full_screen_stays(id) } }
+    if !in_this_space(id) && fills_a_space(app, id) { fail Refused { reply: refuse("window_behind_full_screen", "Another window of ${w.app} fills the screen, and the app puts window $id back in its old place when it comes into view.", "Call bring_to_front for window $id first.") } }
+    let before = frame_of(el)
+    if !can_set(el, "AXPosition") { fail Refused { reply: refuse("window_not_movable", "${w.app} does not let its window $id move.", "Leave the window where it is, or ask the person.") } }
+    if !same_size(before, want) && !can_set(el, "AXSize") { fail Refused { reply: size_is_fixed(w, before) } }
+    let got = Rect.zero()
+    let ask = Patience { limit: 0.7 }
+    let _ = Mac.ax_timeout(el, ask.limit)
+    d.queue("app ${w.pid}") { got = push_frame(d, el, before, want, mut ask) }
+    // The app says one thing, and the window on the screen is the other witness.
+    let screen = got
+    let until = std.sys.Clock.now() + 500_000_000
+    while true {
+        if window(id) is .Some(now) { screen = now.frame }
+        if same_frame(screen, got) || std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    Framed { before, now: screen, silent: ask.gone }
+}
+
+/// Whether another window of the app is in full screen in the Space that the person sees.
+priv fn fills_a_space(app: u64, id: u32) -> bool needs { Mac } {
+    let found = false
+    for one in children(app, "AXWindows") {
+        if !found && window_id_of(one) != id && attribute_text(one, "AXFullScreen") == "true" { found = true }
+        Mac.release(one)
+    }
+    found
+}
+
+priv fn set_pair(el: u64, name: str, kind: u32, a: f64, b: f64) needs { Mac, Frame } {
+    let value = Frame.value(kind, [a, b])
+    if value == 0 { return }
+    let key = cf(name)
+    let _ = Mac.ax_set(el, key, value)
+    Mac.release(key)
+    Mac.release(value)
+}
+
+/// Sends the place and the size, and sends again what differs. An app can answer each of them with a change of the other:
+/// a window that grows at the edge of the screen moves. Only the requests run in the queue of all agents.
+priv fn push_frame(d: Desk, el: u64, before: Rect, want: Rect, mut ask: Patience) -> Rect needs { World } {
+    let got = before
+    let same: u64 = 0
+    for round in 0..20u64 {
+        if round < 6 { d.act() {
+            if !near(got.x, want.x) || !near(got.y, want.y) { ask.time() { set_pair(el, "AXPosition", 1, want.x, want.y) } }
+            if !ask.gone && (!near(got.width, want.width) || !near(got.height, want.height)) {
+                ask.time() { set_pair(el, "AXSize", 2, want.width, want.height) }
+                if !ask.gone { ask.time() { set_pair(el, "AXPosition", 1, want.x, want.y) } }
+            }
+        } }
+        if ask.gone { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let now = ask.time() { frame_of(el) }
+        if ask.gone { break }
+        if same_frame(now, want) { return now }
+        same = if same_frame(now, got) { same + 1 } else { 0 }
+        got = now
+        // The app holds its own frame: eight rounds without a change.
+        if same >= 8 { break }
+    }
+    got
+}

@@ -1,0 +1,175 @@
+namespace drive
+
+// Pictures on Windows. The window manager draws a window for us, also when others cover it.
+
+/// The pixels of one window, without the edge that nobody sees. The app itself takes part in this, and Windows has no limit for the wait.
+/// So an app that hangs gives its last picture, without its title bar, when it draws in the way of Windows itself.
+pub fn window_pixels_of_windows(w: Window) -> Option<Pixels> needs { Win, WinCore } {
+    let id = w.id.to_u64()
+    let answers = pane_answers(id, 500)
+    let (whole, seen) = (pane_edges(id), pane_frame(id))
+    // An app that knows nothing of dense displays draws itself small, and Windows makes that larger on the screen, but not here.
+    let grown = grown_by(windows_displays(), whole, Win.density_of(id).to_f64() / 96.0)
+    let drawn = Rect { x: whole.x, y: whole.y, width: (whole.width / grown).round(), height: (whole.height / grown).round() }
+    let small = canvas_pixels(drawn) { dc => if answers { Win.print(id, dc, 2) != 0 } else { copy_pane(id, dc, drawn) } } ?? return .None
+    if !answers && small.pixels.all({ one => one == 0 }) { return .None }
+    let all = if drawn == whole { small } else { small.stretched(whole.width.to_u64(), whole.height.to_u64()) ?? return .None }
+    .Some(if whole == seen { all } else { all.cut(Rect { x: seen.x - whole.x, y: seen.y - whole.y, width: seen.width, height: seen.height }) })
+}
+
+/// Copies what Windows keeps of a window. The app hears nothing of this. An app that draws with the graphics card, such as Chromium, leaves
+/// it black.
+priv fn copy_pane(w: u64, to: u64, size: Rect) -> bool needs { Win } {
+    let from = Win.frame_canvas(w)
+    if from == 0 { return false }
+    defer { let _ = Win.drop_canvas(w, from) }
+    Win.blit(to, 0, 0, size.width.to_i32(), size.height.to_i32(), from, 0, 0, 0xCC_0020) != 0
+}
+
+/// How many times larger Windows shows a window than its app draws it. `own` is the density that the app knows. The display that holds the
+/// most of the window counts.
+pub fn grown_by(displays: Vec<WinDisplay>, frame: Rect, own: f64) -> f64 {
+    let (most, scale) = (0.0f64, own)
+    for one in displays {
+        let part = one.frame.shared(frame)
+        if part.width * part.height > most { most = part.width * part.height; scale = one.scale }
+    }
+    if own <= 0.0 || scale <= 0.0 { 1.0 } else { scale / own }
+}
+
+/// The picture with another number of pixels.
+priv fn Pixels.stretched(p: Pixels, wide: u64, high: u64) -> Option<Pixels> {
+    let new = image.resize(image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: p.with_alpha() }, wide.to_u32(), high.to_u32()) ?? return .None
+    let out: Vec<u8> = Vec.with_capacity(wide * high * 3)
+    for i in 0..wide * high { out.push(new.pixels[i * 4]); out.push(new.pixels[i * 4 + 1]); out.push(new.pixels[i * 4 + 2]) }
+    .Some(Pixels { width: wide, height: high, pixels: out })
+}
+
+pub fn photo_on_windows(w: Window, s: Shape) -> Option<Photo> needs { Win, WinCore } {
+    let raw = window_pixels_of_windows(w) ?? return .None
+    raw.developed(s, w.frame) ?? .None
+}
+
+/// The picture of a window with a limit for the wait, in milliseconds. Windows lets the app draw itself for the picture, and nothing
+/// ends that call. So a second run of this program makes the call, and this one ends it when the time is over.
+pub fn photo_in_time_on_windows(w: Window, s: Shape) -> Option<Photo> needs { WinCore, std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + s.wait_ms * 1_000_000
+    let work = std.sys.command(windows_program(WinCore.me().to_i32()))
+    work.args = ["window-picture", "${w.id}"]
+    let child = std.sys.spawn_io(work, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }) catch { std.sys.IoError { .. } => return .None }
+    let said = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { child.abort(); return .None }
+        // 0 is the end of what the second run says. 1 stands for a wait that brought nothing yet.
+        let came = child.read_stdout_within(mut said, until - now) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { 1 } else { 0 } }
+        if came == 0 { break }
+    }
+    let _ = child.wait() catch { std.sys.IoError { .. } => .Unknown }
+    let raw = told_pixels(said.view_of()) ?? return .None
+    raw.developed(s, w.frame) ?? .None
+}
+
+/// The pixels that the second run wrote: one line with the width and the height, then three bytes for each pixel.
+pub fn told_pixels(all: [u8]) -> Option<Pixels> {
+    let end = std.bytes.find_byte(all, 0, all.len(), '\n')
+    if end >= all.len() { return .None }
+    let sizes = (std.bytes.Bytes.from_vec(all[0..end].to_vec()).to_str() ?? "").split(" ")
+    if sizes.len() != 2 { return .None }
+    let (width, height) = (std.num.parse_u64(sizes[0]) ?? 0, std.num.parse_u64(sizes[1]) ?? 0)
+    if width == 0 || height == 0 || all.len() - end - 1 != width * height * 3 { return .None }
+    .Some(Pixels { width, height, pixels: all[end + 1..all.len()].to_vec() })
+}
+
+/// The hidden command `window-picture WINDOW`: writes the pixels of one window for `photo_in_time_on_windows`.
+pub fn tell_window_pixels(window: str) -> u8 needs { Win, WinCore, std.sys.Stdio } {
+    let w = windows_window((std.num.parse_u64(window) ?? 0).to_u32()) ?? return 1
+    let p = window_pixels_of_windows(w) ?? return 1
+    let out = std.bytes.of_str("${p.width} ${p.height}\n")
+    out.push_bytes(p.pixels)
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// The pixels of the main display, and what they show.
+pub fn screen_pixels_of_windows() -> Option<(Pixels, Rect)> needs { Win, WinCore } {
+    let all = windows_displays()
+    if all.is_empty() { return .None }
+    let r = all[0].frame
+    let screen = Win.canvas(0)
+    if screen == 0 { return .None }
+    defer { let _ = Win.drop_canvas(0, screen) }
+    // SRCCOPY, with the windows that have see-through parts.
+    let p = canvas_pixels(r) { dc => Win.blit(dc, 0, 0, r.width.to_i32(), r.height.to_i32(), screen, r.x.to_i32(), r.y.to_i32(), 0x40CC_0020) != 0 } ?? return .None
+    .Some((p, r))
+}
+
+pub fn screen_photo_on_windows(s: Shape) -> Option<ScreenPhoto> needs { Win, WinCore } {
+    let (raw, frame) = screen_pixels_of_windows() ?? return .None
+    let shown = if s.keep.is_some() || !s.black.is_empty() { raw.without(frame, s.keep, s.black) } else { raw }
+    match shown.developed(s, frame) ?? .None { .Some(photo) => .Some(ScreenPhoto { photo, frame, hidden: 0, method: "gdi" }), .None => .None }
+}
+
+/// The lines and columns of pixels that a part of the screen takes in a picture of `frame`. `whole` is true for a part that goes black: it
+/// takes each pixel that it touches. A part that stays takes only the pixels that lie in it as a whole, so that nothing beside it shows.
+pub fn pixel_part(p: Pixels, frame: Rect, part: Rect, whole: bool) -> (u64, u64, u64, u64) {
+    if frame.width <= 0.0 || frame.height <= 0.0 { return (0, 0, 0, 0) }
+    let (wide, high) = (p.width.to_f64() / frame.width, p.height.to_f64() / frame.height)
+    let (left, top, right, bottom) = ((part.x - frame.x) * wide, (part.y - frame.y) * high, (part.x + part.width - frame.x) * wide, (part.y + part.height - frame.y) * high)
+    let (x0, y0, x1, y1) = if whole { (left.floor(), top.floor(), right.ceil(), bottom.ceil()) } else { (left.ceil(), top.ceil(), right.floor(), bottom.floor()) }
+    (pixel_inside(x0, p.width), pixel_inside(y0, p.height), pixel_inside(x1, p.width), pixel_inside(y1, p.height))
+}
+
+priv fn pixel_inside(n: f64, most: u64) -> u64 { std.num.clamp(n, 0.0, most.to_f64()).to_u64() }
+
+/// The picture of the screen without what a filter hides. With `keep`, only those parts of the screen stay. Each part of `black` goes
+/// black, also inside of a part that stays. The parts are places on the screen, and `frame` is the place of the picture there.
+pub fn Pixels.without(p: Pixels, frame: Rect, keep: Option<Vec<Rect>>, black: Vec<Rect>) -> Pixels {
+    let out = p.pixels.clone()
+    if keep is .Some(parts) {
+        let stays: Vec<bool> = Vec.filled(p.width * p.height, false)
+        for part in parts {
+            let (x0, y0, x1, y1) = pixel_part(p, frame, part, false)
+            for y in y0..y1 { for x in x0..x1 { stays[y * p.width + x] = true } }
+        }
+        for i in 0..p.width * p.height { if !stays[i] { out[i * 3] = 0; out[i * 3 + 1] = 0; out[i * 3 + 2] = 0 } }
+    }
+    for part in black {
+        let (x0, y0, x1, y1) = pixel_part(p, frame, part, true)
+        for y in y0..y1 { for i in (y * p.width + x0) * 3..(y * p.width + x1) * 3 { out[i] = 0 } }
+    }
+    Pixels { width: p.width, height: p.height, pixels: out }
+}
+
+/// The most pixels at one side. Windows itself draws no larger window.
+const CANVAS_MOST: f64 = 32_000.0
+
+/// Lets `draw` paint on a sheet of memory of this size, and gives its pixels.
+priv fn canvas_pixels(size: Rect, draw: u64 -> bool) -> Option<Pixels> needs { Win, WinCore } {
+    if size.width < 1.0 || size.height < 1.0 || size.width > CANVAS_MOST || size.height > CANVAS_MOST { return .None }
+    let (wide, high) = (size.width.to_u64(), size.height.to_u64())
+    let screen = Win.canvas(0)
+    if screen == 0 { return .None }
+    defer { let _ = Win.drop_canvas(0, screen) }
+    let dc = Win.copy_canvas(screen)
+    if dc == 0 { return .None }
+    defer { let _ = Win.drop_copy(dc) }
+    // The struct BITMAPINFOHEADER. A height below 0 puts the first line at the top, and each pixel has four bytes.
+    let head: Vec<i32> = [40, wide.to_i32(), 0 - high.to_i32(), 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0]
+    let bits: u64 = 0
+    let sheet = Win.sheet(screen, head, 0, mut bits, 0, 0)
+    if sheet == 0 || bits == 0 { return .None }
+    defer { let _ = Win.drop_thing(sheet) }
+    let before = Win.choose(dc, sheet)
+    let good = draw(dc)
+    let _ = Win.flush()
+    let size = wide * high * 4
+    let raw: Vec<u8> = Vec.filled(size, 0u8)
+    if good { let _ = WinCore.bytes(mut raw, bits, size) }
+    let _ = Win.choose(dc, before)
+    if !good { return .None }
+    // Windows writes blue first.
+    let out: Vec<u8> = Vec.with_capacity(wide * high * 3)
+    for i in 0..wide * high { out.push(raw[i * 4 + 2]); out.push(raw[i * 4 + 1]); out.push(raw[i * 4]) }
+    .Some(Pixels { width: wide, height: high, pixels: out })
+}

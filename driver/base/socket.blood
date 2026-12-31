@@ -1,0 +1,200 @@
+namespace drive
+
+/// Where the app keeps its settings, its limits and its add-ons. The folder belongs to the person only.
+pub fn home_folder() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("BLOOD_DRIVE_HOME") ?? ""
+    if !own.is_empty() { return own }
+    if std.os.target() is .Windows { return std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? std.path.join(person_folder(), "AppData\\Local"), "Blood Drive") }
+    let home = person_folder()
+    if std.os.target() is .MacOs { return std.path.join(home, "Library/Application Support/Blood Drive") }
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    // The rule of the desktops: a path that is not whole does not count.
+    std.path.join(if config.starts_with("/") { config } else { std.path.join(home, ".config") }, "blood-drive")
+}
+
+/// The folder of the person.
+pub fn person_folder() -> str needs { std.sys.Env } { if std.os.target() is .Windows { std.sys.Env.var("USERPROFILE") ?? "C:\\" } else { std.sys.Env.var("HOME") ?? "/tmp" } }
+
+/// Where the app listens. Linux has a folder for that, which belongs to the person and to the computer they sit at: two computers can share
+/// the home of a person.
+pub fn socket_folder() -> str needs { std.sys.Env, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return home_folder() }
+    let run = runtime_folder()
+    if (std.sys.Env.var("BLOOD_DRIVE_HOME") ?? "").is_empty() && !run.is_empty() { std.path.join(run, "blood-drive") } else { home_folder() }
+}
+
+/// The folder that Linux makes for the person when they log in. A service or a job of cron can lack its name and must still find the app
+/// that the desktop started. Empty when there is none.
+pub fn runtime_folder() -> str needs { std.sys.Env, std.os.Libc } {
+    let named = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if named.starts_with("/") { return named }
+    let me = std.os.current_euid() ?? return ""
+    let usual = "/run/user/$me"
+    let st = std.os.stat_bytes(std.bytes.of_str(usual)) catch { std.os.Errno { .. } => return "" }
+    if std.sys.stat_uid(st) == me { usual } else { "" }
+}
+
+/// Why the app must not use the folder that is there, or nothing. Another user who can write there could take the limits of an agent away, or answer
+/// in the place of the app.
+pub fn folder_fault(folder: str) -> str needs { std.os.Libc, std.sys.Env, WinCore } {
+    if std.os.target() is .Windows {
+        // Windows itself keeps other users out of its own folder for the person.
+        if (std.sys.Env.var("BLOOD_DRIVE_HOME") ?? "").is_empty() { return "" }
+        let (why, next) = guard_fault(folder)
+        return if why.is_empty() { "" } else { "Blood Drive does not use $folder, because it $why. $next" }
+    }
+    let st = std.os.stat_bytes(std.bytes.of_str(folder)) catch { std.os.Errno { .. } => return "" }
+    let mode = std.sys.stat_mode(st)
+    let (why, next) = if mode & 0o170000 != 0o040000 { ("is no folder", "Move it away, then try again.") } else if std.os.current_euid() != .Some(std.sys.stat_uid(st)) { ("belongs to another user", "Move it away, then try again.") } else if mode & 0o022 != 0 { ("is open for other users to write", "Move it away, or run: chmod 700 \"$folder\"") } else { return "" }
+    "Blood Drive does not use $folder, because it $why. $next"
+}
+
+pub fn socket_path() -> str needs { std.sys.Env, std.os.Libc } { std.path.join(socket_folder(), "drive.sock") }
+
+/// A connection that has its own thread. `number` is what the thread puts into the list of those that are over.
+priv linear struct Guest { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Accepts agents until the program ends. Each connection has its own thread.
+pub fn serve(raw: i32, move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World, std.sys.Net, std.sys.Poll } {
+    let listener = std.os.from_raw(raw)
+    let over = std.sync.Channel.unbounded<u64>()
+    scope {
+        let open: Vec<Guest> = Vec.new_linear<Guest>()
+        let number: u64 = 0
+        while !std.tasks.scope_token().is_cancelled() {
+            // This passes: the app can have too many files open for a moment, or an agent left before its turn came.
+            let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => { std.sys.Clock.sleep(std.time.millis(100)); continue } }
+            let agent = std.os.into_raw(move fd)
+            number += 1
+            open = see_off(move open, over)
+            open.push_linear(Guest { number, task: fork { if may_enter(agent, state.share()) { converse(agent, state.share(), locks.share()) }; let _ = over.send(number) } })
+        }
+        for g in move open { see_out(move g) }
+    }
+    std.sync.Channel.release(move over)
+    std.sys.Net.close_quiet(move listener)
+    Shared.release_mutex(move state)
+    Shared.release(move locks)
+}
+
+/// Whether a new connection comes from the person's own programs. Where the socket is a file, only they can open it. Closes the others.
+priv fn may_enter(agent: i32, move state: Shared<Mutex<State>>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !(std.os.target() is .Windows) { Shared.release_mutex(move state); return true }
+    // Every user of the computer reaches the port. Those who only wait there must not take all threads of the app.
+    let (secret, full) = Shared.with_mutex(state, { mut st => st.door_guests += 1; (st.door.clone(), st.door_guests > DOOR_GUESTS) })
+    let good = !full && door_opens(agent, secret)
+    Shared.with_mutex(state, { mut st => st.door_guests -= 1 })
+    Shared.release_mutex(move state)
+    if good { return true }
+    std.sys.Net.close_quiet(std.os.from_raw(agent))
+    false
+}
+
+/// Each command in a shell is a connection, so an app that runs for weeks must forget those that are over. Returns the others.
+priv fn see_off(move open: Vec<Guest>, over: std.sync.Channel<u64>) -> Vec<Guest> needs { std.tasks.Tasks } {
+    let done: Vec<u64> = []
+    if over.drain(mut done) == 0 { return move open }
+    let rest = Vec.new_linear<Guest>()
+    for g in move open { if done.contains(g.number) { see_out(move g) } else { rest.push_linear(move g) } }
+    move rest
+}
+
+priv fn see_out(move g: Guest) needs { std.tasks.Tasks } {
+    let Guest { task, .. } = move g
+    task.join_ok()
+}
+
+/// One line of an agent. `m` is nothing when the line is no JSON. `greets` says whether it looks like a greeting, and `long` that it
+/// passed MESSAGE_MOST, so nobody read it.
+priv struct Message { greets: bool, m: Option<Args>, long: bool = false }
+
+/// The longest message, in bytes. A line that never ends would take the memory of the app from all agents.
+const MESSAGE_MOST: u64 = 67_108_864
+
+/// How often a connection whose agent closed its side is checked for a reader.
+const DEAF_CHECK: u64 = 50
+
+/// Answers the messages of one connection in turn. A second task reads ahead, so that a cancellation or a lost agent
+/// stops the tool that works now. The first line can be a greeting with options.
+priv fn converse(raw: i32, move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World, std.sys.Net, std.sys.Poll } {
+    let d = Desk { state: state.share(), locks: locks.share() }
+    defer { Shared.release_mutex(move state); Shared.release(move locks) }
+    let fd = std.os.from_raw(raw)
+    defer { std.sys.Net.close_quiet(move fd) }
+    defer { d.close() }
+    let wire = d.plug()
+    let c = Caller { session: "@$wire", wire }
+    defer { d.hang_up(c) }
+    let lines = std.sync.Channel.new<Message>(1024)
+    scope {
+        let ear = fork { listen(raw, lines, state.share(), locks.share(), wire) }
+        let first = true
+        while true {
+            let Message { greets, m, long } = lines.recv() catch { std.sync.ChannelClosed { .. } => break }
+            // Only our own command writes the first line. A later greeting comes from the agent, which may not change who it is.
+            if greets && first {
+                first = false
+                // A greeting that nobody can read may have held limits, so nothing is allowed then.
+                match m {
+                    .Some(hello) => { if hello.text("hello") == "stop" { d.stop() }; c.greet(hello) }
+                    .None => c.limits.push(Limits.parse("", "the greeting"))
+                }
+                continue
+            }
+            first = false
+            c.request = match m { .Some(one) => one.json("id"), .None => "null" }
+            // A cancelled message that waited for its turn does not start.
+            let reply: Option<str> = if d.over(c) { .None } else if long { .Some(rpc_error("null", -32600, "A message can have ${MESSAGE_MOST / 1_048_576} MB at most. Blood Drive closes this connection.")) } else { answer(m, d, c) }
+            if !d.settle(c) { continue }
+            if reply is .Some(text) {
+                text.push("\n")
+                std.sys.Net.send(fd, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => d.lose(wire) }
+            }
+        }
+        d.unplug(wire)
+        ear.join_ok()
+    }
+    std.sync.Channel.release(move lines)
+}
+
+/// Puts each message into `lines` when it comes. After the agent's last message it watches for the end of the agent.
+priv fn listen(raw: i32, lines: std.sync.Channel<Message>, move state: Shared<Mutex<State>>, move locks: Shared<Locks>, wire: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let d = Desk { state: move state, locks: move locks }
+    let fd = std.os.from_raw(raw)
+    let held = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv(fd, mut held) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        if !ends_line(held, n) { if held.len() <= MESSAGE_MOST { continue }; let _ = lines.send(Message { greets: false, m: .None, long: true }); break }
+        while cut_line(mut held) is .Some(line) {
+            let m = (try Args.parse(line)).ok()
+            if m is .Some(one) { d.hear(wire, one) }
+            let _ = lines.send(Message { greets: line.starts_with("{\"hello\""), m })
+        }
+    }
+    std.sync.Channel.close(lines)
+    while d.live(wire) {
+        if deaf(raw) { d.lose(wire) } else { std.sys.Clock.sleep(std.time.millis(DEAF_CHECK.to_i64())) }
+    }
+    let _ = std.os.into_raw(move fd)
+    d.close()
+}
+
+/// Whether a line ended in the last `n` bytes. A long message comes in thousands of pieces, and to look at all of `held` after
+/// each one took minutes for 30 megabytes.
+pub fn ends_line(held: std.bytes.Bytes, n: u64) -> bool {
+    let all = held.view_of()
+    let from = if n < all.len() { all.len() - n } else { 0 }
+    std.bytes.find_byte(all, from, all.len(), '\n') < all.len()
+}
+
+/// Takes the first full line out of `held`. A line that is not UTF-8 gets an end that no JSON has, so that nobody reads it as a
+/// message with other letters than the agent sent.
+pub fn cut_line(mut held: std.bytes.Bytes) -> Option<str> {
+    let all = held.view_of()
+    let i = std.bytes.find_byte(all, 0, all.len(), '\n')
+    if i == all.len() { return .None }
+    let line = std.text.from_utf8_slice(all[0..i]) catch { Malformed { .. } => "${std.text.from_utf8_lossy(all[0..i])} is not UTF-8" }
+    held.consume(i + 1)
+    .Some(line)
+}

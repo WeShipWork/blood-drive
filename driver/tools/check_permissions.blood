@@ -1,0 +1,117 @@
+namespace drive
+
+/// Says which permissions macOS gives to the app that does the work, and where the person switches on what is missing.
+/// Only the person's own command opens a dialog of macOS. An agent that asks for one gets that command to pass on.
+/// Linux with X11 has no such dialog, so `prompt` changes nothing there.
+pub fn check_permissions(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    if std.os.target() is .Windows { return permissions_on_windows() }
+    if !(std.os.target() is .MacOs) { return permissions_on_linux(System.seat()) }
+    let prompt = a.flag("prompt", false)
+    let me = holder()
+    if prompt && c.client != .Cli {
+        return refuse("os_permission_prompt_requires_trusted_host", "An agent cannot open a permission dialog of macOS. Nothing was asked.", "Call check_permissions without prompt to see what is missing, and give the person its steps. The person can also open the dialog with this command: ${ask_command()}")
+    }
+    let now = grants()
+    let asked: Option<Permission> = .None
+    if prompt {
+        // One at a time: macOS drops the second dialog when two come at once.
+        if !now.control { asked = .Some(.Control) } else if !now.screen { asked = .Some(.Screen) }
+        if asked is .Some(p) {
+            if !p.ask() { return refuse("prompt_failed", "Blood Drive could not ask macOS for ${p.page()}.", "The person switches it on by hand. ${std.text.join(p.steps(me.shown()), " ")}") }
+            now = grants()
+        }
+    }
+    let folder = d.with { mut st => st.folder.clone() }
+    let probe: Option<Probe> = .None
+    if prompt && now.screen && a.flag("probe_direct_capture", true) { probe = .Some(probe_picture()) }
+    let kept = true
+    if probe is .Some(p) { if me.own { kept = note_probe(folder, p == .Ready) } }
+    let session = login()
+
+    let o = Out.new()
+    let say = "Accessibility: ${on_off(now.control)}. ${if now.control { "" } else { "Without it Blood Drive cannot read or use controls. " }}Screen recording: ${on_off(now.screen)}.${if now.screen { "" } else { " Without it Blood Drive cannot take pictures of windows." }}"
+    if now.chosen { say.push("\n$ONLY_CHOSEN") }
+    o.object("")
+    o.flag("accessibility", now.control)
+    o.put("accessibility_scope", now.scope())
+    o.flag("screen_recording", now.screen)
+    o.flag("input_monitoring", now.listen)
+    if session.known { o.flag("secure_event_input_enabled", session.secure) } else { o.none("secure_event_input_enabled") }
+    match probe { .Some(.Ready) => o.flag("screen_recording_capturable", true), .Some(.Unavailable) => o.flag("screen_recording_capturable", false), _ => o.none("screen_recording_capturable") }
+    let status = match probe {
+        .Some(.Ready) => "ready"
+        .Some(.Unavailable) => "unavailable"
+        .Some(.TimedOut) => "timed_out"
+        .Some(.Failed) => "probe_failed"
+        .None => if prompt && !now.screen { "blocked_by_screen_recording" } else { "not_checked" }
+    }
+    o.put("direct_capture_status", status)
+    let wrong = match probe {
+        .Some(.TimedOut) => "No picture came in 10 seconds. macOS may show a dialog that asks for direct access to the screen. The person clicks Allow, then runs the same command again."
+        .Some(.Failed) => "macOS named no screen to take a picture of. Wake the screen, then run the same command again."
+        .Some(.Unavailable) => "macOS refused the test picture. The person quits Blood Drive, runs the same command again and clicks Allow when macOS asks for direct access to the screen."
+        _ => ""
+    }
+    if wrong.is_empty() { o.none("direct_capture_error") } else {
+        o.object("direct_capture_error")
+        o.put("code", match status { "timed_out" => "direct_capture_probe_timed_out", "probe_failed" => "direct_capture_probe_failed", _ => "direct_capture_refused" })
+        o.put("message", wrong)
+        o.end_object()
+        say.push("\nTest picture: $wrong")
+    }
+    if status == "ready" { say.push("\nTest picture: it worked.") }
+    if !kept { o.put("direct_capture_verification_error", "Blood Drive could not write to $folder, so health_report will not know about this test picture."); say.push("\nBlood Drive could not write to $folder.") }
+    if now.screen { if picture_proof(folder) is .Some(proof) { o.raw("direct_capture_verification", proof) } }
+    put_source(mut o, me)
+    if !me.own { say.push("\nThese are the permissions of ${me.shown()}, because it started this copy of Blood Drive. Start the app itself with ${ask_command()}") }
+    if asked is .Some(p) {
+        o.put("asked_for", p.word())
+        say.push("\nBlood Drive asked macOS for ${p.page()}. If a dialog is open, click Open System Settings in it. Then follow the steps, and run the same command again.")
+    }
+    let missing: Vec<Permission> = []
+    if !now.control { missing.push(.Control) }
+    if !now.screen { missing.push(.Screen) }
+    o.list("missing")
+    for p in missing {
+        o.object("")
+        o.put("permission", p.word())
+        o.put("app", me.shown())
+        o.put("settings_url", p.address())
+        o.list("steps")
+        say.push("\nThe person switches on ${p.page()}:")
+        let n: i64 = 1
+        for step in p.steps(me.shown()) { o.put("", step); say.push("\n$n. $step"); n += 1 }
+        o.end_list()
+        o.end_object()
+    }
+    o.end_list()
+    o.flag("reopen_needed", now.reopen)
+    if now.reopen { say.push("\nA permission is new, and the running app does not have it yet. $REOPEN") }
+    if session.secure { say.push("\nAn app hides its keys right now, as a password field does. Blood Drive can still send keys.") }
+    o.end_object()
+    Reply.of(say, o)
+}
+
+priv fn on_off(on: bool) -> str { if on { "on" } else { "OFF" } }
+
+/// The command with which a person lets macOS ask.
+pub fn ask_command() -> str needs { Mac } {
+    let app = own_bundle()
+    let program = if app.is_empty() { program_of(Mac.pid()) } else { "$app/Contents/MacOS/blood-drive" }
+    "\"$program\" permissions"
+}
+
+/// Whose permissions the answer is about.
+priv fn put_source(mut o: Out, h: Holder) needs { Mac, Permit } {
+    o.object("source")
+    o.put("attribution", if h.own { "driver-daemon" } else { "caller" })
+    o.int("pid", Mac.pid().to_i64())
+    o.int("parent_pid", Permit.parent().to_i64())
+    o.put("executable", program_of(Mac.pid()))
+    o.int("responsible_pid", h.pid.to_i64())
+    o.put("responsible_executable", h.program)
+    if h.id.is_empty() { o.none("responsible_bundle_id") } else { o.put("responsible_bundle_id", h.id) }
+    if h.own { o.put("bundle_id", OWN_BUNDLE) } else { o.none("bundle_id") }
+    o.put("note", if h.own { "These are the permissions of the Blood Drive app itself." } else { "These are the permissions of ${h.shown()}, which macOS holds responsible for this process, and not those of the Blood Drive app." })
+    o.end_object()
+}

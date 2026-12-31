@@ -1,0 +1,161 @@
+namespace drive
+
+shareable extern service Health {
+    fn system_fact(name: std.ffi.CStr, @ptr mut out: [u8], mut size: u64, new: u64, n: u64) -> i32 = "sysctlbyname"
+}
+
+/// The checks in the order of the report.
+pub const HEALTH_ON_MAC: str = "binary_version platform_supported session_active bundle_identity tcc_accessibility tcc_screen_recording ax_capability screen_capture_capability windowserver_connection tcc_input_monitoring secure_event_input disk_space"
+
+/// Runs these checks. They change nothing and open no dialog.
+pub fn health_on_mac(names: Vec<str>, folder: str) -> Vec<Check> needs { Ground } {
+    let (now, h) = (grants(), holder())
+    [examine(name, now, h, folder) for name in names]
+}
+
+priv fn examine(name: str, now: Grants, h: Holder, folder: str) -> Check needs { Ground } {
+    let c = match name {
+        "binary_version" => check_version()
+        "platform_supported" => check_system(system_version())
+        "session_active" => check_login(login())
+        "bundle_identity" => check_identity(h)
+        "tcc_accessibility" => { let g = check_grant(.Control, now.control, now.reopen, h); if now.control { g.data.push(("accessibility_scope", .Str { value: now.scope() })) }; if now.chosen { g.message = "${g.message} $ONLY_CHOSEN" }; g }
+        "tcc_screen_recording" => check_grant(.Screen, now.screen, now.reopen, h)
+        "ax_capability" => check_reading(now)
+        "screen_capture_capability" => check_picture(now, folder)
+        "windowserver_connection" => check_input()
+        "tcc_input_monitoring" => { let g = good(if now.listen { "Input Monitoring is on." } else { "Input Monitoring is off. Blood Drive does not need it." }); g.data.push(("input_monitoring", .Bool { value: now.listen })); g }
+        "secure_event_input" => check_secure(login())
+        _ => check_space(folder, free_on_mac(folder))
+    }
+    c.name = name.clone()
+    c
+}
+
+/// The version of the running app against the one in /Applications: an update can replace the app while the old one runs.
+priv fn check_version() -> Check needs { Mac } {
+    let bundle = own_bundle()
+    let there = if bundle.is_empty() { "" } else { installed_version(bundle) }
+    if there.is_empty() || there == VERSION { return good("Blood Drive $VERSION.") }
+    let c = good("Blood Drive $VERSION runs, and version $there is installed.")
+    c.hint = "To change to the new version: $REOPEN"
+    c
+}
+
+/// Read from the file, because macOS remembers what the bundle said when the app started.
+priv fn installed_version(bundle: str) -> str needs { Mac } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let path = cf("$bundle/Contents/Info.plist")
+    defer { Mac.release(path) }
+    let about = Mac.send1(Mac.class(c"NSDictionary"), Mac.sel(c"dictionaryWithContentsOfFile:"), path)
+    if about == 0 { return "" }
+    let key = cf("CFBundleShortVersionString")
+    defer { Mac.release(key) }
+    let v = Mac.get(about, key)
+    if v == 0 { "" } else { text_of(v) }
+}
+
+pub fn system_version() -> str needs { Health } {
+    let raw: Vec<u8> = std.Vec.filled(64, 0u8)
+    let size: u64 = 64
+    if Health.system_fact(c"kern.osproductversion", mut raw, mut size, 0, 0) != 0 || size == 0 || size > 64 { return "" }
+    std.text.from_utf8_lossy(raw[0..size]).replace("\0", "")
+}
+
+pub fn check_system(version: str) -> Check {
+    let major = std.num.parse_u64(version.split(".")[0]) ?? 0
+    let c = if major >= 15 { good("macOS $version on Apple silicon.") }
+        else { bad(if version.is_empty() { "The version of macOS is not known." } else { "macOS $version is too old." }, "Blood Drive needs macOS 15 or newer: System Settings, General, Software Update.") }
+    c.data.push(("os_version", .Str { value: version.clone() }))
+    c.data.push(("architecture", .Str { value: "arm64" }))
+    c
+}
+
+pub fn check_login(l: Login) -> Check {
+    if !l.known || !l.ready { return bad("No person is logged in on the screen of this computer.", "Log in on the screen of the computer. A login over the network is not enough.") }
+    if !l.here { return bad("Another person uses the screen right now, so windows of this account get no input and no pictures.", "Switch back to this account.") }
+    if l.locked { return bad("The screen is locked, so windows get no input and no pictures.", "Ask the person to unlock the screen.") }
+    good("The person is logged in, and the screen is not locked.")
+}
+
+priv fn check_identity(h: Holder) -> Check needs { Mac } {
+    let c = if h.own { good("Blood Drive answers for itself, as $OWN_BUNDLE.") }
+        else { bad("macOS holds ${h.shown()} responsible for this copy of Blood Drive, so its permissions count.", "Quit this copy, and let macOS open the app: open -g -j -b $OWN_BUNDLE") }
+    if !h.id.is_empty() { c.data.push(("bundle_identifier", .Str { value: h.id.clone() })) }
+    c.data.push(("executable_path", .Str { value: program_of(Mac.pid()) }))
+    c
+}
+
+priv fn check_grant(p: Permission, on: bool, reopen: bool, h: Holder) -> Check {
+    let c = if !on { bad("${p.page()} is off for ${h.shown()}.", std.text.join(p.steps(h.shown()), " ")) }
+        else if reopen { bad("${p.page()} is on, but the running app may not have it yet.", "$REOPEN") }
+        else { good("${p.page()} is on.") }
+    if !h.id.is_empty() { c.data.push(("bundle_identifier", .Str { value: h.id.clone() })) }
+    c
+}
+
+/// Reads one attribute of up to three apps with a window. One busy app is no fault of Blood Drive.
+priv fn check_reading(now: Grants) -> Check needs { Ground } {
+    if !now.control { return bad("Blood Drive cannot read or use controls, because Accessibility is off.", "Follow the hint of tcc_accessibility first.") }
+    let tried: Vec<i32> = []
+    let code: i32 = 0
+    for w in windows() {
+        if w.pid == Mac.pid() || !w.visible || !w.is_normal() || tried.contains(w.pid) { continue }
+        if tried.len() == 3 { break }
+        tried.push(w.pid)
+        let app = Mac.ax_app(w.pid)
+        let role = cf("AXRole")
+        let value: u64 = 0
+        code = Mac.ax_copy(app, role, mut value)
+        for used in [app, role, value] { if used != 0 { Mac.release(used) } }
+        if code == 0 { return good("Blood Drive read a control of ${w.app}.") }
+    }
+    if tried.is_empty() { return passed_over("No app shows a window, so there was no control to read.", "Open an app, then call health_report again.") }
+    let c = bad("${tried.len()} apps did not answer when Blood Drive read them.", "The apps may be busy: call health_report again. If it stays so, switch Blood Drive off and on under System Settings, Privacy & Security, Accessibility.")
+    c.data.push(("error_detail", .Str { value: "accessibility error $code" }))
+    c
+}
+
+/// Takes a small picture only when an earlier one worked, because the very first one makes macOS ask the person.
+priv fn check_picture(now: Grants, folder: str) -> Check needs { Ground } {
+    if !now.screen { return bad("Blood Drive cannot take pictures, because screen recording is off.", "Follow the hint of tcc_screen_recording first.") }
+    if picture_proof(folder).is_none() { return passed_over("No test picture was taken, because macOS may ask the person at the first one.", "The person runs this once and clicks Allow if macOS asks: ${ask_command()}") }
+    match probe_picture() {
+        .Ready => good("A test picture of the screen worked.")
+        .Unavailable => bad("macOS refused a test picture of the screen.", "The person runs this and clicks Allow if macOS asks: ${ask_command()}")
+        .TimedOut => bad("A test picture of the screen did not come in 10 seconds.", "Look for a dialog of macOS on the screen. Then call health_report again.")
+        .Failed => bad("macOS named no screen to take a picture of.", "Wake the screen, or connect one, then call health_report again.")
+    }
+}
+
+/// The private calls that carry a click or a key to a window in the background.
+priv fn check_input() -> Check needs { Mac, Sky } {
+    let hint = "Use element_token actions, which need no such call. Then look for an update with check_for_update."
+    let calls = Calls.find() ?? return bad("This version of macOS lacks a call that Blood Drive needs for clicks and keys in the background.", hint)
+    if Sky.connection(calls.connection) == 0 { return bad("Blood Drive has no connection to the window system of macOS.", "Log in on the screen of the computer, then open Blood Drive again. $REOPEN") }
+    good("The calls for clicks and keys in the background are there, and the window system answers.")
+}
+
+priv fn check_secure(l: Login) -> Check {
+    if !l.known { return passed_over("macOS did not say whether an app hides its keys.", "Log in on the screen of the computer.") }
+    let c = good(if l.secure { "An app hides its keys right now, as a password field does. Blood Drive can still send keys." } else { "No app hides its keys." })
+    c.data.push(("secure_event_input_enabled", .Bool { value: l.secure }))
+    c
+}
+
+/// Free bytes on the disk of a folder, or a negative number when macOS does not say.
+pub fn free_on_mac(folder: str) -> f64 needs { Mac } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let path = cf(folder)
+    defer { Mac.release(path) }
+    let facts = Mac.send2(Mac.send(Mac.class(c"NSFileManager"), Mac.sel(c"defaultManager")), Mac.sel(c"attributesOfFileSystemForPath:error:"), path, 0)
+    if facts == 0 { return -1.0 }
+    let key = cf("NSFileSystemFreeSize")
+    defer { Mac.release(key) }
+    let v = Mac.get(facts, key)
+    let bytes: f64 = -1.0
+    if v != 0 { let _ = Mac.real(v, 13, mut bytes) }
+    bytes
+}

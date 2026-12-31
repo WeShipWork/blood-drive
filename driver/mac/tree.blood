@@ -1,0 +1,379 @@
+namespace drive
+
+// The rules for what becomes a row match Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; crates/platform-macos/src/ax), so
+// that both drivers give the same tree.
+
+/// A copied attribute, or 0. The caller releases it.
+pub fn attribute(el: u64, name: str) -> u64 needs { Mac } {
+    let key = cf(name)
+    defer { Mac.release(key) }
+    let v: u64 = 0
+    if Mac.ax_copy(el, key, mut v) == 0 { v } else { 0 }
+}
+
+/// An attribute as text; empty when it is missing.
+pub fn attribute_text(el: u64, name: str) -> str needs { Mac } {
+    let v = attribute(el, name)
+    if v == 0 { return "" }
+    defer { Mac.release(v) }
+    plain(v)
+}
+
+pub fn frame_of(el: u64) -> Rect needs { Mac } {
+    let p = attribute(el, "AXPosition")
+    let s = attribute(el, "AXSize")
+    let r = rect_from(p, s)
+    if p != 0 { Mac.release(p) }
+    if s != 0 { Mac.release(s) }
+    r
+}
+
+/// A frame from an AXPosition and an AXSize value. Any other kind of value counts as zero.
+priv fn rect_from(p: u64, s: u64) -> Rect needs { Mac } {
+    let at = Point { x: 0.0, y: 0.0 }
+    let size = Point { x: 0.0, y: 0.0 }
+    if p != 0 && Mac.kind(p) == Mac.ax_value_kind() { let _ = Mac.ax_point(p, 1, mut at) }
+    if s != 0 && Mac.kind(s) == Mac.ax_value_kind() { let _ = Mac.ax_point(s, 2, mut size) }
+    Rect { x: at.x, y: at.y, width: size.x, height: size.y }
+}
+
+// The places of the attributes in one answer. Children come last, so that a request without them is a prefix.
+const AT_ROLE: i64 = 0
+const AT_TITLE: i64 = 1
+const AT_LABEL: i64 = 2
+const AT_VALUE: i64 = 3
+const AT_HELP: i64 = 4
+const AT_NAME: i64 = 5
+const AT_POSITION: i64 = 6
+const AT_SIZE: i64 = 7
+const AT_ENABLED: i64 = 8
+const AT_SELECTED: i64 = 9
+const AT_HINT: i64 = 10
+const AT_LABELLED_BY: i64 = 11
+const AT_CHILDREN: i64 = 12
+
+/// The attribute names as CFStrings, in the order above. `Asked.close` releases them.
+pub struct Asked { keys: Vec<u64>, all: u64, closed: u64 }
+
+pub fn Asked.new() -> Asked needs { Mac } {
+    let keys = [cf(k) for k in ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXHelp", "AXIdentifier", "AXPosition", "AXSize", "AXEnabled", "AXSelected", "AXPlaceholderValue", "AXTitleUIElement", "AXChildren"]]
+    let (all, closed) = (cf_list(keys), cf_list(keys.slice(0, AT_CHILDREN.to_u64())))
+    Asked { keys, all, closed }
+}
+
+pub fn Asked.close(a: Asked) needs { Mac } {
+    Mac.release(a.all)
+    Mac.release(a.closed)
+    for k in a.keys { Mac.release(k) }
+}
+
+const CANNOT_COMPLETE: i32 = -25204
+
+/// Reads all attributes in one request, because each request waits for the main thread of the other app.
+/// Returns a CFArray for the caller to release, or 0 when the app does not answer. An app that refuses the
+/// joint request gets one request for each attribute.
+priv fn Asked.read(a: Asked, el: u64, children: bool) -> u64 needs { Mac } {
+    let out: u64 = 0
+    let code = Mac.ax_copy_many(el, if children { a.all } else { a.closed }, 0, mut out)
+    if code == 0 && out != 0 { return out }
+    if code == CANNOT_COMPLETE { return 0 }
+    let got: Vec<u64> = []
+    for k in a.keys {
+        let v: u64 = 0
+        let ask = children || got.len() < AT_CHILDREN.to_u64()
+        // An empty string stands for a missing value: a CFArray cannot hold 0.
+        got.push(if ask && Mac.ax_copy(el, k, mut v) == 0 && v != 0 { v } else { cf("") })
+    }
+    let made = cf_list(got)
+    for v in got { Mac.release(v) }
+    made
+}
+
+/// The element itself, or the nearest one around it that fits, kept for the caller. It looks at `most` elements. 0 when none fits.
+pub fn first_around(el: u64, most: u64, fits: (u64) -> bool from { fits }) -> u64 needs { Mac } {
+    if el == 0 { return 0 }
+    let at = Mac.retain(el)
+    for _ in 0..most {
+        if at == 0 || fits(at) { return at }
+        let up = attribute(at, "AXParent")
+        Mac.release(at)
+        at = up
+    }
+    if at != 0 { Mac.release(at) }
+    0
+}
+
+/// The names of all actions of a control, as macOS sends them.
+pub fn action_names(el: u64) -> Vec<str> needs { Mac } {
+    let list: u64 = 0
+    if Mac.ax_actions(el, mut list) != 0 || list == 0 { return [] }
+    defer { Mac.release(list) }
+    [text_of(Mac.at(list, i.to_i64())) for i in 0..Mac.count(list).to_u64()]
+}
+
+priv fn is_wrapper(role: str) -> bool { role == "AXGroup" || role == "AXScrollArea" }
+
+priv fn is_menu(role: str) -> bool {
+    match role { "AXMenuBar" | "AXMenuBarItem" | "AXMenu" | "AXMenuItem" | "AXExtrasMenuBar" | "AXPopUpButton" | "AXMenuButton" => true, _ => false }
+}
+
+/// Controls that can take a value although they offer no action.
+priv fn takes_value(role: str) -> bool {
+    match role { "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSlider" | "AXStepper" | "AXCheckBox" | "AXRadioButton" => true, _ => false }
+}
+
+const MENU_NOTE: str = "menus collapsed: the items of a closed menu are not read; run one with invoke_menu"
+
+/// Reads the tree below `el`. Each control that an agent can use becomes a row with a kept element.
+pub fn Walk.visit(mut w: Walk, asked: Asked, el: u64, at: Place) needs { Mac, Web, std.sys.Clock } {
+    if at.deep > w.depth { w.deeper = true; return }
+    if !w.may_look() { w.skipped += 1; return }
+    let began = std.sys.Clock.now()
+    let v = asked.read(el, !at.menu)
+    if v == 0 {
+        // A launching app also gives this code, but at once. Only a long wait shows a blocked app.
+        if std.sys.Clock.now() - began > 1_500_000_000 { w.stop = "app_unresponsive" }
+        return
+    }
+    defer { Mac.release(v) }
+    let role = text_of(Mac.at(v, AT_ROLE))
+    if role.is_empty() { role = "AXUnknown" }
+    let web = at.web || role == "AXWebArea" || role == "AXDocumentWeb"
+    if web { w.paged = true }
+    let menu = !web && (at.menu || is_menu(role))
+    let below = Place { line: at.line, deep: if is_wrapper(role) { at.deep } else { at.deep + 1 }, menu, web }
+    match describe(el, v, role, web) {
+        .Some(n) => {
+            if role == "AXMenuBar" { n.aside = MENU_NOTE.clone() }
+            if w.detail { n.more = .Some(Detail.read(el, v)) }
+            if n.usable && role == "AXButton" && n.title.is_empty() && n.label.is_empty() {
+                let part = attribute_text(el, "AXSubrole")
+                // macOS gives the buttons of a title bar no name, and without one no script can close a window by name.
+                n.label = frame_button_name(part)
+                if w.parts { n.part = part }
+            }
+            n.web = web
+            let kept = if n.usable { Mac.retain(el) } else { 0u64 }
+            w.put(move n, at.line, kept, mark_in(v))
+            below.line += 1
+        }
+        .None => if !is_wrapper(role) { below.line += 1 }
+    }
+    if menu && !menu_is_open(v, role) { return }
+    let kids = if at.menu { attribute(el, "AXChildren") } else { Mac.retain(Mac.at(v, AT_CHILDREN)) }
+    if role == "AXGroup" && !w.paged && (kids == 0 || Mac.kind(kids) != Mac.array_kind() || Mac.count(kids) == 0) {
+        let room = rect_from(Mac.at(v, AT_POSITION), Mac.at(v, AT_SIZE))
+        if room.width >= 100.0 && room.height >= 100.0 { w.hollow = true }
+    }
+    if kids == 0 { return }
+    defer { Mac.release(kids) }
+    if Mac.kind(kids) != Mac.array_kind() { return }
+    let all = [Mac.at(kids, i.to_i64()) for i in 0..Mac.count(kids).to_u64()]
+    w.visit_all(asked, if web || menu || !has_rows(role) { all } else { w.near(el, move all) }, below)
+}
+
+/// Whether a control names its rows in `AXRows`, and the ones that are in view in `AXVisibleRows`.
+priv fn has_rows(role: str) -> bool { role == "AXTable" || role == "AXOutline" }
+
+/// How many elements a list attribute has, or 0. It costs one request, and the app sends no element.
+priv fn count_of(el: u64, name: str) -> u64 needs { Mac } {
+    let key = cf(name)
+    defer { Mac.release(key) }
+    let n: i64 = 0
+    if Mac.ax_count(el, key, mut n) == 0 && n > 0 { n.to_u64() } else { 0u64 }
+}
+
+/// The children of a table for one read. A table with a thousand rows uses every look of a read for rows that nobody sees, and
+/// the rows in view and the header never come. So the rows out of view come along only when all rows fit into the looks that are
+/// left. A query and `full_output` ask for every row. `kids` and the result belong to the caller's list.
+/// That `AXVisibleRows` tells the rows in view from the rest is an idea of Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.;
+/// platform-macos/src/ax/tree.rs). The rule for when they come along, the count and the words are ours.
+priv fn Walk.near(mut w: Walk, el: u64, move kids: Vec<u64>) -> Vec<u64> needs { Mac } {
+    if w.every || !w.query.is_empty() { return kids }
+    let most = w.limit + w.blanks
+    let left = most - std.num.min(most, w.seen + w.held)
+    let n = count_of(el, "AXRows")
+    // The rule is for a table whose rows are its children. One that names more rows than it has children is read as before, and
+    // nobody asks it for a list of that length.
+    if n == 0 || n > kids.len() { return kids }
+    // A row takes one look, each of its cells one, and what a cell holds one more.
+    if n * (1 + 2 * std.num.max(count_of(el, "AXColumns"), 1u64)) <= left { return kids }
+    let seen = children(el, "AXVisibleRows")
+    defer { release_all(seen) }
+    if seen.is_empty() || seen.len() >= n { return kids }
+    let rows = children(el, "AXRows")
+    defer { release_all(rows) }
+    let found = rows_in_view(kids, rows, seen) { a, b => Mac.same(a, b) != 0 }
+    match found {
+        .Some((kept, away)) => {
+            if away > 0 {
+                w.away += away
+                w.skipped += away
+                if w.stop.is_empty() { w.stop = "node_budget" }
+            }
+            kept
+        }
+        .None => kids
+    }
+}
+
+/// The children without the rows that are out of view, and how many rows that are. The rows stand among the children in the order
+/// of `rows`, and the rows in view stand in `rows` in the order of `seen`, so one pass finds both. Nothing when a row in view did
+/// not come in that order: then nobody knows which rows are in view, and the caller reads them all.
+pub fn rows_in_view(kids: Vec<u64>, rows: Vec<u64>, seen: Vec<u64>, same: (u64, u64) -> bool from { same }) -> Option<(Vec<u64>, u64)> {
+    let kept: Vec<u64> = []
+    let row: u64 = 0
+    let near: u64 = 0
+    let away: u64 = 0
+    for kid in kids {
+        if row < rows.len() && same(kid, rows[row]) {
+            row += 1
+            if near < seen.len() && same(kid, seen[near]) { near += 1; kept.push(kid) } else { away += 1 }
+        } else {
+            kept.push(kid)
+        }
+    }
+    if near == seen.len() { .Some((kept, away)) } else { .None }
+}
+
+/// Visits siblings. Each one that waits has some looks kept for it, except in long lists and in web pages.
+pub fn Walk.visit_all(mut w: Walk, asked: Asked, kids: Vec<u64>, at: Place) needs { Mac, Web, std.sys.Clock } {
+    let n = kids.len()
+    let most = w.limit + w.blanks
+    let left = most - std.num.min(most, w.seen + w.held)
+    let share = if at.web || n > 16 || !w.query.is_empty() { 0u64 } else { std.num.min(n * 8, left) }
+    w.held += share
+    for i in 0..n {
+        if share > 0 { w.held -= share / n + (if i < share % n { 1u64 } else { 0u64 }) }
+        w.visit(asked, kids[i], at)
+    }
+}
+
+/// Reading the items of a closed menu makes the app open it in secret, and some apps hang then.
+/// So a menu is read only when its title is selected or when it has a place on the screen.
+priv fn menu_is_open(v: u64, role: str) -> bool needs { Mac } {
+    match role {
+        "AXMenuBarItem" | "AXMenuItem" => plain(Mac.at(v, AT_SELECTED)) == "true"
+        "AXMenu" => rect_from(Mac.at(v, AT_POSITION), Mac.at(v, AT_SIZE)).width >= 1.0
+        _ => true
+    }
+}
+
+/// The same texts as `mark_of`, from an answer that is here already.
+priv fn mark_in(v: u64) -> str needs { Mac } { std.text.join([text_of(Mac.at(v, at)).trim() for at in [AT_TITLE, AT_LABEL, AT_NAME]], "\n") }
+
+/// The control behind one answer, or nothing when it gets no line: a wrapper without a name, or an empty control.
+priv fn describe(el: u64, v: u64, role: str, web: bool) -> Option<Node> needs { Mac } {
+    let n = Node { role: role.clone() }
+    n.title = text_of(Mac.at(v, AT_TITLE)).trim()
+    n.label = text_of(Mac.at(v, AT_LABEL)).trim()
+    n.value = text_of(Mac.at(v, AT_VALUE)).trim()
+    n.id = text_of(Mac.at(v, AT_NAME))
+    n.help = text_of(Mac.at(v, AT_HELP))
+    if n.help.trim().is_empty() { n.help = "" }
+    let none_offered = true
+    let list: u64 = 0
+    let code = Mac.ax_actions(el, mut list)
+    if code == 0 && list != 0 {
+        for i in 0..Mac.count(list).to_u64() {
+            let raw = text_of(Mac.at(list, i.to_i64()))
+            if raw.starts_with("AX") { n.actions.push(move raw) } else {
+                let name = custom_name(raw)
+                if !name.is_empty() && !n.custom.any({ c => c.name == name }) { n.custom.push(CustomAction { name, raw }) }
+            }
+        }
+        Mac.release(list)
+        none_offered = n.actions.is_empty() && n.custom.is_empty()
+    } else if code == CANNOT_COMPLETE { none_offered = false }
+    let named = !n.title.is_empty() || !n.label.is_empty()
+    if is_wrapper(role) {
+        if !named && n.value.is_empty() && n.help.is_empty() && n.custom.is_empty() { return .None }
+        // Every wrapper offers a menu and scrolling. A named one with nothing more is a heading, not a control.
+        if named && n.custom.is_empty() && n.actions.all({ a => a == "AXShowMenu" || a.starts_with("AXScroll") }) { n.actions.clear() }
+    }
+    n.frame = rect_from(Mac.at(v, AT_POSITION), Mac.at(v, AT_SIZE))
+    let offers = !n.actions.is_empty() || !n.custom.is_empty()
+    let writable = !offers && takes_value(role) && can_set(el, "AXValue")
+    // Links inside native text offer no action and say that they are disabled, but a click on them works.
+    let link = !web && role == "AXLink" && none_offered && n.frame.width >= 1.0 && n.frame.height >= 1.0
+    // The tab of a sheet in LibreOffice offers nothing either, and a click opens it.
+    let tab = !web && role == "AXRadioButton" && none_offered && named
+    n.usable = offers || writable || link || tab
+    if n.usable {
+        if offers || writable || web { n.enabled = plain(Mac.at(v, AT_ENABLED)) != "false" }
+        n.selected = plain(Mac.at(v, AT_SELECTED)) == "true"
+        if n.value.is_empty() { n.state = plain(Mac.at(v, AT_VALUE)) }
+        if !named { n.title = text_beside(Mac.at(v, AT_LABELLED_BY)) }
+    }
+    if n.value.is_empty() { n.hint = text_of(Mac.at(v, AT_HINT)).trim() }
+    let says = !n.title.is_empty() || !n.label.is_empty() || !n.value.is_empty() || !n.hint.is_empty()
+    if n.usable || says || role == "AXWindow" || role == "AXSheet" || (is_wrapper(role) && !n.help.is_empty()) { .Some(n) } else { .None }
+}
+
+pub fn can_set(el: u64, name: str) -> bool needs { Mac } {
+    let key = cf(name)
+    defer { Mac.release(key) }
+    let yes: u8 = 0
+    Mac.ax_can_set(el, key, mut yes) == 0 && yes != 0
+}
+
+/// The text of the separate label that names a control. SwiftUI forms name their switches only this way.
+priv fn text_beside(label: u64) -> str needs { Mac } {
+    if label == 0 || Mac.kind(label) != Mac.ax_kind() { return "" }
+    let value = attribute(label, "AXValue")
+    let s = text_of(value).trim()
+    if value != 0 { Mac.release(value) }
+    if s.is_empty() { attribute_text(label, "AXTitle").trim() } else { s }
+}
+
+/// The elements to read for a window: the parts of the app around the windows, such as the menu bar, and the window.
+/// A dialog comes without the menu bar and a sheet comes alone. Empty when macOS does not describe the window.
+/// The caller releases each one.
+pub fn window_parts(app: u64, id: u32) -> Vec<u64> needs { Mac } {
+    let out: Vec<u64> = []
+    let tops = children(app, "AXChildren")
+    // An app behind another one leaves its windows out of AXChildren.
+    for w in children(app, "AXWindows") {
+        if tops.any({ t => Mac.same(t, w) != 0 }) { Mac.release(w) } else { tops.push(w) }
+    }
+    let roles = [attribute_text(t, "AXRole") for t in tops]
+    let wanted = tops.len()
+    for i in 0..tops.len() { if roles[i] == "AXWindow" && window_id_of(tops[i]) == id { wanted = i } }
+    let dialog = false
+    if wanted < tops.len() {
+        let kind = attribute_text(tops[wanted], "AXSubrole")
+        let name = attribute_text(tops[wanted], "AXIdentifier")
+        dialog = kind == "AXDialog" || kind == "AXSystemDialog" || kind == "AXSheet" || name == "open-panel" || name == "save-panel"
+    }
+    for i in 0..tops.len() {
+        if wanted == tops.len() {
+            if roles[i] == "AXWindow" { for s in children(tops[i], "AXChildren") {
+                if out.is_empty() && attribute_text(s, "AXRole") == "AXSheet" && window_id_of(s) == id { out.push(s) } else { Mac.release(s) }
+            } }
+            Mac.release(tops[i])
+        } else if i == wanted || (roles[i] != "AXWindow" && !(dialog && roles[i] == "AXMenuBar")) { out.push(tops[i]) } else { Mac.release(tops[i]) }
+    }
+    out
+}
+
+/// The elements of a list attribute, each kept for the caller, who releases them.
+pub fn children(el: u64, name: str) -> Vec<u64> needs { Mac } {
+    let out: Vec<u64> = []
+    let list = attribute(el, name)
+    if list == 0 { return out }
+    defer { Mac.release(list) }
+    if Mac.kind(list) != Mac.array_kind() { return out }
+    for i in 0..Mac.count(list).to_u64() { out.push(Mac.retain(Mac.at(list, i.to_i64()))) }
+    out
+}
+
+/// The number that WindowServer gives to an accessibility window, or 0.
+pub fn window_id_of(el: u64) -> u32 needs { Mac } {
+    let id: u32 = 0
+    if Mac.ax_window(el, mut id) == 0 { id } else { 0 }
+}
+
+/// A name for a button of the title bar, or nothing for every other button.
+pub fn frame_button_name(part: str) -> str {
+    match part { "AXCloseButton" => "Close window", "AXMinimizeButton" => "Minimize window", "AXZoomButton" => "Zoom window", "AXFullScreenButton" => "Full screen", _ => "" }
+}

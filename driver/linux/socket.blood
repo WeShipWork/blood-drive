@@ -1,0 +1,114 @@
+namespace drive
+
+/// Why the X server, the bus or an app on Linux did not do what we asked.
+@derive(std.Eq)
+pub struct WireFault { pub code: str, pub message: str }
+
+/// What the Linux side uses. All but `LandTie` is in the standard library. `std.sys.Unix` is not here, because only one thread may use it.
+pub bundle Wires = { std.sys.Net, std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, LandTie, LandPool }
+
+/// A socket with the bytes that came and that nobody took yet.
+pub linear struct WirePipe { fd: std.os.Fd, held: std.bytes.Bytes, at: u64, name: str }
+
+/// How long a program gets to let us in, in nanoseconds.
+const WIRE_WAIT: u64 = 5_000_000_000
+
+/// A plain connect waits without an end when the program at the other side hangs and its line is full. The line for Xwayland is two long.
+pub fn wire_connect(path: str, name: str) -> std.os.Fd needs { std.os.Libc, std.sys.Net, std.sys.Clock, LandTie } fails { WireFault } {
+    let end = std.sys.Clock.now() + WIRE_WAIT
+    loop {
+        let fd = wire_enter(path) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail WireFault { code: "not_there", message: "Nothing answers at $path." } }
+                if std.sys.Clock.now() >= end { fail WireFault { code: "no_answer", message: "$name lets nobody in. It did not answer in ${WIRE_WAIT / 1_000_000} ms." } }
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+        std.sys.Net.set_nonblocking(fd, false) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); fail WireFault { code: "not_there", message: "Nothing answers at $path." } } }
+        return move fd
+    }
+}
+
+/// The X server listens at a file, and at a name of Linux that no file has. Its own library asks for the name first. So apps still get in
+/// when the file is gone, for example because another desktop with the same number took it along at its end. We do too.
+priv fn wire_enter(path: str) -> std.os.Fd needs { std.os.Libc, std.sys.Net, LandTie } fails { std.os.Errno } {
+    std.os.unix_connect_nonblocking(path) catch { std.os.Errno { code } => {
+        if code == std.os.EAGAIN || !path.starts_with(X_FILES) || !(std.os.target() is .Linux) { fail std.os.Errno { code } }
+        let address = std.bytes.Bytes.new()
+        address.push_u16_le(std.os.AF_UNIX.to_u16())
+        address.push_bytes([0])
+        address.push_str(path)
+        // SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
+        let raw = std.os.Libc.socket(std.os.AF_UNIX, 1 | 0x800 | 0x80000, 0)?
+        let fd = std.os.from_raw(raw)
+        LandTie.enter(raw, address, address.len().to_u32()) catch { why => { std.sys.Net.close_quiet(move fd); fail why } }
+        move fd
+    } }
+}
+
+pub fn WirePipe.open(path: str, name: str) -> WirePipe needs { std.os.Libc, std.sys.Net, std.sys.Clock, LandTie } fails { WireFault } {
+    WirePipe { fd: wire_connect(path, name)?, held: std.bytes.Bytes.new(), at: 0, name: name.clone() }
+}
+
+/// A pipe to nothing.
+pub fn WirePipe.none() -> WirePipe { WirePipe { fd: std.os.from_raw(-1), held: std.bytes.Bytes.new(), at: 0, name: "" } }
+
+/// Sends bytes together with a file.
+pub fn WirePipe.send_file(p: WirePipe, bytes: [u8], file: i32) needs { LandTie } fails { WireFault } { if !send_with_file(p.number(), bytes, .Some(file)) { fail p.gone() } }
+
+pub fn WirePipe.close(move p: WirePipe) needs { std.sys.Net } { let WirePipe { fd, .. } = move p; std.sys.Net.close_quiet(move fd) }
+
+pub fn WirePipe.send(p: WirePipe, bytes: [u8]) needs { std.sys.Net } fails { WireFault } {
+    std.sys.Net.send(p.fd, bytes) catch { std.sys.IoError { .. } => fail p.gone() }
+}
+
+priv fn WirePipe.gone(p: WirePipe) -> WireFault { WireFault { code: "connection_lost", message: "The connection to ${p.name} ended." } }
+
+/// Waits until `n` bytes are here. `ms` limits the whole wait.
+pub fn WirePipe.need(mut p: WirePipe, n: u64, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { WireFault } {
+    if p.held.len() - p.at >= n { return }
+    if p.at > 0 { p.held.consume(p.at); p.at = 0 }
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while p.held.len() < n {
+        let now = std.sys.Clock.now()
+        if now >= end || !p.wait(end - now) {
+            if std.sys.Clock.now() < end { continue }
+            fail WireFault { code: "no_answer", message: "${p.name} did not answer in $ms ms." }
+        }
+        let got = std.sys.Net.recv_upto(p.fd, mut p.held, std.num.max(n - p.held.len(), 65536)) catch { std.sys.IoError { .. } => fail p.gone() }
+        if got == 0 { fail p.gone() }
+    }
+}
+
+/// Reads what comes until a moment, together with the files. False when nothing came.
+pub fn WirePipe.hear(mut p: WirePipe, until: u64, mut files: Vec<i32>) -> bool needs { LandTie, std.sys.Poll, std.sys.Clock } fails { WireFault } {
+    if !land_waits(p.number(), until) { return false }
+    p.held.push_bytes(land_receive(p.number(), mut files) ?? { fail p.gone() })
+    true
+}
+
+pub fn WirePipe.into_number(move p: WirePipe) -> i32 { let WirePipe { fd, .. } = move p; std.os.into_raw(move fd) }
+
+/// Whether a byte is there, or comes within the time.
+pub fn WirePipe.wait(p: WirePipe, ns: u64) -> bool needs { std.sys.Poll } {
+    if p.held.len() > p.at { return true }
+    let q = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut q) ?? () }
+    std.sys.Poll.register(mut q, p.fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return false }
+    let seen: Vec<std.sys.PollEvent> = Vec.new()
+    (std.sys.Poll.wait(mut q, mut seen, .Some(ns)) ?? 0) > 0
+}
+
+/// The number of the socket, to wait for it together with something else.
+pub fn WirePipe.number(p: WirePipe) -> i32 { p.fd.borrow().raw_fd() }
+
+/// The bytes that came, from the first that nobody took.
+pub fn WirePipe.look(p: WirePipe) -> [u8] { p.held.view_of()[p.at..p.held.len()] }
+
+pub fn WirePipe.take(mut p: WirePipe, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    out.push_bytes(p.held.view_of()[p.at..p.at + n])
+    p.at += n
+    out
+}

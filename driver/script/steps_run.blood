@@ -1,0 +1,468 @@
+/// Runs the plan of `run_steps`: each step through the same dispatch as a direct call, and nothing after the first one that
+/// fails. What a step inherits, what a failure reports and the one read at the end follow Cua Driver 0.85 (MIT, Cua AI, Inc.;
+/// cua-driver-core/src/batch_tools.rs).
+namespace drive
+
+const STEPS_TIME_MS: u64 = 60_000
+/// How long a control may take to come back under a new token.
+const STEP_REFIND_MS: u64 = 1_500
+const STEP_WORDS_MOST: u64 = 300
+/// Programs cut a long error down to its first line, and the agent then does not see which step failed.
+const STEPS_ERROR_MOST: u64 = 3_500
+/// A longer text of a read at the end stands only in the structured result.
+const STEPS_READ_MOST: u64 = 2_000
+
+/// What happened in one step. `more` holds further members of its report as pairs of a name and JSON.
+priv struct StepNote {
+    index: u64
+    tool: str
+    ok: bool = true
+    message: str = ""
+    said: Vec<str> = []
+    code: str = ""
+    phase: str = ""
+    more: Vec<(str, str)> = []
+    /// What the agent does about a failure.
+    next: str = ""
+}
+
+/// Where to look after a failure, when the refusal names the place.
+priv struct StepAid { window: ScriptWindow, picture: bool = false, why: str }
+
+/// What the steps of one call share: the window that the next step inherits, the last window that a step used, the window that the
+/// action of this step named itself, and the picture of a check at the end.
+priv struct StepRun { turn: ScriptTurn, key: str, wire: u64, place: ScriptPlace, last: Option<ScriptWindow> = .None, own: Option<ScriptWindow> = .None, aid: Option<StepAid> = .None, looks: Option<Args> = .None, read: Vec<i64> = [], shown: Option<Picture> = .None }
+
+/// Runs the plan and tells what became of it. `act` is the dispatch of a direct call, and `key` names the session.
+pub fn StepPlan.run(p: StepPlan, d: Desk, key: str, act: (str, Args) -> Reply from { act }, stopped: () -> bool from { stopped }) -> Reply needs { System, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let r = StepRun { turn: ScriptTurn { session: p.session.clone(), until: started + STEPS_TIME_MS * 1_000_000 }, key: key.clone(), wire: p.wire, place: p.place.clone(), looks: p.look.clone() }
+    if p.place.pid.is_some() && p.place.window.is_some() { r.last = r.window_at(p.place, act).ok() }
+    let notes: Vec<StepNote> = []
+    let failed: Option<u64> = .None
+    for i in 0..p.steps.len() {
+        if i > 0 && p.pause > 0 { step_pause(p.pause, r.turn.until, stopped) }
+        let n = StepNote { index: i, tool: p.steps[i].name() }
+        if r.goes_on(mut n, stopped) { r.step(p.steps[i], p.fallback, d, mut n, act, stopped) }
+        let ok = n.ok
+        notes.push(move n)
+        if !ok { failed = .Some(i); break }
+    }
+    let total = p.steps.len()
+    let lines: Vec<str> = [match failed { .None => "run_steps: $total/$total steps ok", .Some(i) => "run_steps: step ${i + 1} of $total failed; $i step(s) ran before it, ${total - i - 1} not run" }]
+    let o = Out.new()
+    o.object("")
+    o.flag("ok", failed.is_none())
+    o.int("total", total.to_i64())
+    o.int("executed", notes.len().to_i64())
+    if failed is .Some(i) { o.int("failed_step", i.to_i64()); o.put("code", "tool_invocation_failed") } else { o.none("failed_step") }
+    o.list("steps")
+    for n in notes { o.raw("", n.json()); lines.push(n.line()) }
+    o.end_list()
+    let out = Reply { text: "", failed: failed.is_some() }
+    let seen = if stopped() { "" } else { r.look(p, mut o, mut lines, mut out, act) }
+    if r.shown is .Some(part) { if out.picture.is_none() { out.picture = .Some(part.clone()) } else { out.more.push(part.clone()) } }
+    o.end_object()
+    out.data = o.done()
+    out.text = std.text.join(lines, "\n")
+    if !seen.is_empty() { out.text.push("\n\n$seen") }
+    if out.failed && out.text.len() > STEPS_ERROR_MOST { out.text = "${script_long(out.text, STEPS_ERROR_MOST)}\n[the rest of this read is cut, so that the report of the steps stays readable: call get_window_state for the whole window]" }
+    out
+}
+
+/// Waits, but not longer than the run may take, and not when nobody waits for the answer any more.
+priv fn step_pause(ms: u64, until: u64, stopped: () -> bool from { stopped }) needs { std.sys.Clock } {
+    let end = std.num.min(std.sys.Clock.now() + ms * 1_000_000, until)
+    let left = time_left(end)
+    while left > 0 && !stopped() {
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, 50_000_000).to_i64() })
+        left = time_left(end)
+    }
+}
+
+priv fn step_json(json: str) -> Args { Args.parse(json) ?? Args { value: std.json.Value.Null } }
+
+priv fn StepNote.fail(mut n: StepNote, phase: str, code: str, why: str) {
+    n.ok = false
+    n.phase = phase.clone()
+    n.code = code.clone()
+    n.message = why.clone()
+}
+
+priv fn StepNote.json(n: StepNote) -> str {
+    let o = Out.new()
+    o.object("")
+    o.int("index", n.index.to_i64())
+    o.put("tool", n.tool)
+    o.flag("ok", n.ok)
+    o.put("message", if n.message.is_empty() { std.text.join(n.said, "; ") } else { n.message.clone() })
+    if !n.code.is_empty() { o.put("code", n.code) }
+    if !n.phase.is_empty() { o.put("phase", n.phase) }
+    for one in n.more { o.raw(one.0, one.1) }
+    o.end_object()
+    o.done()
+}
+
+priv fn StepNote.line(n: StepNote) -> str {
+    let words: Vec<str> = if n.message.is_empty() { [] } else { [n.message.clone()] }
+    if n.ok { for one in n.said { words.push(one.clone()) } }
+    let all = std.text.join(words, "; ")
+    "${n.index + 1}. ${n.tool} ${if n.ok { "ok" } else { "ERROR (${n.phase})" }}${if all.is_empty() { "" } else { ": $all" }}${if n.next.is_empty() { "" } else { "\n   Next: ${n.next}" }}"
+}
+
+/// The window that a place means. An exact one needs no question.
+priv fn StepRun.window_at(r: StepRun, place: ScriptPlace, act: (str, Args) -> Reply from { act }) -> Result<ScriptWindow, ScriptMiss> {
+    if place.app.is_empty() && place.title.is_empty() { if place.pid is .Some(pid) { if place.window is .Some(id) { return .Ok(ScriptWindow { pid, id, app: "", title: "", visible: true, order: 0 }) } } }
+    match try r.turn.windows(place, { name, json => wire(act(name, step_json(json))) }) { .Ok(list) => .Ok(list[0].clone()), .Err(m) => .Err(m) }
+}
+
+/// Remembers the window that a step used. The next steps inherit it when nobody named another one.
+priv fn StepRun.used(mut r: StepRun, w: ScriptWindow) {
+    r.last = .Some(w.clone())
+    r.own = .Some(w.clone())
+    if r.place.is_empty() { r.place = ScriptPlace { pid: .Some(w.pid), window: .Some(w.id) } }
+}
+
+/// Where a check without a window of its own looks. An action that names its window by target or token is checked there, and not in
+/// the window of the batch. Where the batch names only the app, a check still finds a dialog that the action opened.
+priv fn StepRun.watched(r: StepRun, act: (str, Args) -> Reply from { act }) -> ScriptPlace {
+    let .Some(w) = r.own else { return r.place.clone() }
+    if r.place.window.is_none() && r.place.title.is_empty() {
+        if (try r.turn.windows(r.place, { name, json => wire(act(name, step_json(json))) })) is .Ok(list) && list.any({ one => one.id == w.id }) { return r.place.clone() }
+    }
+    ScriptPlace { pid: .Some(w.pid), window: .Some(w.id) }
+}
+
+/// Whether the caller still waits and the batch has time left. When not, the step fails with the reason.
+priv fn StepRun.goes_on(r: StepRun, mut n: StepNote, stopped: () -> bool from { stopped }) -> bool needs { std.sys.Clock } {
+    let over = r.turn.over(stopped)
+    if over == "cancelled" { n.fail("cancelled", "cancelled", "the agent cancelled the call or its session ended, so this step did not act") }
+    if over == "timeout" { n.fail("time_budget", "time_budget", "the batch used its ${STEPS_TIME_MS / 1000} s before this step acted") }
+    over.is_empty()
+}
+
+/// One step: what it waits for, its action, and what must hold afterwards.
+priv fn StepRun.step(mut r: StepRun, s: BatchStep, fallback: bool, d: Desk, mut n: StepNote, act: (str, Args) -> Reply from { act }, stopped: () -> bool from { stopped }) needs { System, std.sys.Clock } {
+    if s.proof is .Some(args) { r.prove(s.read, args, mut n, act); return }
+    if !s.read.is_empty() {
+        n.message = "skipped: a read between actions cannot change the later steps. The read at the end shows the result, and wait_for or expect checks a state in between"
+        n.more.push(("skipped", "true"))
+        return
+    }
+    r.own = .None
+    if s.before is .Some(b) {
+        let place = if b.place.is_empty() { r.place.clone() } else { b.place.clone() }
+        let began = std.sys.Clock.now()
+        let answer = try r.turn.check(b.check, place, b.wait, { name, json => wire(act(name, step_json(json))) }, stopped)
+        if r.window_at(place, act) is .Ok(w) { r.last = .Some(w) }
+        match answer {
+            .Ok(_) => {
+                let ms = (std.sys.Clock.now() - began) / 1_000_000
+                if !b.place.is_empty() { r.place = b.place.clone() }
+                n.more.push(("wait_for", "{\"ok\":true,\"waited_ms\":$ms}"))
+                n.said.push("waited $ms ms for ${b.check.words()}")
+            }
+            .Err(m) => { n.fail("wait_for", m.code, "${b.check.words()} did not hold: ${m.why}"); return }
+        }
+    }
+    if s.act is .Some(a) { if !r.act(a, fallback, d, mut n, act, stopped) { return } }
+    let held: Vec<str> = []
+    for k in 0..s.after.len() {
+        let c = s.after[k].clone()
+        let place = if !c.place.is_empty() { c.place.clone() } else { r.watched(act) }
+        let began = std.sys.Clock.now()
+        let answer = try r.turn.check(c.check, place, c.wait, { name, json => wire(act(name, step_json(json))) }, stopped)
+        if s.act.is_none() || r.last.is_none() || answer is .Err(_) { if r.window_at(place, act) is .Ok(w) { r.last = .Some(w) } }
+        match answer {
+            .Ok(seen) => {
+                if s.act.is_none() && !c.place.is_empty() { r.place = c.place.clone() }
+                let o = Out.new()
+                o.object("")
+                o.flag("ok", true)
+                o.put("check", c.check.words())
+                if seen.is_empty() { o.none("observed") } else { o.put("observed", seen) }
+                o.int("waited_ms", ((std.sys.Clock.now() - began) / 1_000_000).to_i64())
+                o.end_object()
+                held.push(o.done())
+            }
+            .Err(m) => {
+                n.more.push(("expect", "[${std.text.join(held, ",")}]"))
+                let done = if s.act.is_some() { "the action was sent, but " } else { "" }
+                n.fail("expect", m.code, "$done${if s.after.len() > 1 { "expect ${k + 1} of ${s.after.len()}: " } else { "" }}${m.why}")
+                return
+            }
+        }
+    }
+    if !held.is_empty() {
+        n.said.push("${held.len()} check(s) held")
+        n.more.push(("expect", "[${std.text.join(held, ",")}]"))
+    }
+}
+
+/// Checks the state with verify_state. The step fails when the state is wrong, and also when nobody can say.
+priv fn StepRun.prove(mut r: StepRun, tool: str, args: Args, mut n: StepNote, act: (str, Args) -> Reply from { act }) {
+    let seen = r.last_call(tool, args, act)
+    if seen.failed { n.fail("expect", step_code(seen), step_first(seen.text)); return }
+    n.more.push(("state", seen.data.clone()))
+    if seen.picture is .Some(part) { r.shown = .Some(part.clone()) }
+    if seen.facts().text("status") == "satisfied" { n.message = step_first(seen.text) } else { n.fail("expect", "unexpected_state", script_clip(seen.text, STEP_WORDS_MOST)) }
+}
+
+/// Finds the target of an action and runs it. False when it failed.
+priv fn StepRun.act(mut r: StepRun, a: StepAct, fallback: bool, d: Desk, mut n: StepNote, act: (str, Args) -> Reply from { act }, stopped: () -> bool from { stopped }) -> bool needs { System, std.sys.Clock } {
+    let args = a.args.clone()
+    if !a.place.is_empty() { r.place = a.place.clone() }
+    let place = r.place.clone()
+    let rules = step_rules(a.tool) ?? Args { value: std.json.Value.Null }
+    let by_target = !step_takes(rules, "window_id")
+    if !a.want.is_empty() {
+        r.baseline(r.window_at(place, act), d, act)
+        match try r.turn.find(place, a.want, a.tool, a.wait, { name, json => wire(act(name, step_json(json))) }, stopped) {
+            .Ok(found) => {
+                args = step_with(step_with(step_with(args, "pid", "${found.0.pid}"), "window_id", "${found.0.id}"), "element_token", std.json.encode<str>(found.1.token))
+                n.more.push(("target", "{\"window\":${found.0.json()},\"element\":${std.json.encode<str>(found.1.words())}}"))
+                n.said.push("on ${found.1.words()} in ${found.0.words()}")
+                r.last = .Some(found.0.clone())
+            }
+            .Err(m) => {
+                if r.window_at(place, act) is .Ok(w) { r.last = .Some(w) }
+                n.fail("find", m.code, m.why)
+                return false
+            }
+        }
+    } else if args.has("target") {
+        let t = args.part("target")
+        if t.int("pid") is .Some(pid) { if t.int("window_id") is .Some(id) { r.used(ScriptWindow { pid, id, app: "", title: "", visible: true, order: 0 }) } }
+    } else if args.has("element_token") {
+        // The token carries its window. Later steps and the read at the end use that one too.
+        if d.find(args.text("element_token"), r.key, r.wire) is .Some(found) {
+            System.let_go(found.row.el)
+            r.used(ScriptWindow { pid: found.pid.to_i64(), id: found.window.to_i64(), app: "", title: "", visible: true, order: 0 })
+        } else if !place.is_empty() { if r.window_at(place, act) is .Ok(w) { r.last = .Some(w) } }
+        if r.last is .Some(w) { r.baseline(.Ok(w.clone()), d, act) }
+    } else if args.text("scope") != "desktop" && !place.is_empty() && !(by_target && a.place.is_empty()) {
+        match r.window_at(place, act) {
+            .Ok(w) => {
+                if by_target { args = step_with(step_without(step_without(args, "pid"), "window_id"), "target", "{\"kind\":\"window\",\"pid\":${w.pid},\"window_id\":${w.id}}") } else { args = step_with(step_with(args, "pid", "${w.pid}"), "window_id", "${w.id}") }
+                n.more.push(("target", "{\"window\":${w.json()}}"))
+                r.last = .Some(w.clone())
+                r.baseline(.Ok(w), d, act)
+            }
+            .Err(m) => { n.fail("find", m.code, m.why); return false }
+        }
+    }
+    if !r.goes_on(mut n, stopped) { return false }
+    let reply = act(a.tool, args)
+    if reply.failed && step_kept_back(reply.facts()) {
+        if r.refound(args, reply, d, act, stopped) is .Some(again) && r.turn.over(stopped).is_empty() {
+            args = again.0.clone()
+            r.used(again.2)
+            n.said.push(again.1.clone())
+            n.more.push(("refound", std.json.encode<str>(again.1)))
+            reply = act(a.tool, args)
+        }
+    }
+    let offers_front = reply.failed && step_kept_back(reply.facts()) && step_wants_front(reply.facts()) && !args.has("delivery_mode") && step_takes(rules, "delivery_mode")
+    let in_front = offers_front && fallback && r.turn.over(stopped).is_empty()
+    if in_front {
+        reply = act(a.tool, step_with(args, "delivery_mode", "\"foreground\""))
+        n.more.push(("delivery_fallback", "\"foreground\""))
+        n.said.push("the background refused it, so it ran in the foreground")
+    }
+    let data = reply.facts()
+    n.message = step_first(reply.text)
+    if data.has("effect") { n.more.push(("effect", data.json("effect"))) }
+    if !reply.failed { return true }
+    let lead = if n.more.any({ one => one.0 == "delivery_fallback" }) { "the background refused it, and the foreground did too: " } else if n.more.any({ one => one.0 == "refound" }) { "${n.said[n.said.len() - 1]}, but: " } else { "" }
+    let way = if offers_front && !in_front { " To run it, send the batch again from step ${n.index + 1} with \"delivery_mode\":\"foreground\" on this step, or set \"foreground_fallback\":true on run_steps. Then the window comes to the front for a moment, and the pointer may move." } else { "" }
+    n.fail("action", step_code(reply), "$lead${n.message}$way")
+    if way.is_empty() { n.next = data.text("hint") }
+    for key in ["hint", "next_call", "reason"] { if data.has(key) { n.more.push((key.clone(), data.json(key))) } }
+    if r.last is .Some(w) {
+        if !n.more.any({ one => one.0 == "target" }) { n.more.push(("target", "{\"window\":${w.json()}}")) }
+        if !data.has("next_call") { n.more.push(("next_call", "{\"tool\":\"get_window_state\",\"arguments\":{\"pid\":${w.pid},\"window_id\":${w.id}${if r.turn.session.is_empty() { "" } else { ",\"session\":${std.json.encode<str>(r.turn.session)}" }}}}")) }
+    }
+    r.aid = step_aid(data, r.last)
+    false
+}
+
+/// The code of a refusal.
+priv fn step_code(no: Reply) -> str {
+    let code = no.facts().text("code")
+    if code.is_empty() { "tool_error" } else { code }
+}
+
+/// The first line of what a tool said.
+priv fn step_first(text: str) -> str { if text.is_empty() { "" } else { script_clip(text.lines()[0], STEP_WORDS_MOST) } }
+
+/// Whether a refusal says that nothing was sent. An action that may have arrived never runs twice.
+priv fn step_kept_back(data: Args) -> bool { !data.has("delivery") && (!data.has("effect") || data.text("effect") == "refused" || data.text("effect") == "none") }
+
+/// Whether a refusal says that the foreground would work.
+priv fn step_wants_front(data: Args) -> bool {
+    // A background_unavailable with a reason has a cause that the foreground does not always end, and then its hint names the way.
+    (data.text("code") == "background_unavailable" && !data.has("reason")) || data.text("hint").contains("delivery_mode \"foreground\"")
+}
+
+/// Reads the window once before the first step that acts in it, so that the read at the end can say what changed. An agent that
+/// has read the window needs no such read. It takes no picture: x and y of the agent are pixels of the last picture of the window, and
+/// the agent never sees this one.
+priv fn StepRun.baseline(mut r: StepRun, at: Result<ScriptWindow, ScriptMiss>, d: Desk, act: (str, Args) -> Reply from { act }) needs { std.sys.Clock } {
+    let .Ok(w) = at else { return }
+    let .Some(look) = r.looks.clone() else { return }
+    if look.text("since") != "latest" || look.has("query") || !look.flag("include_accessibility_tree", true) || r.read.contains(w.id) { return }
+    r.read.push(w.id)
+    let usual = d.reading(r.key)
+    let view = "${look.int("max_elements") ?? usual.elements ?? READ_ELEMENTS}/${look.int("max_depth") ?? usual.depth ?? READ_DEPTH}/"
+    let now = std.sys.Clock.now()
+    if d.with({ mut st => st.reads.baseline("latest", r.key, w.id.to_u32(), view, now) }) is .Found(_) { return }
+    let plain = step_with(step_without(step_without(look, "since"), "screenshot_out_file"), "include_screenshot", "false")
+    let _ = act("get_window_state", step_with(step_with(plain, "pid", "${w.pid}"), "window_id", "${w.id}"))
+}
+
+/// A control can get a new token while the app draws it again. When the window has exactly one control with the same role and the
+/// same whole name, the action goes to that one. Returns the new arguments, the words for the report and the window.
+priv fn StepRun.refound(r: StepRun, args: Args, no: Reply, d: Desk, act: (str, Args) -> Reply from { act }, stopped: () -> bool from { stopped }) -> Option<(Args, str, ScriptWindow)> needs { std.sys.Clock } {
+    let data = no.facts()
+    let token = args.text("element_token")
+    // Behind a sheet the control is still the same, and no other token helps. That refusal is `target_occluded`.
+    if data.text("code") != "stale_element_token" || token.is_empty() { return .None }
+    let now = std.sys.Clock.now()
+    let .Some(old) = d.with({ mut st => st.reads.row_of(token, r.key, now) }) else { return .None }
+    let item = old.0.clone()
+    if item.name.trim().is_empty() { return .None }
+    let place = ScriptPlace { pid: args.int("pid"), window: .Some(old.1.to_i64()) }
+    let answer = try r.turn.find(place, ScriptWant { role: item.role.clone(), name: item.name.clone() }, "", STEP_REFIND_MS, { name, json => wire(act(name, step_json(json))) }, stopped)
+    let .Ok(found) = answer else { return .None }
+    if script_fold(found.1.label) != script_fold(item.name) || found.1.role != item.role { return .None }
+    .Some((step_with(args, "element_token", std.json.encode<str>(found.1.token)), "the window changed after the read, and ${item.role} \"${script_clip(item.name, 60)}\" is there again as ${found.1.words()}", found.0.clone()))
+}
+
+/// The control behind a token of this session, and its window. The words of a read that another session made, or that is too old, are
+/// no reason to act.
+priv fn Reads.row_of(reads: Reads, token: str, session: str, now: u64) -> Option<(PastRow, u32)> {
+    let parts = token.split(":")
+    if parts.len() != 2 { return .None }
+    let mine = reads.mine(session, now)
+    let at = mine.find_index({ p => "s${hex8(p.id)}" == parts[0] }) ?? return .None
+    let row = std.num.parse_u64(parts[1]) ?? return .None
+    .Some((mine[at].named.find({ one => one.row == row }) ?? return .None, mine[at].window))
+}
+
+/// The window to read after a refusal: another window that is in the way, or the same one when it needs a picture first.
+priv fn step_aid(data: Args, last: Option<ScriptWindow>) -> Option<StepAid> {
+    let .Some(w) = last else { return .None }
+    if data.value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = whole_in(values[i]) ?? 0
+            if !keys[i].ends_with("_window_id") || id <= 0 || id == w.id { continue }
+            return .Some(StepAid { window: ScriptWindow { id, title: "", order: 0, ..w.clone() }, why: "window $id of the same app is in the way. Its state follows: act on window_id $id" })
+        }
+    }
+    if data.text("code") == "screenshot_context_missing" { return .Some(StepAid { window: w.clone(), picture: true, why: "window ${w.id} had no picture. One follows: take x and y from it" }) }
+    .None
+}
+
+/// The one read after the last step, also after a failure, and the other reads that the list ends with. Returns the text of the read.
+priv fn StepRun.look(r: StepRun, p: StepPlan, mut o: Out, mut lines: Vec<str>, mut out: Reply, act: (str, Args) -> Reply from { act }) -> str {
+    let text = ""
+    let wanted = p.look.clone()
+    if r.aid is .Some(aid) {
+        lines.push("recovery read: ${aid.why}")
+        let base = wanted ?? step_json(if p.session.is_empty() { "{\"since\":\"latest\"}" } else { "{\"since\":\"latest\",\"session\":${std.json.encode<str>(p.session)}}" })
+        wanted = .Some(step_with(step_with(step_with(base, "pid", "${aid.window.pid}"), "window_id", "${aid.window.id}"), "include_screenshot", if aid.picture || base.flag("include_screenshot", false) { "true" } else { "false" }))
+    }
+    if wanted is .Some(args) {
+        let seen = r.last_call("get_window_state", args, act)
+        o.object("observation")
+        o.flag("ok", !seen.failed)
+        o.put("tool", "get_window_state")
+        if seen.failed {
+            o.put("message", step_first(seen.text))
+            o.put("code", step_code(seen))
+            lines.push("observation: get_window_state ERROR: ${step_first(seen.text)}")
+        } else {
+            let sum = step_change(seen.facts())
+            if !sum.is_empty() { o.put("summary", sum) }
+            o.raw("state", seen.data)
+            lines.push(if sum.is_empty() { "observation: get_window_state ok (below)" } else { "observation: $sum (below)" })
+            text = seen.text.clone()
+            out.picture = seen.picture.clone()
+        }
+        o.end_object()
+    }
+    // The other reads show the result, so after a failure there is nothing to show.
+    if !p.tail.is_empty() && !out.failed {
+        o.list("reads")
+        for one in p.tail {
+            let seen = r.last_call(one.0, one.1, act)
+            o.object("")
+            o.put("tool", one.0)
+            o.flag("ok", !seen.failed)
+            o.put("message", step_first(seen.text))
+            if seen.failed { o.put("code", step_code(seen)) } else { o.raw("state", seen.data) }
+            o.end_object()
+            lines.push("${one.0}${if seen.failed { " ERROR" } else { "" }}: ${if seen.failed || seen.text.len() > STEPS_READ_MOST { step_first(seen.text) } else { seen.text.clone() }}")
+            if seen.picture is .Some(part) { if out.picture.is_none() { out.picture = .Some(part.clone()) } else { out.more.push(part.clone()) } }
+        }
+        o.end_list()
+    }
+    text
+}
+
+/// A read of the window that the arguments name, or else of the last window that a step used, or else of the one that the whole call names.
+priv fn StepRun.last_call(r: StepRun, tool: str, args: Args, act: (str, Args) -> Reply from { act }) -> Reply {
+    if (args.has("pid") && args.has("window_id")) || !step_takes(step_rules(tool) ?? no_step_args(), "window_id") { return act(tool, args) }
+    let at: Option<ScriptWindow> = if r.last.is_some() || r.place.is_empty() { r.last.clone() } else { r.window_at(r.place, act).ok() }
+    let .Some(w) = at else { return refuse("missing_target", "No step used a window, so there is none to read.", "Give pid and window_id.") }
+    act(tool, step_with(step_with(args, "pid", if args.has("pid") { args.json("pid") } else { "${w.pid}" }), "window_id", if args.has("window_id") { args.json("window_id") } else { "${w.id}" }))
+}
+
+/// What the last read found, in a few words.
+priv fn step_change(state: Args) -> str {
+    let since = state.text("since")
+    let n = state.part("diff_counts")
+    match state.text("since_status") {
+        "" => ""
+        "diff" => "changed since $since: ${n.int("added") ?? 0} added, ${n.int("changed") ?? 0} changed, ${n.int("removed") ?? 0} removed"
+        "no_change" => "no change since $since"
+        _ => "full read (no earlier read of this window to compare it with)"
+    }
+}
+
+/// Keeps the tokens of a session alive while steps read its windows, because each read by name replaces the tokens of the one
+/// before. `holder` is a name that no session has.
+pub fn Desk.hold_tokens(d: Desk, session: str, holder: str) needs { System } { d.with { mut st => st.copy_tokens(session, holder, 0) } }
+
+/// Ends that. A window that the agent did not get to see again gives it back its old tokens: `seen` is the window of the last read.
+pub fn Desk.free_tokens(d: Desk, session: str, holder: str, seen: u32) needs { System } {
+    let gone = d.with { mut st =>
+        let gone = st.drop_newer(session, holder, seen)
+        st.copy_tokens(holder, session, seen)
+        gone
+    }
+    d.forget(holder)
+    for el in gone { System.let_go(el) }
+}
+
+/// Gives the session `to` a copy of each read of `from`, but not of a read that it has and not of the window `seen`.
+priv fn State.copy_tokens(mut st: State, from: str, to: str, seen: u32) needs { System } {
+    let copies: Vec<Snapshot> = []
+    for s in st.snapshots { if s.session == from && (seen == 0 || s.window != seen) && !st.snapshots.any({ o => o.session == to && o.id == s.id }) { copies.push(Snapshot { session: to.clone(), ..s.clone() }) } }
+    for s in copies {
+        for row in s.rows { System.hold(row.el) }
+        st.snapshots.push(s.clone())
+    }
+}
+
+/// Takes away the reads that the steps made for themselves, where `holder` has the read that the agent knows. Returns the elements to release.
+priv fn State.drop_newer(mut st: State, session: str, holder: str, seen: u32) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    let left: Vec<Snapshot> = []
+    for s in st.snapshots {
+        let known = st.snapshots.any({ o => o.session == holder && o.window == s.window && o.id != s.id })
+        if s.session == session && s.window != seen && known { for row in s.rows { gone.push(row.el) } } else { left.push(s.clone()) }
+    }
+    st.snapshots = left
+    gone
+}

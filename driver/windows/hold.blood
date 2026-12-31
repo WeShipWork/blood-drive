@@ -1,0 +1,151 @@
+namespace drive
+
+// A button that stays down in a window between two calls of `click`, on Windows. The window gets the message of the press alone, and the
+// message of the release with the second call. A posted message changes nothing that Windows itself knows about the mouse, so the pointer
+// and the buttons of the person stay as they are. The record `HeldButton`, and the rules for the moment when a button comes up without
+// a call for it, are those of the Mac (`driver/mac/hold.blood`). When Blood Drive is killed, a second small program sends the release,
+// as for a drag (`holdguard.blood`).
+
+/// How long a press waits for its guard.
+const BUTTON_GUARD_NS: u64 = 3_000_000_000
+
+/// The messages for the press and the release of a button, and the flag that says in the press that the button is down.
+priv fn button_messages(button: Button) -> (u32, u32, u64) { match button { .Left => (0x201, 0x202, 1), .Right => (0x204, 0x205, 2), .Middle => (0x207, 0x208, 16) } }
+
+/// `click` with `hold` on Windows: presses a button and keeps it down, or lets it go.
+pub fn hold_on_windows(a: Args, d: Desk, c: Caller, button: Button, down: bool) -> Reply needs { Ground, Panes } {
+    let t = aim(a, d, c) catch { Refused { reply } => return reply }
+    defer { t.close() }
+    let w = d.watch(a, c, t.pid)
+    let done = (if down { press_and_hold_on_windows(d, t, button)? } else { let_up_on_windows(d, t, button)? }) catch { Refused { reply } => return reply }
+    done.aimed(t, a)
+    d.report(w, move done)
+}
+
+priv fn press_and_hold_on_windows(d: Desk, t: Aim, button: Button) -> Done needs { Ground, Panes } fails { Refused } {
+    let w = t.here()?
+    if d.with({ mut st => st.held.find({ h => h.session == t.session && h.let_go.is_empty() }) }) is .Some(h) {
+        fail Refused { reply: refuse("invalid_arguments", "This session keeps the ${h.button.word()} button down in window ${h.window} already.", "Let it go first: click with hold \"up\" in that window.") }
+    }
+    let pane = pane_under(t.id.to_u64(), t.at)
+    let kit = deaf_kit(pane.class)
+    if !kit.is_empty() { fail Refused { reply: refuse("background_unavailable", "$kit drew this window, and it takes a press only from the person's own pointer. Nothing was sent.", "Use an element_token, keys or invoke_menu.") } }
+    if pane_part(pane.id, t.at) > 1 { fail Refused { reply: refuse("background_unavailable", "This point lies on the frame of window ${t.id}, which follows only the person's own pointer. Nothing was sent.", "Use set_window_frame to move or size the window, or press a point inside of it.") } }
+    d.lead(t, .Click, RING_MS, 0.0)
+    // The guard watches before the button goes down, as for a drag.
+    let guard = start_button_guard(w.id, button, t.inside()) ?? fail Refused { reply: no_button_guard() }
+    let (press, _, flag) = button_messages(button)
+    let sent = d.act_on_windows(t, .Behind, true) { .Ok(Win.post(pane.id, press, flag, pane.at) != 0 && drained(pane.id, 1)) } catch { Refused { reply } => { let _ = windows_end(guard); fail Refused { reply } } }
+    if !sent.answer {
+        // The message can be in the queue of an app that does not answer, so the release follows it.
+        release_on_windows(w.id.to_u64(), button, t.inside())
+        let _ = windows_end(guard)
+        fail Refused { reply: refuse("app_unresponsive", "${w.app} did not take the press in window ${w.id}, so the button does not stay down there.", "Wait and read the window again.") }
+    }
+    // What the session did not ask about is over with its next press. Two presses of one session at the same time both come here,
+    // and then the older one comes up: a session keeps one button down.
+    let older = d.with { mut st =>
+        let down = [h.clone() for h in st.held if h.session == t.session && h.let_go.is_empty()]
+        st.held.retain({ h => h.session != t.session })
+        st.held.push(HeldButton { session: t.session.clone(), pid: t.pid, window: w.id, button, inside: t.inside(), guard })
+        down
+    }
+    for h in older { end_held_on_windows(h) }
+    Done { effect: .Unverifiable, route: .Events, summary: "Pressed the ${button.word()} button on ${t.who()}, and it stays down", hint: "Let it go with click and hold \"up\" in the same window, with the same button. It also comes up with the end of this session, before another click, drag, hover or scroll at a point of this app, and before each action with the pointer of the person." }
+}
+
+priv fn let_up_on_windows(d: Desk, t: Aim, button: Button) -> Done needs { Ground, Panes } fails { Refused } {
+    let w = t.here()?
+    // A session has one record at most: its next press drops what it did not ask about.
+    let taken: Option<HeldButton> = d.with { mut st =>
+        let one = st.held.find({ h => h.session == t.session && h.window == w.id && h.button == button })
+        if one.is_some() { st.held.retain({ h => h.session != t.session }) }
+        one
+    }
+    let h: HeldButton = taken ?? fail Refused { reply: refuse("invalid_arguments", "This session keeps no ${button.word()} button down in window ${w.id}.", "Press it first with hold \"down\", or name the window and the button of that press.") }
+    if !h.let_go.is_empty() { return Done { effect: .Unverifiable, route: .Events, nobody: true, summary: "The ${button.word()} button in window ${w.id} was up already: ${h.let_go}", hint: "Read the window to see what the press did." } }
+    let back = h.clone()
+    let (id, inside) = (w.id.to_u64(), h.inside)
+    let _ = d.act_on_windows(t, .Behind, true) { release_on_windows(id, button, inside); .Ok(true) } catch { Refused { reply } => { d.with { mut st => st.held.push(back.clone()) }; fail Refused { reply } } }
+    let _ = windows_end(h.guard)
+    Done { effect: .Unverifiable, route: .Events, summary: "Let the ${button.word()} button go on ${t.who()}", hint: "Read what changed before you click again, because a second click can undo the first." }
+}
+
+/// Sends the release to the part of the window where the press went. `inside` counts from the corner of the window, so a window that
+/// moved meanwhile gets it at the same place. A window that is gone has no button down.
+priv fn release_on_windows(window: u64, button: Button, inside: Point) needs { Win } {
+    if Win.lives(window) == 0 { return }
+    let corner = pane_frame(window)
+    let pane = pane_under(window, Point { x: corner.x + inside.x, y: corner.y + inside.y })
+    let (_, release, _) = button_messages(button)
+    let _ = Win.post(pane.id, release, 0, pane.at)
+}
+
+/// Lets a button go where it went down, without a call that asks for it, and ends its guard.
+priv fn end_held_on_windows(h: HeldButton) needs { Win, WinCore } {
+    release_on_windows(h.window.to_u64(), h.button, h.inside)
+    if h.guard > 0 { let _ = windows_end(h.guard) }
+}
+
+/// Lets the held buttons go that the next action would be wrong with: an action at a point of the same app, which the app would take for
+/// a part of the press, and each action in front or with the pointer of the person. `HeldButton.in_the_way` decides it, as on the Mac.
+pub fn Desk.let_held_go_on_windows(d: Desk, t: Aim, way: Way, spot: bool) needs { Win, WinCore } {
+    let why = if way == .Behind { "another action at a point of the app came first." } else { "an action with the pointer of the person, or one in front, came first." }
+    let gone = d.with { mut st =>
+        let out: Vec<HeldButton> = []
+        for h in mut st.held { if h.in_the_way(t.pid, way, spot) { out.push(h.clone()); h.let_go = why.clone() } }
+        out
+    }
+    for h in gone { end_held_on_windows(h) }
+}
+
+/// Lets go what a session keeps down, because the session ends.
+pub fn Desk.let_held_go_of_on_windows(d: Desk, session: str) needs { Win, WinCore } {
+    let gone = d.with { mut st =>
+        let out = [h.clone() for h in st.held if h.session == session && h.let_go.is_empty()]
+        st.held.retain({ h => h.session != session })
+        out
+    }
+    for h in gone { end_held_on_windows(h) }
+}
+
+priv fn no_button_guard() -> Reply { refuse("route_unavailable", "Windows did not start the small program that lets the button go when Blood Drive ends while the button is down. Nothing was sent.", "Try again in a moment. The computer can be too busy to start a program.") }
+
+/// Starts the program that lets a held button go when Blood Drive ends without doing so, and waits until it watches. Returns its
+/// process number, or nothing when Windows did not start it.
+priv fn start_button_guard(window: u32, button: Button, inside: Point) -> Option<i32> needs { WinCore, std.sys.Process } {
+    let work = std.sys.command(windows_program(WinCore.me().to_i32()))
+    work.args = ["hold-guard", "$window", "${button.number()}", "${inside.x}", "${inside.y}"]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    // The guard has to live longer than Blood Drive: see `HoldGuard.start`.
+    how.own_group = false
+    how.detached = true
+    let child = std.sys.spawn_io(work, how) catch { std.sys.IoError { .. } => return .None }
+    let sign = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut sign, BUTTON_GUARD_NS) catch { std.sys.IoError { .. } => 0 }
+    if n == 0 { child.abort(); return .None }
+    match child.detach() {
+        .Ok { value } => if value == 0 { .None } else { .Some(value.to_i32()) }
+        .Err { error } => { let std.sys.IoDetachError { child: left, .. } = move error; left.abort(); .None }
+    }
+}
+
+/// The hidden command `hold-guard WINDOW BUTTON X Y` on Windows: waits until Blood Drive is gone, and lets the button go then. Blood Drive
+/// ends this program itself as soon as the button is up. X and Y count from the corner of the window.
+pub fn keep_button_guard_on_windows(args: Vec<str>) needs { Win, WinCore, std.sys.Stdio } {
+    if args.len() < 5 { return }
+    let id = std.num.parse_u64(args[1]) ?? 0
+    let button = button_of(args[2]) ?? return
+    let inside = Point { x: std.num.parse_f64(args[3]) ?? return, y: std.num.parse_f64(args[4]) ?? return }
+    let me = WinCore.me().to_i32()
+    let app = match windows_processes().find({ p => p.pid == me }) { .Some(p) => p.parent, .None => return }
+    // SYNCHRONIZE: the right to wait for the end of a process. An app that is gone already pressed nothing.
+    let h = if id == 0 || app <= 0 { 0 } else { WinCore.process(0x10_0000, 0, app.to_u32()) }
+    if h == 0 { return }
+    defer { let _ = WinCore.close(h) }
+    std.sys.Stdio.write_out(std.bytes.of_str("ready\n")) ?? ()
+    // 0x102 says that the time of one wait is over and the process still runs.
+    while WinCore.wait(h, 1000) == 0x102 {}
+    release_on_windows(id, button, inside)
+}

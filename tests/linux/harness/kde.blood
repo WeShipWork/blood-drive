@@ -1,0 +1,340 @@
+/// KDE KWin Wayland D-Bus scripting, fake-input, and ScreenShot2 witness client (port of `tests/linux/guest/kde.py`).
+namespace linux_harness
+
+const KDE_SCRIPT_PREFIX: str = "const box = r => [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];\nconst all = () => workspace.stackingOrder.filter(w => !w.deleted && (w.normalWindow || w.dialog || w.windowType < 0) && !w.popupWindow).map(w => ({\n  sign: String(w.internalId), x11: String(w).includes('X11'), pid: w.pid, app: w.resourceClass, title: w.caption, place: box(w.clientGeometry), drawn: box(w.bufferGeometry), shown: !w.minimized, focused: w.active, above: w.keepAbove }));\nconst find = sign => workspace.stackingOrder.find(w => String(w.internalId) == sign);\nconst say = (() => { "
+
+/// FNV-1a 32-bit hash with bit 31 set, matching `kde.number(sign)` and `OnPlain` window IDs.
+@overflow(wrap)
+pub fn fnv1a_window_id(sign: str) -> u64 {
+    let n: u32 = 0x811C_9DC5u32
+    for b in std.bytes.of_str(sign) {
+        n = (n ^ b.to_u32()) * 0x0100_0193u32
+    }
+    (n | (1u32 << 31u32)).to_u64()
+}
+
+/// Grants this harness binary KWin Wayland fake-input and ScreenShot2 rights via desktop files + `kbuildsycoca6`.
+pub fn kde_let_in(env: Map<str, str>, program_path: str) needs { HarnessSys } fails { HarnessFault } {
+    let cfg_home = lh_env_get(env, "XDG_CONFIG_HOME")
+    let data_home = lh_env_get(env, "XDG_DATA_HOME")
+    let menus = std.path.join(cfg_home, "menus")
+    std.sys.Fs.make_dir_all(menus) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $menus" },
+    }
+    let menu_xml = "<!DOCTYPE Menu PUBLIC \"-//freedesktop//DTD Menu 1.0//EN\" \"http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd\"><Menu><Name>Applications</Name><DefaultAppDirs/><DefaultDirectoryDirs/><Include><All/></Include></Menu>"
+    std.sys.write_text(std.path.join(menus, "applications.menu"), menu_xml) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write applications.menu" },
+    }
+    let apps_dir = std.path.join(data_home, "applications")
+    std.sys.Fs.make_dir_all(apps_dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $apps_dir" },
+    }
+    let rights = "X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\n"
+    let base_parts = program_path.split("/")
+    let prog_base = if base_parts.is_empty() { "linux-harness" } else { base_parts[base_parts.len() - 1u64].clone() }
+    for name in ["test.witness.desktop", "$prog_base.desktop"] {
+        let entry = "[Desktop Entry]\nType=Application\nName=Witness\nExec=$program_path\nNoDisplay=true\n"
+        std.sys.write_text(std.path.join(apps_dir, name), entry) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $name" },
+        }
+    }
+    let entries = std.sys.Fs.list(apps_dir) ?? []
+    for e in entries {
+        if !e.name.ends_with(".desktop") { continue }
+        let full = std.path.join(apps_dir, e.name)
+        let words = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if !words.contains("X-KDE-Wayland") {
+            let trimmed = words.trim_end()
+            let updated = "${trimmed.replace("[Desktop Entry]\n", "[Desktop Entry]\n$rights")}\n"
+            std.sys.write_text(full, updated) ?? ()
+        }
+    }
+    let cmd = std.sys.command("kbuildsycoca6")
+    cmd.env = .Some(lh_env_vec(env))
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "kbuildsycoca6", message: "kbuildsycoca6 failed to start" },
+        std.sys.Nonzero { .. } => fail HarnessFault { code: "kbuildsycoca6", message: "kbuildsycoca6 exited nonzero" },
+    }
+}
+
+/// Returns `/dev/dri/cardN` backed by `vkms`, if present.
+pub fn kde_card() -> Option<str> needs { std.sys.Fs, LinuxPosix } {
+    let entries = std.sys.Fs.list("/sys/class/drm") ?? []
+    for e in entries {
+        if e.name.len() == 5u64 && e.name.starts_with("card") {
+            let dev_link = std.path.join("/sys/class/drm", "${e.name}/device")
+            if lh_readlink(dev_link) is .Some(target) {
+                if target.ends_with("/vkms") || target.contains("vkms") {
+                    return .Some("/dev/dri/${e.name}")
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resizes and scales the first KWin output via `kde_output_management_v2`.
+pub fn kde_size(env: Map<str, str>, wide: i64, high: i64, scale: i64) needs { WireSys } fails { HarnessFault } {
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let one = w.bind("kde_output_device_v2", 2u32)?
+    w.sync()?
+    let mode_ids: Vec<u32> = []
+    for ev in w.take_events(one) {
+        if ev.op == 2u16 {
+            mode_ids.push(wl_body_u32(ev.body.view_of(), 0u64))
+        }
+    }
+    let chosen_mode: u32 = 0u32
+    let found_mode = false
+    for mid in mode_ids {
+        for ev in w.take_events(mid) {
+            if ev.op == 0u16 {
+                let mw = wl_body_i32(ev.body.view_of(), 0u64).to_i64()
+                let mh = wl_body_i32(ev.body.view_of(), 4u64).to_i64()
+                if mw == wide && mh == high {
+                    chosen_mode = mid
+                    found_mode = true
+                    break
+                }
+            }
+        }
+        if found_mode { break }
+    }
+    if !found_mode {
+        fail HarnessFault { code: "no_mode", message: "KDE output has no mode ${wide}x$high" }
+    }
+    let boss = w.bind("kde_output_management_v2", 2u32)?
+    let plan = w.new_id()
+    w.send(boss, 0u16, [.U32 { v: plan }], [])?
+    w.send(plan, 1u16, [.U32 { v: one }, .U32 { v: chosen_mode }], [])?
+    w.send(plan, 4u16, [.U32 { v: one }, .I32 { v: (scale * 256).to_i32() }], [])?
+    w.send(plan, 5u16, [], [])?
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    let ok = false
+    while std.sys.Clock.now() < until {
+        for ev in w.take_events(plan) {
+            if ev.op == 0u16 { ok = true; break }
+            fail HarnessFault { code: "kde_size_failed", message: "KDE display config failed with op ${ev.op}" }
+        }
+        if ok { break }
+        if !w.pump_once(until)? { break }
+    }
+    if !ok {
+        fail HarnessFault { code: "kde_size_timeout", message: "KDE display config timed out" }
+    }
+}
+
+/// One D-Bus + Wayland fake-input witness client to KWin.
+pub linear struct KwinClient {
+    env: Map<str, str>
+    bus: BusConn
+    count: u64
+    has_wire: bool
+    wire: LandWire
+    hands: u32
+}
+
+pub fn KwinClient.open(env: Map<str, str>) -> KwinClient needs { WireSys } fails { HarnessFault } {
+    let addr = lh_env_get(env, "DBUS_SESSION_BUS_ADDRESS")
+    let bus = BusConn.open(addr)?
+    KwinClient {
+        env: env.clone(),
+        bus: move bus,
+        count: 0u64,
+        has_wire: false,
+        wire: LandWire {},
+        hands: 0u32,
+    }
+}
+
+pub fn KwinClient.close(move k: KwinClient) needs { std.sys.Net, LinuxPosix } {
+    let KwinClient { bus, wire, has_wire, .. } = move k
+    if has_wire {
+        let w = move wire
+        w.close()
+    }
+    bus.close()
+}
+
+/// Runs a JavaScript snippet inside KWin via `org.kde.kwin.Scripting` and returns the JSON result.
+pub fn KwinClient.ask(mut k: KwinClient, js_words: str) -> std.json.Value needs { WireSys } fails { HarnessFault } {
+    k.count += 1u64
+    let safe_me = k.bus.me.replace(":", "_").replace(".", "_")
+    let script_name = "witness-$safe_me-${k.count}"
+    let runtime = lh_env_get(k.env, "XDG_RUNTIME_DIR")
+    let dir = if runtime.is_empty() { "/tmp" } else { runtime }
+    let file = std.path.join(dir, "$script_name.js")
+    let script = "$KDE_SCRIPT_PREFIX$js_words })();\ncallDBus('${k.bus.me}', '/', 'test.kde', 'said', JSON.stringify(say === undefined ? null : say));\n"
+    std.sys.write_text(file, script) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write KWin script $file" },
+    }
+    defer { std.sys.Fs.remove(file) ?? () }
+    let spot = BusSpot { name: "org.kde.KWin", path: "/Scripting" }
+    let _ = k.bus.ask(spot, "org.kde.kwin.Scripting", "loadScript", [.Text { s: file.clone() }, .Text { s: script_name.clone() }])?
+    let _ = k.bus.ask(spot, "org.kde.kwin.Scripting", "start", [])?
+    let call = k.bus.next_call_on("test.kde", 5000u64) catch {
+        why => {
+            let _ = k.bus.ask(spot, "org.kde.kwin.Scripting", "unloadScript", [.Text { s: script_name.clone() }]) ?? []
+            fail why
+        }
+    }
+    let _ = k.bus.ask(spot, "org.kde.kwin.Scripting", "unloadScript", [.Text { s: script_name }]) ?? []
+    let raw = if call.values.is_empty() { "null" } else { call.values[0].text() }
+    std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "KWin returned invalid JSON: $raw" },
+    }
+}
+
+pub fn KwinClient.windows(mut k: KwinClient) -> std.json.Value needs { WireSys } fails { HarnessFault } {
+    k.ask("return all();")?
+}
+
+pub fn KwinClient.pointer(mut k: KwinClient) -> (i64, i64) needs { WireSys } fails { HarnessFault } {
+    let v = k.ask("return [workspace.cursorPos.x, workspace.cursorPos.y];")?
+    if v is .List { items } {
+        if items.len() >= 2u64 {
+            let x = lh_json_i64(items[0])
+            let y = lh_json_i64(items[1])
+            return (x, y)
+        }
+    }
+    (0, 0)
+}
+
+pub fn KwinClient.put(mut k: KwinClient, sign: str, x: i64, y: i64, size: Option<(i64, i64)>) needs { WireSys } fails { HarnessFault } {
+    let size_js = match size {
+        .Some((w, h)) => "[$w, $h]"
+        .None => "null"
+    }
+    let js = "const w = find('$sign'), f = w.frameGeometry, c = w.clientGeometry, s = $size_js || [c.width, c.height]; w.frameGeometry = { x: $x + f.x - c.x, y: $y + f.y - c.y, width: s[0] + f.width - c.width, height: s[1] + f.height - c.height };"
+    let _ = k.ask(js)?
+}
+
+priv fn KwinClient.ensure_hands(mut k: KwinClient) needs { WireSys } fails { HarnessFault } {
+    if k.has_wire { return }
+    let w = LandWire.open(k.env)?
+    let hands = w.bind("org_kde_kwin_fake_input", 4u32)?
+    w.send(hands, 0u16, [.Str { s: "witness" }, .Str { s: "the person" }], [])?
+    k.wire = move w
+    k.hands = hands
+    k.has_wire = true
+}
+
+pub fn KwinClient.pump_wire_long(mut k: KwinClient) needs { WireSys } fails { HarnessFault } {
+    k.ensure_hands()?
+    k.wire.pump_ms(3_600_000u64)?
+}
+
+pub fn KwinClient.hand_motion_rel(mut k: KwinClient, dx: f64, dy: f64) needs { WireSys } fails { HarnessFault } {
+    k.ensure_hands()?
+    k.wire.send(k.hands, 1u16, [.Fixed { v: dx }, .Fixed { v: dy }], [])?
+    k.wire.sync()?
+}
+
+pub fn KwinClient.move_ptr(mut k: KwinClient, x: f64, y: f64) needs { WireSys } fails { HarnessFault } {
+    k.ensure_hands()?
+    k.wire.send(k.hands, 9u16, [.Fixed { v: x }, .Fixed { v: y }], [])?
+    k.wire.sync()?
+}
+
+pub fn KwinClient.button(mut k: KwinClient, code: u32, down: u32) needs { WireSys } fails { HarnessFault } {
+    k.ensure_hands()?
+    k.wire.send(k.hands, 2u16, [.U32 { v: code }, .U32 { v: down }], [])?
+    k.wire.sync()?
+}
+
+pub fn KwinClient.key(mut k: KwinClient, code: u32, down: u32) needs { WireSys } fails { HarnessFault } {
+    k.ensure_hands()?
+    k.wire.send(k.hands, 10u16, [.U32 { v: code }, .U32 { v: down }], [])?
+    k.wire.sync()?
+}
+
+priv fn kde_dict_num(vals: Vec<BusValue>, key: str) -> u64 {
+    if vals.is_empty() { return 0u64 }
+    for entry in vals[0].list() {
+        let pair = entry.list()
+        if pair.len() >= 2u64 && pair[0].text() == key {
+            return pair[1].num().to_u64()
+        }
+    }
+    0u64
+}
+
+/// Captures the KWin workspace (or sub-area) via `org.kde.KWin.ScreenShot2` as `(bgrx_bytes, width, height)`.
+pub fn KwinClient.picture(mut k: KwinClient, part: Option<CapturePart>) -> (Vec<u8>, i64, i64) needs { WireSys } fails { HarnessFault } {
+    let (r_fd, w_fd) = lh_pipe_cloexec()?
+    let spot = BusSpot { name: "org.kde.KWin", path: "/org/kde/KWin/ScreenShot2" }
+    let opts: Vec<(str, bool)> = [("native-resolution", true)]
+    let call_id = match part {
+        .Some(p) => k.bus.put(spot, "org.kde.KWin.ScreenShot2", "CaptureArea", [
+            .Whole { n: p.left.to_i32() },
+            .Whole { n: p.top.to_i32() },
+            .Count { n: p.width.to_u32() },
+            .Count { n: p.height.to_u32() },
+            .Options { of: opts },
+            .File { fd: w_fd },
+        ])
+        .None => k.bus.put(spot, "org.kde.KWin.ScreenShot2", "CaptureWorkspace", [
+            .Options { of: opts },
+            .File { fd: w_fd },
+        ])
+    }
+    let flush_res = try { k.bus.flush()? }
+    lh_close_raw(w_fd)
+    if flush_res is .Err(e) {
+        lh_close_raw(r_fd)
+        fail e
+    }
+    let said = k.bus.reply(call_id) catch {
+        e => {
+            lh_close_raw(r_fd)
+            fail e
+        }
+    }
+    let raw = lh_read_fd_all(r_fd)
+    lh_close_raw(r_fd)
+    let wide = kde_dict_num(said, "width")
+    let high = kde_dict_num(said, "height")
+    let stride = kde_dict_num(said, "stride")
+    if wide == 0u64 || high == 0u64 || stride < wide * 4u64 {
+        fail HarnessFault { code: "no_picture", message: "KWin ScreenShot2 returned empty image" }
+    }
+    let row_bytes = wide * 4u64
+    let cropped = std.bytes.Bytes.with_capacity(row_bytes * high)
+    for y in 0..high {
+        let start = y * stride
+        if start + row_bytes <= raw.len() {
+            cropped.push_bytes(raw.view_of()[start..start + row_bytes])
+        }
+    }
+    if part is .Some(p) {
+        let all_w = p.all_width.to_u64()
+        let all_h = p.all_height.to_u64()
+        let full = std.bytes.Bytes.with_capacity(all_w * all_h * 4u64)
+        let black_row: Vec<u8> = Vec.filled(all_w * 4u64, 0u8)
+        let before: Vec<u8> = Vec.filled(p.left.to_u64() * 4u64, 0u8)
+        let after: Vec<u8> = Vec.filled((all_w - p.left.to_u64() - wide) * 4u64, 0u8)
+        for _ in 0..p.top.to_u64() { full.push_bytes(black_row.view_of()) }
+        let cview = cropped.view_of()
+        for y in 0..high {
+            full.push_bytes(before.view_of())
+            full.push_bytes(cview[y * row_bytes..(y + 1u64) * row_bytes])
+            full.push_bytes(after.view_of())
+        }
+        for _ in 0..(all_h - p.top.to_u64() - high) { full.push_bytes(black_row.view_of()) }
+        return (std.bytes.Bytes.into_vec(move full), p.all_width, p.all_height)
+    }
+    (std.bytes.Bytes.into_vec(move cropped), wide.to_i64(), high.to_i64())
+}
+
+pub fn lh_json_i64(v: std.json.Value) -> i64 {
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text) catch { std.Malformed { .. } => return 0 }
+        return std.f64.round_ties_even(f).to_i64()
+    }
+    0
+}

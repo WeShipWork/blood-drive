@@ -1,0 +1,179 @@
+namespace drive
+
+// The file of a video on Windows. The sink writer of Media Foundation turns the pictures into the form that the encoder of Windows for
+// H.264 takes, and packs them. The numbers and names here are those of the headers mfapi.h, mfidl.h, mfobjects.h, mfreadwrite.h and
+// codecapi.h.
+//
+// The file is a fragmented MP4: its head comes first, and then parts that each hold their own index. A usual MP4 gets its only index at
+// the very end, so nothing can play it when the program ends before that.
+
+/// A step that failed: which one, and the number of Windows for it.
+@derive(Copy)
+pub struct FilmFault { pub fault: u64, pub code: i32 }
+
+/// The calls of Media Foundation that open a file, by their address. The libraries are not linked: the editions N of Windows have none,
+/// and a program that names a library that is not there does not start at all.
+@derive(Copy)
+struct FilmCalls { facts: u64, kind: u64, file: u64, make: u64 }
+
+/// An open file: its writer with the number of the video in it, the calls for each picture, and the size of one.
+@derive(Copy)
+pub struct FilmFile { writer: u64, stream: u32, bytes: u32, room: u64, picture: u64, end: u64 }
+
+/// The number of Media Foundation in Windows 7 and later (MF_VERSION).
+const MEDIA_VERSION: u32 = 0x2_0070
+
+// The keys of a kind of video, and two values.
+const KIND_MAJOR: str = "48eba18e-f8c9-4687-bf11-0a74c9f96a8f"
+const KIND_VIDEO: str = "73646976-0000-0010-8000-00aa00389b71"
+const KIND_MINOR: str = "f7e34c9a-42e8-4714-b74b-cb29d72c35e5"
+/// The letters `H264`, and the number 22 of D3DFMT_X8R8G8B8.
+const KIND_H264: str = "34363248-0000-0010-8000-00aa00389b71"
+const KIND_RGB32: str = "00000016-0000-0010-8000-00aa00389b71"
+const KIND_SIZE: str = "1652c33d-d6b2-4012-b834-72030849a37d"
+const KIND_RATE: str = "c459a2e8-3d2c-4e44-b132-fee5156c7bb0"
+const KIND_PIXEL: str = "c6376a1e-8d0a-4027-be45-6d9a0ad39bb6"
+const KIND_LACE: str = "e2724bb8-e676-4806-b4b2-a8d6efb44ccd"
+const KIND_BITS: str = "20332624-fb0d-4d9e-bd0d-cbf6786c102e"
+const KIND_PROFILE: str = "ad76a80b-2d5c-4e0b-b375-64e520137036"
+const KIND_KEYS: str = "c16eb52b-73a1-476f-8d62-839d6a020652"
+const KIND_STRIDE: str = "644b4e48-1e02-4516-b0eb-c01ca9d49ac6"
+
+/// Two numbers in one, as Media Foundation keeps a size and a fraction.
+pub fn film_pair(a: u64, b: u64) -> u64 { a << 32 | b }
+
+/// How many bits a second of the video gets: 4 million for a display of 1920 by 1080, as on Linux.
+pub fn film_bits(wide: u64, high: u64) -> u32 { std.num.max(wide * high * 2, 1_000_000).to_u32() }
+
+/// The way from one line to the next. It is below 0 for a picture with its last line first.
+pub fn film_stride(wide: u64) -> u32 { (0x1_0000_0000 - wide * 4).to_u32() }
+
+/// Milliseconds as the tenths of a microsecond of Media Foundation.
+pub fn film_ticks(ms: u64) -> u64 { ms * 10_000 }
+
+/// The struct VARIANT with a number of four bytes.
+pub fn film_variant(n: u64) -> Vec<u64> { [19, n, 0] }
+
+priv fn sure(code: i32, fault: u64) fails { FilmFault } { if code < 0 { fail FilmFault { fault, code } } }
+
+priv fn call_named(library: u64, name: str) -> u64 needs { WinCore } {
+    if library == 0 { return 0 }
+    let bytes = std.bytes.of_str(name)
+    bytes.push(0)
+    WinCore.call_in(library, bytes)
+}
+
+/// Opens a new file for pictures of this size.
+pub fn FilmFile.open(path: str, width: u64, height: u64) -> FilmFile needs { WinCore, WinCall } fails { FilmFault } {
+    // Only from the folder of Windows itself. Both stay until this process ends.
+    let base = WinCore.library(wide("mfplat.dll"), 0, 0x800)
+    let more = WinCore.library(wide("mfreadwrite.dll"), 0, 0x800)
+    let begin = call_named(base, "MFStartup")
+    let c = FilmCalls { facts: call_named(base, "MFCreateAttributes"), kind: call_named(base, "MFCreateMediaType"), file: call_named(base, "MFCreateFile"), make: call_named(more, "MFCreateSinkWriterFromURL") }
+    let f = FilmFile { writer: 0, stream: 0, bytes: (width * height * 4).to_u32(), room: call_named(base, "MFCreateMemoryBuffer"), picture: call_named(base, "MFCreateSample"), end: call_named(base, "MFShutdown") }
+    for one in [begin, c.facts, c.kind, c.file, c.make, f.room, f.picture, f.end] { if one == 0 { fail FilmFault { fault: FILM_NO_MEDIA, code: 0 } } }
+    sure(WinCall.media_begin(begin, MEDIA_VERSION, 0), FILM_NO_MEDIA)?
+    errdefer { let _ = WinCall.media_end(f.end) }
+    f.writer = c.new_writer(path)?
+    errdefer { com_drop(f.writer) }
+    f.stream = c.set_kinds(f.writer, width, height)?
+    f.tune()
+    sure(WinCall.plain(slot(f.writer, 5), f.writer), FILM_NO_FILE)?
+    f
+}
+
+priv fn FilmCalls.new_writer(c: FilmCalls, path: str) -> u64 needs { WinCore, WinCall } fails { FilmFault } {
+    let (file, facts, writer): (u64, u64, u64) = (0, 0, 0)
+    // To read and to write, and only as a new file. This call takes a path. The one below would take an address, where `%` has a meaning.
+    sure(WinCall.new_file(c.file, 3, 1, 0, wide(path.replace("/", "\\")), mut file), FILM_NO_FILE)?
+    defer { com_drop(file) }
+    sure(WinCall.new_facts(c.facts, mut facts, 2), FILM_NO_MEDIA)?
+    defer { com_drop(facts) }
+    // MF_TRANSCODE_CONTAINERTYPE is MFTranscodeContainerType_FMPEG4.
+    sure(WinCall.set_id(slot(facts, 24), facts, guid("150ff23f-4abc-478b-ac4f-e1916fba1cca"), guid("9ba876f1-419f-4b77-a1e0-35959d9d4004")), FILM_NO_MEDIA)?
+    // MF_LOW_LATENCY: the encoder keeps no picture back that a sudden end would lose.
+    sure(WinCall.set_number(slot(facts, 21), facts, guid("9c27891a-ed7a-40e1-88e8-b22727a024ee"), 1), FILM_NO_MEDIA)?
+    sure(WinCall.new_writer(c.make, 0, file, facts, mut writer), FILM_NO_FILE)?
+    writer
+}
+
+/// Says what goes into the file and what this program gives. Windows finds the encoder here. Returns the number of the video in the file.
+priv fn FilmCalls.set_kinds(c: FilmCalls, writer: u64, wide: u64, high: u64) -> u32 needs { WinCore, WinCall } fails { FilmFault } {
+    let packed = c.new_kind(KIND_H264, wide, high)?
+    defer { com_drop(packed) }
+    // The profile High, and a picture that stands alone each second.
+    for (key, value) in [(KIND_BITS, film_bits(wide, high)), (KIND_PROFILE, 100), (KIND_KEYS, FILM_RATE.to_u32())] { sure(WinCall.set_number(slot(packed, 21), packed, guid(key), value), FILM_NO_ENCODER)? }
+    let stream: u32 = 0
+    sure(WinCall.add_stream(slot(writer, 3), writer, packed, mut stream), FILM_NO_ENCODER)?
+    let raw = c.new_kind(KIND_RGB32, wide, high)?
+    defer { com_drop(raw) }
+    sure(WinCall.set_number(slot(raw, 21), raw, guid(KIND_STRIDE), film_stride(wide)), FILM_NO_ENCODER)?
+    sure(WinCall.set_input(slot(writer, 4), writer, stream, raw, 0), FILM_NO_ENCODER)?
+    stream
+}
+
+/// A kind of video with whole pictures (MFVideoInterlace_Progressive) and square pixels, for the caller to let go.
+priv fn FilmCalls.new_kind(c: FilmCalls, minor: str, wide: u64, high: u64) -> u64 needs { WinCore, WinCall } fails { FilmFault } {
+    let k: u64 = 0
+    sure(WinCall.new_one(c.kind, mut k), FILM_NO_ENCODER)?
+    errdefer { com_drop(k) }
+    for (key, value) in [(KIND_MAJOR, KIND_VIDEO), (KIND_MINOR, minor.clone())] { sure(WinCall.set_id(slot(k, 24), k, guid(key), guid(value)), FILM_NO_ENCODER)? }
+    for (key, value) in [(KIND_SIZE, film_pair(wide, high)), (KIND_RATE, film_pair(FILM_RATE, 1)), (KIND_PIXEL, film_pair(1, 1))] { sure(WinCall.set_large(slot(k, 22), k, guid(key), value), FILM_NO_ENCODER)? }
+    sure(WinCall.set_number(slot(k, 21), k, guid(KIND_LACE), 2), FILM_NO_ENCODER)?
+    k
+}
+
+const NO_SERVICE: str = "00000000-0000-0000-0000-000000000000"
+
+/// Two wishes that a video also works without, so a Windows that does not know them is no fault.
+priv fn FilmFile.tune(f: FilmFile) needs { WinCore, WinCall } {
+    let codec: u64 = 0
+    // The face ICodecAPI of the encoder.
+    if WinCall.service(slot(f.writer, 12), f.writer, f.stream, guid(NO_SERVICE), guid("901db4c7-31ce-41a2-85dc-8fa0bf41b8da"), mut codec) < 0 || codec == 0 { return }
+    defer { com_drop(codec) }
+    // AVEncCommonQualityVsSpeed. Fast before small: the encoder shares the computer with the apps that it films.
+    let _ = WinCall.set_value(slot(codec, 9), codec, guid("98332df8-03cd-476b-89fa-3f9e442dec9f"), film_variant(20))
+    // AVEncMPVGOPSize: a picture that stands alone each second.
+    if WinCall.set_value(slot(codec, 9), codec, guid("95f31b26-95a4-41aa-9303-246a7fc6eef1"), film_variant(FILM_RATE)) < 0 { return }
+    // Then each part of the file can begin with such a picture, as on Linux, and a player that jumps to a part shows it at once. Windows
+    // takes MF_MPEG4SINK_MAX_CODED_SEQUENCES_PER_FRAGMENT from the sink alone, and the number for the sink is MF_SINK_WRITER_MEDIASINK.
+    let sink: u64 = 0
+    if WinCall.service(slot(f.writer, 12), f.writer, 0xFFFF_FFFF, guid(NO_SERVICE), guid("2cd2d921-c447-44a7-a13c-4adabfc247e3"), mut sink) < 0 || sink == 0 { return }
+    let _ = WinCall.set_number(slot(sink, 21), sink, guid("fc1b3bd6-692d-4ce5-9299-738aa5463e9a"), 1)
+    com_drop(sink)
+}
+
+/// A copy of the pixels at an address, for the caller to let go, or 0. The encoder reads it later on a thread of its own, so each picture
+/// gets memory of its own.
+pub fn FilmFile.pack(f: FilmFile, bits: u64) -> u64 needs { WinCore, WinCall } {
+    let (room, at): (u64, u64) = (0, 0)
+    if WinCall.new_room(f.room, f.bytes, mut room) < 0 { return 0 }
+    if WinCall.lock(slot(room, 3), room, mut at, 0, 0) < 0 { com_drop(room); return 0 }
+    let _ = WinCore.copy(at, bits, f.bytes.to_u64())
+    let _ = WinCall.plain(slot(room, 4), room)
+    if WinCall.put(slot(room, 6), room, f.bytes.to_i32()) < 0 { com_drop(room); return 0 }
+    room
+}
+
+/// Gives a picture to the encoder, which stands from one moment of the video to another. It waits while the encoder has too much work,
+/// so the memory stays small and the video gets fewer pictures. Below 0 for a fault.
+pub fn FilmFile.add(f: FilmFile, picture: u64, from: u64, to: u64) -> i32 needs { WinCore, WinCall } {
+    let one: u64 = 0
+    let made = WinCall.new_one(f.picture, mut one)
+    if made < 0 { return made }
+    defer { com_drop(one) }
+    // The time, the length and the pixels.
+    for (i, value) in [(36u64, film_ticks(from)), (38, film_ticks(to - from)), (42, picture)] {
+        let r = WinCall.put_long(slot(one, i), one, value)
+        if r < 0 { return r }
+    }
+    WinCall.write(slot(f.writer, 6), f.writer, f.stream, one)
+}
+
+/// Writes the end of the file and lets Media Foundation go. False when the file is not complete.
+pub fn FilmFile.finish(f: FilmFile) -> bool needs { WinCore, WinCall } {
+    let r = WinCall.plain(slot(f.writer, 11), f.writer)
+    com_drop(f.writer)
+    let _ = WinCall.media_end(f.end)
+    r >= 0
+}

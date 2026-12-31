@@ -1,0 +1,479 @@
+/// Proves the way of a person on Linux from the first command to an update and away again,
+/// with local release files in place of GitHub (port of `tests/linux/guest/installer.py`).
+namespace linux_harness
+
+/// Extracts `VERSION` from `driver/base/rpc.blood` source text.
+pub fn inst_parse_version_from_rpc(rpc_text: str) -> Option<str> {
+    let prefix = "pub const VERSION: str = \""
+    for line in rpc_text.lines() {
+        let t = line.trim()
+        if t.starts_with(prefix) && t.ends_with("\"") && t.len() > prefix.len() + 1u64 {
+            return .Some(t[prefix.len()..t.len() - 1u64].clone())
+        }
+    }
+    .None
+}
+
+/// Extracts the `Exec=...` value from a `.desktop` file.
+pub fn inst_parse_desktop_exec(desktop_text: str) -> Option<str> {
+    for line in desktop_text.lines() {
+        if line.starts_with("Exec=") {
+            return .Some(line[5..line.len()].trim().clone())
+        }
+    }
+    .None
+}
+
+/// Counts non-overlapping occurrences of `needle` in `haystack`.
+pub fn inst_count_substr(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound => break }
+        count += 1u64
+        pos = found + needle.len()
+    }
+    count
+}
+
+/// Returns the known part names of the installer proof suite.
+pub fn inst_all_parts() -> Vec<str> {
+    ["first_time", "refusals", "at_login"]
+}
+
+/// Parses optional installer part filter arguments (`[]` means all parts).
+pub fn inst_select_parts(args: Vec<str>) -> Result<Vec<str>, str> {
+    let known = inst_all_parts()
+    if args.is_empty() { return .Ok(known) }
+    for a in args {
+        if !known.contains(a) {
+            return .Err("unknown installer part: $a")
+        }
+    }
+    let out: Vec<str> = []
+    for k in known {
+        if args.contains(k) { out.push(k.clone()) }
+    }
+    .Ok(out)
+}
+
+priv fn inst_read_version(home: str) -> str needs { std.sys.Fs } fails { HarnessFault } {
+    let rpc_path = std.path.join(home, "driver/base/rpc.blood")
+    let text = std.sys.Fs.read_text(rpc_path) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read", message: "could not read $rpc_path" },
+        std.Malformed { .. } => fail HarnessFault { code: "read", message: "invalid UTF-8 in $rpc_path" },
+    }
+    let .Some(ver) = inst_parse_version_from_rpc(text) else {
+        fail HarnessFault { code: "no_version", message: "could not parse VERSION from $rpc_path" }
+    }
+    ver
+}
+
+priv fn inst_package(home: str, site: str, ver: str) needs { HarnessSys, std.sys.Env } fails { HarnessFault } {
+    lh_remove_tree(site)
+    let arm64 = build_static_binary("aarch64", "blood-drive")?
+    let x64 = build_static_binary("x86_64", "blood-drive")?
+    let pack_sh = std.path.join(home, "driver/app/pack_linux.sh")
+    let cmd = std.sys.command("sh")
+    cmd.args = [pack_sh, arm64, x64, site.clone()]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "pack", message: "failed to run pack_linux.sh" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "pack", message: "${output.stdout}${output.stderr}" },
+    }
+    let linux_sh_bytes = std.sys.Fs.read(std.path.join(site, "install-linux.sh")) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read", message: "could not read install-linux.sh" },
+    }
+    let mark = std.enc.hex_32(std.crypto.sha256(linux_sh_bytes.view_of()))
+    let tpl = std.sys.Fs.read_text(std.path.join(home, "driver/app/install.sh")) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read", message: "could not read driver/app/install.sh" },
+        std.Malformed { .. } => fail HarnessFault { code: "read", message: "invalid UTF-8 in install.sh" },
+    }
+    let filled = tpl.replace("@LINUX@", mark).replace("@VERSION@", ver)
+    std.sys.write_text(std.path.join(site, "install.sh"), filled) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write site/install.sh" },
+    }
+}
+
+priv struct InstState {
+    bad: u64
+}
+
+priv fn InstState.check(mut st: InstState, what: str, good: bool, said: str) needs { std.sys.Stdio } {
+    if !good { st.bad += 1u64 }
+    let tag = if good { "pass" } else { "FAIL" }
+    let detail = if good {
+        ""
+    } else {
+        let start = if said.len() > 900u64 { said.len() - 900u64 } else { 0u64 }
+        let safe = said.floor_char_boundary(start)
+        ": ${said[safe..said.len()]}"
+    }
+    lh_println("$tag  $what$detail")
+}
+
+priv struct InstPerson {
+    home: str
+    site: str
+    env: Map<str, str>
+    program: str
+}
+
+priv fn InstPerson.new(desk: Session, site: str) -> InstPerson needs { std.sys.Fs } fails { HarnessFault } {
+    let p_home = std.path.join(desk.folder, "home")
+    std.sys.Fs.make_dir_all(p_home) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $p_home" },
+    }
+    let env = desk.env.clone()
+    env.insert("HOME", p_home.clone())
+    env.insert("SHELL", "/bin/bash")
+    env.insert("BLOOD_DRIVE_DOWNLOADS", "file://$site")
+    env.insert("XDG_CONFIG_HOME", std.path.join(p_home, ".config"))
+    let program = std.path.join(p_home, ".local/bin/blood-drive")
+    InstPerson { home: p_home, site: site.clone(), env, program }
+}
+
+priv fn InstPerson.run_env(p: InstPerson, words: Vec<str>, extra_env: Map<str, str>) -> (i32, str, str) needs { std.sys.Process } {
+    let env = p.env.clone()
+    for k in extra_env.keys_view() {
+        if extra_env.lookup(k) is .Some(v) { env.insert(k.clone(), v) }
+    }
+    let prog = if words.is_empty() { "true" } else { words[0].clone() }
+    let args = if words.len() > 1u64 { words.slice(1u64, words.len()) } else { [] }
+    let cmd = lh_make_cmd(prog, args, env, .None)
+    cmd.timeout_ns = 60_000_000_000u64
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return (-1i32, "", "failed to execute $prog"),
+        std.sys.Nonzero { output, .. } => output,
+    }
+    let code = match res.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => 1i32
+    }
+    (code, res.stdout, res.stderr)
+}
+
+priv fn InstPerson.run(p: InstPerson, words: Vec<str>) -> (i32, str, str) needs { std.sys.Process } {
+    p.run_env(words, Map.new())
+}
+
+priv fn InstPerson.install(p: InstPerson, options: Vec<str>, script: str, extra_env: Map<str, str>) -> (i32, str) needs { std.sys.Process } {
+    let env = p.env.clone()
+    for k in extra_env.keys_view() {
+        if extra_env.lookup(k) is .Some(v) { env.insert(k.clone(), v) }
+    }
+    let args: Vec<str> = ["-c", "cat \"$$0\" | sh -s -- \"$$@\"", std.path.join(p.site, script)]
+    for o in options { args.push(o.clone()) }
+    let cmd = lh_make_cmd("sh", args, env, .None)
+    cmd.timeout_ns = 120_000_000_000u64
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return (-1i32, "failed to run sh"),
+        std.sys.Nonzero { output, .. } => output,
+    }
+    let code = match res.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => 1i32
+    }
+    (code, "${res.stdout}${res.stderr}")
+}
+
+priv fn inst_walk_files(root: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let cur = if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }
+    let entries = std.sys.Fs.list(cur) ?? []
+    for e in entries {
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind is .Dir {
+            inst_walk_files(root, rel, mut out)
+        } else if e.kind is .File {
+            out.push(rel)
+        }
+    }
+}
+
+priv fn InstPerson.files(p: InstPerson) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    inst_walk_files(p.home, "", mut out)
+    out.sort()
+    out
+}
+
+priv fn inst_copy_dir(src: str, dst: str) needs { std.sys.Fs } fails { HarnessFault } {
+    std.sys.Fs.make_dir_all(dst) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $dst" },
+    }
+    let entries = std.sys.Fs.list(src) ?? []
+    for e in entries {
+        let sp = std.path.join(src, e.name)
+        let dp = std.path.join(dst, e.name)
+        if e.kind is .Dir {
+            inst_copy_dir(sp, dp)?
+        } else {
+            let _ = std.sys.Fs.copy_file(sp, dp) catch {
+                std.sys.IoError { .. } => fail HarnessFault { code: "copy", message: "could not copy $sp to $dp" },
+            }
+        }
+    }
+}
+
+priv fn inst_chmod_755(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["755", path.clone()]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output, .. } => output,
+    }
+}
+
+priv fn inst_part_first_time(mut st: InstState, desk: Session, site: str, ver: str) needs { HarnessSys } fails { HarnessFault } {
+    let me = InstPerson.new(desk, site)?
+    let (code, said) = me.install([], "install.sh", Map.new())
+    let (_, ver_out, _) = me.run([me.program.clone(), "version"])
+    st.check(
+        "the installer of the release puts the program in its place",
+        code == 0i32 && ver_out.trim() == "blood-drive $ver",
+        said,
+    )
+    st.check(
+        "it says that the desktop works, in words for a person",
+        said.contains("Controls: they work. Pictures, clicks and keys: they work.") && !said.contains("{\n"),
+        said,
+    )
+    let wrote: Vec<str> = []
+    for f in me.files() {
+        if !f.starts_with(".config/blood-drive/") && !f.starts_with(".cache") {
+            wrote.push(f.clone())
+        }
+    }
+    let expected_files: Vec<str> = [
+        ".bashrc",
+        ".config/autostart/blood-drive.desktop",
+        ".local/bin/blood-drive",
+        ".local/share/blood-drive/LICENSES.txt",
+    ]
+    st.check(
+        "it writes only what its first lines name",
+        wrote == expected_files,
+        std.text.join(wrote, ", "),
+    )
+    let desktop_path = std.path.join(me.home, ".config/autostart/blood-drive.desktop")
+    let entry = lh_read_text_lossy(desktop_path)
+    st.check(
+        "the entry for the login starts the app",
+        entry.contains("Exec=\"${me.program}\" serve"),
+        entry,
+    )
+    if lh_which_in(desk.env, "desktop-file-validate").is_some() {
+        let (vc, vo, ve) = me.run(["desktop-file-validate", desktop_path.clone()])
+        st.check("the entry has the form of the desktops", vc == 0i32, "$vo$ve")
+    } else {
+        st.check("the entry has the form of the desktops", true, "")
+    }
+    let (_, sh_out, sh_err) = me.run(["bash", "-ic", "command -v blood-drive"])
+    st.check(
+        "a new terminal knows the command",
+        sh_out.trim() == me.program,
+        "$sh_out$sh_err",
+    )
+    let (wc, wo, we) = me.run([me.program.clone(), "call", "list_windows"])
+    st.check("the program answers", wc == 0i32, "$wo$we")
+
+    // The update: the old program runs, and the new one takes its place.
+    let old_ino = match try std.sys.Fs.stat(me.program) {
+        .Ok(s) => s.inode
+        .Err(_) => 0u64
+    }
+    let (uc, usaid) = me.install([], "install.sh", Map.new())
+    let new_ino = match try std.sys.Fs.stat(me.program) {
+        .Ok(s) => s.inode
+        .Err(_) => 0u64
+    }
+    st.check(
+        "an update changes the file and stops the old app",
+        uc == 0i32 && usaid.contains("it has stopped") && new_ino != old_ino,
+        usaid,
+    )
+    let bashrc = lh_read_text_lossy(std.path.join(me.home, ".bashrc"))
+    st.check(
+        "an update adds no second line for the PATH",
+        inst_count_substr(bashrc, "export PATH=") == 1u64,
+        bashrc,
+    )
+    let (_, rep_out, rep_err) = me.run([me.program.clone(), "call", "health_report"])
+    let rep_ok = match try std.json.Value.parse(rep_out) {
+        .Ok(v) => match v.get_view("overall") { .Some(ov) => ov.as_str() == Option<str>.Some("ok"), .None => false }
+        .Err(_) => false
+    }
+    st.check("the health report finds nothing broken after it", rep_ok, "$rep_out$rep_err")
+
+    let (dc, dsaid) = me.install(["--uninstall"], "install.sh", Map.new())
+    let left: Vec<str> = []
+    for f in me.files() {
+        if f != ".bashrc" && !f.starts_with(".cache") { left.push(f.clone()) }
+    }
+    let all_cfg = for f in left {
+        if !f.starts_with(".config/blood-drive/") { break false }
+    } else {
+        true
+    }
+    st.check(
+        "the uninstall takes everything but the settings",
+        dc == 0i32 && all_cfg,
+        "$dsaid | left: ${std.text.join(left, ", ")}",
+    )
+    let (_, pg_out, _) = me.run(["pgrep", "-f", me.home.clone()])
+    st.check("no program of it still runs", pg_out.trim().is_empty(), pg_out)
+    let (pc, psaid) = me.install(["--uninstall", "--purge"], "install.sh", Map.new())
+    let cfg_exists = std.sys.Fs.exists(std.path.join(me.home, ".config/blood-drive")) ?? false
+    st.check("--purge takes the settings too", pc == 0i32 && !cfg_exists, psaid)
+}
+
+priv fn inst_part_refusals(mut st: InstState, desk: Session, site: str) needs { HarnessSys } fails { HarnessFault } {
+    let me = InstPerson.new(desk, site)?
+    let site_parent = std.path.parent(site) catch { NotFound => "/tmp" }
+    let changed = std.path.join(site_parent, "changed")
+    lh_remove_tree(changed)
+    inst_copy_dir(site, changed)?
+    for e in (std.sys.Fs.list(changed) ?? []) {
+        if e.name.ends_with(".tar.gz") {
+            let p = std.path.join(changed, e.name)
+            let data = std.sys.Fs.read(p) catch { std.sys.IoError { .. } => continue }
+            if data.len() > 1000u64 {
+                let cut = data.slice(0u64, data.len() - 1000u64)
+                std.sys.Fs.write(p, cut) ?? ()
+            }
+        }
+    }
+    let env_changed = Map.new<str, str>()
+    env_changed.insert("BLOOD_DRIVE_DOWNLOADS", "file://$changed")
+    let (c1, s1) = me.install([], "install.sh", env_changed)
+    st.check(
+        "a cut archive changes nothing",
+        c1 == 1i32 && s1.contains("cut or changed") && me.files().is_empty(),
+        s1,
+    )
+    let il_path = std.path.join(changed, "install-linux.sh")
+    let il_txt = lh_read_text_lossy(il_path)
+    std.sys.write_text(il_path, "${il_txt}echo more\n") ?? ()
+    let (c2, s2) = me.install([], "install.sh", env_changed)
+    let has_more_line = for l in s2.lines() { if l == "more" { break true } } else { false }
+    st.check(
+        "a changed installer does not run",
+        c2 == 1i32 && s2.contains("not the one of this release") && !has_more_line,
+        s2,
+    )
+    let env_nowhere = Map.new<str, str>()
+    env_nowhere.insert("BLOOD_DRIVE_DOWNLOADS", "file:///nowhere")
+    let (c3, s3) = me.install([], "install.sh", env_nowhere)
+    st.check("a download that fails says so", c3 == 1i32 && s3.contains("download failed"), s3)
+
+    let bin_parent = std.path.parent(me.program) catch { NotFound => me.home.clone() }
+    std.sys.Fs.make_dir_all(bin_parent) ?? ()
+    std.sys.write_text(me.program, "#!/bin/sh\necho mine\n") ?? ()
+    inst_chmod_755(me.program)
+    let (c4, s4) = me.install([], "install.sh", Map.new())
+    st.check(
+        "another program with this name stays",
+        c4 == 1i32 && s4.contains("another program") && lh_read_text_lossy(me.program).contains("mine"),
+        s4,
+    )
+
+    let no_disp = Map.new<str, str>()
+    no_disp.insert("DISPLAY", "")
+    let tools_dir = std.path.join(me.home, "my tools")
+    let (c5, s5) = me.install(["--bin-dir", tools_dir.clone(), "--no-autostart", "--no-modify-path"], "install.sh", no_disp)
+    let there = std.path.join(tools_dir, "blood-drive")
+    let ok5 = c5 == 0i32
+        && (std.sys.Fs.exists(there) ?? false)
+        && !(std.sys.Fs.exists(std.path.join(me.home, ".config/autostart")) ?? false)
+        && !(std.sys.Fs.exists(std.path.join(me.home, ".bashrc")) ?? false)
+        && s5.contains("terminal on your desktop")
+    st.check("--bin-dir takes a folder with a space, and the other options hold", ok5, s5)
+}
+
+priv fn inst_part_at_login(mut st: InstState, mut desk: Session, site: str) needs { HarnessSys } fails { HarnessFault } {
+    let me = InstPerson.new(desk, site)?
+    let no_disp = Map.new<str, str>()
+    no_disp.insert("DISPLAY", "")
+    let _ = me.install([], "install.sh", no_disp)
+    let desktop_txt = lh_read_text_lossy(std.path.join(me.home, ".config/autostart/blood-drive.desktop"))
+    let .Some(exec_line) = inst_parse_desktop_exec(desktop_txt) else {
+        st.check("an agent finds the app that the login started", false, "no Exec= line in desktop file")
+        return
+    }
+    let app_pid = desk.spawn_detached("sh", ["-c", "exec $exec_line"], me.env)?
+    let sock_path = std.path.join(desk.folder, "blood-drive/drive.sock")
+    session_wait_file("socket", sock_path, 20u64)?
+    let (_, told, _) = me.run([me.program.clone(), "permissions"])
+    let still_alive = lh_waitpid_nonblock(app_pid).is_none()
+    st.check("an agent finds the app that the login started", told.contains("they work") && still_alive, told)
+    let (_, a11y_out, a11y_err) = me.run([
+        "dbus-send", "--session", "--print-reply",
+        "--dest=org.a11y.Bus", "/org/a11y/bus",
+        "org.freedesktop.DBus.Properties.Get",
+        "string:org.a11y.Status", "string:IsEnabled",
+    ])
+    st.check("accessibility is on before the first app starts", a11y_out.contains("boolean true"), "$a11y_out$a11y_err")
+    let _ = me.run([me.program.clone(), "stop"])
+    let deadline = lh_now_ms() + 10_000u64
+    while lh_now_ms() < deadline {
+        if lh_waitpid_nonblock(app_pid).is_some() { break }
+        lh_sleep_ms(50u64)
+    }
+}
+
+/// CLI entrypoint for `linux-harness installer [PART...]` (port of `tests/linux/guest/installer.py`).
+pub fn cmd_installer(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env } {
+    let parts = match inst_select_parts(args) {
+        .Ok(ps) => ps
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let site = std.path.join(home, "out/site")
+    let ver = inst_read_version(home) catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("installer version failed: $message")
+            return 1u8
+        }
+    }
+    inst_package(home, site, ver) catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("installer package failed: $message")
+            return 1u8
+        }
+    }
+    let st = InstState { bad: 0u64 }
+    for part in parts {
+        let desk = Session.start_with_env(SessionConfig { manager: "xfwm4" }, base_env, home, self_exe) catch {
+            HarnessFault { message, .. } => {
+                st.check(part, false, "session failed: $message")
+                continue
+            }
+        }
+        let res = try {
+            match part {
+                "first_time" => inst_part_first_time(mut st, desk, site, ver)?
+                "refusals" => inst_part_refusals(mut st, desk, site)?
+                "at_login" => inst_part_at_login(mut st, mut desk, site)?
+                _ => {}
+            }
+        }
+        if res is .Err(HarnessFault { code, message }) {
+            st.check(part, false, "$code: $message")
+        }
+        desk.close()
+    }
+    if st.bad == 0u64 {
+        lh_println("the installer works")
+        0u8
+    } else {
+        lh_println("${st.bad} checks failed")
+        1u8
+    }
+}

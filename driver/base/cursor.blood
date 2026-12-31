@@ -1,0 +1,387 @@
+namespace drive
+
+// The agent's cursors, one for each session. This file knows where a cursor is and what it shows at each moment.
+// stage.blood draws it on the main thread. So the tools never wait for the screen, and nothing here can fail an action.
+
+/// What the agent does. The names are those of the contract.
+@derive(Copy, Eq) pub enum Act { Idle, Click, Drag, Scroll, Text, Key }
+
+pub fn Act.name(a: Act) -> str { match a { .Idle => "idle", .Click => "click", .Drag => "drag", .Scroll => "scroll", .Text => "text", .Key => "key" } }
+
+/// How an action reaches its app, and what it aims at. The names are those of the contract.
+@derive(Copy, Eq) pub enum Mark { Background, Foreground, Ax, Pixel, Browser, Desktop }
+
+pub fn Mark.name(m: Mark) -> str { match m { .Background => "background", .Foreground => "foreground", .Ax => "ax", .Pixel => "pixel", .Browser => "browser", .Desktop => "desktop" } }
+
+/// The marks of a call, taken from its inputs by the rules of Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-contract/src/cursor.rs).
+pub fn Args.marks(a: Args) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    match a.text("delivery_mode") { "background" => out.push(.Background), "foreground" => out.push(.Foreground), _ => {} }
+    out.push(if a.has("element_token") { .Ax } else if a.has("x") || a.has("y") { .Pixel } else { .Desktop })
+    out
+}
+
+/// What shows under the cursors. The person chooses it with the setting `cursor.badges`, for all sessions.
+@derive(Copy, Eq) pub enum Badges { Minimal, Verbose, Off }
+
+pub fn Badges.named(word: str) -> Badges { match word { "verbose" => .Verbose, "off" => .Off, _ => .Minimal } }
+
+/// A ring that goes out from the tip after a press.
+@derive(Copy) pub struct Ring { pub at: Point, pub since: u64 }
+
+pub struct Cursor {
+    pub session: str
+    pub on: bool = true
+    pub motion: Motion = Motion {}
+    pub theme: str = THEME
+    /// `auto`, `on` or `off`, and what that means now.
+    pub reduced: str = "auto"
+    pub still: bool = false
+    pub label: bool = true
+    /// The window that the cursor belongs to. 0 is the whole desktop.
+    pub window: u32 = 0
+    /// Where the corner of that window was when the places of this cursor were last right.
+    pub corner: Point = Point { x: 0.0, y: 0.0 }
+    /// The display that shows the cursor.
+    pub screen: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    /// The last move and when it starts. It has no steps before the first one. Its end is the place where the cursor rests.
+    pub trip: Trip = Trip {}
+    pub leaves: u64 = 0
+    pub target: Option<Rect> = .None
+    /// How the drop floated when that move began.
+    pub drift: Drift = Drift {}
+    /// What the cursor shows after its arrival, from `starts` to `ends`.
+    pub act: Act = .Idle
+    pub starts: u64 = 0
+    pub ends: u64 = 0
+    pub marks: Vec<Mark> = []
+    pub rings: Vec<Ring> = []
+    /// How many acts another one replaced before their end.
+    pub replaced: u64 = 0
+    pub moves: u64 = 0
+    /// The usual time between two moves while an agent works fast.
+    pub rhythm: Option<f64> = .None
+    pub asked: u64 = 0
+    /// The name shows itself from here on for a moment.
+    pub named: u64 = 0
+    /// Counts the changes, so that the stage draws only what is new.
+    pub version: u64 = 1
+    /// The window on the screen that draws this cursor, or 0.
+    pub overlay: u32 = 0
+}
+
+/// A way to go. `window` holds the point; `target` is the control there. A drag takes `held` milliseconds from `begins` to
+/// `to`, with the button down. One that does not go straight passes the points `through` between the two at equal times.
+pub struct Flight { pub window: u32, pub to: Point, pub target: Option<Rect> = .None, pub held: Option<f64> = .None, pub begins: Option<Point> = .None, pub through: Vec<Point> = [] }
+
+/// What a cursor looks like for a while. `until` is when that changes by itself.
+@derive(Copy, Eq) pub enum Mood { Hidden, Fading, Idle, Moving, Pressing, Typing }
+@derive(Copy, Eq) pub struct Scene { pub look: Mood, pub since: u64, pub until: u64 }
+
+pub const NEVER: u64 = std.u64.MAX
+const FADE_MS: f64 = 180.0
+/// How long a press stays on the drop before another move may take it away.
+const PRESS_MS: f64 = 120.0
+/// How long a drop that is late for a drag takes to reach it.
+const CATCH_UP_MS: f64 = 200.0
+/// How long the ring of a press lives, as in drop.json.
+pub const RING_MS: f64 = 320.0
+/// A move this soon after the last one belongs to one fast series. Then each move gets only the time between two of them.
+/// So does Cua Driver (cursor-overlay/src/render_state.rs).
+const SERIES_MS: f64 = 1500.0
+const SHORTEST_MS: f64 = 60.0
+/// A first move starts here, seen from its target.
+const FIRST_STEP: Point = Point { x: -140.0, y: -140.0 }
+
+pub fn after_ms(t: u64, ms: f64) -> u64 { t + (ms * 1_000_000.0).to_u64() }
+/// Milliseconds from `a` to `b`, below 0 when `b` came first.
+pub fn ms_between(a: u64, b: u64) -> f64 { if b >= a { (b - a).to_f64() / 1_000_000.0 } else { 0.0 - (a - b).to_f64() / 1_000_000.0 } }
+
+pub fn Cursor.landed(c: Cursor) -> u64 { after_ms(c.leaves, c.trip.length()) }
+
+/// The tip at this time, or nothing before the first move.
+pub fn Cursor.tip(c: Cursor, now: u64) -> Option<Point> { if c.trip.steps.is_empty() { .None } else { .Some(c.trip.at(ms_between(c.leaves, now))) } }
+
+/// Where the tip comes to rest, or nothing before the first move.
+pub fn Cursor.rest(c: Cursor) -> Option<Point> { if c.trip.steps.is_empty() { .None } else { .Some(c.trip.at(c.trip.length())) } }
+
+pub fn Cursor.scene(c: Cursor, now: u64) -> Scene {
+    if !c.on || c.trip.steps.is_empty() { return Scene { look: .Hidden, since: 0, until: NEVER } }
+    if now >= c.starts && now < c.ends { return Scene { look: match c.act { .Click | .Drag => .Pressing, .Text | .Key => .Typing, _ => .Moving }, since: c.starts, until: c.ends } }
+    let landed = c.landed()
+    let next = if c.starts > now { c.starts } else { NEVER }
+    if now < c.leaves { return Scene { look: .Idle, since: c.asked, until: std.num.min(c.leaves, next) } }
+    if now < landed { return Scene { look: .Moving, since: c.leaves, until: std.num.min(landed, next) } }
+    let since = if c.ends > landed && c.ends <= now { c.ends } else { landed }
+    if c.motion.idle_hide_ms <= 0.0 || next != NEVER { return Scene { look: .Idle, since, until: next } }
+    let fades = after_ms(since, c.motion.idle_hide_ms)
+    if now < fades { return Scene { look: .Idle, since, until: fades } }
+    let gone = after_ms(fades, FADE_MS)
+    if now < gone { Scene { look: .Fading, since: fades, until: gone } } else { Scene { look: .Hidden, since: gone, until: NEVER } }
+}
+
+/// Puts a move into the cursor and returns when it arrives.
+pub fn Cursor.go(mut c: Cursor, to: Flight, screen: Rect, now: u64) -> u64 {
+    let from = c.tip(now) ?? Point { x: to.to.x + FIRST_STEP.x, y: to.to.y + FIRST_STEP.y }
+    // From another display, or from a place outside, the cursor comes in at the nearest edge.
+    from = screen.inside(from, 2.0)
+    if c.trip.steps.is_empty() && from.far(to.to) < 40.0 { from = screen.inside(Point { x: to.to.x - FIRST_STEP.x, y: to.to.y - FIRST_STEP.y }, 2.0) }
+    let leaves = now
+    c.drift = c.scene(now).float_now(now)
+    if c.act != .Idle && now < c.ends { c.replaced += 1 }
+    let pressing = false
+    if c.act == .Click {
+        // The press happened, although the drop is late for it. The ring shows where.
+        if now < c.starts { for r in mut c.rings { if r.since > now { r.since = now } } } else {
+            pressing = now < after_ms(c.starts, PRESS_MS)
+            leaves = std.num.max(now, after_ms(c.starts, PRESS_MS + c.motion.dwell_after_click_ms))
+        }
+    }
+    c.moves += 1
+    if to.held is .Some(ms) {
+        let whole = std.f64.max(ms, 1.0)
+        let steps: Vec<Step> = [Step { ms: 0.0, at: from }]
+        let part = whole / (to.through.len() + 1).to_f64()
+        let line = Trip { steps: [Step { ms: 0.0, at: to.begins ?? from }] }
+        for i in 0..to.through.len() { line.steps.push(Step { ms: part * (i + 1).to_f64(), at: to.through[i] }) }
+        line.steps.push(Step { ms: whole, at: to.to })
+        // A drop that is still on its way to the start of the drag goes to where the drag will be in a moment, and stays with it.
+        let late = from.far(line.steps[0].at) > 1.0 && whole > CATCH_UP_MS
+        if late { steps.push(Step { ms: CATCH_UP_MS, at: line.at(CATCH_UP_MS) }) }
+        for s in line.steps { if s.ms > (if late { CATCH_UP_MS } else { 0.0 }) { steps.push(s) } }
+        c.trip = Trip { steps, arrival: ms }
+        leaves = now
+    } else {
+        let size: Option<f64> = match to.target { .Some(r) => .Some(std.f64.min(r.width, r.height)), .None => .None }
+        let trip = c.motion.plan(from, to.to, size, c.moves, c.still)
+        let gap = ms_between(c.asked, now)
+        c.rhythm = if c.moves > 1 && gap < SERIES_MS { .Some(match c.rhythm { .Some(old) => 0.45 * gap + 0.55 * old, .None => gap }) } else { .None }
+        if c.rhythm is .Some(usual) {
+            let room = std.f64.max(usual, SHORTEST_MS)
+            if !c.motion.is_fixed() && trip.arrival > room { trip.stretch(room / trip.arrival) }
+        }
+        c.trip = move trip
+    }
+    c.leaves = leaves
+    c.asked = now
+    c.target = to.target
+    c.screen = screen
+    c.window = to.window
+    if c.named == 0 { c.named = c.landed() }
+    if to.held.is_some() {
+        c.act = .Drag
+        c.starts = now
+        c.ends = c.landed()
+    } else if pressing { c.ends = after_ms(c.starts, PRESS_MS) } else {
+        c.act = .Idle
+        c.starts = 0
+        c.ends = 0
+    }
+    c.rings.retain({ r => ms_between(r.since, now) < RING_MS })
+    c.version += 1
+    after_ms(leaves, c.trip.arrival)
+}
+
+/// Shows an act for `ms`, as soon as the cursor is there. The same act once more makes the first one longer.
+pub fn Cursor.show(mut c: Cursor, act: Act, marks: Vec<Mark>, ms: f64, now: u64) {
+    if c.trip.steps.is_empty() { return }
+    c.marks = marks.clone()
+    let begins = std.num.max(now, after_ms(c.leaves, c.trip.arrival))
+    if act == c.act && act != .Click && now < c.ends { c.ends = std.num.max(c.ends, after_ms(begins, ms)) } else {
+        if c.act != .Idle && now < c.ends { c.replaced += 1 }
+        c.act = act
+        c.starts = begins
+        c.ends = after_ms(begins, ms)
+    }
+    if act == .Click && c.motion.ripple() && !c.still { c.rings.push(Ring { at: c.trip.at(c.trip.length()), since: begins }) }
+    c.version += 1
+}
+
+/// Moves everything along when the corner of the target window is at `corner` now, and picks the display that shows the
+/// cursor from there on. True when something changed.
+pub fn Cursor.follow(mut c: Cursor, corner: Point, screens: Vec<Rect>) -> bool {
+    if c.trip.steps.is_empty() { return false }
+    let by = Point { x: corner.x - c.corner.x, y: corner.y - c.corner.y }
+    let still = by.x == 0.0 && by.y == 0.0
+    if !still {
+        c.corner = corner
+        c.trip.shift(by)
+        for r in mut c.rings { r.at = Point { x: r.at.x + by.x, y: r.at.y + by.y } }
+        if c.target is .Some(t) { c.target = .Some(Rect { x: t.x + by.x, y: t.y + by.y, ..t }) }
+    }
+    let screen = nearest_screen(screens, c.trip.at(c.trip.length()))
+    if still && screen == c.screen { return false }
+    c.screen = screen
+    c.version += 1
+    true
+}
+
+/// The display that holds the point, or the one nearest to it.
+pub fn nearest_screen(screens: Vec<Rect>, p: Point) -> Rect {
+    let best = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    let far = std.f64.INFINITY
+    for r in screens {
+        let away = p.far(r.inside(p, 0.0))
+        if away < far {
+            far = away
+            best = r
+        }
+    }
+    best
+}
+
+/// What `reduced` means while macOS asks for reduced motion or not.
+pub fn Cursor.calm_down(mut c: Cursor, macos: bool) { c.still = c.reduced == "on" || (c.reduced == "auto" && macos) }
+
+/// The point inside the rectangle that is nearest to `p`, at least `edge` away from the border.
+pub fn Rect.inside(r: Rect, p: Point, edge: f64) -> Point {
+    Point { x: std.f64.max(r.x + edge, std.f64.min(p.x, r.x + r.width - edge)), y: std.f64.max(r.y + edge, std.f64.min(p.y, r.y + r.height - edge)) }
+}
+
+/// The name under the drop. The person reads it, so a session that has no name is just an agent there.
+pub fn name_shown(session: str) -> str { if session.starts_with("=") { label_of(session) } else { "agent" } }
+
+priv fn State.seat(st: State, session: str) -> Option<u64> { st.cursors.find_index({ c => c.session == session }) }
+
+/// The cursor of a session in the memory. It makes one when there is none, with the saved settings of the person. A cursor
+/// stays until its session ends, because it holds the settings that an agent chose.
+pub fn State.cursor_of(mut st: State, session: str) -> u64 {
+    if st.seat(session) is .Some(at) { return at }
+    st.cursors.push(Cursor { session: session.clone(), motion: st.settings.motion() })
+    st.cursors.len() - 1
+}
+
+/// Changes the cursor of a session, tells the screen, and returns the cursor as it is now.
+pub fn Desk.cursor(d: Desk, session: str, f: (mut Cursor) -> () from { f }) -> Cursor needs { System } {
+    let bell: u64 = 0
+    let c = d.with { mut st =>
+        let at = st.cursor_of(session)
+        f(mut st.cursors[at])
+        bell = st.bell
+        st.cursors[at].clone()
+    }
+    System.ring(bell)
+    c
+}
+
+/// The cursor of a session as it is now, with the usual settings when the session has none. This makes no cursor.
+pub fn Desk.cursor_seen(d: Desk, session: str) -> Cursor {
+    d.with { mut st => match st.seat(session) { .Some(at) => st.cursors[at].clone(), .None => Cursor { session: session.clone(), motion: st.settings.motion() } } }
+}
+
+/// Brings the cursor of a session along with its window. The stage does this for the cursors on the screen, and this does it
+/// for one that nobody sees now.
+pub fn Desk.cursor_follow(d: Desk, session: str) needs { System } {
+    let c = d.cursor_seen(session)
+    if c.window == 0 { return }
+    let w = System.window(c.window) ?? return
+    let (corner, all) = (w.frame.corner(), frames_of_screens())
+    if !w.visible || !c.follow(corner, all) { return }
+    let _ = d.cursor(session) { mut one => if one.window == w.id { let _ = one.follow(corner, all) } }
+}
+
+/// Takes over what the person chose for the look of all cursors.
+pub fn Desk.show_badges(d: Desk) needs { System } {
+    let bell = d.with { mut st =>
+        st.badges = Badges.named(st.settings.word("cursor.badges", "minimal"))
+        st.cursor_looks = st.settings.cursor_looks()
+        for c in mut st.cursors { c.version += 1 }
+        st.bell
+    }
+    System.ring(bell)
+}
+
+/// Lets go of the cursor of a session. It leaves the screen at once.
+pub fn Desk.cursor_end(d: Desk, session: str) needs { System } {
+    let bell = d.with { mut st =>
+        st.drop_cursor(session)
+        st.bell
+    }
+    System.ring(bell)
+}
+
+priv fn State.drop_cursor(mut st: State, session: str) { if st.seat(session) is .Some(at) { let _ = st.cursors.remove(at) ?? return } }
+
+/// How long a tool may wait for its cursor, counted from the start of the move. A move that needs longer goes on while the
+/// tool acts, and the press shows when the drop lands. With 250, 3 of 30 changes of a text field waited 240 milliseconds for it.
+const CURSOR_PATIENCE: f64 = 100.0
+
+/// Sends the cursor of a session to a point of the desktop and returns when it arrives, or now when nobody sees it.
+pub fn Desk.cursor_go(d: Desk, session: str, to: Flight) -> u64 needs { Ground } {
+    // The move starts where the cursor is by now, also when its window moved while nobody saw it.
+    d.cursor_follow(session)
+    let screen = nearest_screen(frames_of_screens(), to.to)
+    let corner = match System.window(to.window) { .Some(w) => w.frame.corner(), .None => Point { x: 0.0, y: 0.0 } }
+    let calm = System.is_calm()
+    let now = std.sys.Clock.now()
+    let arrives = now
+    let c = d.cursor(session) { mut c =>
+        c.calm_down(calm)
+        c.corner = corner
+        arrives = c.go(to, screen, now)
+    }
+    if c.on && d.draws_cursors() { arrives } else { now }
+}
+
+/// Shows an act at the place of the cursor for `ms`. `marks` come from `a.marks()`. `ahead` is how many milliseconds from now
+/// the act really happens.
+pub fn Desk.cursor_show(d: Desk, session: str, act: Act, marks: Vec<Mark>, ms: f64, ahead: f64) needs { Ground } {
+    let now = after_ms(std.sys.Clock.now(), ahead)
+    let _ = d.cursor(session) { mut c => c.show(act, marks, ms, now) }
+}
+
+/// Shows an action at its target: the drop flies there, and `act` shows when it lands. Call this right before `d.deliver`.
+/// It waits for the drop a moment. `ahead` is how long the action then needs before the app gets it.
+pub fn Desk.lead(d: Desk, t: Aim, act: Act, ms: f64, ahead: f64) needs { Ground } {
+    // A control without a place on the screen, such as an item of a closed menu, moves no cursor.
+    if !t.placed { return }
+    let target: Option<Rect> = match t.row { .Some(row) => .Some(System.place(row.el)), .None => .None }
+    let arrives = d.cursor_go(t.session, Flight { window: t.id, to: t.at, target })
+    await_cursor(arrives, ahead)
+    if act != .Idle { d.cursor_show(t.session, act, t.marks, ms, ahead) }
+}
+
+/// Waits until `arrives`, unless that is too far away. So a cursor never holds an action up for long.
+/// `ahead` is the time that the action itself takes before anything reaches the app.
+pub fn await_cursor(arrives: u64, ahead: f64) needs { std.sys.Clock } {
+    let left = ms_between(std.sys.Clock.now(), arrives) - ahead
+    if left > 0.0 && left + ahead <= CURSOR_PATIENCE { std.sys.Clock.sleep(std.time.millis(std.f64.ceil(left).to_i64())) }
+}
+
+/// False when this program has no main thread that draws.
+priv fn Desk.draws_cursors(d: Desk) -> bool { d.with { mut st => st.bell != 0 } }
+
+/// How long a picture of the screen waits until the cursors are gone.
+const HUSH_NS: u64 = 400_000_000
+/// How long they stay away after it. A tool that waits for a change takes a picture every 50 to 100 milliseconds, and cursors that come and
+/// go between them would flicker.
+const HUSH_REST_NS: u64 = 250_000_000
+
+/// Runs `look` while no cursor of an agent is on the screen. The number says how many had to leave.
+priv fn Desk.without_cursors<T>(d: Desk, look: || -> T) -> (T, u64) needs { Ground } {
+    let bell = d.with { mut st => { st.hush += 1; st.bell } }
+    let shown = d.with { mut st => st.cursors.filter({ c => c.overlay != 0 }).len() }
+    if shown > 0 {
+        System.ring(bell)
+        let until = std.sys.Clock.now() + HUSH_NS
+        while !d.with({ mut st => st.hushed }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(3)) }
+    }
+    let seen = look()
+    let rest = std.sys.Clock.now() + HUSH_REST_NS
+    d.with { mut st => { st.hush -= 1; if shown > 0 { st.hush_until = rest } } }
+    if shown > 0 { System.ring(bell) }
+    (move seen, shown)
+}
+
+/// A picture of the main display without the cursors of the agents.
+pub fn Desk.screen_photo(d: Desk, shape: Shape) -> Option<ScreenPhoto> needs { Ground } {
+    if !System.films_cursors(.None) { return System.screen_photo(shape) }
+    let (seen, shown) = d.without_cursors { => System.screen_photo(shape) }
+    match seen { .Some(s) => .Some(ScreenPhoto { hidden: shown, ..s }), .None => .None }
+}
+
+/// A picture of one window without the cursors of the agents.
+pub fn Desk.photo(d: Desk, w: Window, s: Shape) -> Option<Photo> needs { Ground } {
+    if !System.films_cursors(.Some(w.clone())) { return System.photo(w, s) }
+    d.without_cursors({ => System.photo(w, s) }).0
+}

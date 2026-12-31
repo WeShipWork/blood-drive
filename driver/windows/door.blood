@@ -1,0 +1,82 @@
+namespace drive
+
+// How agents reach the app on Windows. It listens on a port that only this computer reaches. But every user of the computer reaches it, and
+// a web page in the browser too. So a file in the folder of the person holds the number of the port and a secret, and the app reads nothing
+// from a connection that does not begin with the secret. A command in turn sends the secret only to the app itself: the lock of the app
+// names its process, and Windows says which process has the port.
+
+/// The length of the secret in bytes. The file and the connection have two signs for each.
+const DOOR_BYTES: u64 = 32
+/// How long a connection may take to say the secret, and how long a command waits for the app to take its connection.
+const DOOR_NS: u64 = 5_000_000_000
+/// How many connections may wait for their secret at the same time.
+pub const DOOR_GUESTS: u64 = 64
+
+pub fn door_path(folder: str) -> str { std.path.join(folder, "door") }
+
+/// Opens a port for the app and writes the file about it.
+pub fn open_door(folder: str) -> Option<(std.os.Fd, str)> needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    let secret = std.enc.hex_str(std.sys.Random.bytes(DOOR_BYTES) catch { std.os.Errno { .. } => return .None })
+    // On Windows, "reuse" means that another program may take the port from us.
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false }) catch { std.sys.IoError { .. } => return .None }
+    let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return .None } }
+    std.sys.Fs.write(door_path(folder), std.bytes.of_str("$port $secret\n")) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return .None } }
+    .Some((move fd, secret))
+}
+
+/// A connection to the app that runs, or nothing.
+pub fn knock(folder: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Fs, WinCore } {
+    let parts = (std.sys.Fs.read_text(door_path(folder)) ?? return .None).trim().split(" ")
+    if parts.len() != 2 || parts[1].len() != DOOR_BYTES * 2 { return .None }
+    let port = std.num.parse_u16(parts[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    // After an app was killed, another program can have the port.
+    let app = app_process(std.path.join(folder, "app.lock")) ?? return .None
+    if app <= 0 || port_owner(port) != .Some(app) { return .None }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: (DOOR_NS / 1_000_000_000).to_i64(), nsec: 0 })) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Net.send(fd, std.bytes.of_str("${parts[1]}\n")) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return .None } }
+    .Some(move fd)
+}
+
+/// Whether a new connection begins with the secret. Takes nothing from it that comes after.
+pub fn door_opens(raw: i32, secret: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if secret.is_empty() { return false }
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let p = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut p) ?? () }
+    std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return false }
+    let (said, seen): (std.bytes.Bytes, Vec<std.sys.PollEvent>) = (std.bytes.Bytes.new(), [])
+    let (want, until) = (secret.len() + 1, std.sys.Clock.now() + DOOR_NS)
+    while said.len() < want {
+        let now = std.sys.Clock.now()
+        if now >= until || (std.sys.Poll.wait(mut p, mut seen, .Some(until - now)) ?? 0) == 0 { return false }
+        let more = std.sys.Net.recv_upto(fd, mut said, want - said.len()) catch { std.sys.IoError { .. } => 0 }
+        if more == 0 { return false }
+    }
+    // Every sign counts, also after a wrong one, so that the time tells nothing.
+    let (all, right, off) = (said.view_of(), std.bytes.of_str("$secret\n"), 0u8)
+    for i in 0..want { off = off | (all[i] ^ right[i]) }
+    off == 0
+}
+
+/// The process that listens on a port of this computer.
+priv fn port_owner(port: u16) -> Option<i32> needs { WinCore } {
+    // Windows says how much room it wants when this is not enough.
+    let size: u32 = 24_000
+    for _ in 0..5u64 {
+        let all: Vec<u8> = Vec.filled(size.to_u64() + 4, 0u8)
+        let room = size
+        let r = WinCore.ports(mut all, mut size, 0, 2, 3, 0)
+        // More programs listen now than a moment before.
+        if r == 122 && size > room { continue }
+        if r != 0 { return .None }
+        // The count, then six numbers for each: the state, our address and port, the other address and port, and the process.
+        for i in 0..small_at(all, 0).to_u64() {
+            let at = 4 + i * 24
+            // The network writes the big end first.
+            if (all[at + 8].to_u16() << 8 | all[at + 9].to_u16()) == port && small_at(all, at + 4) == 0x0100_007F { return .Some(small_at(all, at + 20)) }
+        }
+        return .None
+    }
+    .None
+}

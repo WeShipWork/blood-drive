@@ -1,0 +1,494 @@
+namespace drive
+
+// How a drag runs: the press, the way and the release, in a covered window or with the person's pointer. The order of the
+// events in the background, the plain mouse subtype and the sign of a drag and drop session follow Cua Driver 0.85 (MIT,
+// Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/input/mouse.rs and platform-macos/src/tools/drag.rs).
+//
+// The release always comes, also when the agent cancels or the window goes away in the middle: each way out of the loop leads
+// past it. When Blood Drive itself is killed, `DragGuard` sends it.
+
+shareable extern service Drags {
+    fn is_down(state: i32, button: u32) -> u8 = "CGEventSourceButtonState"
+    @indirect fn board(fp: u64, name: u64, mut board: u64) -> i32
+    @indirect fn sync(fp: u64, board: u64) -> u32
+}
+
+/// The number of a button in macOS.
+pub fn Button.number(b: Button) -> u32 { match b { .Left => 0, .Right => 1, .Middle => 2 } }
+
+/// The layer of the picture that macOS shows under the pointer during drag and drop.
+const DRAG_LAYER: i64 = 500
+/// How long the press rests before the first move, so that a list notices it.
+const DRAG_HOLD_MS: u64 = 30
+/// How long a window in front gets to take the keyboard.
+const DRAG_KEY_MS: i64 = 50
+/// How long the drop point is held for the app before the release.
+const DRAG_LAST_MS: u64 = 50
+/// How long a thing in a page gets to follow one part of a drag. The page tells its new place up to 0.1 seconds later.
+const LEASH_NS: u64 = 250_000_000
+const DRAG_SESSION_NS: u64 = 1_000_000_000
+/// A session shows its picture this soon after its start, or never.
+const DRAG_PICTURE_NS: u64 = 200_000_000
+/// How long an app gets to start a late session, where a release would hit the window of somebody else.
+const DRAG_LATE_MS: u64 = 150
+/// macOS drops the thing of a session into the window that lies on top at the last point. Here lies none.
+pub const NOWHERE: Point = Point { x: -20000.0, y: -20000.0 }
+/// How long one question to an app may take in the middle of a drag, while all other agents wait.
+const DRAG_ASK_S: f32 = 0.4
+const DRAG_ASK_NS: u64 = 350_000_000
+/// How long another app may be in front during a drag in front. One that only pushes itself there goes back sooner.
+const DRAG_AWAY_NS: u64 = 120_000_000
+
+priv fn Point.seen_from(p: Point, corner: Point) -> Point { Point { x: p.x - corner.x, y: p.y - corner.y } }
+
+/// The pictures of drag and drop that an app shows now, or all apps for 0.
+priv fn drag_pictures(pid: i32) -> Vec<u32> needs { Mac } { [w.id for w in window_list(1, 0) if (pid == 0 || w.pid == pid) && w.layer == DRAG_LAYER] }
+
+/// The program that shows a picture of drag and drop which was not there `before`, or 0. For an open or save panel that is the
+/// service that draws it, not the app of the window. Some apps keep a window on that layer all the time.
+priv fn drag_bearer(before: Vec<u32>) -> i32 needs { Mac } { (window_list(1, 0).find({ w => w.layer == DRAG_LAYER && !before.contains(w.id) }) ?? return 0).pid }
+
+priv fn has_new(now: Vec<u32>, before: Vec<u32>) -> bool { now.any({ id => !before.contains(id) }) }
+
+/// What a drag holds in a covered page of Chromium. Chromium asks macOS whether the button is down, and a press that goes to
+/// one app does not show there. So the page sees the moves without a button, and a thing that captured the pointer lets go of
+/// it as soon as the pointer leaves it (also in Cua Driver, input/electron_drag.rs). The drag then goes in short parts, and
+/// waits until the thing has followed. `on` ends with a thing that does not follow, such as a text or the end of a slider.
+@derive(Copy)
+struct Leash { el: u64, on: bool }
+
+priv fn Leash.on_page(w: Window, at: Point) -> Leash needs { Ground } {
+    let el = element_under(w, at)
+    if el != 0 { let _ = Mac.ax_timeout(el, DRAG_ASK_S) }
+    Leash { el, on: el != 0 }
+}
+
+/// Where the thing is now. An app that does not answer is asked no second time.
+priv fn Leash.place(mut l: Leash) -> Rect needs { Mac, std.sys.Clock } {
+    let asked = std.sys.Clock.now()
+    let f = frame_of(l.el)
+    if std.sys.Clock.now() - asked > DRAG_ASK_NS { l.on = false }
+    f
+}
+
+/// How many parts a step needs, so that the pointer stays over the thing in each of them.
+priv fn Leash.parts(mut l: Leash, from: Point, to: Point) -> u64 needs { Mac, std.sys.Clock } { if l.on { parts_within(l.place(), from.far(to)) } else { 1 } }
+
+priv fn parts_within(held: Rect, far: f64) -> u64 { std.num.clamp(std.f64.ceil(far / std.f64.max(std.f64.min(held.width, held.height) * 0.3, 3.0)).to_u64(), 1, 64) }
+
+/// Waits until the thing lies under the next point. True when a drag and drop session starts meanwhile.
+priv fn Leash.waits(mut l: Leash, next: Point, board: DragBoard) -> bool needs { Ground } {
+    let until = std.sys.Clock.now() + LEASH_NS
+    while l.on && !l.place().has(next) {
+        if std.sys.Clock.now() >= until { l.on = false }
+        if !l.on { break }
+        if board.stirs_until(std.sys.Clock.now() + 5_000_000) { return true }
+    }
+    false
+}
+
+/// The clipboard for drag and drop. An app fills it right before it starts a session, long before macOS shows a picture.
+@derive(Copy) struct DragBoard { board: u64, sync: u64 }
+
+priv fn DragBoard.open() -> Option<DragBoard> needs { Ground } {
+    let services = Mac.dlopen(SERVICES, 1)
+    if services == 0 { return .None }
+    let (make, sync) = (Mac.dlsym(services, c"PasteboardCreate"), Mac.dlsym(services, c"PasteboardSynchronize"))
+    if make == 0 || sync == 0 { return .None }
+    let name = cf("Apple CFPasteboard drag")
+    defer { Mac.release(name) }
+    let b = DragBoard { board: 0, sync }
+    if Drags.board(make, name, mut b.board) != 0 || b.board == 0 { return .None }
+    // The first look only learns the state of now.
+    let _ = b.stirs()
+    .Some(b)
+}
+
+/// Whether an app filled it since the last look.
+priv fn DragBoard.stirs(b: DragBoard) -> bool needs { Ground } { (Drags.sync(b.sync, b.board) & 1) != 0 }
+
+/// Drags inside one window, while the person's pointer and front window stay.
+///
+/// The app may start a drag and drop session at any step. macOS then drops at the release, into the window that lies on top at
+/// the last point. Where that is not the target, the last point goes to a place outside of every window, and nothing drops.
+pub fn haul_behind(d: Desk, c: Caller, t: Aim, calls: Calls, w: Window, h: Haul, mut proof: HaulProof) -> HaulEnd needs { Ground } {
+    let hands = Fronting.find() ?? return .Refused(blind_refusal())
+    let board = DragBoard.open() ?? return .Refused(refuse("route_unavailable", "Blood Drive cannot see whether the app starts a drag and drop session. Nothing was sent.", "Use delivery_mode \"foreground\" when the person agreed that the window comes to the front for a moment."))
+    defer { Mac.release(board.board) }
+    if !wake(calls, w.id) { return .Refused(refuse("background_unavailable", "macOS did not accept window ${w.id} as a target. Nothing was sent.", "Read the window again.")) }
+    let source = Sky.source(1)
+    if source == 0 { return .Refused(refuse("route_unavailable", "macOS made no source for the events. Nothing was sent.", "Try again.")) }
+    defer { Mac.release(source) }
+    Sky.suppress(source, 0.0)
+    // A page of Chromium gets no drop from a session in the background, also in an open window.
+    let shy = runs_chromium(w.pid)
+    let corner = w.frame.corner()
+    let before = drag_pictures(w.pid)
+    let leash = if shy { Leash.on_page(w, h.from) } else { Leash { el: 0, on: false } }
+    defer { if leash.el != 0 { Mac.release(leash.el) } }
+    // It starts while the app gets ready.
+    let guard = DragGuard.start(w.id, h.button, 0) ?? return .Refused(no_guard())
+    get_ready(calls, source, w, h.from.seen_from(corner), toolkit(w.pid))
+    show_haul(d, t, h)
+    let press = Touch { stroke: .Down, button: h.button, at: h.from.seen_from(corner), phase: 3, flags: h.keys, subtype: 0, wait_ms: 0 }
+    proof.begin()
+    guard.ready()
+    let _ = board.stirs()
+    guard.at(h.from)
+    touch(calls, source, w, Touch { wait_ms: DRAG_HOLD_MS.to_i32(), ..press })
+    let last = h.from
+    let end: HaulEnd = .Arrived
+    let began = std.sys.Clock.now()
+    let carried = false
+    for i in 1..=h.steps {
+        let (start, parts) = (last, leash.parts(last, h.at(i)))
+        for part in 1..=parts {
+            let next = if part == parts { h.at(i) } else { start.toward(h.at(i), part.to_f64() / parts.to_f64()) }
+            carried = leash.waits(next, board)
+            if carried || d.over(c) { break }
+            guard.at(next)
+            touch(calls, source, w, Touch { stroke: .Drag, at: next.seen_from(corner), by: Point { x: next.x - last.x, y: next.y - last.y }, ..press })
+            last = next
+        }
+        if carried { break }
+        let due = std.num.max(began + h.due(i), if i == h.steps { std.sys.Clock.now() + DRAG_LAST_MS * 1_000_000 } else { 0 })
+        carried = d.pace(c, due) { until => board.stirs_until(until) }
+        if carried { break }
+        if d.over(c) { end = .Stopped; break }
+        if window_alone(w.id).is_none() { end = .Vanished; break }
+    }
+    // A slow app can still be busy with the first moves, and it would start its session after the release. So it answers a
+    // question first: about the window, and about the page in it, which another program draws.
+    if !carried && hands.top_at(last) != w.id {
+        if !answers_at(w, last) && end is .Arrived { end = .Silent }
+        carried = board.stirs_until(std.sys.Clock.now() + DRAG_LATE_MS * 1_000_000)
+    }
+    // A drag that ends early drops nothing, whatever lies there.
+    let early = end is .Stopped || end is .Vanished
+    let quiet = end is .Silent
+    if carried {
+        let top = hands.top_at(h.to)
+        let open = !shy && !early && !quiet && top == w.id
+        // The refusal names what lies there, so that the agent and a test can see what the driver saw.
+        if top != w.id { proof.over = top_in_words(top, window_alone(top)) }
+        last = if open { h.to } else { NOWHERE }
+        if !early && !quiet { end = if open { .Carried } else if shy { .Shy } else { .Adrift } }
+        // A release that comes before the app follows the session is lost, and the session goes on. The picture shows that it does.
+        let shown = std.sys.Clock.now() + DRAG_PICTURE_NS
+        while !quiet && !has_new(drag_pictures(w.pid), before) && std.sys.Clock.now() < shown { std.sys.Clock.sleep(std.time.millis(4)) }
+        // Another move after the end of a session starts a new one, so the last point comes only once.
+        touch(calls, source, w, Touch { stroke: .Drag, at: last.seen_from(corner), wait_ms: if open { 30 } else { 1 }, ..press })
+    }
+    touch(calls, source, w, Touch { stroke: .Up, at: last.seen_from(corner), ..press })
+    proof.look(0)
+    if last != h.to { stop_haul(d, t, if last == NOWHERE { h.from } else { last }) }
+    if !carried && board.stirs_until(std.sys.Clock.now() + DRAG_LAST_MS * 1_000_000) { carried = true; if end is .Arrived { end = if shy { .Shy } else { .Adrift } } }
+    // A session that is not over soon belongs to an app that stopped answering, or that lost the release.
+    if carried && !quiet && !wait_for_drop(w.pid, before, DRAG_ASK_NS) {
+        if !answers_at(w, h.from) { end = .Silent } else if !wait_for_drop(w.pid, before, DRAG_SESSION_NS) {
+            touch(calls, source, w, Touch { stroke: .Up, at: last.seen_from(corner), ..press })
+            let _ = wait_for_drop(w.pid, before, DRAG_SESSION_NS)
+        }
+    }
+    guard.done()
+    end
+}
+
+/// Whether an app worked off what it got: it answers a question only after that. The question goes to the window, and to the page
+/// in it, which another program draws.
+priv fn answers_at(w: Window, at: Point) -> bool needs { Mac, std.sys.Clock } {
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, DRAG_ASK_S)
+    for _ in 0..2 {
+        let asked = std.sys.Clock.now()
+        let hit: u64 = 0
+        let _ = Mac.ax_hit(app, at.x.to_f32(), at.y.to_f32(), mut hit)
+        if hit != 0 {
+            let _ = Mac.ax_timeout(hit, DRAG_ASK_S)
+            let _ = attribute_text(hit, "AXRole")
+            Mac.release(hit)
+        }
+        if std.sys.Clock.now() - asked > DRAG_ASK_NS { return false }
+    }
+    true
+}
+
+/// Looks until a time whether a session starts.
+priv fn DragBoard.stirs_until(b: DragBoard, until: u64) -> bool needs { Ground } {
+    while true {
+        if b.stirs() { return true }
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 2_000_000)))
+    }
+    false
+}
+
+/// Waits until a session is over: its picture comes some milliseconds after its start, and vanishes at its end. False when it
+/// goes on for longer than `limit`. macOS needs a moment to bring the picture back to its start.
+priv fn wait_for_drop(pid: i32, before: Vec<u32>, limit: u64) -> bool needs { Ground } {
+    let began = std.sys.Clock.now()
+    let shown = false
+    while true {
+        let now = std.sys.Clock.now()
+        let there = has_new(drag_pictures(pid), before)
+        shown = shown || there
+        if (shown && !there) || (!shown && now > began + DRAG_PICTURE_NS) { return true }
+        if now > began + limit { return false }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    true
+}
+
+/// The window on top at a point, seen through the windows of Blood Drive itself: its cursors.
+pub fn Fronting.top_at(f: Fronting, p: Point) -> u32 needs { Ground } {
+    let id = f.window_at(p)
+    for _ in 0..20 {
+        if id == 0 { break }
+        // The list of macOS learns of a new cursor a moment later than the search by point.
+        let ours = match window_alone(id) { .Some(w) => w.pid == Mac.pid(), .None => true }
+        if !ours { break }
+        id = f.below(id, p)
+    }
+    id
+}
+
+/// The window that lies on top at a drop point, in the words of a refusal. `seen` is what the list of macOS says about it.
+pub fn top_in_words(id: u32, seen: Option<Window>) -> str {
+    if id == 0 { return "no window that macOS names" }
+    match seen { .Some(o) => "window ${o.id} of ${if o.app.is_empty() { "pid ${o.pid}" } else { o.app.clone() }}", .None => "window $id, which the list of macOS does not hold" }
+}
+
+/// The normal window of another app that lies on top at a point.
+priv fn Fronting.other_at(f: Fronting, p: Point, pid: i32) -> Option<Window> needs { Ground } {
+    let w = window(f.top_at(p)) ?? return .None
+    if w.pid != pid && w.is_normal() { .Some(w) } else { .None }
+}
+
+/// The window element when a point lies on the title bar of its window, kept for the caller, or 0. The buttons there are no
+/// part of it. A toolbar beside the buttons is one.
+pub fn title_bar_at(w: Window, at: Point) -> u64 needs { Mac } {
+    let el = element_at(w, at)
+    if el == 0 { return 0 }
+    let whole = if attribute_text(el, "AXRole") == "AXWindow" { Mac.retain(el) } else { attribute(el, "AXWindow") }
+    let role = attribute_text(el, "AXRole")
+    let up = attribute(el, "AXParent")
+    let bare = role == "AXWindow" || role == "AXToolbar" || (role == "AXStaticText" && up != 0 && whole != 0 && Mac.same(up, whole) != 0)
+    if up != 0 { Mac.release(up) }
+    Mac.release(el)
+    if whole == 0 { return 0 }
+    let high = 28.0
+    let close = attribute(whole, "AXCloseButton")
+    if close != 0 {
+        let f = frame_of(close)
+        if f.height > 0.0 { high = 2.0 * (f.y - w.frame.y) + f.height }
+        Mac.release(close)
+    }
+    if bare && at.y - w.frame.y <= high && can_set(whole, "AXPosition") { return whole }
+    Mac.release(whole)
+    0
+}
+
+/// Moves a covered window by its title bar. macOS lets no event for one app move a window, so the way goes through
+/// accessibility, with the same steps and the same time.
+pub fn haul_window(d: Desk, c: Caller, t: Aim, w: Window, el: u64, h: Haul, mut proof: HaulProof) -> HaulEnd needs { Ground } {
+    let _ = Mac.ax_timeout(el, DRAG_ASK_S)
+    proof.begin()
+    show_haul(d, t, h)
+    let began = std.sys.Clock.now()
+    for i in 1..=h.steps {
+        let at = h.at(i)
+        let asked = std.sys.Clock.now()
+        set_pair(el, "AXPosition", 1, w.frame.x + at.x - h.from.x, w.frame.y + at.y - h.from.y)
+        if std.sys.Clock.now() - asked > DRAG_ASK_NS { return .Silent }
+        let _ = d.pace(c, began + h.due(i)) { until => sleep_until(until); false }
+        if d.over(c) { return .Stopped }
+        if window_alone(w.id).is_none() { return .Vanished }
+    }
+    proof.look(150)
+    .Arrived
+}
+
+/// Ends a drag and drop session of the person's pointer without a drop, as the Escape key of a person does. The key goes only to
+/// the program that shows the picture of the session. As a key for the whole Mac it goes to the app in front, and when that is
+/// another one now, it presses Escape there and the session goes on. False when nobody saw the session end.
+priv fn quit_session(before: Vec<u32>) -> bool needs { Native, std.sys.Clock } {
+    let shown = comes_true(DRAG_PICTURE_NS, 4) { drag_bearer(before) != 0 }
+    if !shown { return false }
+    if KeyDoor.open(drag_bearer(before)) is .Some(k) { k.stroke(KeyStroke { code: 53 }); k.close() }
+    comes_true(DRAG_SESSION_NS, 10) { drag_bearer(before) == 0 }
+}
+
+/// Drags with the person's own pointer. It runs inside `Desk.deliver`, which has checked the start. The drop point needs the
+/// same look, because the button comes up there.
+pub fn haul_in_front(d: Desk, c: Caller, t: Aim, way: Way, h: Haul, mut proof: HaulProof) -> HaulEnd needs { Ground } {
+    if prompt_refusal(0, .Some(h.to)) is .Some(no) { return .Refused(no) }
+    let hands = match Fronting.find() { .Some(f) => f, .None => return .Refused(blind_refusal()) }
+    if way == .Pointer { if hands.stranger_at(h.to) is .Some(w) { return .Refused(stranger_refusal(h.to, w)) } }
+    if way == .InFront { if hands.other_at(h.to, t.pid) is .Some(o) {
+        return .Refused(refuse("target_occluded", "Window ${o.id} of ${o.app} lies over the drop point (${number(h.to.x)}, ${number(h.to.y)}), also with window ${t.id} in front. Nothing was sent.", "Move that window away, or drop at another point."))
+    } }
+    let number = h.button.number()
+    if Drags.is_down(1, number) != 0 { return .Refused(refuse("user_busy", "The person holds this button of the mouse down just now. Nothing was sent.", "Try again in a moment.").because("pointer_in_use")) }
+    // The first press in a window without the keyboard only gives it the keyboard, and most views then ignore the drag. An app
+    // can say that its window has the keyboard before the window itself knows it.
+    if way == .InFront { if Calls.find() is .Some(calls) { if calls.psn_of(t.id) is .Some(psn) { make_key(calls, psn, t.id); std.sys.Clock.sleep(std.time.millis(DRAG_KEY_MS)) } } }
+    let board = DragBoard.open()
+    defer { if board is .Some(b) { Mac.release(b.board) } }
+    let guard = DragGuard.start(0, h.button, h.keys & ~Hand.held(1)) ?? return .Refused(no_guard())
+    let before = drag_pictures(0)
+    guard.ready()
+    // The guard needs a moment to start, and the person can go to another app meanwhile.
+    if d.has_left() { guard.done(); return .Refused(left_refusal()) }
+    d.lead_pointer(h.from)
+    show_haul(d, t, h)
+    proof.begin()
+    if board is .Some(b) { let _ = b.stirs() }
+    guard.at(h.from)
+    let end: HaulEnd = .Arrived
+    let lifted = false
+    holding(h.keys) {
+        stroke_pointer(.Down, h.button, h.from, 1, h.keys, DRAG_HOLD_MS.to_i64())
+        let last = h.from
+        let began = std.sys.Clock.now()
+        // Since when another app is in front, or 0.
+        let away: u64 = 0
+        for i in 1..=h.steps {
+            last = h.at(i)
+            stroke_pointer(.Drag, h.button, last, 1, h.keys, 0)
+            let due = std.num.max(began + h.due(i), if i == h.steps { std.sys.Clock.now() + DRAG_LAST_MS * 1_000_000 } else { 0 })
+            let left = d.pace(c, due) { until =>
+                sleep_until(until)
+                let (now, front) = (std.sys.Clock.now(), front_pid())
+                away = if way != .InFront || front == 0 || front == t.pid { 0 } else if away == 0 { now } else { away }
+                away != 0 && now - away > DRAG_AWAY_NS
+            }
+            if left { end = .Left; break }
+            if d.over(c) { end = .Stopped; break }
+            if t.id != 0 { if window_alone(t.id).is_none() { end = .Vanished; break } }
+        }
+        // A session shows on its clipboard before its picture comes.
+        lifted = drag_bearer(before) != 0
+        let session = lifted || (match board { .Some(b) => b.stirs(), .None => false })
+        // Its drop goes into the window on top, and that can be another one now. Without a session, the app of the press gets the release.
+        if session && end is .Arrived && way == .InFront { if hands.other_at(last, t.pid) is .Some(o) { end = .Covered(o.app) } }
+        // A release in the middle of the way would drop the thing there.
+        if session && !(end is .Arrived) { if !quit_session(before) && !(end is .Vanished) { end = .Stuck(last) } }
+        stroke_pointer(.Up, h.button, last, 1, h.keys, 30)
+        // A button that stays down would turn each later move of the person into a drag.
+        for _ in 0..3 {
+            if Drags.is_down(1, number) == 0 { break }
+            stroke_pointer(.Up, h.button, last, 1, h.keys, 30)
+        }
+        d.leave_pointer(last)
+        if last != h.to { stop_haul(d, t, last) }
+    }
+    guard.done()
+    proof.look(if h.grip { 150 } else { 60 })
+    // The person's window must not come back while the app still takes the drop.
+    if lifted || drag_bearer(before) != 0 {
+        let over = comes_true(2_000_000_000, 40) { drag_bearer(before) == 0 }
+        std.sys.Clock.sleep(std.time.millis(150))
+        if end is .Arrived { end = if over { .Carried } else { .Stuck(h.to) } }
+    }
+    end
+}
+
+/// What a drag can change that the app tells about: a slider, a selection of text, or the place of a window. `slides` is true for
+/// a drag that can move its window. Other agents work before and after the turn of this one, so the state before it is read in the
+/// turn (`begin`), and so is the first look at the change (`look`). `mixed` says that a change came while another agent worked there, and
+/// `kept` that the driver watched over the keyboard of the person (keyhold.blood).
+pub struct HaulProof { el: u64 = 0, kind: str = "", was: str = "", frame: Option<Rect> = .None, id: u32 = 0, pid: i32 = 0, caller: str = "", since: u64 = 0, seen: str = "", slid: bool = false, mute: bool = false, pub kept: bool = true, pub mixed: bool = false, pub over: str = "" }
+
+pub fn HaulProof.of(t: Aim, slides: bool) -> HaulProof needs { Mac, std.sys.Clock, std.sys.Fs } {
+    let w = match t.window { .Some(w) => w.clone(), .None => return HaulProof {} }
+    let p = HaulProof { frame: if slides { .Some(w.frame) } else { .None }, id: w.id, pid: w.pid, caller: t.caller.clone() }
+    let start = element_under(w, t.at)
+    if start == 0 { return p }
+    defer { Mac.release(start) }
+    let kind = ""
+    p.el = first_around(start, 4) { at =>
+        kind = match attribute_text(at, "AXRole") {
+            "AXSlider" | "AXSplitter" | "AXScrollBar" => "AXValue"
+            "AXTextArea" | "AXTextField" | "AXStaticText" => "AXSelectedText"
+            _ => ""
+        }
+        !kind.is_empty()
+    }
+    if p.el != 0 { p.kind = kind; let _ = Mac.ax_timeout(p.el, DRAG_ASK_S) }
+    p
+}
+
+pub fn HaulProof.close(p: HaulProof) needs { Mac } { if p.el != 0 { Mac.release(p.el) } }
+
+/// The value or the selected text now. In the turn, an app that did not answer once is asked no second time.
+priv fn HaulProof.text_now(mut p: HaulProof) -> str needs { Mac, std.sys.Clock } {
+    if p.mute { return p.was.clone() }
+    let asked = std.sys.Clock.now()
+    let now = attribute_text(p.el, p.kind)
+    if std.sys.Clock.now() - asked < DRAG_ASK_NS { return now }
+    p.mute = true
+    p.was.clone()
+}
+
+/// Reads the state right before the press.
+pub fn HaulProof.begin(mut p: HaulProof) needs { Mac, std.sys.Clock } {
+    p.since = std.sys.Clock.now()
+    if p.frame.is_some() { p.frame = match window_alone(p.id) { .Some(w) => .Some(w.frame), .None => .None } }
+    if p.el != 0 { p.was = p.text_now() }
+}
+
+/// Looks right after the release, before another agent gets its turn. A window that moves gets time for it: macOS tells the new
+/// place of the window some milliseconds later, step by step. The frame counts only here: later anybody can move the window.
+pub fn HaulProof.look(mut p: HaulProof, wait_ms: u64) needs { Mac, std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    while true {
+        let last = p.seen.clone()
+        p.seen = p.differs()
+        if std.sys.Clock.now() >= until || (!last.is_empty() && p.seen == last) { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    p.slid = p.frame.is_some() && !p.seen.is_empty()
+    p.frame = .None
+}
+
+/// What is different now, in words.
+priv fn HaulProof.differs(mut p: HaulProof) -> str needs { Mac, std.sys.Clock } {
+    if p.frame is .Some(old) { if window_alone(p.id) is .Some(w) { if w.frame != old {
+        let f = w.frame
+        if f.width != old.width || f.height != old.height { return "the window is at (${number(f.x)}, ${number(f.y)}) now and has the size ${number(f.width)} by ${number(f.height)}" }
+        return "the window is at (${number(f.x)}, ${number(f.y)}) now, and was at (${number(old.x)}, ${number(old.y)})"
+    } } }
+    if p.el == 0 { return "" }
+    let now = p.text_now()
+    if now == p.was { return "" }
+    if p.kind == "AXValue" { "its value is $now, and was ${p.was}" } else if now.is_empty() { "the text there is not selected any more" } else { "the selected text is \"${short_text(now)}\"" }
+}
+
+/// What the drag changed, in words. Empty when nothing shows it. It waits a moment, because an app can be slow. A change that comes only while another agent works in the same app proves nothing about this drag.
+pub fn HaulProof.change(mut p: HaulProof, d: Desk) -> str needs { Mac, std.sys.Clock } {
+    if p.slid || p.el == 0 { return p.seen.clone() }
+    // An app that was silent before the press told no state to compare with.
+    if p.mute && p.was.is_empty() { return "" }
+    p.mute = false
+    let until = std.sys.Clock.now() + 400_000_000
+    let late = p.seen.clone()
+    while late.is_empty() && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(25))
+        late = p.differs()
+    }
+    if late.is_empty() { return "" }
+    std.sys.Clock.sleep(std.time.millis(120))
+    let rest = p.differs()
+    let (caller, pid, since, now) = (p.caller.clone(), p.pid, p.since, std.sys.Clock.now())
+    if d.with({ mut st => st.others_on(caller, pid, since, now) }) {
+        p.mixed = p.seen.is_empty()
+        return p.seen.clone()
+    }
+    rest
+}
+
+/// Whether the thing under the start would show a change of this kind, so that no change means that nothing happened.
+pub fn HaulProof.is_value(p: HaulProof) -> bool { p.kind == "AXValue" }
+pub fn HaulProof.value(p: HaulProof) -> str { p.was.clone() }

@@ -1,0 +1,445 @@
+/// Parallel mouse drag interruption proofs for Linux (port of `tests/linux/guest/together.py`).
+///
+/// Proves cancellation, mid-drag app exit, and X server master-pointer exhaustion
+/// leave no button stuck down, no window hole behind, and no extra pointers.
+namespace linux_harness
+
+/// Default desktop managers for `together`.
+pub fn tg_all_managers() -> Vec<str> {
+    ["xfwm4", "sway"]
+}
+
+/// All 3 `together` proof part names in canonical order.
+pub fn tg_all_parts() -> Vec<str> {
+    ["cancelled", "closed", "crowded"]
+}
+
+/// Validates arguments and selects `(part, manager)` jobs in canonical order.
+pub fn tg_select_jobs(words: Vec<str>) -> Result<Vec<(str, str)>, str> {
+    let managers = tg_all_managers()
+    let parts = tg_all_parts()
+    let known: Vec<str> = []
+    for m in managers { known.push(m.clone()) }
+    for p in parts { known.push(p.clone()) }
+    pf_known_check(words, known)?
+    let has_mgr = false
+    let has_part = false
+    for w in words {
+        if managers.contains(w) { has_mgr = true }
+        if parts.contains(w) { has_part = true }
+    }
+    let jobs: Vec<(str, str)> = []
+    for m in managers {
+        if has_mgr && !words.contains(m) { continue }
+        for p in parts {
+            if has_part && !words.contains(p) { continue }
+            jobs.push((p.clone(), m.clone()))
+        }
+    }
+    .Ok(jobs)
+}
+
+/// Returns whether a pointer device name matches `^Blood Drive [0-9]` (an extra numbered pair).
+pub fn tg_is_extra_drive_pointer(name: str) -> bool {
+    let prefix = "Blood Drive "
+    if !name.starts_with(prefix) || name.len() <= prefix.len() {
+        return false
+    }
+    let b = name.byte(prefix.len())
+    b >= '0' && b <= '9'
+}
+
+/// Parses `xinput list --short` for master pointers named `Crowd <N> pointer ... id=<ID> ... [master pointer`.
+pub fn tg_parse_crowd_masters(xinput_short: str) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    for line in xinput_short.split("\n") {
+        if !line.contains("[master pointer") { continue }
+        let cpos = line.find("Crowd ") catch { NotFound => continue }
+        let ppos = line.find_from(" pointer", cpos) catch { NotFound => continue }
+        let name = line[cpos..ppos].clone()
+        let num_part = name[6u64..name.len()]
+        if !wp_is_all_digits(num_part) { continue }
+        let idpos = line.find_from("id=", ppos) catch { NotFound => continue }
+        let rest = line[idpos + 3u64..line.len()]
+        let end: u64 = 0
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if b >= '0' && b <= '9' { end += 1u64 } else { break }
+        }
+        if end == 0u64 { continue }
+        let id_opt: Option<i64> = try std.num.parse_i64(rest[0u64..end])
+        if id_opt is .Some(id) {
+            out.insert(name, id)
+        }
+    }
+    out
+}
+
+fn tg_holes(desk: Session) -> Vec<str> needs { HarnessSys } fails { HarnessFault } {
+    let cmd = pf_self_cmd(desk.home, desk.self_exe, "witness")
+    let cargs: Vec<str> = []
+    for i in 1..cmd.len() { cargs.push(cmd[i].clone()) }
+    cargs.push("holes")
+    let out = pf_run_ok(cmd[0], cargs, desk.env, 10u64)?
+    let v = std.json.decode<std.json.Value>(out) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "holes", message: "bad holes JSON: $out" }
+    }
+    let kept: Vec<str> = []
+    for w in jc_list_items(v) {
+        let pair = jc_list_items(w)
+        if pair.len() < 2u64 { continue }
+        let rects_pair = jc_list_items(pair[1])
+        if rects_pair.len() < 2u64 { continue }
+        if !jc_list_items(rects_pair[1]).is_empty() {
+            kept.push(jc_py_json_dumps_utf8(w))
+        }
+    }
+    kept
+}
+
+/// Live desktop + scene + agent for one `together` part.
+struct TgWork {
+    scene: Scene
+    agent: McpAgent
+    whole: Vec<str>
+    person: str
+}
+
+fn TgWork.start(home: str, mut desk: Session) -> TgWork needs { HarnessSys } fails { HarnessFault } {
+    let donor_m: Map<str, std.json.Value> = Map.new()
+    donor_m.insert("name", wp_j_str("Donor"))
+    donor_m.insert("app", wp_j_str("donor"))
+    donor_m.insert("at", wp_j_list(move [wp_j_i64(200), wp_j_i64(150)]))
+    donor_m.insert("page", wp_j_str("canvas"))
+    let other_m: Map<str, std.json.Value> = Map.new()
+    other_m.insert("name", wp_j_str("Other"))
+    other_m.insert("app", wp_j_str("donor"))
+    other_m.insert("at", wp_j_list(move [wp_j_i64(240), wp_j_i64(210)]))
+    other_m.insert("page", wp_j_str("canvas"))
+    let cover_m: Map<str, std.json.Value> = Map.new()
+    cover_m.insert("name", wp_j_str("Cover"))
+    cover_m.insert("app", wp_j_str("cover"))
+    cover_m.insert("at", wp_j_list(move [wp_j_i64(180), wp_j_i64(130)]))
+    let case_m: Map<str, std.json.Value> = Map.new()
+    case_m.insert("apps", wp_j_list(move [jc_obj_from_map(donor_m), jc_obj_from_map(other_m), jc_obj_from_map(cover_m)]))
+
+    let scene = Scene.start(home, mut desk, jc_obj_from_map(case_m), Map.new())?
+    let agent = McpAgent.start(mut desk, home, "Blood Drive", false)?
+    let r = try {
+        for app in ["Donor", "Other"] {
+            let pid = wp_name_i64(scene, "$app.pid")
+            let wid = wp_name_i64(scene, "$app.window")
+            let _ = pf_mcp_tool(mut agent, "get_window_state", wp_target_json(pid, wid))?
+        }
+        let whole = tg_holes(desk)?
+        let person = wp_json_str_field(scene.state()?, "front")
+        (whole, person)
+    }
+    match r {
+        .Ok(pair) => TgWork { scene: scene, agent: agent, whole: pair.0, person: pair.1 }
+        .Err(e) => {
+            agent.close()
+            fail e
+        }
+    }
+}
+
+fn TgWork.close(move w: TgWork) needs { std.sys.Process } {
+    w.agent.close()
+}
+
+fn TgWork.hand(mut w: TgWork, tool: str, args: std.json.Value) -> (std.json.Value, bool) needs { HarnessSys } fails { HarnessFault } {
+    let reply = pf_mcp_tool(mut w.agent, tool, args)?
+    (jc_told(reply), wp_json_is_error(reply))
+}
+
+fn TgWork.drags(mut w: TgWork, apps: Vec<str>, ms: i64) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let n: i64 = 0
+    for app in apps {
+        let m: Map<str, std.json.Value> = Map.new()
+        m.insert("from_x", wp_j_str("$$$app.canvas.x-150"))
+        m.insert("from_y", wp_j_str("$$$app.canvas.y+${n * 20}"))
+        m.insert("to_x", wp_j_str("$$$app.canvas.x+150"))
+        m.insert("to_y", wp_j_str("$$$app.canvas.y+${n * 20}"))
+        let filled = jc_obj_map(w.scene.fill(jc_obj_from_map(m)))
+        filled.insert("session", wp_j_str("hand $n"))
+        filled.insert("window_id", wp_j_i64(wp_name_i64(w.scene, "$app.window")))
+        filled.insert("duration_ms", wp_j_i64(ms))
+        filled.insert("steps", wp_j_i64(60))
+        out.push(jc_obj_from_map(filled))
+        n += 1
+    }
+    out
+}
+
+fn TgWork.came(w: TgWork, event: str, app: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let all = w.scene.lines()
+    let out: Vec<std.json.Value> = []
+    let i = w.scene.mark
+    while i < all.len() {
+        if wp_json_str_field(all[i], "event") == event {
+            let matches_app = match app {
+                .Some(a) => wp_json_str_field(all[i], "app") == a
+                .None => true
+            }
+            if matches_app { out.push(all[i].clone()) }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn TgWork.moving(w: TgWork, count: u64) needs { std.sys.Fs, std.sys.Clock } fails { HarnessFault } {
+    let dead1 = lh_now_ms() + 15_000u64
+    while lh_now_ms() < dead1 {
+        if w.came("mouse_down", .None).len() == count { break }
+        lh_sleep_ms(30u64)
+    }
+    if w.came("mouse_down", .None).len() != count {
+        fail HarnessFault { code: "moving", message: "timed out waiting for $count presses" }
+    }
+    let dead2 = lh_now_ms() + 15_000u64
+    while lh_now_ms() < dead2 {
+        let devs: Set<str> = Set.new()
+        for l in w.came("mouse_drag", .None) {
+            let d = match l.get_view("device") { .Some(v) => jc_py_str(v.to_owned()), .None => "" }
+            let _ = devs.insert(d)
+        }
+        if devs.len() == count { return }
+        lh_sleep_ms(30u64)
+    }
+    fail HarnessFault { code: "moving", message: "timed out waiting for $count moving pointers" }
+}
+
+fn TgWork.at_rest(w: TgWork, desk: Session, held: Vec<(str, u64)>, closed_count: u64) needs { HarnessSys } fails { HarnessFault } {
+    for pair in held {
+        let app = pair.0
+        let want = pair.1
+        let dead = lh_now_ms() + 5000u64
+        while lh_now_ms() < dead {
+            if w.came("mouse_up", .Some(app.clone())).len() == want { break }
+            lh_sleep_ms(30u64)
+        }
+        let got = w.came("mouse_up", .Some(app.clone())).len()
+        if got != want {
+            fail HarnessFault { code: "at_rest", message: "expected $want releases in $app, got $got" }
+        }
+    }
+    let dead_p = lh_now_ms() + 10_000u64
+    let extra_left = true
+    while lh_now_ms() < dead_p {
+        let any_extra = false
+        for name in pf_pair(desk) {
+            if tg_is_extra_drive_pointer(name) { any_extra = true; break }
+        }
+        if !any_extra { extra_left = false; break }
+        lh_sleep_ms(100u64)
+    }
+    if extra_left {
+        fail HarnessFault { code: "at_rest", message: "extra Blood Drive pointers did not go away" }
+    }
+    let now = tg_holes(desk)?
+    let all_in_whole = true
+    for h in now {
+        if !w.whole.contains(h) { all_in_whole = false; break }
+    }
+    let diff_ok = w.whole.len() >= now.len() && (w.whole.len() - now.len() == 0u64 || w.whole.len() - now.len() == closed_count)
+    if !all_in_whole || !diff_ok {
+        fail HarnessFault { code: "at_rest", message: "holes changed: before=${w.whole.len()} now=${now.len()}" }
+    }
+    let front = wp_json_str_field(w.scene.state()?, "front")
+    if front != w.person {
+        fail HarnessFault { code: "at_rest", message: "front changed: '${w.person}' -> '$front'" }
+    }
+    let seen = w.came("drag", .None).len()
+    lh_sleep_ms(500u64)
+    if w.came("drag", .None).len() != seen {
+        fail HarnessFault { code: "at_rest", message: "the drag went on" }
+    }
+}
+
+fn TgWork.works(mut w: TgWork, app: str) needs { HarnessSys } fails { HarnessFault } {
+    let mark_down = w.came("down", .Some(app.clone())).len()
+    let mark_drag = w.came("drag", .Some(app.clone())).len()
+    let mark_up = w.came("up", .Some(app.clone())).len()
+    let one = w.drags([app.clone()], 200)[0]
+    let args_m: Map<str, std.json.Value> = Map.new()
+    args_m.insert("window_id", wp_j_i64(wp_name_i64(w.scene, "$app.window")))
+    for k in ["from_x", "from_y", "to_x", "to_y"] {
+        if one.get_view(k) is .Some(v) { args_m.insert(k.clone(), v.to_owned()) }
+    }
+    let (got, refused) = w.hand("drag", jc_obj_from_map(args_m))?
+    if refused {
+        fail HarnessFault { code: "works", message: "next drag refused: ${jc_py_json_dumps_utf8(got)}" }
+    }
+    let dead = lh_now_ms() + 5000u64
+    while lh_now_ms() < dead {
+        if w.came("up", .Some(app.clone())).len() == mark_up + 1u64 { break }
+        lh_sleep_ms(30u64)
+    }
+    if w.came("up", .Some(app.clone())).len() != mark_up + 1u64 {
+        fail HarnessFault { code: "works", message: "timed out waiting for end of next drag" }
+    }
+    let got_down = w.came("down", .Some(app.clone())).len()
+    let got_drag = w.came("drag", .Some(app.clone())).len()
+    if got_down != mark_down + 1u64 || got_drag <= mark_drag {
+        fail HarnessFault { code: "works", message: "next drag down=$got_down (want ${mark_down + 1u64}), drag=$got_drag (want >$mark_drag)" }
+    }
+}
+
+fn tg_cancelled(mut w: TgWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let drags = w.drags(["Donor", "Other", "Donor"], 6000)
+    let args_m: Map<str, std.json.Value> = Map.new()
+    args_m.insert("drags", wp_j_list(move drags))
+    let call_m: Map<str, std.json.Value> = Map.new()
+    call_m.insert("name", wp_j_str("parallel_mouse_drag"))
+    call_m.insert("arguments", jc_obj_from_map(args_m))
+    let req_id = pf_mcp_send_request(mut w.agent, "tools/call", jc_obj_from_map(call_m))?
+    w.moving(3u64)?
+    let began = lh_now_ms()
+    let cancel_m: Map<str, std.json.Value> = Map.new()
+    cancel_m.insert("requestId", wp_j_i64(req_id))
+    pf_mcp_send_notif(mut w.agent, "notifications/cancelled", jc_obj_from_map(cancel_m))?
+    w.at_rest(desk, [("Donor", 2u64), ("Other", 1u64)], 0u64)?
+    if lh_now_ms() - began >= 4000u64 {
+        fail HarnessFault { code: "cancelled", message: "the drags went on to their end" }
+    }
+    w.works("Donor")?
+}
+
+fn tg_closed(mut w: TgWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let drags = w.drags(["Donor", "Other"], 6000)
+    let args_m: Map<str, std.json.Value> = Map.new()
+    args_m.insert("drags", wp_j_list(move drags))
+    let call_m: Map<str, std.json.Value> = Map.new()
+    call_m.insert("name", wp_j_str("parallel_mouse_drag"))
+    call_m.insert("arguments", jc_obj_from_map(args_m))
+    let req_id = pf_mcp_send_request(mut w.agent, "tools/call", jc_obj_from_map(call_m))?
+    w.moving(2u64)?
+    let began = lh_now_ms()
+    w.scene.end_app(mut desk, "Donor")?
+    let reply = pf_mcp_read_reply(mut w.agent, req_id, 20u64)?
+    let elapsed = lh_now_ms() - began
+    if elapsed >= 4000u64 {
+        fail HarnessFault { code: "closed", message: "the drags went on to their end ($elapsed ms)" }
+    }
+    let said = jc_told(reply)
+    let dump = jc_py_json_dumps_utf8(said)
+    if wp_json_str_field(said, "effect") != "partial" || !dump.contains("went away") {
+        fail HarnessFault { code: "closed", message: "expected partial + 'went away', got $dump" }
+    }
+    w.at_rest(desk, [("Other", 1u64)], 1u64)?
+    w.works("Other")?
+}
+
+fn tg_crowded(mut w: TgWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    for n in 0..100u64 {
+        let _ = pf_run_cmd("xinput", ["create-master", "Crowd $n"], desk.env, 10u64)?
+        let (_, out, _) = pf_run_cmd("xinput", ["list", "--short"], desk.env, 10u64)?
+        if tg_parse_crowd_masters(out).len() <= n { break }
+    }
+    let (_, list_out, _) = pf_run_cmd("xinput", ["list", "--short"], desk.env, 10u64)?
+    let full = tg_parse_crowd_masters(list_out)
+    if full.is_empty() || full.len() >= 100u64 {
+        fail HarnessFault { code: "crowded", message: "${full.len()} pointers, and the server is not full" }
+    }
+    let first_key = full.keys_view()[0]
+    let first_id = full.lookup(first_key) ?? 0
+    let _ = pf_run_cmd("xinput", ["remove-master", "$first_id"], desk.env, 10u64)?
+    let d1: Map<str, std.json.Value> = Map.new()
+    d1.insert("drags", wp_j_list(move w.drags(["Donor", "Other", "Donor"], 200)))
+    let (got1, ref1) = w.hand("parallel_mouse_drag", jc_obj_from_map(d1))?
+    if !ref1 || wp_json_str_field(got1, "code") != "too_many_pointers" {
+        fail HarnessFault { code: "crowded", message: "expected too_many_pointers, got ${jc_py_json_dumps_utf8(got1)}" }
+    }
+    w.at_rest(desk, [("Donor", 0u64), ("Other", 0u64)], 0u64)?
+    if !w.came("mouse_down", .None).is_empty() {
+        fail HarnessFault { code: "crowded", message: "mouse_down arrived despite too_many_pointers" }
+    }
+    let (_, list_out2, _) = pf_run_cmd("xinput", ["list", "--short"], desk.env, 10u64)?
+    let rem = tg_parse_crowd_masters(list_out2)
+    for k in rem.keys_view() {
+        if rem.lookup(k) is .Some(id) {
+            let _ = pf_run_cmd("xinput", ["remove-master", "$id"], desk.env, 10u64)?
+        }
+    }
+    let d2: Map<str, std.json.Value> = Map.new()
+    d2.insert("drags", wp_j_list(move w.drags(["Donor", "Other", "Donor"], 200)))
+    let (got2, ref2) = w.hand("parallel_mouse_drag", jc_obj_from_map(d2))?
+    if ref2 {
+        fail HarnessFault { code: "crowded", message: "second parallel_mouse_drag failed: ${jc_py_json_dumps_utf8(got2)}" }
+    }
+    w.at_rest(desk, [("Donor", 2u64), ("Other", 1u64)], 0u64)?
+}
+
+fn tg_play(
+    home: str,
+    base_env: Map<str, str>,
+    self_exe: str,
+    part: str,
+    manager: str,
+) -> str needs { HarnessSys } {
+    let label = "$part on $manager"
+    let began = lh_now_ms()
+    let cfg = SessionConfig {
+        manager: manager.clone(),
+        server: "xvfb",
+        run_before_grant: true,
+    }
+    let desk_r = try Session.start_with_env(cfg, base_env, home, self_exe)
+    let desk = match desk_r {
+        .Ok(d) => d
+        .Err(e) => return "FAIL  $label: ${e.code}: ${e.message}"
+    }
+    let r = try {
+        pf_install_desktop_files(home, mut desk)?
+        let w = TgWork.start(home, mut desk)?
+        let run_r: Result<(), HarnessFault> = match part {
+            "cancelled" => try tg_cancelled(mut w, desk)
+            "closed" => try tg_closed(mut w, mut desk)
+            "crowded" => try tg_crowded(mut w, desk)
+            _ => .Err(HarnessFault { code: "part", message: "unknown together part '$part'" })
+        }
+        w.close()
+        run_r?
+    }
+    desk.close()
+    match r {
+        .Ok(_) => {
+            let secs = (lh_now_ms() - began) / 1000u64
+            "pass  $label in $secs s"
+        }
+        .Err(e) => {
+            let msg = wp_clip_str(e.message, 1500u64)
+            "FAIL  $label: ${e.code}: $msg"
+        }
+    }
+}
+
+/// CLI entrypoint for `linux-harness together [PART or DESKTOP..]`.
+pub fn cmd_together(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env } {
+    let jobs = match tg_select_jobs(args) {
+        .Ok(j) => j
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let _ = pf_build_blood_drive(home, base_env) catch {
+        HarnessFault { code, message } => {
+            lh_eprintln("$code: $message")
+            return 1u8
+        }
+    }
+    let all_ok = true
+    for job in jobs {
+        let line = tg_play(home, base_env, self_exe, job.0, job.1)
+        lh_println(line)
+        if !line.starts_with("pass") { all_ok = false }
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}

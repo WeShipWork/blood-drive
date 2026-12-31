@@ -1,0 +1,574 @@
+/// COSMIC compositor IPC, startup, permission grant, and witness client (port of `tests/linux/guest/cosmic.py`).
+namespace linux_harness
+
+pub const COSMIC_LEFT: u32 = 0x110u32
+pub const COSMIC_RIGHT: u32 = 0x111u32
+pub const COSMIC_SUPER: u32 = 125u32
+pub const COSMIC_MINIMIZED: u32 = 1u32
+pub const COSMIC_ACTIVE: u32 = 2u32
+pub const COSMIC_FULL: u32 = 3u32
+
+/// The environment of the outer Sway compositor that owns the person's devices for COSMIC.
+pub fn cosmic_hands_env(env: Map<str, str>) -> Map<str, str> {
+    if env.lookup("DRIVE_HOST") is .Some(host) {
+        let out = Map.new<str, str>()
+        out.insert("XDG_RUNTIME_DIR", host)
+        out.insert("WAYLAND_DISPLAY", "wayland-1")
+        return out
+    }
+    env.clone()
+}
+
+/// Compiles `tests/linux/guest/egl.c` into `/tmp/cosmic-egl/libEGL.so.1` so COSMIC can draw and capture.
+pub fn cosmic_keep_window(egl_c_path: str) -> str needs { std.sys.Fs, std.sys.Process, LinuxPosix } fails { HarnessFault } {
+    let folder = "/tmp/cosmic-egl"
+    let target = "$folder/libEGL.so.1"
+    if std.sys.Fs.exists(target) ?? false {
+        return folder
+    }
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $folder" },
+    }
+    let pid = if std.os.target() is .Linux { LinuxPosix.getpid() } else { 1i32 }
+    let part = "$folder/part-$pid"
+    let cmd = std.sys.command("clang")
+    cmd.args = ["-shared", "-fPIC", "-O1", "-o", part.clone(), egl_c_path.clone(), "-ldl"]
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "clang_failed", message: "failed to invoke clang for egl.c" },
+        std.sys.Nonzero { .. } => fail HarnessFault { code: "clang_failed", message: "clang failed compiling egl.c" },
+    }
+    std.sys.Fs.rename(part, target) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "rename_failed", message: "failed moving $part to $target" },
+    }
+    folder
+}
+
+/// One window reported by COSMIC's `ext_foreign_toplevel_list_v1` + `zcosmic_toplevel_info_v1`.
+pub struct CosmicTop {
+    pub handle: u32 = 0u32
+    pub title: str = ""
+    pub app: str = ""
+    pub sign: str = ""
+    pub states: Vec<u32> = []
+    pub has_place: bool = false
+    pub place: Vec<i64> = [0, 0, 0, 0]
+    pub told: bool = false
+    pub shown: bool = true
+    pub focused: bool = false
+}
+
+/// One connection to COSMIC, plus a lazy connection to the outer Sway for the person's input devices.
+pub struct CosmicComp {
+    env: Map<str, str>
+    wire: LandWire
+    tops: Map<u32, CosmicTop>
+    handle_to_top: Map<u32, u32>
+    output_id: u32
+    out_turn: u32
+    out_w: i64
+    out_h: i64
+    out_scale: i64
+    seat: u32
+    mouse: u32
+    facts: u32
+    toplevel_list: u32
+    copier: u32
+    sources: u32
+    manager_id: u32
+    has_below: bool
+    below: LandWire
+    below_point: u32
+    below_keys: u32
+}
+
+pub fn CosmicComp.open(env: Map<str, str>) -> CosmicComp needs { WireSys } fails { HarnessFault } {
+    let w = LandWire.open(env)?
+    let setup = try {
+        let output_id = w.bind("wl_output", 4u32)?
+        let seat = w.seat("seat-0")?
+        let mouse = w.new_id()
+        w.send(seat, 0u16, [.U32 { v: mouse }], [])?
+        let facts = w.bind("zcosmic_toplevel_info_v1", 3u32)?
+        let toplevel_list = w.bind("ext_foreign_toplevel_list_v1", 1u32)?
+        w.sync()?
+        let copier = w.bind("ext_image_copy_capture_manager_v1", 1u32)?
+        let sources = w.bind("ext_output_image_capture_source_manager_v1", 1u32)?
+        (output_id, seat, mouse, facts, toplevel_list, copier, sources)
+    }
+    let (output_id, seat, mouse, facts, toplevel_list, copier, sources) = match setup {
+        .Ok(v) => v
+        .Err(e) => {
+            w.close()
+            fail e
+        }
+    }
+    let comp = CosmicComp {
+        env: env.clone(),
+        wire: move w,
+        tops: Map.new(),
+        handle_to_top: Map.new(),
+        output_id,
+        out_turn: 0u32,
+        out_w: 1440,
+        out_h: 900,
+        out_scale: 1,
+        seat,
+        mouse,
+        facts,
+        toplevel_list,
+        copier,
+        sources,
+        manager_id: 0u32,
+        has_below: false,
+        below: LandWire {},
+        below_point: 0u32,
+        below_keys: 0u32,
+    }
+    comp.process_events()?
+    comp
+}
+
+pub fn CosmicComp.close(mut c: CosmicComp) needs { LinuxPosix } {
+    if c.has_below {
+        c.below.close()
+        c.has_below = false
+    }
+    c.wire.close()
+}
+
+pub fn CosmicComp.pump_below_long(mut c: CosmicComp) needs { WireSys } fails { HarnessFault } {
+    c.ensure_hand()?
+    c.below.pump_ms(3_600_000u64)?
+}
+
+priv fn CosmicComp.process_events(mut c: CosmicComp) needs { LinuxPosix } fails { HarnessFault } {
+    // Output geometry/mode/scale
+    for ev in c.wire.take_events(c.output_id) {
+        if ev.op == 0u16 && ev.body.len() >= 4u64 {
+            c.out_turn = wl_body_u32(ev.body.view_of(), ev.body.len() - 4u64)
+        } else if ev.op == 1u16 && (wl_body_u32(ev.body.view_of(), 0u64) & 1u32) != 0u32 {
+            c.out_w = wl_body_i32(ev.body.view_of(), 4u64).to_i64()
+            c.out_h = wl_body_i32(ev.body.view_of(), 8u64).to_i64()
+        } else if ev.op == 3u16 {
+            let sc = wl_body_i32(ev.body.view_of(), 0u64).to_i64()
+            if sc > 0 { c.out_scale = sc }
+        }
+    }
+    // New toplevels from ext_foreign_toplevel_list_v1
+    for ev in c.wire.take_events(c.toplevel_list) {
+        if ev.op == 0u16 {
+            let tid = wl_body_u32(ev.body.view_of(), 0u64)
+            let handle = c.wire.new_id()
+            c.wire.send(c.facts, 1u16, [.U32 { v: handle }, .U32 { v: tid }], [])?
+            c.tops.insert(tid, CosmicTop { handle })
+            c.handle_to_top.insert(handle, tid)
+        }
+    }
+    // Events on existing toplevels and their zcosmic_toplevel_handle_v1 handles
+    let tids: Vec<u32> = []
+    for k in c.tops.keys_view() { tids.push(k) }
+    for tid in tids {
+        let evs = c.wire.take_events(tid)
+        if evs.is_empty() { continue }
+        let removed = false
+        let one = c.tops.lookup(tid) ?? CosmicTop {}
+        for ev in evs {
+            if ev.op == 0u16 {
+                removed = true
+            } else if ev.op == 2u16 {
+                one.title = wl_body_str(ev.body.view_of(), 0u64)
+            } else if ev.op == 3u16 {
+                one.app = wl_body_str(ev.body.view_of(), 0u64)
+            } else if ev.op == 4u16 {
+                one.sign = wl_body_str(ev.body.view_of(), 0u64)
+            }
+        }
+        if removed {
+            let _ = c.tops.remove(tid)
+        } else {
+            c.tops.insert(tid, one)
+        }
+    }
+    let hids: Vec<u32> = []
+    for k in c.handle_to_top.keys_view() { hids.push(k) }
+    for hid in hids {
+        let evs = c.wire.take_events(hid)
+        if evs.is_empty() { continue }
+        let .Some(tid) = c.handle_to_top.lookup(hid) else { continue }
+        let .Some(one) = c.tops.lookup(tid) else { continue }
+        for ev in evs {
+            if ev.op == 8u16 {
+                let len_bytes = wl_body_u32(ev.body.view_of(), 0u64).to_u64()
+                let st: Vec<u32> = []
+                let off: u64 = 0u64
+                while off + 4u64 <= len_bytes {
+                    st.push(wl_body_u32(ev.body.view_of(), 4u64 + off))
+                    off += 4u64
+                }
+                one.states = st
+                one.told = true
+            } else if ev.op == 9u16 {
+                one.has_place = true
+                one.place = [
+                    wl_body_i32(ev.body.view_of(), 4u64).to_i64(),
+                    wl_body_i32(ev.body.view_of(), 8u64).to_i64(),
+                    wl_body_i32(ev.body.view_of(), 12u64).to_i64(),
+                    wl_body_i32(ev.body.view_of(), 16u64).to_i64(),
+                ]
+            }
+        }
+        c.tops.insert(tid, one)
+    }
+}
+
+/// All windows COSMIC lists (X11 and Wayland). Waits up to 400 ms for new windows to report state.
+pub fn CosmicComp.windows(mut c: CosmicComp) -> Vec<CosmicTop> needs { WireSys } fails { HarnessFault } {
+    c.wire.sync()?
+    c.process_events()?
+    c.wire.sync()?
+    c.process_events()?
+    let end = std.sys.Clock.now() + 400_000_000u64
+    while std.sys.Clock.now() < end {
+        let all_told = for k in c.tops.keys_view() {
+            if c.tops.get_view(k) is .Some(t) {
+                if !t.told { break false }
+            }
+        } else {
+            true
+        }
+        if all_told { break }
+        lh_sleep_ms(2u64)
+        c.wire.sync()?
+        c.process_events()?
+    }
+    let out: Vec<CosmicTop> = []
+    for k in c.tops.keys_view() {
+        if c.tops.lookup(k) is .Some(one) {
+            if !one.told { continue }
+            let minimized = one.states.contains(COSMIC_MINIMIZED)
+            let active = one.states.contains(COSMIC_ACTIVE)
+            one.shown = !minimized
+            one.focused = active
+            out.push(one)
+        }
+    }
+    out
+}
+
+priv fn CosmicComp.turned(c: CosmicComp, x: i64, y: i64) -> (i64, i64) {
+    if c.out_turn == 6u32 { (x, c.out_h - y) } else { (x, y) }
+}
+
+priv fn CosmicComp.make_source(mut c: CosmicComp) -> u32 needs { LinuxPosix } fails { HarnessFault } {
+    let id = c.wire.new_id()
+    c.wire.send(c.sources, 0u16, [.U32 { v: id }, .U32 { v: c.output_id }], [])?
+    id
+}
+
+/// Returns the person's pointer location in COSMIC logical coordinates.
+pub fn CosmicComp.pointer(mut c: CosmicComp) -> (i64, i64) needs { WireSys } fails { HarnessFault } {
+    let source = c.make_source()?
+    let id = c.wire.new_id()
+    c.wire.send(c.copier, 1u16, [.U32 { v: id }, .U32 { v: source }, .U32 { v: c.mouse }], [])?
+    c.wire.sync()?
+    c.wire.send(id, 0u16, [], [])?
+    c.wire.send(source, 0u16, [], [])?
+    let last_x: i64 = 0
+    let last_y: i64 = 0
+    let found = false
+    for ev in c.wire.take_events(id) {
+        if ev.op == 2u16 {
+            last_x = wl_body_i32(ev.body.view_of(), 0u64).to_i64()
+            last_y = wl_body_i32(ev.body.view_of(), 4u64).to_i64()
+            found = true
+        }
+    }
+    if !found { return (0, 0) }
+    let (tx, ty) = c.turned(last_x, last_y)
+    let sc = if c.out_scale > 0 { c.out_scale.to_f64() } else { 1.0 }
+    (std.f64.round_ties_even(tx.to_f64() / sc).to_i64(), std.f64.round_ties_even(ty.to_f64() / sc).to_i64())
+}
+
+/// Captures the COSMIC display as `(bgrx_bytes, width, height)`.
+pub fn CosmicComp.picture(mut c: CosmicComp) -> (Vec<u8>, i64, i64) needs { WireSys } fails { HarnessFault } {
+    let source = c.make_source()?
+    let session = c.wire.new_id()
+    c.wire.send(c.copier, 0u16, [.U32 { v: session }, .U32 { v: source }, .U32 { v: 0u32 }], [])?
+    let wide: u32 = 0u32
+    let high: u32 = 0u32
+    let forms: Vec<u32> = []
+    let ready = false
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    while !ready && std.sys.Clock.now() < until {
+        for ev in c.wire.take_events(session) {
+            if ev.op == 0u16 {
+                wide = wl_body_u32(ev.body.view_of(), 0u64)
+                high = wl_body_u32(ev.body.view_of(), 4u64)
+            } else if ev.op == 1u16 {
+                forms.push(wl_body_u32(ev.body.view_of(), 0u64))
+            } else if ev.op == 4u16 {
+                ready = true
+            }
+        }
+        if !ready && !c.wire.pump_once(until)? { break }
+    }
+    if !ready || wide == 0u32 || high == 0u32 {
+        fail HarnessFault { code: "no_picture", message: "COSMIC capture session did not become ready" }
+    }
+    let form: u32 = 0u32
+    let found_form = for f in forms {
+        if f == 0u32 || f == 1u32 || f == 0x34324241u32 || f == 0x34324258u32 {
+            form = f
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_form {
+        fail HarnessFault { code: "no_format", message: "COSMIC offered no supported shm pixel format" }
+    }
+    let total = wide.to_u64() * high.to_u64() * 4u64
+    let memory = c.wire.bind("wl_shm", 1u32)?
+    let pool = c.wire.new_id()
+    let copy = c.wire.new_id()
+    let fd = lh_memfd(total, [])?
+    defer { lh_close_raw(fd) }
+    c.wire.send(memory, 0u16, [.U32 { v: pool }, .I32 { v: total.to_i32() }], [fd])?
+    c.wire.send(pool, 0u16, [.U32 { v: copy }, .I32 { v: 0i32 }, .I32 { v: wide.to_i32() }, .I32 { v: high.to_i32() }, .I32 { v: (wide * 4u32).to_i32() }, .U32 { v: form }], [])?
+    let frame = c.wire.new_id()
+    c.wire.send(session, 0u16, [.U32 { v: frame }], [])?
+    c.wire.send(frame, 1u16, [.U32 { v: copy }], [])?
+    c.wire.send(frame, 2u16, [.I32 { v: 0i32 }, .I32 { v: 0i32 }, .I32 { v: wide.to_i32() }, .I32 { v: high.to_i32() }], [])?
+    c.wire.send(frame, 3u16, [], [])?
+    let done_op: u16 = 0u16
+    let frame_turn: u32 = 0u32
+    let f_until = std.sys.Clock.now() + 5_000_000_000u64
+    while done_op == 0u16 && std.sys.Clock.now() < f_until {
+        for ev in c.wire.take_events(frame) {
+            if ev.op == 0u16 {
+                frame_turn = wl_body_u32(ev.body.view_of(), 0u64)
+            } else if ev.op == 3u16 || ev.op == 4u16 {
+                done_op = ev.op
+            }
+        }
+        if done_op == 0u16 && !c.wire.pump_once(f_until)? { break }
+    }
+    if done_op != 3u16 {
+        fail HarnessFault { code: "no_picture", message: "COSMIC gave no picture (op=$done_op)" }
+    }
+    c.wire.send(frame, 0u16, [], [])?
+    c.wire.send(session, 1u16, [], [])?
+    c.wire.send(source, 0u16, [], [])?
+    c.wire.send(copy, 0u16, [], [])?
+    c.wire.send(pool, 1u16, [], [])?
+    let raw = lh_pread_exact(fd, total)
+    let row_bytes = wide.to_u64() * 4u64
+    if frame_turn == 6u32 {
+        let flipped: Vec<u8> = Vec.with_capacity(total)
+        let y = high.to_u64()
+        while y > 0u64 {
+            y -= 1u64
+            flipped.push_bytes(raw.view_of()[y * row_bytes..(y + 1u64) * row_bytes])
+        }
+        raw = move flipped
+    }
+    if form != 0u32 && form != 1u32 {
+        let i: u64 = 0u64
+        while i + 3u64 < raw.len() {
+            let tmp = raw[i]
+            raw[i] = raw[i + 2u64]
+            raw[i + 2u64] = tmp
+            i += 4u64
+        }
+    }
+    (raw, wide.to_i64(), high.to_i64())
+}
+
+priv fn CosmicComp.ensure_hand(mut c: CosmicComp) needs { WireSys } fails { HarnessFault } {
+    if c.has_below { return }
+    let below = LandWire.open(cosmic_hands_env(c.env))?
+    let point = below.pointer_of_person()?
+    let keys = below.keyboard_of_person()?
+    c.below = move below
+    c.below_point = point
+    c.below_keys = keys
+    c.has_below = true
+}
+
+priv fn CosmicComp.landed(mut c: CosmicComp) needs { WireSys } fails { HarnessFault } {
+    c.below.sync()?
+    lh_sleep_ms(20u64)
+    c.wire.sync()?
+}
+
+pub fn CosmicComp.move_ptr(mut c: CosmicComp, x: f64, y: f64) needs { WireSys } fails { HarnessFault } {
+    c.ensure_hand()?
+    let rx = std.f64.round_ties_even(x).to_i64().to_u32()
+    let ry = std.f64.round_ties_even(y).to_i64().to_u32()
+    c.below.send(c.below_point, 1u16, [.U32 { v: wl_now_ms() }, .U32 { v: rx }, .U32 { v: ry }, .U32 { v: 1440u32 }, .U32 { v: 900u32 }], [])?
+    c.below.send(c.below_point, 4u16, [], [])?
+    c.landed()?
+}
+
+pub fn CosmicComp.button(mut c: CosmicComp, code: u32, down: u32) needs { WireSys } fails { HarnessFault } {
+    c.ensure_hand()?
+    c.below.send(c.below_point, 2u16, [.U32 { v: wl_now_ms() }, .U32 { v: code }, .U32 { v: down }], [])?
+    c.below.send(c.below_point, 4u16, [], [])?
+    c.landed()?
+}
+
+pub fn CosmicComp.key(mut c: CosmicComp, code: u32, down: u32, held: u32) needs { WireSys } fails { HarnessFault } {
+    c.ensure_hand()?
+    c.below.send(c.below_keys, 1u16, [.U32 { v: wl_now_ms() }, .U32 { v: code }, .U32 { v: down }], [])?
+    c.below.send(c.below_keys, 2u16, [.U32 { v: held }, .U32 { v: 0u32 }, .U32 { v: 0u32 }, .U32 { v: 0u32 }], [])?
+    c.landed()?
+}
+
+pub fn CosmicComp.at(mut c: CosmicComp, sign: str) -> CosmicTop needs { WireSys } fails { HarnessFault } {
+    for one in c.windows()? {
+        if one.sign == sign { return one.clone() }
+    }
+    fail HarnessFault { code: "no_window", message: "COSMIC window \"$sign\" not found" }
+}
+
+pub fn CosmicComp.activate(mut c: CosmicComp, sign: str) needs { WireSys } fails { HarnessFault } {
+    if c.manager_id == 0u32 {
+        c.manager_id = c.wire.bind("zcosmic_toplevel_manager_v1", 4u32)?
+    }
+    let w = c.at(sign)?
+    c.wire.send(c.manager_id, 2u16, [.U32 { v: w.handle }, .U32 { v: c.seat }], [])?
+    c.wire.sync()?
+    let end = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < end {
+        let cur = c.at(sign)?
+        if cur.states.contains(COSMIC_ACTIVE) { return }
+        lh_sleep_ms(20u64)
+    }
+    fail HarnessFault { code: "activate_timeout", message: "COSMIC window \"$sign\" did not become active" }
+}
+
+pub fn CosmicComp.drag(mut c: CosmicComp, button: u32, x: f64, y: f64, by_x: f64, by_y: f64) needs { WireSys } fails { HarnessFault } {
+    c.move_ptr(x, y)?
+    c.key(COSMIC_SUPER, 1u32, 64u32)?
+    c.button(button, 1u32)?
+    for part in [0.3f64, 0.7, 1.0, 1.0] {
+        c.move_ptr(x + by_x * part, y + by_y * part)?
+    }
+    c.button(button, 0u32)?
+    c.key(COSMIC_SUPER, 0u32, 0u32)?
+    lh_sleep_ms(350u64)
+}
+
+/// Places a window via Super+Left drag (move) and Super+Right drag (resize).
+pub fn CosmicComp.put(
+    mut c: CosmicComp,
+    sign: str,
+    x: i64,
+    y: i64,
+    size: Option<(i64, i64)>,
+    scale_div: i64,
+) needs { WireSys } fails { HarnessFault } {
+    let end = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < end {
+        let w = c.at(sign)?
+        if w.has_place { break }
+        lh_sleep_ms(20u64)
+    }
+    c.activate(sign)?
+    let div = if scale_div > 1 { scale_div } else { 1 }
+    let last_now: Vec<i64> = [0, 0, 0, 0]
+    for _ in 0..6u64 {
+        let cur = c.at(sign)?
+        let now: Vec<i64> = [cur.place[0] / div, cur.place[1] / div, cur.place[2] / div, cur.place[3] / div]
+        if size is .Some((sw, sh)) {
+            if now[2] != sw || now[3] != sh {
+                c.drag(
+                    COSMIC_RIGHT,
+                    (cur.place[0] + cur.place[2] - 12).to_f64(),
+                    (cur.place[1] + cur.place[3] - 12).to_f64(),
+                    (sw - now[2]).to_f64(),
+                    (sh - now[3]).to_f64(),
+                )?
+                let cur2 = c.at(sign)?
+                now = [cur2.place[0] / div, cur2.place[1] / div, cur2.place[2] / div, cur2.place[3] / div]
+            }
+        }
+        if now[0] != x || now[1] != y {
+            let cur3 = c.at(sign)?
+            c.drag(
+                COSMIC_LEFT,
+                (cur3.place[0] + cur3.place[2] / 2).to_f64(),
+                (cur3.place[1] + cur3.place[3] / 2).to_f64(),
+                (x - now[0]).to_f64(),
+                (y - now[1]).to_f64(),
+            )?
+            let cur4 = c.at(sign)?
+            now = [cur4.place[0] / div, cur4.place[1] / div, cur4.place[2] / div, cur4.place[3] / div]
+        }
+        last_now = now.clone()
+        let size_ok = match size {
+            .Some((sw, sh)) => now[2] == sw && now[3] == sh
+            .None => true
+        }
+        if now[0] == x && now[1] == y && size_ok { return }
+    }
+    fail HarnessFault { code: "put_failed", message: "COSMIC window went to (${last_now[0]}, ${last_now[1]}, ${last_now[2]}, ${last_now[3]}) instead of ($x, $y)" }
+}
+
+/// Clicks "Always allow" when `blood-drive permissions grant` prompts under COSMIC.
+pub fn cosmic_let_in(folder: str, env: Map<str, str>, scale: i64, program: str) needs { HarnessSys } fails { HarnessFault } {
+    let upd = std.sys.command("dbus-update-activation-environment")
+    upd.args = ["HOME=$folder"]
+    upd.env = .Some(lh_env_vec(env))
+    let _ = std.sys.Process.run(upd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "dbus_update", message: "dbus-update-activation-environment failed" },
+        std.sys.Nonzero { .. } => fail HarnessFault { code: "dbus_update", message: "dbus-update-activation-environment returned nonzero" },
+    }
+    let comp = CosmicComp.open(env)?
+    defer { comp.close() }
+    let grant_env = env.clone()
+    grant_env.insert("HOME", folder.clone())
+    let cmd = std.sys.command(program)
+    cmd.args = ["permissions", "grant"]
+    cmd.env = .Some(lh_env_vec(grant_env))
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: false }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn_failed", message: "failed to start $program permissions grant" },
+    }
+    let click_res = try {
+        let wide = 1440 * scale
+        let x: i64 = 924
+        let y: i64 = 546
+        let end = std.sys.Clock.now() + 20_000_000_000u64
+        let saw_button = false
+        while std.sys.Clock.now() < end {
+            let (raw, _, _) = comp.picture()?
+            let spot = (((y - 10) * scale * wide + x * scale) * 4).to_u64()
+            if spot + 2u64 < raw.len() && raw[spot] > 180u8 && raw[spot + 1u64] > 180u8 {
+                saw_button = true
+                break
+            }
+            lh_sleep_ms(20u64)
+        }
+        if !saw_button {
+            fail HarnessFault { code: "cosmic_prompt_timeout", message: "no question of COSMIC after 20 seconds" }
+        }
+        comp.move_ptr(x.to_f64(), y.to_f64())?
+        comp.button(COSMIC_LEFT, 1u32)?
+        comp.button(COSMIC_LEFT, 0u32)?
+    }
+    if click_res is .Err(e) {
+        child.abort()
+        fail e
+    }
+    let exited = child.wait_within(20_000_000_000u64) catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match exited {
+        .Some(.Code { code: 0 }) => { let _ = child.close_exit() ?? .Code { code: 0u8 } }
+        _ => {
+            child.abort()
+            fail HarnessFault { code: "cosmic_grant_failed", message: "COSMIC did not let the driver in" }
+        }
+    }
+}

@@ -1,0 +1,176 @@
+namespace drive
+
+// The process that makes one video on Windows. It takes a picture of the main display 15 times a second, as on Linux, and gives each one
+// to the encoder together with the time that it stands on the screen (film_file.blood).
+//
+// The pictures come from GDI (`BitBlt`). The other way is Desktop Duplication of DXGI. It needs Direct3D 11 with four more kinds of
+// objects, it gives nothing in a session over Remote Desktop, and it has to be opened again after each change of the display and each
+// lock. Its gain is speed, and 15 pictures a second do not need that.
+
+/// A screen whose pictures are held, or that is locked, still gets a picture after this time: the last one again. So a program that ends
+/// at once loses little of the video.
+const FILM_REST_MS: u64 = 500
+
+/// The memory that Windows draws a picture into. The last line of the picture comes first, as Media Foundation wants it from RGB.
+@derive(Copy)
+struct FilmSheet { dc: u64, thing: u64, before: u64, bits: u64, wide: u64, high: u64 }
+
+priv fn FilmSheet.open(wide: u64, high: u64) -> Option<FilmSheet> needs { Win } {
+    let screen = Win.canvas(0)
+    if screen == 0 { return .None }
+    defer { let _ = Win.drop_canvas(0, screen) }
+    let dc = Win.copy_canvas(screen)
+    if dc == 0 { return .None }
+    // The struct BITMAPINFOHEADER. A height above 0 puts the last line first, and each pixel has four bytes.
+    let head: Vec<i32> = [40, wide.to_i32(), high.to_i32(), 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0]
+    let bits: u64 = 0
+    let thing = Win.sheet(screen, head, 0, mut bits, 0, 0)
+    if thing == 0 || bits == 0 { let _ = Win.drop_copy(dc); return .None }
+    let s = FilmSheet { dc, thing, before: Win.choose(dc, thing), bits, wide, high }
+    // HALFTONE keeps text readable in a smaller picture. It asks for the place of the brush after it.
+    let _ = Win.fit_how(dc, 4)
+    let _ = Win.brush_at(dc, 0, 0, 0)
+    .Some(s)
+}
+
+priv fn FilmSheet.close(s: FilmSheet) needs { Win } {
+    let _ = Win.choose(s.dc, s.before)
+    let _ = Win.drop_thing(s.thing)
+    let _ = Win.drop_copy(s.dc)
+}
+
+/// Whether a display fills the video with one pixel for each of its own. An odd size loses its last line.
+pub fn film_fits(screen: Rect, wide: u64, high: u64) -> bool { (screen.width - wide.to_f64()).abs() < 2.0 && (screen.height - high.to_f64()).abs() < 2.0 }
+
+/// Takes a picture of the main display with the pointer. False when Windows gives none, as while the desktop changes.
+priv fn FilmSheet.photograph(s: FilmSheet) -> bool needs { Win } {
+    // Each time anew: a person can change the display while the video runs, and it then fills the video as it is.
+    let all = windows_displays()
+    if all.is_empty() { return false }
+    let r = all[0].frame
+    let screen = Win.canvas(0)
+    if screen == 0 { return false }
+    defer { let _ = Win.drop_canvas(0, screen) }
+    let (wide, high, left, top) = (s.wide.to_i32(), s.high.to_i32(), r.x.to_i32(), r.y.to_i32())
+    // SRCCOPY alone. With CAPTUREBLT Windows hides the pointer of the person for each picture, and it flickers. The window manager
+    // has put the windows with see-through parts into the picture already.
+    let good = if film_fits(r, s.wide, s.high) { Win.blit(s.dc, 0, 0, wide, high, screen, left, top, 0xCC_0020) } else { Win.fit(s.dc, 0, 0, wide, high, screen, left, top, r.width.to_i32(), r.height.to_i32(), 0xCC_0020) }
+    if good == 0 { return false }
+    s.draw_pointer(r)
+    let _ = Win.flush()
+    true
+}
+
+/// The place in the video for the top left corner of the pointer, whose tip lies `hot` pixels inside.
+pub fn film_pointer(at: Point, hot: Point, screen: Rect, wide: u64, high: u64) -> (i32, i32) {
+    if screen.width < 1.0 || screen.height < 1.0 { return (0, 0) }
+    (((at.x - screen.x) * wide.to_f64() / screen.width - hot.x).round().to_i32(), ((at.y - screen.y) * high.to_f64() / screen.height - hot.y).round().to_i32())
+}
+
+/// The struct CURSORINFO: what the pointer looks like and where it is, or nothing while Windows shows none, as after a touch.
+pub fn film_pointer_shown(facts: [u64]) -> Option<(u64, Point)> {
+    if (facts[0] >> 32) & 1 == 0 || facts[1] == 0 { return .None }
+    .Some((facts[1], Point { x: small_number(facts[2] & 0xFFFF_FFFF).to_f64(), y: small_number(facts[2] >> 32).to_f64() }))
+}
+
+/// The struct ICONINFO: how far the tip of the pointer lies inside of its picture.
+pub fn film_pointer_tip(facts: [u64]) -> Point { Point { x: (facts[0] >> 32).to_f64(), y: (facts[1] & 0xFFFF_FFFF).to_f64() } }
+
+/// No picture of the screen has the pointer. It keeps its size also in a smaller video, and its tip is at the right place.
+priv fn FilmSheet.draw_pointer(s: FilmSheet, screen: Rect) needs { Win } {
+    // CURSORINFO begins with its own size.
+    let facts: Vec<u64> = [24, 0, 0]
+    if Win.pointer_look(mut facts) == 0 { return }
+    let (icon, at) = film_pointer_shown(facts) ?? return
+    let more: Vec<u64> = [0, 0, 0, 0]
+    // The program that owns the pointer can take it back in this moment.
+    if Win.icon_facts(icon, mut more) == 0 { return }
+    for one in [more[2], more[3]] { if one != 0 { let _ = Win.drop_thing(one) } }
+    let (x, y) = film_pointer(at, film_pointer_tip(more), screen, s.wide, s.high)
+    // DI_NORMAL, in the size of its own picture.
+    let _ = Win.draw_icon(s.dc, x, y, icon, 0, 0, 0, 0, 3)
+}
+
+/// When the next picture is due, in milliseconds. Pictures that came too late are left out.
+pub fn film_due(born: u64, now: u64) -> u64 {
+    let gone = now - std.num.min(now, born)
+    let next = gone * FILM_RATE / 1000 + 1
+    std.num.min(born, now) + (next * 1000 + FILM_RATE - 1) / FILM_RATE
+}
+
+/// Takes a picture when nobody holds the video. All of it happens within one turn, so a thread that gets the turn after this one knows
+/// that no picture comes any more.
+priv fn FilmRoom.photograph(r: FilmRoom, s: FilmSheet) -> bool needs { Win, WinCore } {
+    if !r.enter(1000) { return false }
+    // Behind a lock Windows gives a black picture or none. The last one stays then.
+    // A password on the clipboard can stand in the picture before the app knows of it. That picture goes nowhere.
+    let good = r.told(ROOM_HELD) == 0 && r.told(ROOM_CLOSED) == 0 && !windows_locked() && s.photograph() && !clip_marked()
+    r.leave()
+    good
+}
+
+/// Not for people: the app runs `blood-drive film NAME PATH`, and this process makes the video. `name` leads to the shared page.
+pub fn make_film(name: str, path: str) -> u8 needs { Panes, std.sys.Clock } {
+    let room = FilmRoom.open(name, false) ?? return 1
+    defer { room.close() }
+    let pid = room.told(ROOM_APP)
+    // SYNCHRONIZE. The handle tells the end of the app, also before the app could tie this process to itself.
+    let app = WinCore.process(0x10_0000, 0, pid.to_u32())
+    if app == 0 { return 1 }
+    defer { let _ = WinCore.close(app) }
+    // Another process can have the number of an app that ended.
+    if windows_born(pid.to_i32()) != room.told(ROOM_APP_BORN) { return 1 }
+    let sheet = FilmSheet.open(room.told(ROOM_WIDE), room.told(ROOM_HIGH)) ?? { room.tell(ROOM_FAULT, film_fault_number(FILM_NO_MEMORY, 0)); return 1 }
+    defer { sheet.close() }
+    let file = FilmFile.open(path, sheet.wide, sheet.high) catch { FilmFault { fault, code } => { room.tell(ROOM_FAULT, film_fault_number(fault, code)); return 1 } }
+    let made = film_all(room, app, sheet, file)
+    let whole = file.finish()
+    if made && whole { room.tell(ROOM_WHOLE, 1); 0 } else { 1 }
+}
+
+/// Takes and writes pictures until the app wants the end, or until the app is gone. False when the file did not take one, or when there
+/// was none.
+priv fn film_all(room: FilmRoom, app: u64, sheet: FilmSheet, file: FilmFile) -> bool needs { Panes, std.sys.Clock } {
+    let born = room.told(ROOM_BORN)
+    // The last picture, and when it came. It goes to the file as soon as its end is known, because a file of parts has no place for a
+    // gap: each picture must last until the next one. The first one stands for all the time before it.
+    let (last, at): (u64, u64) = (0, 0)
+    // The other picture is the one that stands now, so its memory goes away here on every path.
+    defer { com_drop(last) }
+    while true {
+        let end = room.told(ROOM_END)
+        let ends = end != 0 || WinCore.wait(app, 0) != 0x102
+        let fresh = (!ends || film_end_looks(end)) && room.photograph(sheet)
+        let now = film_clock_of_windows()
+        let t = std.num.max(if end != 0 { film_end_ms(end) } else { now - std.num.min(now, born) }, at)
+        if last != 0 && t > at && (fresh || ends || t - at >= FILM_REST_MS) {
+            if !room.wrote(file, last, at, t) { return false }
+            at = t
+        }
+        if fresh {
+            com_drop(last)
+            last = file.pack(sheet.bits)
+            if last == 0 { room.tell(ROOM_FAULT, film_fault_number(FILM_NO_MEMORY, 0)); return false }
+        }
+        if ends {
+            // The last picture of all shows for as long as any other one.
+            if fresh { return room.wrote(file, last, at, at + 1000 / FILM_RATE) }
+            return at > 0
+        }
+        let then = film_clock_of_windows()
+        WinCore.nap((film_due(born, then) - then).to_u32())
+    }
+    false
+}
+
+/// Writes a picture and says how far the video is. The app hears of the first one, and of a fault.
+priv fn FilmRoom.wrote(r: FilmRoom, file: FilmFile, picture: u64, from: u64, to: u64) -> bool needs { WinCore, WinCall } {
+    let code = file.add(picture, from, to)
+    if code < 0 { r.tell(ROOM_FAULT, film_fault_number(FILM_NO_FILE, code)); return false }
+    r.tell(ROOM_AT, to)
+    r.tell(ROOM_READY, 1)
+    true
+}
+
+/// Milliseconds of the clock that never jumps. Every process of a computer reads the same one.
+pub fn film_clock_of_windows() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }

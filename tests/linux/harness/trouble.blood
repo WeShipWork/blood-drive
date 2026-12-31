@@ -1,0 +1,547 @@
+/// Failure-mode proofs for Linux desktop automation (port of `tests/linux/guest/trouble.py`).
+/// Called by `proofs.blood`.
+namespace linux_harness
+
+/// Filters `lines` of `app` matching `event`.
+pub fn tr_filter_rows(lines: Vec<std.json.Value>, event: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for l in lines {
+        let ev = match l.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ev == event { out.push(l.clone()) }
+    }
+    out
+}
+
+pub fn tr_rows(st: PfStage, app: str, event: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    tr_filter_rows(st.lines(.Some(app.clone())), event)
+}
+
+/// Checks whether a sequence of `(event, rel_x)` tuples matches two clean clicks at `0` and `30` with no drag.
+pub fn tr_two_clicks_no_drag(order: Vec<(str, i64)>) -> bool {
+    if order.len() != 4u64 { return false }
+    order[0].0 == "mouse_down" && order[0].1 == 0
+        && order[1].0 == "mouse_up" && order[1].1 == 0
+        && order[2].0 == "mouse_down" && order[2].1 == 30
+        && order[3].0 == "mouse_up" && order[3].1 == 30
+}
+
+priv fn tr_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(fv) => fv.as_str() ?? "", .None => "" }
+}
+
+priv fn tr_f64_field(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) { .Some(fv) => jc_num_f64(fv.to_owned()) ?? 0.0, .None => 0.0 }
+}
+
+/// Two windows with the same title and size: right one reacts; stacked on each other must refuse with `ambiguous_window`.
+pub fn tr_twins(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let st_r = try PfStage.new(desk, home, "gtk", program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "twins", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        let tw_cmd = pf_resolve_app_cmd(home, "twins", desk.env)
+        let tw_words: Vec<str> = []
+        for w in tw_cmd { tw_words.push(w.clone()) }
+        tw_words.push("--log")
+        tw_words.push(st.log_path.clone())
+        let (wpid, _) = st.open_app(mut desk, tw_words, "Twin", .Some("Twins"), "ready", 2u64)?
+        st.work_pid = wpid
+        let ids: Vec<u64> = []
+        let dead = lh_now_ms() + 20_000u64
+        while lh_now_ms() < dead {
+            let ready_rows = tr_rows(st, "Twins", "ready")
+            if !ready_rows.is_empty() {
+                if ready_rows[0].get_view("windows") is .Some(wv) {
+                    for it in jc_list_items(wv.to_owned()) {
+                        ids.push(lh_json_i64(it).to_u64())
+                    }
+                    if ids.len() >= 2u64 { break }
+                    ids.clear()
+                }
+            }
+            lh_sleep_ms(50u64)
+        }
+        if ids.len() < 2u64 {
+            fail HarnessFault { code: "timeout", message: "waited 20 s for the twins" }
+        }
+        if desk.manager == "sway" {
+            pf_move(desk, ids[0], 100, 100)?
+            pf_move(desk, ids[1], 500, 100)?
+        }
+        for number in [2u64, 1u64, 2u64] {
+            let seen = tr_rows(st, "Twins", "press").len()
+            let _ = st.ask(desk, ["press", "${ids[number - 1u64]}", "Go"], .None)?
+            lh_sleep_ms(300u64)
+            let after = tr_rows(st, "Twins", "press")
+            let came: Vec<str> = []
+            for i in seen..after.len() { came.push(tr_str_field(after[i], "control")) }
+            st.check("twins: the button of window $number ran", came.len() == 1u64 && came[0] == "go-$number", std.text.join(came, ", "))
+        }
+        for wid in ids {
+            pf_move(desk, wid, 300, 300)?
+        }
+        let (_, _, wins, _) = st.look_state(desk)?
+        let place_set = Set.new<str>()
+        let place_desc: Vec<str> = []
+        for w in wins {
+            if w.title == "Twin" {
+                let key = "${w.x},${w.y}"
+                let _ = place_set.insert(key.clone())
+                place_desc.push("${w.id}=$key")
+            }
+        }
+        let seen2 = tr_rows(st, "Twins", "press").len()
+        if place_set.len() == 1u64 {
+            let _ = st.ask(desk, ["press", "${ids[0]}", "Go"], .Some("ambiguous_window"))?
+            let _ = st.ask(desk, ["read", "${ids[1]}"], .Some("ambiguous_window"))?
+            lh_sleep_ms(200u64)
+            st.check("twins: on each other, no button ran", tr_rows(st, "Twins", "press").len() == seen2, "unexpected press")
+        } else {
+            st.check("twins: only a compositor of Wayland keeps them apart", session_is_wayland(desk.manager), std.text.join(place_desc, " "))
+        }
+        pf_move(desk, ids[1], 700, 420)?
+        let _ = st.ask(desk, ["press", "${ids[1]}", "Go"], .None)?
+        let presses = tr_rows(st, "Twins", "press")
+        let last_ctrl = if presses.is_empty() { "" } else { tr_str_field(presses[presses.len() - 1u64], "control") }
+        st.check("twins: apart again, the right button ran", last_ctrl == "go-2", last_ctrl)
+    }
+    if r is .Err(e) {
+        st.check("twins", false, "${e.code}: ${e.message}")
+    }
+    st.stop(mut desk)
+    st.checks
+}
+
+/// Keys for a window partly off the left and lower screen edge, and refusal when completely off screen.
+pub fn tr_edge(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let st_r = try PfStage.new(desk, home, "xterm", program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "edge", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        let wid = pf_terminal(mut st, mut desk, "Edge")?
+        let text = ""
+        let (_, _, _, (wide, high)) = st.look_state(desk)?
+        for pt in [(-55i64, 100i64), (wide - 140, high - 100)] {
+            pf_move(desk, wid, pt.0, pt.1)?
+            let line = "at ${pt.0}\n"
+            let _ = st.ask(desk, ["type", "$wid", line.clone()], .None)?
+            text.push(line)
+            lh_sleep_ms(300u64)
+            let got = lh_read_text_lossy(std.path.join(st.folder, "Edge"))
+            let (_, _, wins, _) = st.look_state(desk)?
+            let px: i64 = 0
+            let py: i64 = 0
+            for w in wins { if w.id == wid { px = w.x; py = w.y; break } }
+            st.check("edge: the keys came at ($px, $py)", got == text, got)
+            st.check("edge: the left part is off the screen", pt.0 > 0 || px < 0 || desk.manager == "gnome", "($px, $py)")
+        }
+        let _ = pf_run_ok("xdotool", ["windowmove", "$wid", "3000", "100"], desk.env, 10u64)?
+        lh_sleep_ms(500u64)
+        let (_, _, wins2, _) = st.look_state(desk)?
+        let far_x: i64 = 0
+        for w in wins2 { if w.id == wid { far_x = w.x; break } }
+        if far_x >= wide {
+            let _ = st.ask(desk, ["type", "$wid", "lost"], .Some("outside_screen"))?
+        }
+    }
+    if r is .Err(e) {
+        st.check("edge", false, "${e.code}: ${e.message}")
+    }
+    st.stop(mut desk)
+    st.checks
+}
+
+/// Click hangs GTK for 4s while person types into Chromium; zero characters may be lost.
+pub fn tr_busy(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let work_r = try PfStage.new(desk, home, "gtk", program, ["--hang", "4"])
+    let work = match work_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "busy", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let web_r = try PfStage.new(desk, home, "chromium", program, [])
+    let web = match web_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "busy", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        work.start(mut desk, "buttons")?
+        desk.end_pid(work.cover_pid)
+        let other = pf_terminal(mut work, mut desk, "Other")?
+        web.start(mut desk, "text")?
+        desk.end_pid(web.cover_pid)
+        let _ = web.ask(desk, ["room"], .None)?
+        pf_focus_field(mut web, desk)?
+        pf_person_types(mut web, desk, "one", "one")?
+        let (hx, hy) = work.place("hang")?
+        let ans = web.ask(desk, ["click", "${work.window.id}", "$hx", "$hy"], .None)?
+        let stays = match ans.get_view("pair_stays") { .Some(v) => v.as_bool() == Option<bool>.Some(true), .None => false }
+        web.check("busy: the answer says that the pair stays", stays || pf_pair(desk).is_empty(), jc_py_json_dumps_utf8(ans))
+        let _ = work.came("busy: the app hangs", 3u64, { l => tr_str_field(l, "event") == "hang" })
+        let _ = pf_run_ok("xdotool", ["type", "--delay", "40", " two"], desk.env, 20u64)?
+        let _ = web.ask(desk, ["type", "$other", "agent\n"], .None)?
+        let _ = pf_run_ok("xdotool", ["type", "--delay", "40", " three"], desk.env, 20u64)?
+        let _ = work.came("busy: the app is awake again", 8u64, { l => tr_str_field(l, "event") == "hang_end" })
+        let _ = web.came("busy: the browser got every sign", 3u64, { l => tr_str_field(l, "value") == "one two three" })
+        pf_person_types(mut web, desk, " four", "one two three four")?
+        let got = lh_read_text_lossy(std.path.join(work.folder, "Other"))
+        web.check("busy: the agent typed into the other window", got == "agent\n", got)
+        let pairs_after = pf_pair(desk)
+        web.check("busy: the pair went by itself", pairs_after.is_empty(), std.text.join(pairs_after, ", "))
+
+        let seen = tr_rows(work, "Donor", "hang_end").len()
+        let _ = web.ask(desk, ["click", "${work.window.id}", "$hx", "$hy"], .None)?
+        let _ = pf_run_ok("xdotool", ["type", "--delay", "10", "never"], desk.env, 20u64)?
+        let (_, _, wins, _) = work.look_state(desk)?
+        let ox: i64 = 0
+        let oy: i64 = 0
+        for w in wins { if w.id == other { ox = w.x; oy = w.y; break } }
+        let _ = pf_run_ok("xdotool", ["mousemove", "${ox + 300}", "${oy + 100}", "click", "1"], desk.env, 10u64)?
+        lh_sleep_ms(1500u64)
+        let _ = pf_run_ok("xdotool", ["type", "--delay", "10", "person"], desk.env, 20u64)?
+        let dead1 = lh_now_ms() + 20_000u64
+        while tr_rows(work, "Donor", "hang_end").len() <= seen && lh_now_ms() < dead1 { lh_sleep_ms(50u64) }
+        let dead2 = lh_now_ms() + 20_000u64
+        while !pf_pair(desk).is_empty() && lh_now_ms() < dead2 { lh_sleep_ms(50u64) }
+        let _ = pf_run_ok("xdotool", ["key", "Return"], desk.env, 10u64)?
+        lh_sleep_ms(300u64)
+        let got2 = lh_read_text_lossy(std.path.join(work.folder, "Other"))
+        web.check("busy: another app gets its own keys and none for the browser", got2 == "agent\nperson\n", got2)
+        for p in [("GTK", work.work_pid), ("Chromium", web.work_pid), ("the window manager", desk.boss_pid)] {
+            let st_p = pf_pid_poll(p.1)
+            web.check("busy: ${p.0} runs", st_p.is_none(), "status ${st_p ?? 0i32}")
+        }
+    }
+    if r is .Err(e) {
+        web.check("busy", false, "${e.code}: ${e.message}")
+    }
+    web.stop(mut desk)
+    work.stop(mut desk)
+    let out: Vec<PfCheck> = []
+    for c in work.checks { out.push(c.clone()) }
+    for c in web.checks { out.push(c.clone()) }
+    out
+}
+
+/// Kills the acting process after `mouse_down` arrives and before `mouse_up`, returning the parsed JSON reply.
+pub fn tr_cut_off(st: PfStage, desk: Session, words: Vec<str>, watched: bool) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let seen = tr_rows(st, "Donor", "mouse_down").len()
+    let args: Vec<str> = []
+    if !watched { args.push("here") }
+    for w in words { args.push(w.clone()) }
+    let cmd = lh_make_cmd(st.program, args, desk.env, .None)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn", message: "could not spawn ${st.program}" },
+    }
+    let wpid = child.pid().to_i32()
+    let dead = lh_now_ms() + 3000u64
+    while lh_now_ms() < dead && tr_rows(st, "Donor", "mouse_down").len() == seen {}
+    let acts: Vec<i32> = if watched {
+        let (_, pg_out, _) = pf_run_cmd("pgrep", ["-P", "$wpid"], desk.env, 10u64) catch {
+            HarnessFault { .. } => (1i32, "", ""),
+        }
+        let ps: Vec<i32> = []
+        for tok in pg_out.trim().split("\n") {
+            let t = tok.trim()
+            if t.is_empty() { continue }
+            let parsed: Option<i64> = try std.num.parse_i64(t)
+            if parsed is .Some(n) { ps.push(n.to_i32()) }
+        }
+        ps
+    } else {
+        [wpid]
+    }
+    for pid in acts {
+        lh_kill_proc(pid, 9i32)
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let read_dead = lh_now_ms() + 20_000u64
+    while lh_now_ms() < read_dead {
+        let n = child.read_stdout_within(mut out_buf, 200_000_000u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            let ex = child.try_wait() catch { std.sys.IoError { .. } => .None }
+            if ex.is_some() { break }
+        }
+    }
+    let _ = child.wait_within(1_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+    child.abort()
+    lh_sleep_ms(300u64)
+    let said = std.text.from_utf8_lossy(out_buf.view_of())
+    if said.trim().is_empty() {
+        return std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    }
+    std.json.Value.parse(said) catch {
+        std.json.Bad { .. } => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items },
+    }
+}
+
+/// Kills the acting program mid-click (both watched and alone); verifies release, no drag, no leftover shape holes.
+pub fn tr_killed(mut desk: Session, home: str, kind: str, program: str, word: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let front = word == "front"
+    let st_r = try PfStage.new(desk, home, kind, program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "killed, $word", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        st.start(mut desk, "canvas")?
+        if front {
+            desk.end_pid(st.cover_pid)
+            lh_sleep_ms(300u64)
+        }
+        let wid = st.window.id
+        let (x, y) = st.place("canvas")?
+        let first_holes = st.look_holes(desk)?
+        for watched in [true, false] {
+            let prefix = if front { "killed in front, " } else { "killed " }
+            let suffix = if watched { "under watch" } else { "alone" }
+            let name = "$prefix$suffix"
+            let caught = false
+            let mark: u64 = 0u64
+            let ups_len: u64 = 0u64
+            for _ in 0..8u64 {
+                mark = st.lines(.Some("Donor")).len()
+                let ans = tr_cut_off(st, desk, [word.clone(), "$wid", "$x", "$y"], watched)?
+                let dlines = st.lines(.Some("Donor"))
+                let ups: u64 = 0u64
+                for i in mark..dlines.len() {
+                    if tr_str_field(dlines[i], "event") == "mouse_up" { ups += 1u64 }
+                }
+                ups_len = ups
+                let ended = tr_str_field(ans, "code") == "driver_ended"
+                if (watched && ended) || (!watched && ups == 0u64) {
+                    caught = true
+                    break
+                }
+            }
+            if !caught {
+                st.check("$name: a try came in time", false, "the click was always faster")
+                continue
+            }
+            if watched {
+                st.check("$name: the button is up again", ups_len == 1u64, "mouse_up count=$ups_len")
+            }
+            let _ = st.ask(desk, [word.clone(), "$wid", "${x + 30}", "$y"], .None)?
+            let shift = st.shift.to_f64()
+            let want_x = (x + 30).to_f64()
+            let dead = lh_now_ms() + 3000u64
+            let next_came = false
+            while lh_now_ms() < dead {
+                let dlines = st.lines(.Some("Donor"))
+                for i in mark..dlines.len() {
+                    let l = dlines[i].clone()
+                    if tr_str_field(l, "event") == "down" && std.f64.abs(tr_f64_field(l, "x") - shift - want_x) <= 1.0 {
+                        next_came = true
+                        break
+                    }
+                }
+                if next_came { break }
+                lh_sleep_ms(50u64)
+            }
+            st.check("$name: the next click came", next_came, "never came")
+            lh_sleep_ms(200u64)
+            let dlines2 = st.lines(.Some("Donor"))
+            let order: Vec<(str, i64)> = []
+            let order_desc: Vec<str> = []
+            for i in mark..dlines2.len() {
+                let ev = tr_str_field(dlines2[i], "event")
+                if ev == "mouse_down" || ev == "mouse_up" || ev == "mouse_drag" || ev == "drag" {
+                    let rx = std.f64.round_ties_even(tr_f64_field(dlines2[i], "x") - shift - x.to_f64()).to_i64()
+                    order.push((ev.clone(), rx))
+                    order_desc.push("($ev,$rx)")
+                }
+            }
+            st.check("$name: two clicks and no drag", tr_two_clicks_no_drag(order), std.text.join(order_desc, " "))
+            let now_holes = st.look_holes(desk)?
+            st.check(
+                "$name: no window has a hole",
+                jc_json_eq(now_holes, first_holes),
+                "${jc_py_json_dumps_utf8(first_holes)} is now ${jc_py_json_dumps_utf8(now_holes)}",
+            )
+            if !front {
+                st.stayed(desk, name)?
+            }
+        }
+    }
+    if r is .Err(e) {
+        st.check("killed, $word", false, "${e.code}: ${e.message}")
+    }
+    st.stop(mut desk)
+    st.checks
+}
+
+/// Killed mid-click beside Chromium: the XInput pair must go so the person can keep typing.
+pub fn tr_killed_beside_browser(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let work_r = try PfStage.new(desk, home, "gtk", program, [])
+    let work = match work_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "killed beside a browser", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let web_r = try PfStage.new(desk, home, "chromium", program, [])
+    let web = match web_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "killed beside a browser", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        work.start(mut desk, "canvas")?
+        desk.end_pid(work.cover_pid)
+        web.start(mut desk, "text")?
+        desk.end_pid(web.cover_pid)
+        pf_focus_field(mut web, desk)?
+        let (x, y) = work.place("canvas")?
+        let whole = ""
+        for watched in [true, false] {
+            let suffix = if watched { "under watch" } else { "alone" }
+            let name = "killed beside a browser, $suffix"
+            for _ in 0..8u64 {
+                let ans = tr_cut_off(work, desk, ["click", "${work.window.id}", "$x", "$y"], watched)?
+                if tr_str_field(ans, "code") == "driver_ended" || !watched { break }
+            }
+            if !watched {
+                let _ = web.ask(desk, ["room"], .None)?
+            }
+            let pairs = pf_pair(desk)
+            web.check("$name: the pair is gone", pairs.is_empty(), std.text.join(pairs, ", "))
+            let add = if watched { " one" } else { " two" }
+            whole.push(add)
+            pf_person_types(mut web, desk, add, whole)?
+        }
+    }
+    if r is .Err(e) {
+        web.check("killed beside a browser", false, "${e.code}: ${e.message}")
+    }
+    web.stop(mut desk)
+    work.stop(mut desk)
+    let out: Vec<PfCheck> = []
+    for c in work.checks { out.push(c.clone()) }
+    for c in web.checks { out.push(c.clone()) }
+    out
+}
+
+/// Concurrent typing while another process continuously invokes `room`.
+pub fn tr_turns(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let st_r = try PfStage.new(desk, home, "xterm", program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "turns", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let web_r = try PfStage.new(desk, home, "chromium", program, [])
+    let web = match web_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "turns", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        web.start(mut desk, "text")?
+        let wid = pf_terminal(mut st, mut desk, "Turns")?
+        let loop_pid = desk.spawn_detached("sh", ["-c", "while :; do $program room; done"], desk.env)?
+        let expected = ""
+        for n in 0..30u64 {
+            let tok = "$n,"
+            let _ = st.ask(desk, ["type", "$wid", tok.clone()], .None)?
+            expected.push(tok)
+        }
+        let _ = st.ask(desk, ["type", "$wid", "\n"], .None)?
+        expected.push("\n")
+        desk.end_pid(loop_pid)
+        lh_sleep_ms(300u64)
+        let got = lh_read_text_lossy(std.path.join(st.folder, "Turns"))
+        st.check("turns: every sign came", got == expected, got)
+    }
+    if r is .Err(e) {
+        st.check("turns", false, "${e.code}: ${e.message}")
+    }
+    web.stop(mut desk)
+    st.stop(mut desk)
+    let out: Vec<PfCheck> = []
+    for c in st.checks { out.push(c.clone()) }
+    for c in web.checks { out.push(c.clone()) }
+    out
+}
+
+/// Long stress run cycling clicks and typing across Chromium, Qt6, GTK4, and restless3/restless4 under CPU load.
+pub fn tr_long_run(mut desk: Session, home: str, program: str, seconds: f64) -> Vec<PfCheck> needs { HarnessSys } {
+    let web_r = try PfStage.new(desk, home, "chromium", program, [])
+    let web = match web_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "long run", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let qt_r = try PfStage.new(desk, home, "qt", program, [])
+    let qt = match qt_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "long run", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let gtk4_r = try PfStage.new(desk, home, "gtk4", program, [])
+    let gtk4 = match gtk4_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "long run", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let actions: u64 = 0u64
+    let r = try {
+        qt.start(mut desk, "text")?
+        gtk4.start(mut desk, "text")?
+        let _ = desk.spawn_detached("yes", [], desk.env)?
+        let _ = desk.spawn_detached("yes", [], desk.env)?
+        web.start(mut desk, "text")?
+        let _ = web.ask(desk, ["room"], .None)?
+        let r4_cmd = pf_resolve_app_cmd(home, "restless4", desk.env)
+        let r3_cmd = pf_resolve_app_cmd(home, "restless3", desk.env)
+        let (r4_pid, r4_win) = web.open_app(mut desk, r4_cmd, "Restless 4", .None, "", 1u64)?
+        let (r3_pid, r3_win) = web.open_app(mut desk, r3_cmd, "Restless 3", .None, "", 1u64)?
+        let (qtx, qty) = qt.place("full-name")?
+        let (g4x, g4y) = gtk4.place("full-name")?
+        let places: Vec<(u64, i64, i64)> = [
+            (qt.window.id, qtx, qty),
+            (gtk4.window.id, g4x, g4y),
+            (r4_win.id, 100, 100),
+            (r3_win.id, 100, 100),
+        ]
+        let alive: Vec<(str, i32)> = [
+            ("chromium", web.work_pid),
+            ("qt", qt.work_pid),
+            ("gtk4", gtk4.work_pid),
+            ("restless", r4_pid),
+            ("restless", r3_pid),
+            ("the window manager", desk.boss_pid),
+        ]
+        let end_ms = lh_now_ms() + std.f64.round_ties_even(seconds * 1000.0).to_u64()
+        while lh_now_ms() < end_ms {
+            let all_up = for p in alive { if pf_pid_poll(p.1).is_some() { break false } } else { true }
+            if !all_up { break }
+            let pl = places[actions % places.len()]
+            let dx = (actions % 7u64).to_i64()
+            let _ = web.ask(desk, ["click", "${pl.0}", "${pl.1 + dx}", "${pl.2}"], .None)?
+            let _ = web.ask(desk, ["type", "${pl.0}", "ab"], .None)?
+            actions += 2u64
+        }
+        for p in alive {
+            let st_p = pf_pid_poll(p.1)
+            web.check("long run: ${p.0} runs after $actions actions", st_p.is_none(), "status ${st_p ?? 0i32}")
+        }
+        let _ = web.look_state(desk)?
+        let pairs = pf_pair(desk)
+        web.check("long run: the X server runs and no pair is left", pairs.is_empty(), std.text.join(pairs, ", "))
+        web.check("long run: it had enough actions to say something", actions.to_f64() > seconds, "$actions")
+        lh_println("${desk.manager}: $actions actions")
+    }
+    if r is .Err(e) {
+        web.check("long run", false, "${e.code}: ${e.message} after $actions actions")
+    }
+    web.stop(mut desk)
+    gtk4.stop(mut desk)
+    qt.stop(mut desk)
+    let out: Vec<PfCheck> = []
+    for c in web.checks { out.push(c.clone()) }
+    for c in qt.checks { out.push(c.clone()) }
+    for c in gtk4.checks { out.push(c.clone()) }
+    out
+}

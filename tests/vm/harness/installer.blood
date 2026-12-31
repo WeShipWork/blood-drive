@@ -1,0 +1,1707 @@
+/// Port of tests/vm/installer.py: proves the full user lifecycle from first install to updates,
+/// failures, signals/kills, hung app, full disk, second account, signer change, other programs,
+/// uninstall, and busy agents against a local TCP HTTP server standing in for GitHub.
+namespace vm_harness
+
+pub const INST_APP: str = "/Applications/Blood Drive.app"
+pub const INST_ID: str = "work.weship.blood-drive"
+pub const INST_WORK: str = "/tmp/bd-installer"
+pub const INST_SITE: str = "/tmp/bd-installer/site"
+pub const INST_KEYS: str = "/tmp/bd-installer/sign.keychain-db"
+pub const INST_PORT: u16 = 8770
+pub const INST_KILLED_HOOK: str = "pgrep() { kill -9 $$; }"
+
+priv const INST_SOCK_FILLER_C: str = """
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/time.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    int fds[40];
+    int refused = 0;
+    for (int i = 0; i < 40; i++) {
+        fds[i] = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fds[i] < 0) { refused++; continue; }
+        struct timeval tv;
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        setsockopt(fds[i], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fds[i], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, argv[1], sizeof(addr.sun_path) - 1);
+        if (connect(fds[i], (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+            refused++;
+            close(fds[i]);
+            fds[i] = -1;
+        }
+    }
+    printf("%d\\n", refused);
+    fflush(stdout);
+    char buf[16];
+    while (read(0, buf, sizeof(buf)) > 0) {}
+    for (int i = 0; i < 40; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+    return 0;
+}
+"""
+
+pub fn inst_part_names() -> Vec<str> {
+    [
+        "cut_script",
+        "first_install",
+        "permissions_once",
+        "update_from_terminal",
+        "same_version",
+        "failures",
+        "stopped_early",
+        "stopped_after_the_change",
+        "hung_app",
+        "full_disk",
+        "second_account",
+        "another_signer",
+        "other_programs",
+        "uninstall",
+        "busy_agents",
+    ]
+}
+
+pub fn inst_select_parts(args: Vec<str>) -> Result<Vec<str>, str> {
+    let all = inst_part_names()
+    if args.is_empty() { return .Ok(all) }
+    stage_known(args, all)?
+    let chosen: Vec<str> = []
+    for name in all {
+        if args.contains(name) { chosen.push(name.clone()) }
+    }
+    .Ok(chosen)
+}
+
+/// Computes `(NEXT, LAST)` version strings from `first` (`major.minor.(patch + n) % 10`).
+pub fn inst_next_versions(first: str) -> Result<(str, str), str> {
+    let parts = first.trim().split(".")
+    if parts.len() != 3 {
+        return .Err("expected major.minor.patch version, got '$first'")
+    }
+    let patch = std.num.parse_u64(parts[2]) catch {
+        std.Malformed => return .Err("bad patch in '$first'"),
+        std.Overflow => return .Err("bad patch in '$first'"),
+    }
+    let next_v = "${parts[0]}.${parts[1]}.${(patch + 1) % 10}"
+    let last_v = "${parts[0]}.${parts[1]}.${(patch + 2) % 10}"
+    .Ok((next_v, last_v))
+}
+
+/// Parses an HTTP request path `/(?:(cut|short|slow|changed)/)?(.*)` into `(way, rel_path)`.
+pub fn inst_parse_request_path(path: str) -> (str, str) {
+    let clean = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    for way in ["cut", "short", "slow", "changed"] {
+        let prefix = "$way/"
+        if clean.starts_with(prefix) {
+            return (way.clone(), clean[prefix.len()..clean.len()].clone())
+        }
+    }
+    ("", clean)
+}
+
+/// Applies the simulated network fault (`short`, `changed`, `cut`, `slow`, or normal) to `body`.
+/// Returns `(advertised_body, bytes_to_send, is_slow)`.
+pub fn inst_transform_body(way: str, body: Vec<u8>) -> (Vec<u8>, u64, bool) {
+    let out = body.clone()
+    if way == "short" {
+        let keep = if out.len() > 1000 { out.len() - 1000 } else { 0 }
+        out = out.slice(0, keep)
+    } else if way == "changed" {
+        if out.len() > 5000 {
+            out[5000] = out[5000] ^ 1
+        }
+    }
+    let send_len = if way == "cut" || way == "slow" { out.len() / 2 } else { out.len() }
+    (out, send_len, way == "slow")
+}
+
+/// Builds the `BLOOD_DRIVE_DOWNLOADS` URL and `sh -c` pipeline matching `installer.py`'s `install()`.
+pub fn inst_build_install_cmd(
+    port: u16,
+    name: str,
+    options: Vec<str>,
+    way: str,
+    script: Option<str>,
+    before: str,
+    shell: str,
+) -> (str, str) {
+    let place = "http://127.0.0.1:$port/$way$name"
+    let load = match script {
+        .Some(sc) => "cat '$sc'",
+        .None => "curl -fsSL http://127.0.0.1:$port/$name/install.sh",
+    }
+    let opts = std.text.join(options, " ")
+    let quoted_before = std.os.shell_quote(before)
+    let line = "{ printf '%s\\n' $quoted_before; $load; } | $shell -s -- $opts"
+    (place, line)
+}
+
+/// Extracts `var='...'` from an installer script (used for `build` and `signer`).
+pub fn inst_extract_quoted_var(script_text: str, var_name: str) -> Option<str> {
+    let needle = "$var_name='"
+    let pos = script_text.find(needle) catch { NotFound => return .None }
+    let after = script_text[pos + needle.len()..script_text.len()]
+    let end = after.find("'") catch { NotFound => return .None }
+    .Some(after[0..end].clone())
+}
+
+/// Extracts the two-line shell snippet from `docs/releasing.md` and rewrites GitHub URL to local server.
+pub fn inst_extract_readme_snippet(releasing_md: str, port: u16) -> Result<(u64, str, bool), str> {
+    let parts = releasing_md.split("````markdown")
+    if parts.len() < 2 { return .Err("releasing.md lacks ````markdown block") }
+    let after = parts[1]
+    let start = after.find("```sh\n") catch { NotFound => return .Err("releasing.md lacks ```sh block") }
+    let body = after[start + 6..after.len()]
+    let end = body.find("```") catch { NotFound => return .Err("unclosed ```sh block in releasing.md") }
+    let lines = body[0..end].clone()
+    let here = lines.replace(
+        "https://github.com/WeShipWork/blood-drive/releases/latest/download",
+        "http://127.0.0.1:$port/v1",
+    )
+    let line_count = splitlines(lines).len()
+    .Ok((line_count, here.clone(), here != lines))
+}
+
+/// Replaces `old` with `new_b` in `haystack` only if `old.len() == new_b.len()` and it occurs once.
+pub fn inst_replace_bytes_exact_once(haystack: Vec<u8>, old: [u8], new_b: [u8]) -> Result<Vec<u8>, str> {
+    if old.is_empty() || old.len() != new_b.len() {
+        return .Err("replacement length mismatch")
+    }
+    let hlen = haystack.len()
+    let olen = old.len()
+    let found_at: Option<u64> = .None
+    let count: u64 = 0
+    if hlen >= olen {
+        for i in 0..(hlen - olen + 1) {
+            let ok = true
+            for j in 0..olen {
+                if haystack[i + j] != old[j] { ok = false; break }
+            }
+            if ok {
+                found_at = .Some(i)
+                count += 1
+            }
+        }
+    }
+    if count != 1 {
+        return .Err("expected 1 occurrence, found $count")
+    }
+    let .Some(idx) = found_at else { return .Err("not found") }
+    let out = haystack.clone()
+    for j in 0..olen { out[idx + j] = new_b[j] }
+    .Ok(out)
+}
+
+/// Parses `df -k <path>` output and returns available bytes (Available 1024-blocks * 1024).
+pub fn inst_parse_df_avail_bytes(df_stdout: str) -> Option<u64> {
+    let lines = splitlines(df_stdout.trim())
+    if lines.len() < 2 { return .None }
+    let fields = std.text.split_whitespace(lines[lines.len() - 1])
+    if fields.len() < 4 { return .None }
+    let kb = std.num.parse_u64(fields[3]) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    .Some(kb * 1024)
+}
+
+pub fn inst_df_avail_bytes(path: str) -> Result<u64, str> needs { std.sys.Process } {
+    let out = run_capture("df", ["-k", path.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("df -k $path failed: ${out.stderr}")
+    }
+    match inst_parse_df_avail_bytes(out.stdout) {
+        .Some(b) => .Ok(b),
+        .None => .Err("could not parse df -k output: ${out.stdout}"),
+    }
+}
+
+/// Parses `security find-identity -p codesigning` output for a 40-hex SHA-1 hash matching `"name"`.
+pub fn inst_parse_identity_hash(stdout: str, name: str) -> Option<str> {
+    let re = regex.Matcher.compile("([0-9A-F]{40}) \"$name\"", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .None,
+    }
+    if re.captures(stdout) is .Some(cap) {
+        return cap.text(stdout, 1)
+    }
+    .None
+}
+
+// ============================================================================
+// Local GitHub-standin HTTP server
+// ============================================================================
+
+priv struct InstServerState {
+    pub site_dir: str,
+    pub asked: Vec<str>,
+    pub stop: bool,
+}
+
+priv fn inst_handle_conn(
+    move fd: std.os.Fd,
+    move shared: Shared<Mutex<InstServerState>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    defer {
+        std.sys.Net.close_quiet(move fd)
+        Shared.release_mutex(move shared)
+    }
+    let req = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(fd, mut req)
+    let req_s = req.to_str() catch { std.Malformed { .. } => "" }
+    let first_line = match try req_s.find("\r\n") {
+        .Ok(i) => req_s[0..i].clone(),
+        .Err(_) => req_s.clone(),
+    }
+    let parts = first_line.split(" ")
+    let path = if parts.len() >= 2 { parts[1].clone() } else { "/" }
+    let site_dir = Shared.with_mutex(shared, { mut st =>
+        st.asked.push(path.clone())
+        st.site_dir.clone()
+    })
+    let (way, rel) = inst_parse_request_path(path)
+    let file_path = std.path.join(site_dir, rel)
+    let is_regular = match (try std.sys.Fs.stat(file_path)) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    if !is_regular {
+        let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+        return
+    }
+    let raw = std.sys.Fs.read(file_path) catch {
+        std.sys.IoError { .. } => {
+            let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+            return
+        }
+    }
+    let (body, send_len, is_slow) = inst_transform_body(way, raw)
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+    if send_len > 0 {
+        let _ = try std.sys.Net.send(fd, body.view_of()[0..send_len])
+    }
+    if is_slow {
+        let deadline = now_secs() + 20.0
+        while now_secs() < deadline {
+            if Shared.with_mutex(shared, { mut st => st.stop }) { break }
+            sleep_ms(50)
+        }
+    }
+}
+
+priv fn inst_conn_worker(
+    fd_ch: std.sync.Channel<std.os.Fd>,
+    move shared: Shared<Mutex<InstServerState>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    defer { Shared.release_mutex(move shared) }
+    loop {
+        let fd = fd_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        inst_handle_conn(move fd, shared.share())
+    }
+}
+
+priv fn inst_server_serve(
+    move ready_tx: std.sync.Sink<bool>,
+    move shared: Shared<Mutex<InstServerState>>,
+    port: u16,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        Shared.release_mutex(move shared)
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 64 }) catch {
+        std.sys.IoError { .. } => {
+            let _ = ready_tx.send(false)
+            return
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let _ = ready_tx.send(true)
+    let fd_ch = std.sync.Channel.new<std.os.Fd>(64)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8 {
+            let t = fork { inst_conn_worker(fd_ch, shared.share()) }
+            workers.push_linear(move t)
+        }
+        loop {
+            if Shared.with_mutex(shared, { mut st => st.stop }) { break }
+            let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+            match acc {
+                .Ok(fd) => {
+                    if fd_ch.send(move fd) is .Err(se) {
+                        match move se {
+                            .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
+                        }
+                    }
+                }
+                .Err(_) => sleep_ms(10),
+            }
+        }
+        fd_ch.close()
+        workers.drain_with({ move t => let () = t.join_ok() })
+    }
+    fd_ch.close_drain({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+// ============================================================================
+// Runtime helpers for installer parts
+// ============================================================================
+
+priv struct InstCtx {
+    pub first: str,
+    pub next_v: str,
+    pub last_v: str,
+    pub home: str,
+    pub drive: str,
+    pub link: str,
+    pub settings: str,
+}
+
+priv fn inst_sh(words: Vec<str>, cwd: str, env: Option<Vec<str>>) -> std.sys.Output needs { std.sys.Process } {
+    if words.is_empty() {
+        return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "empty cmd" }
+    }
+    match run_capture(words[0], words.slice(1, words.len()), cwd, env) {
+        .Ok(o) => o,
+        .Err(e) => std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: e },
+    }
+}
+
+priv fn inst_sh_must(words: Vec<str>, cwd: str) -> Result<str, str> needs { std.sys.Process } {
+    let out = inst_sh(words, cwd, .None)
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("${std.text.join(words, " ")} failed: ${out.stdout}${out.stderr}")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn inst_signer(name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let cnf = "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=v3\n[dn]\nCN=$name\n[v3]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n"
+    write_text_file(std.path.join(INST_WORK, "c.cnf"), cnf)?
+    let _ = inst_sh_must(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30", "-config", "c.cnf", "-keyout", "k.pem", "-out", "c.pem"], INST_WORK)?
+    let _ = inst_sh_must(["openssl", "pkcs12", "-export", "-inkey", "k.pem", "-in", "c.pem", "-out", "c.p12", "-passout", "pass:x"], INST_WORK)?
+    let _ = inst_sh_must(["security", "import", "c.p12", "-k", INST_KEYS, "-P", "x", "-T", "/usr/bin/codesign"], INST_WORK)?
+    let _ = inst_sh_must(["security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", "x", INST_KEYS], INST_WORK)?
+    let found = inst_sh(["security", "find-identity", "-p", "codesigning", INST_KEYS], "", .None)
+    match inst_parse_identity_hash(found.stdout, name) {
+        .Some(h) => .Ok(h),
+        .None => .Err("identity '$name' not found in ${found.stdout}"),
+    }
+}
+
+priv fn inst_package(ctx: InstCtx, name: str, version: str, sign: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let app_dir = std.path.join(std.path.join(INST_WORK, name), "Blood Drive.app")
+    std.sys.Fs.make_dir_all(std.path.join(INST_WORK, name)) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+    }
+    copy_tree(std.path.join(ctx.drive, "app"), app_dir)?
+    let prog = std.path.join(app_dir, "Contents/MacOS/blood-drive")
+    let about = std.path.join(app_dir, "Contents/Info.plist")
+    let raw = std.sys.Fs.read(prog) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path failed: ${kind.message()}"),
+    }
+    let patched = inst_replace_bytes_exact_once(raw, std.bytes.of_str(ctx.first), std.bytes.of_str(version))?
+    write_bytes_file(prog, patched)?
+    let plist = read_text_or(about, "")
+    write_text_file(about, plist.replace(ctx.first, version))?
+    let env = env_with([("DRIVE_SIGN", sign.clone())])
+    let made = inst_sh(["sh", std.path.join(ctx.drive, "pack/pack.sh"), app_dir, std.path.join(INST_SITE, name)], "", .Some(env))
+    if !(made.status is .Code { code: 0 }) {
+        return .Err("pack.sh failed: ${made.stdout}${made.stderr}")
+    }
+    .Ok(made.stdout)
+}
+
+priv fn inst_run_install(
+    name: str,
+    options: Vec<str>,
+    way: str,
+    script: Option<str>,
+    extra_env: Vec<(str, str)>,
+    before: str,
+    shell: str,
+) -> std.sys.Output needs { std.sys.Process, std.sys.Env } {
+    let (place, line) = inst_build_install_cmd(INST_PORT, name, options, way, script, before, shell)
+    let pairs: Vec<(str, str)> = [("SHELL", "/bin/zsh"), ("BLOOD_DRIVE_DOWNLOADS", place)]
+    for p in extra_env { pairs.push(p.clone()) }
+    inst_sh(["sh", "-c", line], "", .Some(env_with(pairs)))
+}
+
+priv fn inst_build_hash(name: str) -> str needs { std.sys.Fs } {
+    let text = read_text_or(std.path.join(std.path.join(INST_SITE, name), "install.sh"), "")
+    inst_extract_quoted_var(text, "build") ?? ""
+}
+
+priv fn inst_version_of(app: str) -> str needs { std.sys.Process } {
+    let out = inst_sh([std.path.join(app, "Contents/MacOS/blood-drive"), "version"], "", .None)
+    let trimmed = out.stdout.trim()
+    let parts = trimmed.split(" ")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn inst_whole(app: str) -> bool needs { std.sys.Process } {
+    exit_code(inst_sh(["codesign", "--verify", "--strict", app.clone()], "", .None).status) == 0
+}
+
+priv fn inst_running() -> Vec<str> needs { std.sys.Process } {
+    let out = inst_sh(["pgrep", "-fx", BLOOD_PROGRAM], "", .None)
+    std.text.split_whitespace(out.stdout)
+}
+
+priv fn inst_leftovers(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (std.sys.Fs.list(folder) ?? []) {
+        if e.name.starts_with(".blood-drive.") { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+priv fn inst_blood(tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let out = inst_sh([BLOOD_PROGRAM, "call", tool.clone(), json_dumps_compact(args)], "", .None)
+    let txt = out.stdout.trim()
+    if txt.is_empty() { return json_empty_obj() }
+    match parse_json_strict(txt) {
+        .Ok(v) => v,
+        .Err(_) => json_empty_obj(),
+    }
+}
+
+/// Counts visible macOS permission dialogs in-process (reusing witness_state + pgrep, zero Python).
+priv fn inst_dialogs_count() -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Ok(st_val) = witness_state() else { return 0 }
+    let .Ok(pg) = run_capture("pgrep", ["-x", "universalAccessAuthWarn|UserNotificationCenter|CoreServicesUIAgent"], "", .None) else {
+        return 0
+    }
+    let pids = Set.new<str>()
+    for line in splitlines(pg.stdout) {
+        let t = line.trim()
+        if !t.is_empty() { let _ = pids.insert(t) }
+    }
+    let count: i64 = 0
+    if st_val.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            let pid_s = "${val_i64(w, "pid", -1)}"
+            if pids.contains(pid_s) && val_bool(w, "shown", false) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn inst_permissions() -> (bool, bool) needs { std.sys.Process } {
+    let now = inst_blood("check_permissions", json_empty_obj())
+    (val_bool(now, "accessibility", false), val_bool(now, "screen_recording", false))
+}
+
+priv fn inst_finder() -> (bool, bool) needs { std.sys.Process } {
+    let lw = inst_blood("list_windows", json_empty_obj())
+    let target_opt: Option<(i64, i64)> = .None
+    if lw.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_str(w, "app_name") == "Finder" && val_f64(reach(w, "bounds"), "height", 9999.0) < 760.0 {
+                target_opt = .Some((val_i64(w, "pid", 0), val_i64(w, "window_id", 0)))
+                break
+            }
+        }
+    }
+    let .Some((pid, wid)) = target_opt else { return (false, false) }
+    let seen = inst_blood("get_window_state", json_obj([
+        ("pid", json_i64(pid)),
+        ("window_id", json_i64(wid)),
+        ("timeout_ms", json_i64(5000)),
+    ]))
+    (val_i64(seen, "element_count", 0) > 1, val_i64(seen, "screenshot_width", 0) > 100)
+}
+
+priv fn inst_hex_decode(hex_s: str) -> Vec<u8> {
+    let bs = std.bytes.of_str(hex_s)
+    let out = std.bytes.Bytes.with_capacity(bs.len() / 2)
+    let i: u64 = 0
+    while i + 1 < bs.len() {
+        let hi = inst_hex_val(bs[i])
+        let lo = inst_hex_val(bs[i + 1])
+        out.push_byte(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn inst_hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { (b - 48).to_u32() }
+    else if b >= 65 && b <= 70 { (b - 55).to_u32() }
+    else if b >= 97 && b <= 102 { (b - 87).to_u32() }
+    else { 0 }
+}
+
+priv fn inst_rows() -> Map<str, (str, Option<str>)> needs { std.sys.Fs, std.sys.Process } {
+    let out = Map.new<str, (str, Option<str>)>()
+    let sql = "SELECT service, auth_value, hex(csreq) FROM access WHERE client='$INST_ID'"
+    let .Ok(stdout) = root_cmd(["sqlite3", WORLD_TCC_DB, sql]) else { return out }
+    let row_file = std.path.join(INST_WORK, "row")
+    for line in std.text.split_whitespace(stdout) {
+        let parts = line.split("|")
+        if parts.len() < 3 { continue }
+        let svc = parts[0].clone()
+        let val = parts[1].clone()
+        let code = parts[2].clone()
+        let req_opt: Option<str> = if code.is_empty() {
+            .None
+        } else {
+            let _ = write_bytes_file(row_file, inst_hex_decode(code))
+            .Some(inst_sh(["csreq", "-r", row_file.clone(), "-t"], "", .None).stdout.trim())
+        }
+        out.insert(svc, (val, req_opt))
+    }
+    out
+}
+
+priv fn inst_rows_eq(a: Map<str, (str, Option<str>)>, b: Map<str, (str, Option<str>)>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(va) = a.lookup(k) else { return false }
+        let .Some(vb) = b.lookup(k) else { return false }
+        if va.0 != vb.0 || va.1 != vb.1 { return false }
+    }
+    true
+}
+
+priv fn inst_rows_desc(m: Map<str, (str, Option<str>)>) -> str {
+    let keys = set_to_sorted_vec(inst_map_keys(m))
+    let parts: Vec<str> = []
+    for k in keys {
+        if m.lookup(k) is .Some(v) {
+            let r = v.1 ?? "None"
+            parts.push("$k=(${v.0}, $r)")
+        }
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn inst_map_keys(m: Map<str, (str, Option<str>)>) -> Set<str> {
+    let s = Set.new<str>()
+    for k in m.keys_view() { let _ = s.insert(k.clone()) }
+    s
+}
+
+priv fn inst_keep_rows() needs { std.sys.Process } {
+    let rdb = std.path.join(INST_WORK, "rows.db")
+    let _ = root_cmd(["rm", "-f", rdb.clone()])
+    let _ = root_cmd(["sqlite3", WORLD_TCC_DB, "ATTACH '$rdb' AS kept; CREATE TABLE kept.access AS SELECT * FROM access WHERE client='$INST_ID'"])
+}
+
+priv fn inst_put_rows() needs { std.sys.Process, std.sys.Clock } {
+    let rdb = std.path.join(INST_WORK, "rows.db")
+    let _ = root_cmd(["sqlite3", "-cmd", ".timeout 30000", WORLD_TCC_DB, "ATTACH '$rdb' AS kept; DELETE FROM access WHERE client='$INST_ID'; INSERT INTO access SELECT * FROM kept.access"])
+    let _ = root_cmd(["killall", "tccd"])
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    sleep_ms(1000)
+}
+
+priv fn inst_start_update(way: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process, std.sys.Env } {
+    let parts = way.split("/")
+    let rel = parts[parts.len() - 1]
+    let script = std.path.join(std.path.join(INST_SITE, rel), "install.sh")
+    let cmd = std.sys.command("sh")
+    cmd.args = [script]
+    cmd.env = .Some(env_with([("BLOOD_DRIVE_DOWNLOADS", "http://127.0.0.1:$INST_PORT/$way")]))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("start_update ($path) failed: ${kind.message()}"),
+    }
+    .Ok(move child)
+}
+
+priv fn inst_present(name: str, version: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let need = if std.sys.Fs.exists(INST_APP) ?? false {
+        inst_version_of(INST_APP) != version
+    } else {
+        true
+    }
+    if need {
+        let done = inst_run_install(name, [], "", .None, [], "", "sh")
+        if !(done.status is .Code { code: 0 }) {
+            return .Err("could not install $name: ${done.stderr}")
+        }
+    }
+    .Ok(())
+}
+
+/// Lightweight agent connection mirroring `installer.py`'s `Agent` class (reads serverInfo.version).
+priv linear struct InstAgent {
+    pub version: str,
+    priv child: std.sys.IoChild,
+}
+
+priv fn InstAgent.open() -> Result<InstAgent, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(BLOOD_PROGRAM)
+    cmd.args = ["mcp", "--full"]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("InstAgent spawn ($path) failed: ${kind.message()}"),
+    }
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+    if (try child.write_all(std.bytes.of_str(req))) is .Err(e) {
+        child.abort()
+        return .Err("InstAgent write failed: ${e.kind.message()}")
+    }
+    let buf = std.bytes.Bytes.new()
+    let deadline = now_ns() + 15_000_000_000
+    let line = ""
+    while now_ns() < deadline {
+        let _ = try child.read_stdout_within(mut buf, 200_000_000)
+        let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+        if (try txt.find("\n")) is .Ok(nl) {
+            line = txt[0..nl].clone()
+            break
+        }
+    }
+    let ver = match parse_json_strict(line) {
+        .Ok(v) => val_str(reach(v, "result.serverInfo"), "version"),
+        .Err(_) => "",
+    }
+    .Ok(InstAgent { version: ver, child: move child })
+}
+
+priv fn InstAgent.ends(move a: InstAgent) -> str needs { std.sys.Process } {
+    let InstAgent { version: _, child } = move a
+    let waited = child.wait_within(10_000_000_000) catch { std.sys.IoError { .. } => .None }
+    match waited {
+        .Some(e) => {
+            child.abort()
+            "${exit_code(e)}"
+        }
+        .None => {
+            child.abort()
+            "still there"
+        }
+    }
+}
+
+priv fn InstAgent.kill(move a: InstAgent) needs { std.sys.Process } {
+    let InstAgent { version: _, child } = move a
+    child.abort()
+}
+
+priv fn inst_busy_worker(move stop_flag: Shared<std.sync.Atomic<bool>>) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_atomic(move stop_flag) }
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        let _ = run_quiet(BLOOD_PROGRAM, ["call", "get_desktop_state", "{\"metadata_only\": \"display\"}"])
+        sleep_ms(20)
+    }
+}
+
+priv fn inst_cut_worker(
+    len_ch: std.sync.Channel<u64>,
+    text_bytes: Vec<u8>,
+    env: Vec<str>,
+    move said_shared: Shared<Mutex<Vec<str>>>,
+) needs { std.sys.Process } {
+    defer { Shared.release_mutex(move said_shared) }
+    loop {
+        let n = len_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let prefix = std.text.from_utf8(text_bytes.slice(0, n)) catch { std.Malformed { .. } => "" }
+        if run_with_stdin_capture("sh", ["-s", "--"], "", .Some(env.clone()), prefix, 30) is .Ok(out) {
+            if !out.stdout.is_empty() {
+                Shared.with_mutex(said_shared, { mut v => v.push(out.stdout.clone()) })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// The 15 installer parts
+// ============================================================================
+
+priv fn inst_part_cut_script(
+    mut log: CheckLog,
+    srv: Shared<Mutex<InstServerState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let text = std.sys.Fs.read(std.path.join(INST_SITE, "v1/install.sh")) catch {
+        std.sys.IoError { kind, .. } => { log.holds("read v1/install.sh", false, kind.message()); return }
+    }
+    let empty_home = std.path.join(INST_WORK, "empty")
+    let _ = try std.sys.Fs.make_dir_all(empty_home)
+    Shared.with_mutex(srv, { mut st => st.asked.clear() })
+
+    let len_set = Set.new<u64>()
+    let tlen = text.len()
+    if tlen > 1 {
+        let i: u64 = 0
+        while i < tlen - 1 {
+            let _ = len_set.insert(i)
+            i += 7
+        }
+        let tail_start = if tlen > 400 { tlen - 400 } else { 0 }
+        for k in tail_start..(tlen - 1) { let _ = len_set.insert(k) }
+    }
+    let lengths: Vec<u64> = []
+    for x in len_set.items_view() { lengths.push(x) }
+    lengths.sort()
+
+    let path_var = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let env: Vec<str> = [
+        "HOME=$empty_home",
+        "PATH=$path_var",
+        "BLOOD_DRIVE_DOWNLOADS=http://127.0.0.1:$INST_PORT/v1",
+    ]
+    let len_ch = std.sync.Channel.new<u64>(lengths.len() + 1)
+    for n in lengths { let _ = len_ch.send(n) }
+    len_ch.close()
+    let said_sh = Shared.new_mutex<Vec<str>>([])
+    scope {
+        let t0 = fork { inst_cut_worker(len_ch, text, env, said_sh.share()) }
+        let t1 = fork { inst_cut_worker(len_ch, text, env, said_sh.share()) }
+        let t2 = fork { inst_cut_worker(len_ch, text, env, said_sh.share()) }
+        let t3 = fork { inst_cut_worker(len_ch, text, env, said_sh.share()) }
+        let () = t0.join_ok()
+        let () = t1.join_ok()
+        let () = t2.join_ok()
+        let () = t3.join_ok()
+    }
+    let said = Shared.with_mutex(said_sh, { mut v => v.clone() })
+    Shared.release_mutex(move said_sh)
+    std.sync.Channel.release(move len_ch)
+
+    log.holds("${lengths.len()} cut scripts say nothing", said.is_empty(), std.text.join(said, " | "))
+    let asked_now = Shared.with_mutex(srv, { mut st => st.asked.clone() })
+    let home_entries = std.sys.Fs.list(empty_home) ?? []
+    let app_exists = std.sys.Fs.exists(INST_APP) ?? false
+    log.holds(
+        "they ask no server, and write no file",
+        asked_now.is_empty() && home_entries.is_empty() && !app_exists,
+        "asked=${asked_now.len()}, home=${home_entries.len()}, app=$app_exists",
+    )
+}
+
+priv fn inst_part_first_install(
+    mut log: CheckLog,
+    ctx: InstCtx,
+    srv: Shared<Mutex<InstServerState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let done = inst_run_install("v1", [], "", .None, [], "", "sh")
+    let rc = exit_code(done.status)
+    log.holds("the first installation", rc == 0 && done.stderr.is_empty(), "rc=$rc stderr='${done.stderr}'")
+    let expected_bits: Vec<str> = [
+        "${ctx.first} is in $INST_APP.",
+        "Accessibility and Screen & System Audio Recording",
+        "permissions",
+        "\"command\": \"$BLOOD_PROGRAM\"",
+        "--uninstall",
+    ]
+    let all_in = true
+    for t in expected_bits { if !done.stdout.contains(t) { all_in = false } }
+    log.holds("it names the app, both permissions and the block for an agent", all_in, done.stdout)
+    let w = inst_whole(INST_APP)
+    let v = inst_version_of(INST_APP)
+    log.holds("the app is whole, and has the right version", w && v == ctx.first, "whole=$w version='$v'")
+    let left = inst_leftovers("/Applications")
+    log.holds("nothing else stays in Applications", left.is_empty(), std.text.join(left, ", "))
+    let zsh_out = inst_sh(["zsh", "-lic", "blood-drive version"], "", .Some(env_with([("PATH", "/usr/bin:/bin")])))
+    log.check_str("a new terminal knows the command", zsh_out.stdout.trim(), "blood-drive ${ctx.first}")
+    let last_asked = Shared.with_mutex(srv, { mut st =>
+        if st.asked.is_empty() { "" } else { st.asked[st.asked.len() - 1].clone() }
+    })
+    log.check_str("the archive came from the folder of its version", last_asked, "/v1/Blood-Drive-${ctx.first}.zip")
+    let zshrc_path = std.path.join(ctx.home, ".zshrc")
+    let before = read_text_or(zshrc_path, "")
+    let again = inst_run_install("v1", [], "", .None, [], "", "sh")
+    let rc2 = exit_code(again.status)
+    log.holds("a second run says that it is there", rc2 == 0 && again.stdout.contains("is already in"), "rc=$rc2 out='${again.stdout}'")
+    log.check_str("and writes no second line for the PATH", read_text_or(zshrc_path, ""), before)
+}
+
+priv fn inst_part_permissions_once(
+    mut log: CheckLog,
+    ctx: InstCtx,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let _ = inst_run_install("v1", ["--uninstall", "--purge"], "", .None, [], "", "sh")
+    let _ = try std.sys.Fs.remove(std.path.join(ctx.home, ".zshrc"))
+    let releasing = read_text_or(std.path.join(ctx.drive, "releasing.md"), "")
+    let (line_cnt, here, changed) = match inst_extract_readme_snippet(releasing, INST_PORT) {
+        .Ok(r) => r,
+        .Err(e) => { log.holds("read releasing.md", false, e); return }
+    }
+    log.holds("the README has two lines to copy, and the first one asks GitHub", line_cnt == 2 && changed, "lines=$line_cnt changed=$changed")
+
+    let hand = match Hand.open() {
+        .Ok(h) => move h,
+        .Err(e) => { log.holds("open Hand", false, e); return }
+    }
+    let env = env_with([
+        ("SHELL", "/bin/zsh"),
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+        ("BLOOD_DRIVE_DOWNLOADS", "http://127.0.0.1:$INST_PORT/v1"),
+    ])
+    let cmd = std.sys.command("zsh")
+    cmd.args = ["-li"]
+    cmd.env = .Some(env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let guide = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            hand.close()
+            log.holds("spawn zsh", false, e.kind.message())
+            return
+        }
+    }
+    let script_in = "${here}exit $$?\n"
+    let _ = try guide.write_all(std.bytes.of_str(script_in))
+
+    for page in ["Privacy_Accessibility", "Privacy_ScreenCapture"] {
+        for _ in 0..40 {
+            if inst_dialogs_count() > 0 { break }
+            sleep_ms(500)
+        }
+        log.check_i64("macOS opens its dialog for $page", inst_dialogs_count(), 1)
+        sleep_ms(1000)
+        let _ = run_quiet("pkill", ["-x", "universalAccessAuthWarn"])
+        let _ = hand.switch_page(page)
+    }
+
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let deadline = now_ns() + 60_000_000_000
+    let guide_rc: Option<u8> = .None
+    while now_ns() < deadline {
+        let _ = try guide.read_stdout_within(mut out_buf, 200_000_000)
+        let _ = try guide.read_stderr_within(mut err_buf, 50_000_000)
+        if (try guide.try_wait()) is .Ok(.Some(ex)) {
+            let _ = try guide.read_stdout_within(mut out_buf, 100_000_000)
+            let _ = try guide.read_stderr_within(mut err_buf, 100_000_000)
+            guide_rc = .Some(exit_code(ex))
+            break
+        }
+    }
+    guide.abort()
+    let said = "${out_buf.to_str() ?? ""}${err_buf.to_str() ?? ""}"
+    let rc_ok = guide_rc == .Some(0u8)
+    let phrase_ok = said.contains("Both permissions are on, and a test picture worked. An update keeps them.")
+    log.holds("the command ends when both are on, and its test picture worked", rc_ok && phrase_ok, "rc=$guide_rc said='${str_suffix(said, 500)}'")
+    if !rc_ok { out_println(said) }
+    let _ = run_quiet("pkill", ["-x", "System Settings"])
+    hand.close()
+
+    let p = inst_permissions()
+    let f = inst_finder()
+    log.holds("Blood Drive reads and pictures a window", p.0 && p.1 && f.0 && f.1, "perms=(${p.0},${p.1}) finder=(${f.0},${f.1})")
+    let install_sh = read_text_or(std.path.join(INST_SITE, "v1/install.sh"), "")
+    let wanted = std.text.ascii_lower_str(inst_extract_quoted_var(install_sh, "signer") ?? "")
+    let cur_rows = inst_rows()
+    out_println("      macOS keeps: ${inst_rows_desc(cur_rows)}")
+    let req_set = Set.new<str>()
+    for k in cur_rows.keys_view() {
+        if cur_rows.lookup(k) is .Some(v) {
+            if v.1 is .Some(r) { let _ = req_set.insert(std.text.ascii_lower_str(r)) }
+        }
+    }
+    log.holds("macOS keeps the requirement of the signature for both", req_set.len() == 1 && req_set.contains(wanted), "wanted='$wanted' got='${inst_rows_desc(cur_rows)}'")
+}
+
+priv fn inst_part_update_from_terminal(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let p0 = inst_permissions()
+    if !(p0.0 && p0.1) {
+        log.holds("both permissions are on before the update", false, "got (${p0.0}, ${p0.1})")
+        return
+    }
+    let before_rows = inst_rows()
+    let _ = inst_blood("set_config", json_obj([("max_image_dimension", json_i64(900))]))
+    let settings_file = std.path.join(ctx.settings, "settings.json")
+    let kept = read_text_or(settings_file, "")
+    let agent = match InstAgent.open() {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("open InstAgent", false, e); return }
+    }
+    let old = inst_running()
+    let term_log = std.path.join(INST_WORK, "terminal.log")
+    let cmd_file = std.path.join(INST_WORK, "update.command")
+    let cmd_body = "#!/bin/sh\nexport BLOOD_DRIVE_DOWNLOADS=http://127.0.0.1:$INST_PORT/v2\ncurl -fsSL http://127.0.0.1:$INST_PORT/v2/install.sh | sh > $term_log 2>&1\necho \"ends $$?\" >> $term_log\n"
+    let _ = write_text_file(cmd_file, cmd_body)
+    let _ = vm_chmod(cmd_file, 493) // 0o755
+    let _ = inst_sh(["open", "-g", "-a", "Terminal", cmd_file], "", .None)
+    for _ in 0..120 {
+        if std.sys.Fs.exists(term_log) ?? false {
+            if read_text_or(term_log, "").contains("ends ") { break }
+        }
+        sleep_ms(500)
+    }
+    let said = read_text_or(term_log, "")
+    let lines = splitlines(said.trim())
+    let last_line = if lines.is_empty() { "" } else { lines[lines.len() - 1].clone() }
+    log.check_str("the update ends well", last_line, "ends 0")
+    log.holds("it names both versions", said.contains("Loading Blood Drive ${ctx.next_v}, in the place of ${ctx.first}"), said)
+    log.holds(
+        "it says that the agents connect again, and asks for no permission",
+        said.contains("Connect its agents again") && !said.contains("wants both permissions again"),
+        said,
+    )
+    let old_ver = agent.version.clone()
+    log.check_str("the command of the agent ends, so it does not wait for ever", agent.ends(), "1")
+    let fresh = match InstAgent.open() {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("open fresh InstAgent", false, e); return }
+    }
+    log.holds("the agent had the old version, and gets the new one", old_ver == ctx.first && fresh.version == ctx.next_v, "old='$old_ver' fresh='${fresh.version}'")
+    let now_run = inst_running()
+    log.holds("another process runs", !now_run.is_empty() && now_run != old, "old=${std.text.join(old, ",")} now=${std.text.join(now_run, ",")}")
+    let p1 = inst_permissions()
+    log.holds("both permissions hold", p1.0 && p1.1, "got (${p1.0}, ${p1.1})")
+    let f1 = inst_finder()
+    log.holds("the new version reads and pictures a window", f1.0 && f1.1, "got (${f1.0}, ${f1.1})")
+    sleep_ms(3000)
+    log.check_i64("no dialog came", inst_dialogs_count(), 0)
+    let after_rows = inst_rows()
+    log.holds("macOS keeps the same entries", inst_rows_eq(after_rows, before_rows), "got ${inst_rows_desc(after_rows)}, wanted ${inst_rows_desc(before_rows)}")
+    log.check_str("the settings stay", read_text_or(settings_file, ""), kept)
+    let left = inst_leftovers("/Applications")
+    log.holds("nothing else stays in Applications", left.is_empty(), std.text.join(left, ", "))
+    fresh.kill()
+}
+
+priv fn inst_part_same_version(
+    mut log: CheckLog,
+    ctx: InstCtx,
+    srv: Shared<Mutex<InstServerState>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if inst_present("v2", ctx.next_v) is .Err(e) { log.holds("present v2", false, e); return }
+    let _ = inst_blood("get_desktop_state", json_obj([("metadata_only", json_str("display"))]))
+    let st_before = inst_snapshot_app_state(ctx.link)
+    Shared.with_mutex(srv, { mut st => st.asked.clear() })
+    let done = inst_run_install("v2", [], "", .None, [], "", "sh")
+    let rc = exit_code(done.status)
+    log.holds("the same version again", rc == 0 && done.stdout.contains("is already in"), "rc=$rc out='${done.stdout}'")
+    let asked_now = Shared.with_mutex(srv, { mut st => st.asked.clone() })
+    let st_after = inst_snapshot_app_state(ctx.link)
+    log.holds(
+        "it loads nothing, and the app runs on untouched",
+        asked_now == ["/v2/install.sh"] && st_after == st_before,
+        "asked=${std.text.join(asked_now, ",")} before=$st_before after=$st_after",
+    )
+}
+
+priv fn inst_snapshot_app_state(link: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let run_s = std.text.join(inst_running(), ",")
+    let p_st = match (try std.sys.Fs.stat(BLOOD_PROGRAM)) {
+        .Ok(s) => "${s.inode}:${s.modified.ns}",
+        .Err(_) => "none",
+    }
+    let l_st = match (try std.sys.Fs.lstat(link)) {
+        .Ok(s) => "${s.modified.ns}",
+        .Err(_) => "none",
+    }
+    "$run_s|$p_st|$l_st"
+}
+
+priv fn inst_check_failure_case(
+    mut log: CheckLog,
+    ctx: InstCtx,
+    pid_before: Vec<str>,
+    inode_before: u64,
+    what: str,
+    words: str,
+    way: str,
+    script: Option<str>,
+    extra_env: Vec<(str, str)>,
+    before: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let done = inst_run_install("v2", [], way, script, extra_env, before, "sh")
+    let rc = exit_code(done.status)
+    let has_words = done.stderr.contains(words)
+    log.holds("$what: it stops and says why", rc == 1 && has_words, "rc=$rc stderr='${done.stderr}'")
+    if !has_words { out_println("${done.stdout}${done.stderr}") }
+    let cur_ino = match (try std.sys.Fs.stat(BLOOD_PROGRAM)) { .Ok(s) => s.inode, .Err(_) => 0 }
+    let ok_stay = inst_version_of(INST_APP) == ctx.first && inst_whole(INST_APP) && inst_running() == pid_before && cur_ino == inode_before && inst_leftovers("/Applications").is_empty()
+    log.holds("$what: the old app stays, whole and running", ok_stay, "ver='${inst_version_of(INST_APP)}' whole=${inst_whole(INST_APP)} ino=$cur_ino!=$inode_before")
+}
+
+priv fn inst_part_failures(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let _ = inst_blood("get_desktop_state", json_obj([("metadata_only", json_str("display"))]))
+    let pid = inst_running()
+    let inode = match (try std.sys.Fs.stat(BLOOD_PROGRAM)) { .Ok(s) => s.inode, .Err(_) => 0 }
+
+    inst_check_failure_case(mut log, ctx, pid, inode, "a changed archive", "it is cut or changed", "changed/", .None, [], "")
+    inst_check_failure_case(mut log, ctx, pid, inode, "a cut archive that looks whole", "it is cut or changed", "short/", .None, [], "")
+    inst_check_failure_case(mut log, ctx, pid, inode, "a line that breaks", "The download failed", "cut/", .None, [], "")
+    inst_check_failure_case(mut log, ctx, pid, inode, "no such release", "The download failed", "nothing/", .None, [], "")
+    inst_check_failure_case(mut log, ctx, pid, inode, "no network", "The download failed", "", .None, [("BLOOD_DRIVE_DOWNLOADS", "http://127.0.0.1:1")], "")
+    inst_check_failure_case(mut log, ctx, pid, inode, "an old macOS", "needs macOS 15 or newer, and this is macOS 14.7", "", .None, [], "sw_vers() { echo 14.7; }")
+    inst_check_failure_case(mut log, ctx, pid, inode, "a Mac with Intel", "needs a Mac with Apple silicon", "", .None, [], "sysctl() { return 1; }")
+    inst_check_failure_case(mut log, ctx, pid, inode, "Linux", "has no program for Linux", "", .None, [], "uname() { echo Linux; }")
+
+    let v2_text = read_text_or(std.path.join(INST_SITE, "v2/install.sh"), "")
+    let stranger = std.path.join(INST_WORK, "stranger.sh")
+    let replaced = regex_replace_all("signer='[^']*'", v2_text, "signer='identifier \"$INST_ID\" and anchor apple generic'")
+    let _ = write_text_file(stranger, replaced)
+    inst_check_failure_case(mut log, ctx, pid, inode, "an app of another signer", "does not have the signature", "", .Some(stranger), [], "")
+
+    let bad_opt = inst_run_install("v2", ["--wrong"], "", .None, [], "", "sh")
+    log.holds("an unknown option", exit_code(bad_opt.status) == 1 && bad_opt.stderr.contains("There is no option --wrong") && inst_version_of(INST_APP) == ctx.first, bad_opt.stderr)
+
+    let purge_only = inst_run_install("v2", ["--purge"], "", .None, [], "", "sh")
+    log.holds("--purge alone changes nothing", exit_code(purge_only.status) == 1 && purge_only.stderr.contains("goes with --uninstall") && inst_version_of(INST_APP) == ctx.first, purge_only.stderr)
+
+    let sudo_res = run_with_stdin_capture("sudo", ["-S", "-p", "", "sh", std.path.join(INST_SITE, "v2/install.sh")], "", .None, "$VM_PASSWORD\n", 30)
+    match sudo_res {
+        .Ok(o) => log.holds("with sudo it stops", exit_code(o.status) == 1 && o.stderr.contains("without sudo") && inst_version_of(INST_APP) == ctx.first, o.stderr),
+        .Err(e) => log.holds("with sudo it stops", false, e),
+    }
+
+    let _ = root_cmd(["chmod", "+a", "everyone deny delete", INST_APP])
+    inst_check_failure_case(mut log, ctx, pid, inode, "macOS refuses the change", "App Management", "", .None, [], "")
+    let _ = root_cmd(["chmod", "-N", INST_APP])
+}
+
+priv fn inst_part_stopped_early(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let sigs: Vec<(str, i32)> = [("SIGINT", SIGINT), ("SIGTERM", SIGTERM), ("SIGHUP", SIGHUP)]
+    for pair in sigs {
+        let (sname, snum) = pair.clone()
+        match inst_start_update("slow/v2") {
+            .Ok(work) => {
+                sleep_ms(1500)
+                let pid = work.pid().to_i32()
+                let _ = vm_killpg(pid, snum)
+                let _ = try work.wait_within(10_000_000_000)
+                work.abort()
+                let ok = inst_version_of(INST_APP) == ctx.first && inst_whole(INST_APP) && inst_leftovers("/Applications").is_empty()
+                log.holds("$sname in the download: the old app stays, and no folder", ok, "ver='${inst_version_of(INST_APP)}' whole=${inst_whole(INST_APP)}")
+            }
+            .Err(e) => log.holds("$sname in the download", false, e),
+        }
+    }
+
+    let began = now_secs()
+    let _ = inst_run_install("v2", [], "", .None, [], "", "sh")
+    let dur = now_secs() - began
+    let seen = Set.new<str>()
+    let broken: Vec<str> = []
+    let rng = std.rand.seeded(now_ns())
+    for n in 0..40 {
+        let want = if (n % 2) == 0 { "v1" } else { "v2" }
+        match inst_start_update(want) {
+            .Ok(work) => {
+                let frac = 0.2 + (rng.below(801).to_f64() / 1000.0)
+                sleep_secs(frac * dur)
+                let pid = work.pid().to_i32()
+                let _ = vm_killpg(pid, SIGKILL)
+                let _ = try work.wait()
+                let ver = inst_version_of(INST_APP)
+                if !inst_whole(INST_APP) || (ver != ctx.first && ver != ctx.next_v) {
+                    broken.push("$n")
+                }
+                let _ = seen.insert("($want, $ver)")
+            }
+            .Err(_) => broken.push("$n"),
+        }
+    }
+    log.holds("40 updates killed at any moment: a whole app is always there", broken.is_empty(), std.text.join(broken, ", "))
+    let seen_list = set_to_sorted_vec(seen)
+    out_println("      an update takes $dur s; asked for and found: [${std.text.join(seen_list, ", ")}]; folders left behind: ${inst_leftovers("/Applications").len()}")
+
+    let slow_way = if inst_version_of(INST_APP) == ctx.first { "slow/v2" } else { "slow/v1" }
+    if inst_start_update(slow_way) is .Ok(work) {
+        sleep_ms(1500)
+        let _ = vm_killpg(work.pid().to_i32(), SIGKILL)
+        let _ = try work.wait()
+    }
+    log.holds("a killed download leaves its folder", !inst_leftovers("/Applications").is_empty(), "none")
+    let _ = inst_run_install("v2", [], "", .None, [], "", "sh")
+    let left_after = inst_leftovers("/Applications")
+    log.holds("the next run takes away what the kills left behind", left_after.is_empty(), std.text.join(left_after, ", "))
+}
+
+priv fn inst_part_stopped_after_change(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let _ = inst_blood("get_desktop_state", json_obj([("metadata_only", json_str("display"))]))
+    let old = inst_running()
+    let _ = inst_run_install("v2", [], "", .None, [], INST_KILLED_HOOK, "sh")
+    let a1_ver = match InstAgent.open() {
+        .Ok(a) => {
+            let v = a.version.clone()
+            a.kill()
+            v
+        }
+        .Err(_) => "",
+    }
+    log.holds(
+        "a run killed after the change: the new app is there, and the old one runs",
+        inst_version_of(INST_APP) == ctx.next_v && a1_ver == ctx.first && inst_running() == old,
+        "disk='${inst_version_of(INST_APP)}' agent='$a1_ver'",
+    )
+    let done = inst_run_install("v2", [], "", .None, [], "", "sh")
+    log.holds(
+        "the next run ends the old version",
+        exit_code(done.status) == 0 && done.stdout.contains("is already in") && done.stdout.contains("it has stopped"),
+        done.stdout,
+    )
+    let a2_ver = match InstAgent.open() {
+        .Ok(a) => {
+            let v = a.version.clone()
+            a.kill()
+            v
+        }
+        .Err(_) => "",
+    }
+    let overlap = inst_vecs_overlap(old, inst_running())
+    log.holds(
+        "and an agent gets the new one",
+        a2_ver == ctx.next_v && !overlap && inst_leftovers("/Applications").is_empty(),
+        "agent='$a2_ver' overlap=$overlap",
+    )
+}
+
+priv fn inst_vecs_overlap(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a { if b.contains(x) { return true } }
+    false
+}
+
+priv fn inst_part_hung_app(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let _ = inst_blood("get_desktop_state", json_obj([("metadata_only", json_str("display"))]))
+    let old = inst_running()
+    let _ = inst_sh(["pkill", "-STOP", "-fx", BLOOD_PROGRAM], "", .None)
+    let done = inst_run_install("v2", [], "", .None, [], "", "sh")
+    log.holds(
+        "an update ends an app that hangs",
+        exit_code(done.status) == 0 && done.stdout.contains("it has stopped") && !inst_vecs_overlap(old, inst_running()),
+        done.stdout,
+    )
+    let desk_ok = obj_map(inst_blood("get_desktop_state", json_obj([("metadata_only", json_str("display"))]))).len() > 0
+    let a_ver = match InstAgent.open() {
+        .Ok(a) => { let v = a.version.clone(); a.kill(); v }
+        .Err(_) => "",
+    }
+    log.holds("and the new version works", desk_ok && a_ver == ctx.next_v, "desk=$desk_ok ver='$a_ver'")
+
+    let _ = inst_sh(["pkill", "-STOP", "-fx", BLOOD_PROGRAM], "", .None)
+    let sock_src = std.path.join(INST_WORK, "sock_fill.c")
+    let sock_bin = std.path.join(INST_WORK, "sock_fill")
+    let _ = write_text_file(sock_src, INST_SOCK_FILLER_C)
+    let cc = inst_sh(["clang", "-O2", sock_src, "-o", sock_bin.clone()], "", .None)
+    if !(cc.status is .Code { code: 0 }) {
+        log.holds("compile sock_fill", false, cc.stderr)
+        return
+    }
+    let fcmd = std.sys.command(sock_bin)
+    fcmd.args = [std.path.join(ctx.settings, "drive.sock")]
+    let fopts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let filler = match (try std.sys.spawn_io(fcmd, fopts)) {
+        .Ok(c) => move c,
+        .Err(e) => { log.holds("spawn sock_fill", false, e.kind.message()); return }
+    }
+    let fbuf = std.bytes.Bytes.new()
+    let deadline = now_ns() + 60_000_000_000
+    let refused_n: i64 = 0
+    while now_ns() < deadline {
+        let _ = try filler.read_stdout_within(mut fbuf, 200_000_000)
+        let txt = fbuf.to_str() catch { std.Malformed { .. } => "" }
+        if (try txt.find("\n")) is .Ok(nl) {
+            refused_n = std.num.parse_i64(txt[0..nl].trim()) catch { std.Malformed => 0, std.Overflow => 0 }
+            break
+        }
+    }
+    log.holds("the queue of the app is full", refused_n > 0, "refused=$refused_n")
+    let stop1 = inst_sh([BLOOD_PROGRAM, "stop"], "", .None)
+    filler.close_stdin()
+    filler.abort()
+    log.holds(
+        "blood-drive stop says that it needed force, and the process is gone",
+        exit_code(stop1.status) == 0 && stop1.stdout.trim() == "Blood Drive stopped. It did not answer, so it was ended by force." && inst_running().is_empty(),
+        "rc=${exit_code(stop1.status)} out='${stop1.stdout.trim()}'",
+    )
+    let stop2 = inst_sh([BLOOD_PROGRAM, "stop"], "", .None)
+    log.check_str("a second stop has nothing to do", stop2.stdout.trim(), "Blood Drive does not run.")
+}
+
+priv fn inst_part_full_disk(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let disk = std.path.join(INST_WORK, "disk")
+    let dmg = std.path.join(INST_WORK, "disk.dmg")
+    if inst_sh_must(["hdiutil", "create", "-size", "24m", "-fs", "HFS+", "-volname", "small", dmg.clone()], "") is .Err(e) {
+        log.holds("hdiutil create", false, e)
+        return
+    }
+    if inst_sh_must(["hdiutil", "attach", "-nobrowse", "-mountpoint", disk.clone(), dmg], "") is .Err(e) {
+        log.holds("hdiutil attach", false, e)
+        return
+    }
+    let _ = root_cmd(["rm", "-rf", INST_APP])
+    let _ = root_cmd(["chmod", "755", "/Applications"])
+    defer {
+        let _ = root_cmd(["chmod", "775", "/Applications"])
+        let _ = inst_sh(["hdiutil", "detach", "-force", disk.clone()], "", .None)
+    }
+
+    let env: Vec<(str, str)> = [("HOME", disk.clone())]
+    let app = std.path.join(disk, "Applications/Blood Drive.app")
+    let done = inst_run_install("v1", [], "", .None, env, "", "sh")
+    let app_exists = std.sys.Fs.exists(app) ?? false
+    let sys_exists = std.sys.Fs.exists(INST_APP) ?? false
+    log.holds(
+        "without the right to write to Applications, the app goes to the person's own folder",
+        exit_code(done.status) == 0 && app_exists && inst_version_of(app) == ctx.first && !sys_exists,
+        "rc=${exit_code(done.status)} exists=$app_exists stderr='${done.stderr}'",
+    )
+
+    let cases: Vec<(u64, str)> = [(2, "The download failed"), (7, "The archive did not unpack")]
+    for c in cases {
+        let (left_mb, words) = c.clone()
+        let free = match inst_df_avail_bytes(disk) { .Ok(b) => b, .Err(_) => 0 }
+        let leave = left_mb * 1_000_000
+        let fill_sz = if free > leave { free - leave } else { 0 }
+        let fill_file = std.path.join(disk, "fill")
+        let _ = write_bytes_file(fill_file, Vec.filled<u8>(fill_sz, 120))
+        let d2 = inst_run_install("v2", [], "", .None, env, "", "sh")
+        let has_w = d2.stderr.contains(words)
+        log.holds("$left_mb MB are free: it stops and says why", exit_code(d2.status) == 1 && has_w, "rc=${exit_code(d2.status)} stderr='${d2.stderr}'")
+        if !has_w { out_println("${d2.stdout}${d2.stderr}") }
+        let ok_stay = inst_version_of(app) == ctx.first && inst_whole(app) && inst_leftovers(std.path.join(disk, "Applications")).is_empty()
+        log.holds("the old app stays whole", ok_stay, "ver='${inst_version_of(app)}' whole=${inst_whole(app)}")
+        let _ = try std.sys.Fs.remove(fill_file)
+    }
+
+    let d3 = inst_run_install("v2", [], "", .None, env, "", "sh")
+    log.holds("with space again, the update works there", exit_code(d3.status) == 0 && inst_version_of(app) == ctx.next_v && d3.stdout.contains(app), d3.stdout)
+    let d4 = inst_run_install("v2", ["--uninstall"], "", .None, env, "", "sh")
+    log.holds("and the uninstall too", exit_code(d4.status) == 0 && !(std.sys.Fs.exists(app) ?? false), d4.stderr)
+}
+
+priv fn inst_as_guest(house: str, line: str) -> std.sys.Output needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-S", "-p", "", "-u", "bdguest", "-H", "env",
+        "HOME=$house", "SHELL=/bin/zsh", "sh", "-c", "cd /; $line",
+    ]
+    match run_with_stdin_capture("sudo", args, "", .None, "$VM_PASSWORD\n", 120) {
+        .Ok(o) => o,
+        .Err(e) => std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: e },
+    }
+}
+
+priv fn inst_part_second_account(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let house = "/private/tmp/bd-guest"
+    let dscl_cmds: Vec<Vec<str>> = [
+        ["dscl", ".", "-create", "/Users/bdguest"],
+        ["dscl", ".", "-create", "/Users/bdguest", "UserShell", "/bin/zsh"],
+        ["dscl", ".", "-create", "/Users/bdguest", "UniqueID", "599"],
+        ["dscl", ".", "-create", "/Users/bdguest", "PrimaryGroupID", "20"],
+        ["dscl", ".", "-create", "/Users/bdguest", "NFSHomeDirectory", house.clone()],
+    ]
+    for w in dscl_cmds { let _ = root_cmd(w) }
+    let _ = root_cmd(["mkdir", "-p", house.clone()])
+    let _ = root_cmd(["chown", "599:20", house.clone()])
+
+    let v_out = inst_as_guest(house, "'$BLOOD_PROGRAM' version")
+    log.check_str("the other account can run the app in Applications", v_out.stdout.trim(), "blood-drive ${ctx.first}")
+
+    let d1 = inst_as_guest(house, "curl -fsSL http://127.0.0.1:$INST_PORT/v1/install.sh | BLOOD_DRIVE_DOWNLOADS=http://127.0.0.1:$INST_PORT/v1 sh -s -- ")
+    let rl = inst_as_guest(house, "readlink $house/.local/bin/blood-drive").stdout.trim()
+    log.holds(
+        "the same version is there for it already, and it gets the command",
+        exit_code(d1.status) == 0 && d1.stdout.contains("is already in $INST_APP") && rl == BLOOD_PROGRAM,
+        "rc=${exit_code(d1.status)} rl='$rl' out='${d1.stdout}'",
+    )
+
+    let d2 = inst_as_guest(house, "curl -fsSL http://127.0.0.1:$INST_PORT/v2/install.sh | BLOOD_DRIVE_DOWNLOADS=http://127.0.0.1:$INST_PORT/v2 sh -s -- ")
+    let own = std.path.join(house, "Applications/Blood Drive.app")
+    let gver = inst_as_guest(house, "$house/.local/bin/blood-drive version").stdout.trim()
+    log.holds("a newer version goes to its own folder", exit_code(d2.status) == 0 && gver == "blood-drive ${ctx.next_v}", "rc=${exit_code(d2.status)} gver='$gver'")
+    if exit_code(d2.status) != 0 { out_println("${d2.stdout}${d2.stderr}") }
+    log.holds("the app of the first account stays", inst_version_of(INST_APP) == ctx.first && inst_whole(INST_APP), "ver='${inst_version_of(INST_APP)}'")
+
+    let d3 = inst_as_guest(house, "curl -fsSL http://127.0.0.1:$INST_PORT/v2/install.sh | BLOOD_DRIVE_DOWNLOADS=http://127.0.0.1:$INST_PORT/v2 sh -s -- --uninstall")
+    let own_exists = std.sys.Fs.exists(own) ?? false
+    log.holds(
+        "its uninstall takes only its own app",
+        exit_code(d3.status) == 0 && d3.stdout.contains("belongs to another account, so it stays") && !own_exists && inst_version_of(INST_APP) == ctx.first,
+        d3.stdout,
+    )
+}
+
+priv fn inst_part_another_signer(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let p0 = inst_permissions()
+    if !(p0.0 && p0.1) {
+        log.holds("both permissions are on before the change", false, "got (${p0.0}, ${p0.1})")
+        return
+    }
+    let mine = std.path.join(INST_WORK, "mine.app")
+    let _ = inst_sh(["mv", INST_APP, mine.clone()], "", .None)
+    let _ = inst_sh(["ditto", std.path.join(INST_WORK, "v3/Blood Drive.app"), INST_APP], "", .None)
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    let p_other = inst_permissions()
+    log.holds("the same id with another signer has no permission", !p_other.0 && !p_other.1, "got (${p_other.0}, ${p_other.1})")
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    let _ = try std.sys.Fs.remove_tree(INST_APP)
+    let _ = inst_sh(["mv", mine, INST_APP], "", .None)
+    let p_back = inst_permissions()
+    log.holds("the first app still has both", p_back.0 && p_back.1, "got (${p_back.0}, ${p_back.1})")
+
+    inst_keep_rows()
+    let _ = inst_run_install("v3", [], "", .None, [], INST_KILLED_HOOK, "sh")
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    let r1 = inst_rows()
+    let p1 = inst_permissions()
+    log.holds("a run killed after the change of the signer leaves entries that do nothing", inst_version_of(INST_APP) == ctx.last_v && r1.len() == 2 && !p1.0 && !p1.1, "ver='${inst_version_of(INST_APP)}' rows=${r1.len()}")
+
+    let d1 = inst_run_install("v3", [], "", .None, [], "", "sh")
+    let r2 = inst_rows()
+    log.holds("the next run takes them away and says so", exit_code(d1.status) == 0 && d1.stdout.contains("is already in") && d1.stdout.contains("wants both permissions again") && r2.len() == 0, d1.stdout)
+    let d_more = inst_run_install("v3", [], "", .None, [], "", "sh")
+    log.check_bool("one more run says nothing of that", d_more.stdout.contains("permissions again"), false)
+
+    let _ = inst_run_install("v1", [], "", .None, [], "", "sh")
+    inst_put_rows()
+    let p_restored = inst_permissions()
+    log.holds("both permissions are back for the first signer", p_restored.0 && p_restored.1, "got (${p_restored.0}, ${p_restored.1})")
+
+    let d2 = inst_run_install("v3", [], "", .None, [], "", "sh")
+    log.holds("an update of another signer says that macOS asks again", exit_code(d2.status) == 0 && d2.stdout.contains("wants both permissions again") && inst_version_of(INST_APP) == ctx.last_v, d2.stdout)
+    log.check_i64("and the dead entries are gone from the list", inst_rows().len().to_i64(), 0)
+    let p_new = inst_permissions()
+    log.holds("the new app says that both are missing", !p_new.0 && !p_new.1, "got (${p_new.0}, ${p_new.1})")
+    log.check_i64("no dialog came", inst_dialogs_count(), 0)
+}
+
+priv fn inst_part_other_programs(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, VmMac } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let _ = try std.sys.Fs.remove(ctx.link)
+    let mine_sh = "#!/bin/sh\necho mine\n"
+    let _ = write_text_file(ctx.link, mine_sh)
+    let _ = vm_chmod(ctx.link, 493) // 0o755
+    let d1 = inst_run_install("v1", [], "", .None, [], "", "sh")
+    log.holds("a program of the person stays, and the installer says so", exit_code(d1.status) == 0 && d1.stdout.contains("is another program, so it stays") && read_text_or(ctx.link, "") == mine_sh, d1.stdout)
+    let _ = try std.sys.Fs.remove(ctx.link)
+
+    let custom_bin = std.path.join(INST_WORK, "bin")
+    let custom_link = std.path.join(custom_bin, "blood-drive")
+    let d2 = inst_run_install("v1", ["--no-modify-path", "--bin-dir", custom_bin.clone()], "", .None, [("ZDOTDIR", INST_WORK)], "", "sh")
+    let rl = std.sys.Fs.read_link(custom_link) catch { std.sys.IoError { .. } => "" }
+    let zdot = std.sys.Fs.exists(std.path.join(INST_WORK, ".zshrc")) ?? false
+    log.holds("another folder for the command, and no line for the PATH", exit_code(d2.status) == 0 && rl == BLOOD_PROGRAM && !zdot && d2.stdout.contains("\"$custom_link\" permissions"), "rl='$rl' zdot=$zdot")
+
+    let d3 = inst_run_install("v1", ["--uninstall"], "", .None, [], "", "sh")
+    let link_lexists = (try std.sys.Fs.lstat(custom_link)).is_ok()
+    let links_exists = std.sys.Fs.exists(std.path.join(ctx.settings, "links")) ?? false
+    log.holds("the uninstall finds that link without the option", exit_code(d3.status) == 0 && !link_lexists && d3.stdout.contains("Removed $custom_link") && !links_exists, d3.stdout)
+
+    let _ = inst_run_install("v1", ["--bin-dir", custom_bin.clone(), "--no-modify-path"], "", .None, [], "", "sh")
+    let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let both = "$custom_bin:${ctx.home}/.local/bin:$cur_path"
+    let d4 = inst_run_install("v1", [], "", .None, [("PATH", both.clone())], "", "sh")
+    log.check_bool("a second link to the same app is no other program", d4.stdout.contains("another program"), false)
+
+    let _ = try std.sys.Fs.remove(custom_link)
+    let _ = write_text_file(custom_link, mine_sh)
+    let _ = vm_chmod(custom_link, 493)
+    let d5 = inst_run_install("v1", [], "", .None, [("PATH", both)], "", "sh")
+    log.holds("a program that is really another one gets named", d5.stdout.contains("finds $custom_link first, which is another program"), d5.stdout)
+    let _ = inst_run_install("v1", ["--uninstall"], "", .None, [], "", "sh")
+    log.check_str("and the uninstall leaves it", read_text_or(custom_link, ""), mine_sh)
+
+    let _ = inst_run_install("v1", [], "", .None, [], "", "sh")
+    let kept_app = std.path.join(INST_WORK, "kept.app")
+    let _ = inst_sh(["mv", INST_APP, kept_app], "", .None)
+    let contents = std.path.join(INST_APP, "Contents")
+    let _ = try std.sys.Fs.make_dir_all(contents)
+    let plist_path = std.path.join(contents, "Info.plist")
+    let _ = write_text_file(plist_path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.example.other</string></dict></plist>")
+    let d6 = inst_run_install("v1", [], "", .None, [], "", "sh")
+    let c_names: Vec<str> = []
+    for e in (std.sys.Fs.list(contents) ?? []) { c_names.push(e.name.clone()) }
+    log.holds("another app with the same name stays", exit_code(d6.status) == 1 && d6.stderr.contains("is another app") && c_names == ["Info.plist"], d6.stderr)
+
+    let _ = try std.sys.Fs.remove(plist_path)
+    let d7 = inst_run_install("v1", [], "", .None, [("BLOOD_DRIVE_DOWNLOADS", "file://$INST_SITE/v1")], "", "sh")
+    log.holds("half an app gets repaired", exit_code(d7.status) == 0 && inst_whole(INST_APP) && inst_version_of(INST_APP) == ctx.first, d7.stderr)
+}
+
+priv fn inst_part_uninstall(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    if inst_present("v1", ctx.first) is .Err(e) { log.holds("present v1", false, e); return }
+    let before = inst_permissions()
+    let kept_keys = set_to_sorted_vec(inst_map_keys(inst_rows()))
+    let _ = inst_blood("set_config", json_obj([("max_image_dimension", json_i64(900))]))
+    let agent = match InstAgent.open() {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("open InstAgent", false, e); return }
+    }
+    let text = std.sys.Fs.read(std.path.join(INST_SITE, "v1/install.sh")) catch { std.sys.IoError { .. } => [] }
+    let tail_bad: Vec<u64> = []
+    if text.len() > 60 {
+        for n in (text.len() - 60)..(text.len() - 1) {
+            let prefix = std.text.from_utf8(text.slice(0, n)) catch { std.Malformed { .. } => "" }
+            if run_with_stdin_capture("sh", ["-s", "--", "--uninstall"], "", .None, prefix, 30) is .Ok(o) {
+                if !o.stdout.is_empty() { tail_bad.push(n) }
+            }
+        }
+    }
+    log.holds("a cut script removes nothing", tail_bad.is_empty() && inst_whole(INST_APP), "tail_bad=${tail_bad.len()}")
+
+    let d1 = inst_run_install("v1", ["--uninstall"], "", .None, [], "", "sh")
+    let app_exists = std.sys.Fs.exists(INST_APP) ?? false
+    let link_lexists = (try std.sys.Fs.lstat(ctx.link)).is_ok()
+    log.holds("one command removes the app and the command", exit_code(d1.status) == 0 && !app_exists && !link_lexists && inst_leftovers("/Applications").is_empty(), d1.stderr)
+    let ended = agent.ends()
+    let pg = inst_sh(["pgrep", "-x", "blood-drive"], "", .None).stdout
+    log.holds("the agent's command ends, and nothing runs", ended == "1" && pg.is_empty(), "ended='$ended' pg='$pg'")
+    let stays_ok = d1.stdout.contains("settings and limits stay") && d1.stdout.contains("two permissions") && d1.stdout.contains("settings of your agent") && d1.stdout.contains("--purge")
+    log.holds("it says what stays", stays_ok, d1.stdout)
+    let set_exists = std.sys.Fs.exists(std.path.join(ctx.settings, "settings.json")) ?? false
+    let now_keys = set_to_sorted_vec(inst_map_keys(inst_rows()))
+    log.holds("the settings and the permissions are there", set_exists && now_keys == kept_keys, "set=$set_exists")
+
+    let d2 = inst_run_install("v1", ["--uninstall"], "", .None, [], "", "sh")
+    log.holds("a second one has nothing to do", exit_code(d2.status) == 0 && d2.stdout.contains("is not here"), d2.stdout)
+
+    let _ = inst_run_install("v1", [], "", .None, [], "", "sh")
+    let p_again = inst_permissions()
+    log.holds("a new installation has its permissions again", p_again.0 == before.0 && p_again.1 == before.1, "got (${p_again.0},${p_again.1})")
+
+    let d3 = inst_run_install("v1", ["--uninstall", "--purge"], "", .None, [], "", "sh")
+    log.holds("with --purge, the settings and the permissions go too", exit_code(d3.status) == 0 && !(std.sys.Fs.exists(INST_APP) ?? false) && !(std.sys.Fs.exists(ctx.settings) ?? false) && inst_rows().len() == 0, d3.stderr)
+
+    let _ = inst_run_install("v1", [], "", .None, [], "", "sh")
+    if inst_start_update("slow/v2") is .Ok(work) {
+        sleep_ms(1500)
+        let _ = vm_killpg(work.pid().to_i32(), SIGKILL)
+        let _ = try work.wait()
+    }
+    let left_cnt = inst_leftovers("/Applications").len()
+    let _ = inst_run_install("v1", ["--uninstall", "--purge"], "", .None, [], "", "sh")
+    log.holds("the uninstall takes the folder of a killed update too", left_cnt == 1 && inst_leftovers("/Applications").is_empty(), "left=$left_cnt")
+}
+
+priv fn inst_part_busy_agents(mut log: CheckLog, ctx: InstCtx) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let wrong: Vec<str> = []
+    let v2_hash = inst_build_hash("v2")
+    for n in 0..4 {
+        let _ = inst_present("v1", ctx.first)
+        let stop_flag = Shared.new_atomic<bool>(false)
+        let done_rc: u8 = 1
+        let done_err = ""
+        scope {
+            let t0 = fork { inst_busy_worker(stop_flag.share()) }
+            let t1 = fork { inst_busy_worker(stop_flag.share()) }
+            let t2 = fork { inst_busy_worker(stop_flag.share()) }
+            sleep_ms(1000)
+            let done = inst_run_install("v2", [], "", .None, [], "", "sh")
+            done_rc = exit_code(done.status)
+            done_err = done.stderr.clone()
+            sleep_ms(1000)
+            stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+            let () = t0.join_ok()
+            let () = t1.join_ok()
+            let () = t2.join_ok()
+        }
+        Shared.release_atomic(move stop_flag)
+        let pids = inst_running()
+        let codes: Vec<u8> = []
+        for p in pids {
+            let r = inst_sh(["codesign", "--verify", "-R", "=cdhash H\"$v2_hash\"", p.clone()], "", .None)
+            codes.push(exit_code(r.status))
+        }
+        let ver = match InstAgent.open() {
+            .Ok(a) => { let v = a.version.clone(); a.kill(); v }
+            .Err(_) => "",
+        }
+        if done_rc != 0 || codes != [0u8] || ver != ctx.next_v {
+            wrong.push("n=$n rc=$done_rc codes=${codes.len()} ver='$ver' err='$done_err'")
+        }
+    }
+    log.holds("4 updates under calls: one process runs, and it is the new version", wrong.is_empty(), std.text.join(wrong, " | "))
+
+    let wrong2: Vec<str> = []
+    for n in 0..6 {
+        let _ = inst_run_install("v1", [], "", .None, [], "", "sh")
+        let stop_flag = Shared.new_atomic<bool>(false)
+        let done_rc: u8 = 1
+        let done_err = ""
+        scope {
+            let t0 = fork { inst_busy_worker(stop_flag.share()) }
+            let t1 = fork { inst_busy_worker(stop_flag.share()) }
+            let t2 = fork { inst_busy_worker(stop_flag.share()) }
+            sleep_ms(1000)
+            let done = inst_run_install("v1", ["--uninstall", "--purge"], "", .None, [], "", "sh")
+            done_rc = exit_code(done.status)
+            done_err = done.stderr.clone()
+            sleep_ms(1000)
+            stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+            let () = t0.join_ok()
+            let () = t1.join_ok()
+            let () = t2.join_ok()
+        }
+        Shared.release_atomic(move stop_flag)
+        sleep_ms(2000)
+        let pg = inst_sh(["pgrep", "-lf", "MacOS/blood-drive"], "", .None).stdout
+        let app_e = std.sys.Fs.exists(INST_APP) ?? false
+        let set_e = std.sys.Fs.exists(ctx.settings) ?? false
+        let left = inst_leftovers("/Applications")
+        if done_rc != 0 || !pg.is_empty() || app_e || set_e || !left.is_empty() {
+            wrong2.push("n=$n rc=$done_rc pg='$pg' app=$app_e set=$set_e left=${left.len()} err='$done_err'")
+        }
+    }
+    log.holds("6 uninstalls under calls: nothing runs, and nothing is there", wrong2.is_empty(), std.text.join(wrong2, " | "))
+}
+
+pub fn cmd_installer(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let chosen = match inst_select_parts(args) {
+        .Ok(c) => c,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let home = home_dir()
+    let drive = drive_home()
+    let settings = std.path.join(home, "Library/Application Support/Blood Drive")
+    let link = std.path.join(home, ".local/bin/blood-drive")
+
+    let first = inst_sh(["plutil", "-extract", "CFBundleShortVersionString", "raw", std.path.join(drive, "app/Contents/Info.plist")], "", .None).stdout.trim()
+    let (next_v, last_v) = match inst_next_versions(first) {
+        .Ok(p) => p,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let ctx = InstCtx {
+        first: first,
+        next_v: next_v,
+        last_v: last_v,
+        home: home.clone(),
+        drive: drive.clone(),
+        link: link,
+        settings: settings.clone(),
+    }
+
+    // Prepare undo.sh and save settings (excluding *.sock)
+    let undo_src = std.path.join(drive, "vm/guest/undo_installer.sh")
+    let undo_dst = std.path.join(drive, "undo.sh")
+    let _ = try std.sys.Fs.copy_file(undo_src, undo_dst)
+    let _ = inst_sh(["sh", undo_dst.clone()], "", .None)
+    let _ = try std.sys.Fs.copy_file(undo_src, undo_dst)
+    if std.sys.Fs.exists(settings) ?? false {
+        let kept_dir = std.path.join(drive, "kept-settings")
+        let _ = try std.sys.Fs.remove_tree(kept_dir)
+        let _ = copy_tree(settings, kept_dir)
+        for e in (std.sys.Fs.list(kept_dir) ?? []) {
+            if e.name.ends_with(".sock") {
+                let _ = try std.sys.Fs.remove(std.path.join(kept_dir, e.name))
+            }
+        }
+    }
+    defer {
+        let _ = inst_sh(["sh", undo_dst.clone()], "", .None)
+    }
+
+    let _ = root_cmd(["rm", "-rf", INST_APP])
+    let _ = try std.sys.Fs.make_dir_all(INST_SITE)
+    if inst_sh_must(["security", "create-keychain", "-p", "x", INST_KEYS], "") is .Err(e) { err_println(e); return 1 }
+    if inst_sh_must(["security", "unlock-keychain", "-p", "x", INST_KEYS], "") is .Err(e) { err_println(e); return 1 }
+    if inst_sh_must(["security", "set-keychain-settings", INST_KEYS], "") is .Err(e) { err_println(e); return 1 }
+    let login_kc = std.path.join(home, "Library/Keychains/login.keychain-db")
+    if inst_sh_must(["security", "list-keychains", "-d", "user", "-s", INST_KEYS, login_kc], "") is .Err(e) { err_println(e); return 1 }
+
+    let ours = match inst_signer("Blood Drive Test") {
+        .Ok(h) => h,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let other = match inst_signer("Somebody Else") {
+        .Ok(h) => h,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    match inst_package(ctx, "v1", ctx.first, ours) {
+        .Ok(s) => out_print(s),
+        .Err(e) => { err_println(e); return 1 }
+    }
+    if inst_package(ctx, "v2", ctx.next_v, ours) is .Err(e) { err_println(e); return 1 }
+    if inst_package(ctx, "v3", ctx.last_v, other) is .Err(e) { err_println(e); return 1 }
+
+    let srv_sh = Shared.new_mutex(InstServerState { site_dir: INST_SITE, asked: [], stop: false })
+    let ready_ch = std.sync.Channel.new<bool>(1)
+    let log = CheckLog.new()
+    scope {
+        let srv_task = fork { inst_server_serve(ready_ch.sink(), srv_sh.share(), INST_PORT) }
+        let ok = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+        if !ok {
+            err_println("installer HTTP server failed to bind port $INST_PORT")
+            Shared.with_mutex(srv_sh, { mut st => st.stop = true })
+            let () = srv_task.join_ok()
+            log.holds("start HTTP server", false, "port $INST_PORT")
+        } else {
+            let _ = inst_sh(["open", "-g", "-a", "Finder", "/Applications"], "", .None)
+            sleep_ms(1000)
+            for name in chosen {
+                out_println("-- $name")
+                match name {
+                    "cut_script" => inst_part_cut_script(mut log, srv_sh),
+                    "first_install" => inst_part_first_install(mut log, ctx, srv_sh),
+                    "permissions_once" => inst_part_permissions_once(mut log, ctx),
+                    "update_from_terminal" => inst_part_update_from_terminal(mut log, ctx),
+                    "same_version" => inst_part_same_version(mut log, ctx, srv_sh),
+                    "failures" => inst_part_failures(mut log, ctx),
+                    "stopped_early" => inst_part_stopped_early(mut log, ctx),
+                    "stopped_after_the_change" => inst_part_stopped_after_change(mut log, ctx),
+                    "hung_app" => inst_part_hung_app(mut log, ctx),
+                    "full_disk" => inst_part_full_disk(mut log, ctx),
+                    "second_account" => inst_part_second_account(mut log, ctx),
+                    "another_signer" => inst_part_another_signer(mut log, ctx),
+                    "other_programs" => inst_part_other_programs(mut log, ctx),
+                    "uninstall" => inst_part_uninstall(mut log, ctx),
+                    "busy_agents" => inst_part_busy_agents(mut log, ctx),
+                    _ => log.holds("unknown part $name", false, "not implemented"),
+                }
+            }
+            Shared.with_mutex(srv_sh, { mut st => st.stop = true })
+            let () = srv_task.join_ok()
+        }
+    }
+    Shared.release_mutex(move srv_sh)
+    std.sync.Channel.release(move ready_ch)
+    log.finish()
+}

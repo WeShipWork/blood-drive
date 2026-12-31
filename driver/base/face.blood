@@ -1,0 +1,215 @@
+namespace drive
+
+// Reads the letters of a TrueType font as shapes, for the name under a cursor on a system that writes no text for us. A font comes from
+// outside, so each number that it holds can be wrong: a place behind the end of the file reads as zero, and each loop has an end.
+
+pub struct Face {
+    file: Vec<u8>
+    /// Letters are drawn in this many units for the height of one line.
+    units: f64
+    pub rise: f64
+    pub fall: f64
+    /// Where the tables begin.
+    signs: u64
+    places: u64
+    shapes: u64
+    widths: u64
+    /// Whether a place has four bytes, how many letters have a width of their own, and how many letters there are.
+    long: bool
+    wide: u64
+    count: u64
+}
+
+/// The font at `index` of a file, or nothing when it is not TrueType.
+pub fn Face.read(move file: Vec<u8>, index: u64) -> Option<Face> {
+    let at: u64 = 0
+    // Several fonts in one file.
+    if file.len() > 12 && file[0..4] == std.bytes.of_str("ttcf") {
+        if index >= be32(file, 8) { return .None }
+        at = be32(file, 12 + index * 4)
+    }
+    let (head, lines, letters) = (font_table(file, at, "head"), font_table(file, at, "hhea"), font_table(file, at, "maxp"))
+    let (map, places, shapes, widths) = (font_table(file, at, "cmap"), font_table(file, at, "loca"), font_table(file, at, "glyf"), font_table(file, at, "hmtx"))
+    let all: Vec<u64> = [head, lines, letters, map, places, shapes, widths]
+    if all.contains(0) { return .None }
+    let units = be16(file, head + 18).to_f64()
+    let signs = sign_table(file, map)
+    if units < 16.0 || signs == 0 { return .None }
+    let (rise, fall, long, wide, count) = (signed(file, lines + 4) / units, -signed(file, lines + 6) / units, be16(file, head + 50) != 0, be16(file, lines + 34), be16(file, letters + 4))
+    if wide == 0 { return .None }
+    .Some(Face { file: move file, units, rise, fall, signs, places, shapes, widths, long, wide, count })
+}
+
+priv fn font_table(file: [u8], at: u64, name: str) -> u64 {
+    for i in 0..be16(file, at + 4) {
+        let row = at + 12 + i * 16
+        if row + 16 <= file.len() && file[row..row + 4] == std.bytes.of_str(name) { return be32(file, row + 8) }
+    }
+    0
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { if at + 2 > b.len() { 0 } else { b[at].to_u64() * 256 + b[at + 1].to_u64() } }
+priv fn be32(b: [u8], at: u64) -> u64 { be16(b, at) * 65536 + be16(b, at + 2) }
+priv fn signed(b: [u8], at: u64) -> f64 { let v = be16(b, at).to_i64(); (if v > 32767 { v - 65536 } else { v }).to_f64() }
+
+/// The table that knows the most letters of Unicode, in one of the two layouts that all fonts have.
+priv fn sign_table(file: [u8], map: u64) -> u64 {
+    let best: u64 = 0
+    for i in 0..be16(file, map + 2) {
+        let row = map + 4 + i * 8
+        let (platform, at) = (be16(file, row), map + be32(file, row + 4))
+        if platform != 0 && platform != 3 { continue }
+        match be16(file, at) { 12 => return at, 4 => best = at, _ => {} }
+    }
+    best
+}
+
+/// The number of the picture for a letter, or 0 when the font has none.
+pub fn Face.glyph(f: Face, letter: u32) -> u64 {
+    let (b, at, c) = (f.file.view_of(), f.signs, letter.to_u64())
+    if be16(b, at) == 12 {
+        let (low, high) = (0u64, be32(b, at + 12))
+        while low < high {
+            let mid = (low + high) / 2
+            let row = at + 16 + mid * 12
+            if c < be32(b, row) { high = mid } else if c > be32(b, row + 4) { low = mid + 1 } else { return be32(b, row + 8) + c - be32(b, row) }
+        }
+        return 0
+    }
+    if c > 65535 { return 0 }
+    let two = be16(b, at + 6)
+    for i in 0..two / 2 {
+        let end = at + 14 + i * 2
+        if c > be16(b, end) { continue }
+        let (first, shift, far) = (end + two + 2, end + 2 * two + 2, end + 3 * two + 2)
+        if c < be16(b, first) { return 0 }
+        let jump = be16(b, far)
+        if jump == 0 { return (c + be16(b, shift)) % 65536 }
+        let g = be16(b, far + jump + (c - be16(b, first)) * 2)
+        return if g == 0 { 0 } else { (g + be16(b, shift)) % 65536 }
+    }
+    0
+}
+
+/// How far the next letter lies behind this one, as a share of the size.
+pub fn Face.advance(f: Face, glyph: u64) -> f64 { be16(f.file.view_of(), f.widths + std.num.min(glyph, f.wide - 1) * 4).to_f64() / f.units }
+
+/// The shape of a letter for a size of 1, with its line at height 0. Down is positive, as on the screen.
+pub fn Face.shape(f: Face, glyph: u64) -> Vec<Bend> { f.shape_in(glyph, 0) }
+
+priv fn Face.place(f: Face, n: u64) -> u64 { if f.long { be32(f.file.view_of(), f.places + n * 4) } else { be16(f.file.view_of(), f.places + n * 2) * 2 } }
+
+priv fn Face.shape_in(f: Face, glyph: u64, depth: u64) -> Vec<Bend> {
+    let out: Vec<Bend> = []
+    if glyph >= f.count || depth > 4 { return out }
+    let b = f.file.view_of()
+    let (start, end) = (f.place(glyph), f.place(glyph + 1))
+    if end <= start { return out }
+    let at = f.shapes + start
+    let rings = signed(b, at)
+    if rings < 0.0 { return f.shape_of_parts(at + 10, depth) }
+    let n = rings.to_u64()
+    if n == 0 { return out }
+    let points = be16(b, at + 10 + (n - 1) * 2) + 1
+    let read = at + 10 + n * 2
+    read += 2 + be16(b, read)
+    let marks: Vec<u8> = []
+    while marks.len() < points && read < b.len() {
+        let mark = b[read]
+        read += 1
+        marks.push(mark)
+        if mark & 8 != 0 && read < b.len() {
+            for _ in 0..b[read] { marks.push(mark) }
+            read += 1
+        }
+    }
+    if marks.len() < points { return out }
+    // First all steps to the right, then all steps up.
+    let (xs, ys): (Vec<f64>, Vec<f64>) = ([], [])
+    for (short, same) in [(2u8, 16u8), (4u8, 32u8)] {
+        let now = 0.0
+        for i in 0..points {
+            if marks[i] & short != 0 {
+                let step = if read < b.len() { b[read].to_f64() } else { 0.0 }
+                read += 1
+                now += if marks[i] & same != 0 { step } else { -step }
+            } else if marks[i] & same == 0 { now += signed(b, read); read += 2 }
+            if short == 2 { xs.push(now / f.units) } else { ys.push(-now / f.units) }
+        }
+    }
+    let first: u64 = 0
+    for r in 0..n {
+        let last = be16(b, at + 10 + r * 2)
+        if last < first || last >= points { break }
+        ring_of([(Point { x: xs[i], y: ys[i] }, marks[i] & 1 != 0) for i in first..last + 1], mut out)
+        first = last + 1
+    }
+    out
+}
+
+/// One closed line. Between two points beside the line lies one on it, right in the middle.
+priv fn ring_of(all: Vec<(Point, bool)>, mut out: Vec<Bend>) {
+    let n = all.len()
+    if n < 2 { return }
+    let begin = all.find_index({ p => p.1 })
+    let start = match begin { .Some(i) => all[i].0, .None => all[0].0.toward(all[n - 1].0, 0.5) }
+    let skip = match begin { .Some(i) => i + 1, .None => 0 }
+    out.push(bend('M', start, start, start))
+    let now = start
+    let beside: Option<Point> = .None
+    for i in 0..(if begin.is_some() { n - 1 } else { n }) {
+        let (p, on) = all[(skip + i) % n]
+        match beside {
+            .None => if on { out.push(bend('L', p, p, p)); now = p } else { beside = .Some(p) }
+            .Some(by) => {
+                let to = if on { p } else { by.toward(p, 0.5) }
+                out.push(bow_to(now, by, to))
+                now = to
+                beside = if on { .None } else { .Some(p) }
+            }
+        }
+    }
+    if beside is .Some(by) { out.push(bow_to(now, by, start)) }
+    out.push(bend('Z', start, start, start))
+}
+
+/// A curve with one handle, as TrueType has it, as one with two.
+priv fn bow_to(from: Point, by: Point, to: Point) -> Bend { bend('C', from.toward(by, 2.0 / 3.0), to.toward(by, 2.0 / 3.0), to) }
+
+/// A letter that is made of others, such as one with an accent.
+priv fn Face.shape_of_parts(f: Face, move at: u64, depth: u64) -> Vec<Bend> {
+    let b = f.file.view_of()
+    let out: Vec<Bend> = []
+    for _ in 0..16u64 {
+        let (marks, part) = (be16(b, at), be16(b, at + 2))
+        at += 4
+        let by = Point { x: 0.0, y: 0.0 }
+        if marks & 1 != 0 {
+            if marks & 2 != 0 { by = Point { x: signed(b, at) / f.units, y: -signed(b, at + 2) / f.units } }
+            at += 4
+        } else {
+            let both = be16(b, at)
+            if marks & 2 != 0 { by = Point { x: small_step(both / 256) / f.units, y: -small_step(both % 256) / f.units } }
+            at += 2
+        }
+        let (xx, xy, yx, yy) = (1.0f64, 0.0f64, 0.0f64, 1.0f64)
+        if marks & 8 != 0 { xx = font_share(b, at); yy = xx; at += 2 } else if marks & 64 != 0 { xx = font_share(b, at); yy = font_share(b, at + 2); at += 4 } else if marks & 128 != 0 {
+            xx = font_share(b, at)
+            xy = font_share(b, at + 2)
+            yx = font_share(b, at + 4)
+            yy = font_share(b, at + 6)
+            at += 8
+        }
+        for one in f.shape_in(part, depth + 1) {
+            let made = one
+            // The font counts up, and these points count down.
+            for i in 0..3u64 { made.to[i] = Point { x: xx * one.to[i].x - yx * one.to[i].y + by.x, y: yy * one.to[i].y - xy * one.to[i].x + by.y } }
+            out.push(made)
+        }
+        if marks & 32 == 0 { break }
+    }
+    out
+}
+
+priv fn small_step(v: u64) -> f64 { (if v > 127 { v.to_i64() - 256 } else { v.to_i64() }).to_f64() }
+priv fn font_share(b: [u8], at: u64) -> f64 { signed(b, at) / 16384.0 }

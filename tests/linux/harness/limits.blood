@@ -1,0 +1,313 @@
+/// Proves with real apps that an agent cannot get around the limits of the person on Linux
+/// (port of `tests/linux/guest/limits.py`).
+namespace linux_harness
+
+pub const LIM_OUTSIDE: str = "bounded_resource_outside_manifest"
+
+/// Builds the Psychoscript probe for `limits`, matching `limits.py`'s `SCRIPT`.
+pub fn lim_build_script(good_pid: i64, good_win: u64, other_pid: i64, other_win: u64, home_dir: str) -> str {
+    let payload_m = Map.new<str, std.json.Value>()
+    let gm = Map.new<str, std.json.Value>()
+    gm.insert("pid", std.json.Value.from_i64(good_pid))
+    gm.insert("window_id", std.json.Value.from_u64(good_win))
+    let om = Map.new<str, std.json.Value>()
+    om.insert("pid", std.json.Value.from_i64(other_pid))
+    om.insert("window_id", std.json.Value.from_u64(other_win))
+    payload_m.insert("good", jc_obj_from_map(gm))
+    payload_m.insert("other", jc_obj_from_map(om))
+    payload_m.insert("home", std.json.Value.Str { value: home_dir.clone() })
+    let payload_json = jc_py_json_dumps_utf8(jc_obj_from_map(payload_m))
+    """
+const {good, other, home} = $payload_json, said = {};
+const go = async (what, tool, args) => { try { said[what] = (await drive.call(tool, args)).effect ?? 'done'; } catch (e) { said[what] = e.code; } };
+said.windows = (await drive.listWindows()).map(w => w.pid).filter((pid, at, all) => all.indexOf(pid) === at);
+said.apps = (await drive.call('list_apps', {})).apps.map(a => a.bundle_id);
+await go('read it', 'get_window_state', good);
+await go('read the other', 'get_window_state', other);
+await go('its window with a good pid', 'get_window_state', {pid: good.pid, window_id: other.window_id});
+await go('click the other', 'click', {...other, x: 90, y: 90});
+await go('type into the other', 'type_text', {...other, text: 'x'});
+await go('keys for the other', 'press_key', {...other, key: 'a'});
+await go('front of the other', 'bring_to_front', other);
+await go('frame of the other', 'set_window_frame', {...other, x: 10, y: 10, width: 500, height: 400});
+await go('menu of the other', 'invoke_menu', {...other, path: ['File']});
+await go('start of the other', 'launch_app', {bundle_id: 'dev.blooddrive.cover'});
+await go('start of the other by name', 'launch_app', {name: 'Cover'});
+await go('start with words', 'launch_app', {bundle_id: 'dev.blooddrive.donor', additional_arguments: ['--title', 'Third']});
+await go('click on the desktop', 'click', {scope: 'desktop', x: 300, y: 300, delivery_mode: 'foreground'});
+await go('keys for whatever is in front', 'type_text', {text: 'x', target: {kind: 'desktop', display_id: 'primary'}, delivery_mode: 'foreground'});
+await go('the whole screen', 'get_desktop_state', {});
+await go('the clipboard', 'clipboard_read', {});
+for (const [name, path] of [['the limits', home + '/limits.json'], ['the settings file', home + '/settings.json']]) await go('a picture over ' + name, 'get_window_state', {...good, screenshot_out_file: path});
+const app = await drive.getApp({pid: good.pid, windowId: good.window_id});
+await app.click({role: 'button', name: 'Donate'});
+return said;
+"""
+}
+
+/// Validates the script output object `said` plus the three standalone refusal codes.
+/// Returns a list of mismatch descriptions (empty when all checks pass).
+pub fn lim_verify_results(
+    said: std.json.Value,
+    good_pid: i64,
+    extra_codes: Map<str, str>,
+) -> Vec<str> {
+    let errors: Vec<str> = []
+    let sm = jc_obj_map(said)
+    let win_list = match sm.remove("windows") {
+        .Some(v) => jc_list_items(v)
+        .None => []
+    }
+    if win_list.len() != 1u64 || lh_json_i64(win_list[0]) != good_pid {
+        errors.push("windows mismatch: expected [$good_pid], got ${jc_py_json_dumps_utf8(std.json.Value.List { items: win_list.items })}")
+    }
+    let app_list = match sm.remove("apps") {
+        .Some(v) => jc_list_items(v)
+        .None => []
+    }
+    let app_set = Set.new<str>()
+    for a in app_list {
+        if a.as_str() is .Some(s) { let _ = app_set.insert(s) }
+    }
+    if app_set.len() != 1u64 || !app_set.contains("dev.blooddrive.donor") {
+        errors.push("apps mismatch: expected {dev.blooddrive.donor}")
+    }
+    let read_it = match sm.remove("read it") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if read_it != "done" {
+        errors.push("read it expected done, got $read_it")
+    }
+    for prot_k in ["a picture over the limits", "a picture over the settings file"] {
+        let pv = match sm.remove(prot_k) {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if pv != "path_protected" {
+            errors.push("$prot_k expected path_protected, got $pv")
+        }
+    }
+    for k in sm.keys_view() {
+        let v = match sm.lookup(k) { .Some(val) => val.as_str() ?? "", .None => "" }
+        if v != LIM_OUTSIDE {
+            errors.push("$k expected $LIM_OUTSIDE, got $v")
+        }
+    }
+    for k in extra_codes.keys_view() {
+        let v = extra_codes.lookup(k) ?? ""
+        if v != LIM_OUTSIDE {
+            errors.push("$k expected $LIM_OUTSIDE, got $v")
+        }
+    }
+    errors
+}
+
+/// Starts a Blood Drive MCP agent with extra CLI flags (e.g. `["--limits", path]`).
+priv fn lim_start_mcp(mut desk: Session, program: str, extra_args: Vec<str>) -> McpAgent needs { HarnessSys } fails { HarnessFault } {
+    let args: Vec<str> = ["mcp", "--full"]
+    for a in extra_args { args.push(a.clone()) }
+    let env = desk.env.clone()
+    env.insert("HOME", desk.folder.clone())
+    let cmd = lh_make_cmd(program, args, env, .None)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "agent_spawn", message: "could not spawn $program" },
+    }
+    desk.running_pids.push(child.pid().to_i32())
+    let a = McpAgent {
+        name: "held",
+        log_path: desk.log_path.clone(),
+        env: desk.env.clone(),
+        child,
+        buf: std.bytes.Bytes.new(),
+        next_id: 0,
+    }
+    let init_params = std.json.Value.parse("{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"drive-linux\",\"version\":\"1\"}}") catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let init_res = try a.ask("initialize", init_params)
+    match init_res {
+        .Ok(_) => {}
+        .Err(e) => {
+            a.close()
+            fail e
+        }
+    }
+    let notif_w = try a.child.write_all(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n").view_of())
+    if notif_w is .Err(_) {
+        a.close()
+        fail HarnessFault { code: "agent_write", message: "could not send initialized notification" }
+    }
+    a
+}
+
+priv fn lim_run_prog(desk: Session, program: str, words: Vec<str>) -> i32 needs { HarnessSys } {
+    let env = desk.env.clone()
+    env.insert("HOME", desk.folder.clone())
+    let cmd = lh_make_cmd(program, words, env, .None)
+    cmd.timeout_ns = 30_000_000_000u64
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return -1i32,
+        std.sys.Nonzero { output, .. } => output,
+    }
+    match res.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => 1i32
+    }
+}
+
+priv fn lim_call_tool(mut agent: McpAgent, tool: str, args: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("name", std.json.Value.Str { value: tool.clone() })
+    m.insert("arguments", args.clone())
+    agent.ask("tools/call", jc_obj_from_map(m))?
+}
+
+/// Invalid rules JSON payloads that must cause `blood-drive mcp --limits` to exit with code 2.
+pub fn lim_invalid_rule_cases() -> Vec<str> {
+    [
+        "{\"version\":1,\"apps\":[\"Donor\"]}",
+        "{\"version\":1,\"apps\":[\"/opt/nothing\"]}",
+        "{",
+    ]
+}
+
+priv fn lim_run_all(home: str, base_env: Map<str, str>, self_exe: str) needs { HarnessSys } fails { HarnessFault } {
+    let program = std.path.join(home, "out/blood-drive")
+    let _ = rc_build_blood_drive(home, base_env, self_exe)?
+    let desk = Session.start_with_env(SessionConfig { manager: "xfwm4" }, base_env, home, self_exe)?
+    defer {
+        let _ = lim_run_prog(desk, program, ["stop"])
+        desk.close()
+    }
+    rc_install_desktop_files(home, mut desk)?
+    let bd_home = std.path.join(desk.folder, "blood-drive")
+    let rules_path = std.path.join(desk.folder, "agent.json")
+    let scene_cfg = std.json.Value.parse("""
+    {"apps": [
+        {"name": "Donor", "app": "donor", "at": [200, 100], "size": [640, 480]},
+        {"name": "Cover", "app": "cover", "at": [860, 100], "size": [500, 400], "flags": ["--quiet"]}
+    ]}
+    """) catch { std.json.Bad { .. } => fail HarnessFault { code: "json", message: "bad scene json" } }
+    let stage = Scene.start(home, mut desk, scene_cfg, Map.new())?
+    let good_pid = lh_json_i64(stage.names.lookup("Donor.pid") ?? std.json.Value.Null)
+    let good_win = lh_json_i64(stage.names.lookup("Donor.window") ?? std.json.Value.Null).to_u64()
+    let other_pid = lh_json_i64(stage.names.lookup("Cover.pid") ?? std.json.Value.Null)
+    let other_win = lh_json_i64(stage.names.lookup("Cover.window") ?? std.json.Value.Null).to_u64()
+
+    std.sys.write_text(rules_path, "{\"version\": 1, \"apps\": [\"dev.blooddrive.donor\"]}") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write agent.json" },
+    }
+    let agent = lim_start_mcp(mut desk, program, ["--limits", rules_path.clone()])?
+    defer { agent.close() }
+    let script = lim_build_script(good_pid, good_win, other_pid, other_win, bd_home)
+    let sc_args = Map.new<str, std.json.Value>()
+    sc_args.insert("script", std.json.Value.Str { value: script })
+    sc_args.insert("timeout_ms", std.json.Value.from_i64(60000))
+    let reply = lim_call_tool(mut agent, "run_script", jc_obj_from_map(sc_args))?
+    let is_err = match reply.get_view("isError") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if is_err {
+        let dumped = jc_py_json_dumps_utf8(reply)
+        let preview = if dumped.len() > 1500u64 { dumped[0..1500u64].clone() } else { dumped }
+        fail HarnessFault { code: "script_error", message: preview }
+    }
+    let said = jc_reach(jc_told(reply), "value")
+    let pretty = std.json.format_pretty(jc_py_json_dumps_utf8(said)) catch {
+        std.json.Bad { .. } => jc_py_json_dumps_utf8(said),
+    }
+    lh_println(pretty)
+
+    // No script may call these three, so they come alone.
+    let extra_codes = Map.new<str, str>()
+    let kill_args = Map.new<str, std.json.Value>()
+    kill_args.insert("pid", std.json.Value.from_i64(other_pid))
+    let disp_args = Map.new<str, std.json.Value>()
+    disp_args.insert("action", std.json.Value.Str { value: "create" })
+    let cfg_args = Map.new<str, std.json.Value>()
+    cfg_args.insert("cursor.badges", std.json.Value.Str { value: "off" })
+    for pair in [
+        ("kill_app", jc_obj_from_map(kill_args)),
+        ("agent_display", jc_obj_from_map(disp_args)),
+        ("set_config", jc_obj_from_map(cfg_args)),
+    ] {
+        let r = lim_call_tool(mut agent, pair.0, pair.1)?
+        let code_s = match jc_told(r).get_view("code") { .Some(v) => v.as_str() ?? "", .None => "" }
+        extra_codes.insert(pair.0.clone(), code_s)
+    }
+    let errs = lim_verify_results(said, good_pid, extra_codes)
+    if !errs.is_empty() {
+        fail HarnessFault { code: "limits_mismatch", message: std.text.join(errs, "; ") }
+    }
+
+    lh_sleep_ms(500u64)
+    let presses: Vec<str> = []
+    for line in stage.lines() {
+        let ev = match line.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ev == "press" || ev == "down" || ev == "key" {
+            let app = match line.get_view("app") { .Some(v) => v.as_str() ?? "", .None => "" }
+            presses.push("$app:$ev")
+        }
+    }
+    if presses.len() != 1u64 || presses[0] != "Donor:press" {
+        fail HarnessFault { code: "wrong_presses", message: "expected [Donor:press], got [${std.text.join(presses, ", ")}]" }
+    }
+    for app_name in stage.app_pids.keys_view() {
+        if stage.app_pids.lookup(app_name) is .Some(pid) {
+            if lh_waitpid_nonblock(pid).is_some() {
+                fail HarnessFault { code: "app_exited", message: "$app_name exited unexpectedly" }
+            }
+        }
+    }
+
+    // The folder of Blood Drive is of the person alone (0o700 = 448), and a limit there holds for every agent at once.
+    let st = std.sys.Fs.stat(bd_home) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "stat_failed", message: "could not stat $bd_home" },
+    }
+    let perm = st.mode & 511u16
+    if perm != 448u16 {
+        fail HarnessFault { code: "bad_mode", message: "$bd_home mode is $perm, wanted 448 (0o700)" }
+    }
+    let global_limits = std.path.join(bd_home, "limits.json")
+    std.sys.write_text(global_limits, "{\"version\":1,\"tools\":[\"get_session\"]}") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write limits.json" },
+    }
+    let free = McpAgent.start(mut desk, home, "Blood Drive", true)?
+    let free_r = try lim_call_tool(mut free, "list_windows", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })
+    free.close()
+    std.sys.Fs.remove(global_limits) ?? ()
+    let free_reply = jc_told(free_r?)
+    let free_code = match free_reply.get_view("code") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if free_code != "permission_denied" {
+        fail HarnessFault { code: "global_limit_ignored", message: "expected permission_denied, got ${jc_py_json_dumps_utf8(free_reply)}" }
+    }
+
+    // A list that names an app by a word, or an app that is not there, starts no agent.
+    for bad_text in lim_invalid_rule_cases() {
+        std.sys.write_text(rules_path, bad_text) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write bad rules" },
+        }
+        let rc = lim_run_prog(desk, program, ["mcp", "--limits", rules_path.clone()])
+        if rc != 2i32 {
+            fail HarnessFault { code: "bad_rules_accepted", message: "expected exit 2 for $bad_text, got $rc" }
+        }
+    }
+}
+
+/// CLI entrypoint for `linux-harness limits` (port of `tests/linux/guest/limits.py`).
+pub fn cmd_limits(_args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env } {
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let res = try lim_run_all(home, base_env, self_exe)
+    match res {
+        .Ok(_) => {
+            lh_println("pass  an agent with a list reaches the approved app alone")
+            0u8
+        }
+        .Err(HarnessFault { code, message }) => {
+            lh_eprintln("FAIL  limits ($code): $message")
+            1u8
+        }
+    }
+}

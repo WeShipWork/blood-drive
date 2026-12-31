@@ -1,0 +1,145 @@
+namespace vision
+
+/// Apple's reader misses small words, so a picture up to this size goes in at twice its size.
+const SMALL: u64 = 1600
+
+/// The picture at twice its size, or 0 when macOS has no memory for it. The caller releases it.
+priv fn doubled(p: Picture) -> u64 needs { Mac } {
+    let name = cf("kCGColorSpaceSRGB")
+    defer { Mac.release(name) }
+    let colors = Mac.colors(name)
+    defer { Mac.release(colors) }
+    let c = Mac.canvas(0, p.width * 2, p.height * 2, 8, 0, colors, PIXEL_ORDER)
+    if c == 0 { return 0 }
+    defer { Mac.release(c) }
+    Mac.quality(c, 3)
+    Mac.draw(c, Rect { x: 0.0, y: 0.0, width: (p.width * 2).to_f64(), height: (p.height * 2).to_f64() }, p.image)
+    Mac.snapshot(c)
+}
+
+/// Reads the text of a picture with Apple's Vision framework.
+pub fn read_text(p: Picture) -> Vec<Line> needs { Mac } fails { Problem } {
+    // No letter fits into this, and Apple's reader stops with an error.
+    if std.num.min(p.width, p.height) < 3 { return [] }
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let large = if std.num.max(p.width, p.height) <= SMALL { doubled(p) } else { 0 }
+    defer { if large != 0 { Mac.release(large) } }
+    let request = Mac.send(Mac.class(c"VNRecognizeTextRequest"), Mac.sel(c"new"))
+    defer { Mac.release(request) }
+    let _ = Mac.send1(request, Mac.sel(c"setRecognitionLevel:"), 0)
+    // Interfaces hold names and codes that no word list has, so nothing may "correct" them.
+    let _ = Mac.send1(request, Mac.sel(c"setUsesLanguageCorrection:"), 0)
+    let _ = Mac.send1(request, Mac.sel(c"setAutomaticallyDetectsLanguage:"), 1)
+    let options = Mac.send(Mac.class(c"NSDictionary"), Mac.sel(c"dictionary"))
+    let handler = Mac.send2(Mac.send(Mac.class(c"VNImageRequestHandler"), Mac.sel(c"alloc")), Mac.sel(c"initWithCGImage:options:"), if large != 0 { large } else { p.image }, options)
+    defer { Mac.release(handler) }
+    let list = Mac.array(0, [request], 1, 0)
+    defer { Mac.release(list) }
+    let error: u64 = 0
+    if Mac.attempt(handler, Mac.sel(c"performRequests:error:"), list, mut error) & 0xFF == 0 {
+        fail Problem { code: "inference_failed", message: "Apple's text reader stopped with an error${cause(error)}", hint: "Take the screenshot again. If it happens again, start the Mac again." }
+    }
+    let out: Vec<Line> = []
+    let found = Mac.send(request, Mac.sel(c"results"))
+    if found == 0 { return out }
+    let i: i64 = 0
+    while i < Mac.count(found) {
+        let one = Mac.at(found, i)
+        let best = Mac.send1(one, Mac.sel(c"topCandidates:"), 1)
+        if best != 0 && Mac.count(best) > 0 {
+            let candidate = Mac.at(best, 0)
+            let text = text_of(Mac.send(candidate, Mac.sel(c"string")))
+            if !text.trim().is_empty() {
+                let line = Line { text: text.clone(), box: placed(Mac.send_rect(one, Mac.sel(c"boundingBox")), p), score: Mac.send_f32(candidate, Mac.sel(c"confidence")).to_f64() }
+                let (first, last) = ends(text)
+                if last > 0 {
+                    let n = units(text)
+                    line.first = word_box(candidate, 0, first, p)
+                    line.last = word_box(candidate, last, n - last, p)
+                }
+                out.push(move line)
+            }
+        }
+        i += 1
+    }
+    plain_latin(mut out)
+    out
+}
+
+/// Cyrillic and Greek letters that look like a Latin letter, and that letter.
+const TWINS: [(u32, u32); 45] = [
+    (0x410, 65), (0x412, 66), (0x415, 69), (0x405, 83), (0x406, 73), (0x408, 74), (0x41A, 75), (0x41C, 77), (0x41D, 72), (0x41E, 79), (0x420, 80), (0x421, 67), (0x422, 84), (0x423, 89), (0x425, 88)
+    (0x430, 97), (0x435, 101), (0x43A, 107), (0x43E, 111), (0x440, 112), (0x441, 99), (0x443, 121), (0x445, 120), (0x455, 115), (0x456, 105), (0x458, 106)
+    (0x391, 65), (0x392, 66), (0x395, 69), (0x396, 90), (0x397, 72), (0x399, 73), (0x39A, 75), (0x39C, 77), (0x39D, 78), (0x39F, 79), (0x3A1, 80), (0x3A4, 84), (0x3A5, 89), (0x3A7, 88), (0x3BF, 111)
+    (0x501, 100), (0x51B, 113), (0x51D, 119), (0x4BB, 104)
+]
+
+priv fn twin(c: u32) -> u32 {
+    for (from, to) in TWINS { if c == from { return to } }
+    0
+}
+
+/// True for a Cyrillic or Greek letter that no Latin letter looks like.
+priv fn foreign(c: u32) -> bool { c >= 0x370 && c <= 0x52F && twin(c) == 0 }
+
+/// Apple's reader gives "Copy" back with a Cyrillic first letter, and an agent that looks for "Copy" then finds nothing.
+/// A word whose every foreign letter has a Latin twin becomes Latin when it also holds a Latin letter, or when nothing in the picture is surely Cyrillic or Greek.
+pub fn plain_latin(mut lines: Vec<Line>) {
+    let sure = false
+    for l in lines { for c in l.text.chars() { if foreign(c) { sure = true } } }
+    let i: u64 = 0
+    while i < lines.len() {
+        let out = ""
+        let first = true
+        for w in lines[i].text.split(" ") {
+            if !first { out.push(" ") }
+            first = false
+            let latin = !sure
+            let whole = true
+            for c in w.chars() {
+                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { latin = true }
+                if foreign(c) { whole = false }
+            }
+            for c in w.chars() {
+                let t = if latin && whole { twin(c) } else { 0 }
+                std.text.push_scalar(mut out, if t != 0 { t } else { c })
+            }
+        }
+        lines[i].text = out
+        i += 1
+    }
+}
+
+/// Where the first word ends and where the last word starts, in the 16-bit units that Apple counts. Two zeros mean one word.
+pub fn ends(s: str) -> (u64, u64) {
+    let at: u64 = 0
+    let first: u64 = 0
+    let last: u64 = 0
+    for c in s.chars() {
+        if c == 32 {
+            if first == 0 { first = at }
+            last = at + 1
+        }
+        at += if c > 0xFFFF { 2 } else { 1 }
+    }
+    if first == 0 || last >= at { (0, 0) } else { (first, last) }
+}
+
+priv fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+    n
+}
+
+priv fn word_box(candidate: u64, from: u64, count: u64, p: Picture) -> Option<Box> needs { Mac } {
+    let part = Mac.send3(candidate, Mac.sel(c"boundingBoxForRange:error:"), from, count, 0)
+    if part == 0 { .None } else { .Some(placed(Mac.send_rect(part, Mac.sel(c"boundingBox")), p)) }
+}
+
+/// Vision counts from the left bottom and from 0 to 1.
+pub fn placed(r: Rect, p: Picture) -> Box {
+    let w = p.width.to_f64()
+    let h = p.height.to_f64()
+    Box { x: r.x * w, y: (1.0 - r.y - r.height) * h, w: r.width * w, h: r.height * h }
+}

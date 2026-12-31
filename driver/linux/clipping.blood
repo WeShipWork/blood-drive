@@ -1,0 +1,360 @@
+namespace drive
+
+// The clipboard of X11. It holds nothing itself: the app that copied stays there and hands the content to each app that pastes, in the
+// form that the other one asks for. So the app of Blood Drive has a thread that waits for these requests. Large content goes over in
+// parts, in the way that the convention between X clients (ICCCM, "INCR") says.
+
+/// What Blood Drive copied: the same thing in one or more forms.
+pub struct ClipGoods { pub number: u64, pub forms: Vec<(str, Vec<u8>)>, pub taken: bool = false }
+
+/// The most that goes over in one request, in bytes.
+const CLIP_PART: u64 = 200_000
+/// How long the other app gets for one step.
+const CLIP_STEP_NS: u64 = 5_000_000_000
+/// How long it may take until a new content is there.
+const CLIP_TAKE_NS: u64 = 2_000_000_000
+/// More than this goes to no agent.
+const CLIP_MOST: u64 = 1 << 28
+
+/// The forms that say something about the exchange and not about the content.
+pub fn is_talk(form: str) -> bool { match form { "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS" | "DELETE" | "INSERT_SELECTION" | "INSERT_PROPERTY" => true, _ => false } }
+
+/// The mark of password managers, which KDE brought up.
+const CLIP_SECRET: str = "x-kde-passwordManagerHint"
+
+/// Reads the clipboard. Nothing when the X server does not answer.
+pub fn clip_of_linux(seat: LinuxSeat, want: bool) -> Option<Clip> needs { Wires } {
+    let out = Clip {}
+    let told: Result<(), WireFault> = if seat.clips_on_land() { try { clip_on_land(seat, want, mut out)? } } else {
+        let x = XWire.open(seat) catch { WireFault { .. } => return .None }
+        defer { x.close() }
+        try { x.read_clip(want, mut out)? }
+    }
+    match told { .Ok { .. } => .Some(out), .Err { error } => if error.code == "clip_late" { out.late = true; .Some(out) } else { .None } }
+}
+
+priv fn XWire.read_clip(mut x: XWire, want: bool, mut out: Clip) needs { Wires } fails { WireFault } {
+    x.keeps = true
+    let window = x.clip_window()?
+    let clip = x.atom("CLIPBOARD")?
+    if std.bytes.load_u32_le(x.ask(23, 0, x_word(clip))?, 8) == 0 { return }
+    let forms: Vec<(str, u32)> = []
+    for a in x_numbers(x.fetch(window, "TARGETS")? ?? []) { let name = x.atom_name(a)?; if !is_talk(name) { forms.push((name, a)) } }
+    for f in forms { if !out.types.contains(f.0) { out.types.push(f.0.clone()) } }
+    out.types.sort()
+    if out.types.contains(CLIP_SECRET) { out.secret = std.text.from_utf8_lossy(x.fetch(window, CLIP_SECRET)? ?? []).trim() == "secret" }
+    if !want || out.secret { return }
+    for form in ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "STRING"] {
+        if !out.types.contains(form) { continue }
+        if x.fetch(window, form)? is .Some(bytes) { out.text = .Some(if form == "STRING" { x_latin(bytes) } else { std.text.from_utf8_lossy(bytes) }); return }
+    }
+}
+
+/// Text in Latin-1, where each byte is one sign.
+pub fn x_latin(b: Vec<u8>) -> str {
+    let out = std.bytes.Bytes.new()
+    for one in b { if one < 0x80 { out.push_byte(one) } else { out.push_byte(0xc0 | (one >> 6)); out.push_byte(0x80 | (one & 0x3f)) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A window that nobody sees, for the exchange. Its properties tell their changes.
+priv fn XWire.clip_window(mut x: XWire) -> u32 needs { Wires } fails { WireFault } {
+    let id = x.new_id()
+    let b = x_word(id)
+    b.push_u32_le(x.root)
+    // Place, size and border, then a window without pixels, of the depth of the root.
+    for v in [0u16, 0, 1, 1, 0, 2] { b.push_u16_le(v) }
+    b.push_u32_le(0)
+    b.push_u32_le(0x800)
+    b.push_u32_le(0x40_0000)
+    let _ = x.put(1, 0, b)
+    x.settle()?
+    id
+}
+
+/// Gives the clipboard in one form, or nothing when the app that has it does not know the form.
+priv fn XWire.fetch(mut x: XWire, window: u32, form: str) -> Option<Vec<u8>> needs { Wires } fails { WireFault } {
+    let (clip, target, place, parts) = (x.atom("CLIPBOARD")?, x.atom(form)?, x.atom("BLOOD_DRIVE_CLIP")?, x.atom("INCR")?)
+    let b = std.bytes.Bytes.new()
+    for v in [window, clip, target, place, 0u32] { b.push_u32_le(v) }
+    x.mail.clear()
+    let _ = x.put(24, 0, b)
+    x.flush()?
+    let until = std.sys.Clock.now() + CLIP_SECONDS * 1_000_000_000
+    let word = x.letter(until, 31, 0, 0)?
+    if std.bytes.load_u32_le(word, 20) == 0 { return .None }
+    let first = x.take_clip(window, place)?
+    if std.bytes.load_u32_le(first, 8) != parts { return .Some(x_property(first).to_vec()) }
+    let out: Vec<u8> = []
+    while out.len() < CLIP_MOST {
+        // 0 says that the property has a new value, and an empty one is the end.
+        let _ = x.letter(until, 28, place, 0)?
+        let more = x_property(x.take_clip(window, place)?).to_vec()
+        if more.is_empty() { return .Some(out) }
+        for b in more { out.push(b) }
+    }
+    .None
+}
+
+/// Reads the property and takes it away, which asks for the next part. What came before that is old news.
+priv fn XWire.take_clip(mut x: XWire, window: u32, place: u32) -> Vec<u8> needs { Wires } fails { WireFault } {
+    let b = std.bytes.Bytes.new()
+    for v in [window, place, 0u32, 0, 0x1fff_ffff] { b.push_u32_le(v) }
+    let r = x.ask(20, 1, b)?
+    x.mail.clear()
+    r
+}
+
+/// Waits for an event of this kind. For a property, `place` names it and `state` says whether it is new or gone.
+priv fn XWire.letter(mut x: XWire, until: u64, kind: u8, place: u32, state: u8) -> Vec<u8> needs { Wires } fails { WireFault } {
+    loop {
+        for i in 0..x.mail.len() {
+            let m = x.mail[i].clone()
+            if m[0] & 0x7f == kind && (kind != 28 || (std.bytes.load_u32_le(m, 8) == place && m[16] == state)) { x.mail = x.mail.slice(i + 1, x.mail.len()); return m }
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { fail WireFault { code: "clip_late", message: "The app that has the clipboard does not answer." } }
+        if x.pipe.wait(std.num.min(until - now, 200_000_000)) { x.read_one()? }
+    }
+}
+
+/// Puts something on the clipboard and reads it back. Call it inside `d.copying`.
+pub fn Desk.clip_to_linux(d: Desk, what: Copied) -> Written needs { World } {
+    let forms: Vec<(str, Vec<u8>)> = []
+    match what {
+        .Text { text } => {
+            let raw = std.bytes.of_str(text)
+            for form in ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain"] { forms.push((form.clone(), raw.clone())) }
+            // Old apps ask for these two, and they read them as Latin-1.
+            if raw.all({ b => b < 0x80 }) { for form in ["STRING", "TEXT"] { forms.push((form.clone(), raw.clone())) } }
+        }
+        .File { path } => {
+            let place = "file://${uri_path(path)}"
+            forms.push(("text/uri-list", std.bytes.of_str("$place\r\n")))
+            forms.push(("x-special/gnome-copied-files", std.bytes.of_str("copy\n$place")))
+        }
+        .Image { path } => {
+            forms.push(picture_form(path) ?? return .Unreadable)
+        }
+    }
+    let first = forms[0].clone()
+    let number = std.sys.Clock.now()
+    ring_on_linux(d.with({ mut st => { st.goods = .Some(ClipGoods { number, forms: forms.clone() }); st.goods_bell } }))
+    let took = comes_true(CLIP_TAKE_NS, 5) { d.with { mut st => match st.goods { .Some(g) => g.number == number && g.taken, .None => false } } }
+    if !took { return .Lost }
+    let seat = System.seat()
+    if seat.clips_on_land() { return match (land_clip_holds(seat, first.0) catch { WireFault { .. } => return .Lost }) { (types, bytes) => if bytes == first.1 { .Types { types } } else { .Lost } } }
+    let x = XWire.open(seat) catch { WireFault { .. } => return .Lost }
+    defer { x.close() }
+    let clip = Clip {}
+    let back = try { x.read_clip(false, mut clip)?; let window = x.clip_window()?; x.fetch(window, first.0)? }
+    match back { .Ok { value: .Some(bytes) } => if bytes == first.1 { .Types { types: clip.types } } else { .Lost }, _ => .Lost }
+}
+
+/// The path of a file inside an address: each sign that means something there, and each one outside of ASCII, by its number.
+pub fn uri_path(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(path) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '.' || b == '_' || b == '~' { out.push_byte(b); continue }
+        out.push_byte('%')
+        for n in [b >> 4, b & 15] { out.push_byte(if n < 10 { '0' + n } else { 'A' + n - 10 }) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A picture for the clipboard with the name of its form, or nothing when it is no whole picture. Each app that takes pictures takes PNG,
+/// so another picture becomes one. A PNG file stays as it is. The image package unpacks no picture of more than 67 million pixels, so a
+/// JPEG file of that size stays a JPEG.
+pub fn picture_form(path: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 1 << 30) ?? return .None
+    let is_png = std.bytes.starts_with(raw, b"\x89PNG\r\n\x1a\n")
+    if is_png && !is_whole_png(raw) { return .None }
+    let picture = image.decode(raw.view_of(), image.Caps { max_pixels: 400_000_000 }) catch {
+        image.Error.PixelLimit { .. } => return if is_png { .Some(("image/png", raw.view_of().to_vec())) } else if is_whole_jpeg(raw) { .Some(("image/jpeg", raw.view_of().to_vec())) } else { .None }
+        image.Error.Malformed | image.Error.Unsupported => return .None
+    }
+    if is_png { return .Some(("image/png", raw.view_of().to_vec())) }
+    let png = image.png_encode(upright_picture(move picture, photo_turn(raw))) ?? return .None
+    .Some(("image/png", move png))
+}
+
+/// Whether a JPEG file has its start and its end. Some cameras write zeros behind the end.
+pub fn is_whole_jpeg(raw: [u8]) -> bool {
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == 0 { end -= 1 }
+    end > 4 && raw[0] == 0xff && raw[1] == 0xd8 && raw[end - 2] == 0xff && raw[end - 1] == 0xd9
+}
+
+/// How a camera was held, from 1 to 8, as a JPEG file writes it beside the pixels (Exif, tag 0x0112). 1 is upright.
+pub fn photo_turn(raw: [u8]) -> u64 {
+    let at: u64 = 2
+    while at + 4 <= raw.len() && raw[at] == 0xff && raw[at + 1] != 0xda {
+        let long = raw[at + 2].to_u64() * 256 + raw[at + 3].to_u64()
+        let from = at + 4
+        if raw[at + 1] == 0xe1 && from + 14 < raw.len() && std.bytes.eq(raw[from..from + 6], b"Exif\x00\x00") { return exif_turn(raw[from + 6..std.num.min(at + 2 + long, raw.len())]) }
+        at += 2 + long
+    }
+    1
+}
+
+/// The same inside the part that holds the facts: a table of entries with 12 bytes each, in the order of bytes that the first two name.
+priv fn exif_turn(b: [u8]) -> u64 {
+    if b.len() < 10 { return 1 }
+    let little = b[0] == 'I'
+    let at = exif_number(b, 4, 4, little)
+    for i in 0..exif_number(b, at, 2, little) {
+        let one = at + 2 + i * 12
+        if exif_number(b, one, 2, little) == 0x0112 { let n = exif_number(b, one + 8, 2, little); return if n >= 1 && n <= 8 { n } else { 1 } }
+    }
+    1
+}
+
+priv fn exif_number(b: [u8], at: u64, size: u64, little: bool) -> u64 {
+    if at + size > b.len() { return 0 }
+    let out: u64 = 0
+    for i in 0..size { out = out * 256 + b[if little { at + size - 1 - i } else { at + i }].to_u64() }
+    out
+}
+
+/// The picture as a person saw it when the camera was held in one of the eight ways.
+pub fn upright_picture(move p: image.Image, turn: u64) -> image.Image {
+    if turn <= 1 { return p }
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let swaps = turn >= 5
+    let (wide, high) = if swaps { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.with_capacity(p.pixels.len())
+    for y in 0..high { for x in 0..wide {
+        let (a, b) = match turn { 2 => (w - 1 - x, y), 3 => (w - 1 - x, h - 1 - y), 4 => (x, h - 1 - y), 5 => (y, x), 6 => (y, h - 1 - x), 7 => (w - 1 - y, h - 1 - x), _ => (w - 1 - y, x) }
+        let at = (b * w + a) * 4
+        for i in 0..4u64 { out.push(p.pixels[at + i]) }
+    } }
+    image.Image { w: wide.to_u32(), h: high.to_u32(), pixels: out }
+}
+
+/// How long that thread sleeps at most. The bell and each word of the desktop wake it before that.
+const CLIP_NAP_NS: u64 = 500_000_000
+
+/// The thread that gives away what Blood Drive copied. The app runs it until it ends.
+pub fn keep_clipboard(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { System, Wires, LinuxBell } {
+    let d = Desk { state: move state, locks: move locks }
+    let seat = System.seat()
+    let bell = hang_bell_on_linux()
+    d.with { mut st => st.goods_bell = bell }
+    while !d.with({ mut st => st.ending }) {
+        // Nobody copied yet, so there is no need for a connection.
+        if d.with({ mut st => st.goods.is_none() }) { sleep_on_bell(bell, .None, CLIP_NAP_NS); continue }
+        if seat.clips_on_land() {
+            let w = LandWire.open(seat.land) catch { WireFault { .. } => { std.sys.Clock.sleep(std.time.millis(500)); continue } }
+            let _ = try { d.give_land_clip(mut w, !seat.sway.is_empty(), bell)? }
+            w.close()
+            continue
+        }
+        let x = XWire.open(seat) catch { WireFault { .. } => { std.sys.Clock.sleep(std.time.millis(500)); continue } }
+        let _ = try { d.give_clip(mut x, bell)? }
+        x.close()
+    }
+    d.close()
+}
+
+/// One content that goes to another app in parts. `from` is where the next part begins.
+priv struct ClipFlow { who: u32, place: u32, target: u32, bytes: Vec<u8>, from: u64, until: u64 }
+
+/// Owns the clipboard until another app copies something. Several apps can fetch it at the same time: some window managers keep a copy of
+/// each new content, just when the person pastes it. So no transfer waits for another one.
+priv fn Desk.give_clip(d: Desk, mut x: XWire, bell: u64) needs { Wires, LinuxBell } fails { WireFault } {
+    x.keeps = true
+    let window = x.clip_window()?
+    let clip = x.atom("CLIPBOARD")?
+    let mine: u64 = 0
+    let flows: Vec<ClipFlow> = []
+    while !d.with({ mut st => st.ending }) {
+        let newest = d.with { mut st => match st.goods { .Some(g) => g.number, .None => 0 } }
+        if newest == 0 && flows.is_empty() { return }
+        if newest != 0 && newest != mine {
+            let b = std.bytes.Bytes.new()
+            for v in [window, clip, 0u32] { b.push_u32_le(v) }
+            let _ = x.put(22, 0, b)
+            let owner = std.bytes.load_u32_le(x.ask(23, 0, x_word(clip))?, 8)
+            // The loss of the old content is no news.
+            x.mail.retain({ m => m[0] & 0x7f != 29 })
+            if owner != window { fail WireFault { code: "clip_refused", message: "The X server gave the clipboard to another app." } }
+            mine = newest
+            d.with { mut st => if st.goods is .Some(g) { if g.number == mine { let one = g.clone(); one.taken = true; st.goods = .Some(move one) } } }
+        }
+        if x.mail.is_empty() {
+            if flows.is_empty() && !x.pipe.wait(0) { sleep_on_bell(bell, .Some(x.socket()), CLIP_NAP_NS) }
+            if x.pipe.wait(if flows.is_empty() { 0 } else { 20_000_000 }) { x.read_one()? }
+            let now = std.sys.Clock.now()
+            flows.retain({ f => f.until > now })
+            continue
+        }
+        let m = x.mail[0].clone()
+        x.mail = x.mail.slice(1, x.mail.len())
+        match m[0] & 0x7f {
+            // Another app copied something. What is on its way still arrives.
+            29 => d.with { mut st => if st.goods is .Some(g) { if g.number == mine { st.goods = .None } } }
+            30 => { if (d.hand_over(mut x, m) ?? .None) is .Some(f) { flows.push(f.clone()) }; let _ = x.settle() ?? () }
+            // 1 says that the property is gone: the other app took the part.
+            28 => if m[16] == 1 {
+                let (who, place) = (std.bytes.load_u32_le(m, 4), std.bytes.load_u32_le(m, 8))
+                if flows.find_index({ f => f.who == who && f.place == place }) is .Some(at) { if x.next_part(mut flows[at]) { flows.retain({ f => f.who != who || f.place != place }) } }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Sends the next part, and says whether it was the last one. That one is empty.
+priv fn XWire.next_part(mut x: XWire, mut f: ClipFlow) -> bool needs { Wires } {
+    let to = std.num.min(f.from + CLIP_PART, f.bytes.len())
+    x.put_bytes(f.who, f.place, f.target, f.bytes[f.from..to])
+    let _ = x.settle() ?? ()
+    let last = f.from == f.bytes.len()
+    f.from = to
+    f.until = std.sys.Clock.now() + CLIP_STEP_NS
+    last
+}
+
+/// Answers one request: the property gets the content, and then the other app gets the word that it is there. A long content only begins
+/// here, and the answer is what has to follow.
+priv fn Desk.hand_over(d: Desk, mut x: XWire, m: Vec<u8>) -> Option<ClipFlow> needs { Wires } fails { WireFault } {
+    let (at, who, clip, target) = (std.bytes.load_u32_le(m, 4), std.bytes.load_u32_le(m, 12), std.bytes.load_u32_le(m, 16), std.bytes.load_u32_le(m, 20))
+    // Very old apps name no property, and then it has the name of the form.
+    let place = std.bytes.load_u32_le(m, 24)
+    if place == 0 { place = target }
+    let forms = d.with { mut st => match st.goods { .Some(g) => g.forms.clone(), .None => [] } }
+    let name = x.atom_name(target)?
+    let good = true
+    let more: Option<ClipFlow> = .None
+    if name == "TARGETS" {
+        let all: Vec<u32> = [x.atom("TARGETS")?]
+        for f in forms { all.push(x.atom(f.0)?) }
+        let b = std.bytes.Bytes.new()
+        // 4 is the type ATOM.
+        for v in [who, place, 4u32, 32, all.len().to_u32()] { b.push_u32_le(v) }
+        for v in all { b.push_u32_le(v) }
+        let _ = x.put(18, 0, b)
+    } else {
+        match forms.find({ f => f.0 == name }) {
+            .Some(f) => if f.1.len() <= CLIP_PART { x.put_bytes(who, place, target, f.1) } else {
+                more = .Some(ClipFlow { who, place, target, bytes: f.1.clone(), from: 0, until: std.sys.Clock.now() + CLIP_STEP_NS })
+                // The other window has to tell when it took a part.
+                let b = x_word(who)
+                b.push_u32_le(0x800)
+                b.push_u32_le(0x40_0000)
+                let _ = x.put(2, 0, b)
+                let size = std.bytes.Bytes.new()
+                for v in [who, place, x.atom("INCR")?, 32, 1, f.1.len().to_u32()] { size.push_u32_le(v) }
+                let _ = x.put(18, 0, size)
+            }
+            .None => { good = false }
+        }
+    }
+    let b = x_word(who)
+    b.push_u32_le(0)
+    b.push_bytes([31, 0, 0, 0])
+    for v in [at, who, clip, target, if good { place } else { 0 }, 0, 0] { b.push_u32_le(v) }
+    let _ = x.put(25, 0, b)
+    x.flush()?
+    more
+}

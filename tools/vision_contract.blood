@@ -1,0 +1,781 @@
+/// Pure-Blood port of vision/contract_check.py.
+/// Starts the vision add-on as the driver does and checks its answers against
+/// contract/tools/parse_visual_regions.json, option stability, broken/transparent PNGs, and warm/sandbox behavior.
+namespace tools
+
+@derive(Copy)
+priv struct VcRgba {
+    r: u8
+    g: u8
+    b: u8
+    a: u8
+}
+
+priv fn vc_obj_has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn vc_field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { NotFound => .Null }
+}
+
+priv fn vc_is_int_ge(v: std.json.Value, lo: i64) -> bool {
+    match v.as_i64() {
+        .Some(n) => n >= lo,
+        .None => false,
+    }
+}
+
+priv fn vc_is_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn vc_is_opt_str_or_null(parent: std.json.Value, key: str) -> bool {
+    if !vc_obj_has(parent, key) { return true }
+    let v = vc_field(parent, key)
+    v.is_null() || v.is_str()
+}
+
+priv fn vc_is_opt_int_ge_or_null(parent: std.json.Value, key: str, lo: i64) -> bool {
+    if !vc_obj_has(parent, key) { return true }
+    let v = vc_field(parent, key)
+    v.is_null() || vc_is_int_ge(v, lo)
+}
+
+priv fn vc_is_finite_number(v: std.json.Value) -> bool {
+    match v.as_f64() {
+        .Some(n) => std.f64.is_finite(n),
+        .None => false,
+    }
+}
+
+/// Validates a success response against contract/tools/parse_visual_regions.json outputSchema.anyOf[0].
+priv fn vc_validate_ok_schema(v: std.json.Value) -> Result<(), str> {
+    if !v.is_object() { return .Err("response is not an object") }
+    if vc_field(v, "schema").as_str() != .Some("cua.visual_regions_v1") {
+        return .Err("schema must be cua.visual_regions_v1")
+    }
+    if !vc_is_opt_str_or_null(v, "request_id") {
+        return .Err("request_id must be string or null")
+    }
+
+    // capture
+    let cap = vc_field(v, "capture")
+    if !cap.is_object() { return .Err("capture missing or not object") }
+    if !vc_field(cap, "capture_id").is_str() { return .Err("capture.capture_id must be string") }
+    if !vc_is_opt_str_or_null(cap, "captured_at") { return .Err("capture.captured_at invalid") }
+
+    // capture.action_coordinate_space
+    let acs = vc_field(cap, "action_coordinate_space")
+    if !acs.is_object() { return .Err("capture.action_coordinate_space missing") }
+    let acs_kind = vc_field(acs, "kind").as_str() ?? ""
+    if acs_kind == "screenshot_pixels" {
+        ()
+    } else if acs_kind == "affine" {
+        let affine_fields: [str; 6] = ["m11", "m12", "m21", "m22", "tx", "ty"]
+        for k in affine_fields {
+            if !vc_is_finite_number(vc_field(acs, k)) { return .Err("affine.$k invalid") }
+        }
+    } else {
+        return .Err("capture.action_coordinate_space.kind invalid: $acs_kind")
+    }
+
+    // capture.screenshot
+    let shot = vc_field(cap, "screenshot")
+    if !shot.is_object() { return .Err("capture.screenshot missing") }
+    if !vc_field(shot, "reference").is_str() { return .Err("screenshot.reference must be string") }
+    if !vc_is_int_ge(vc_field(shot, "width"), 1) { return .Err("screenshot.width must be integer >= 1") }
+    if !vc_is_int_ge(vc_field(shot, "height"), 1) { return .Err("screenshot.height must be integer >= 1") }
+    if vc_field(shot, "mime_type").as_str() != .Some("image/png") { return .Err("screenshot.mime_type must be image/png") }
+    if !vc_is_opt_str_or_null(shot, "sha256") { return .Err("screenshot.sha256 invalid") }
+
+    // capture.source
+    let src = vc_field(cap, "source")
+    if !src.is_object() { return .Err("capture.source missing") }
+    let src_kind = vc_field(src, "kind").as_str() ?? ""
+    match src_kind {
+        "window" => {
+            if !vc_is_int_ge(vc_field(src, "pid"), 0) { return .Err("source.pid invalid") }
+            let wid = vc_field(src, "window_id")
+            let wid_ok = vc_is_int_ge(wid, 0) || match wid.as_str() {
+                .Some(s) => vc_is_digits_only(s),
+                .None => false,
+            }
+            if !wid_ok { return .Err("source.window_id invalid") }
+        }
+        "primary_desktop" => {
+            let did = vc_field(src, "display_id").as_str() ?? ""
+            if did.is_empty() { return .Err("source.display_id invalid") }
+        }
+        "desktop" => {
+            let did = vc_field(src, "display_id").as_str() ?? ""
+            if !vc_is_digits_only(did) { return .Err("source.display_id invalid") }
+        }
+        "browser_tab" => {
+            if !vc_field(src, "tab_id").is_str() || !vc_field(src, "target_id").is_str() {
+                return .Err("source browser_tab fields invalid")
+            }
+        }
+        _ => return .Err("capture.source.kind invalid: $src_kind"),
+    }
+
+    // parser
+    let parser = vc_field(v, "parser")
+    if !parser.is_object() { return .Err("parser missing") }
+    let req_parser: [str; 4] = ["extension_id", "extension_version", "model_id", "model_version"]
+    for k in req_parser {
+        if !vc_field(parser, k).is_str() { return .Err("parser.$k must be string") }
+    }
+    let opt_parser: [str; 5] = ["backend", "fixture_sha256", "model_manifest_sha256", "model_source_revision", "runtime"]
+    for k in opt_parser {
+        if !vc_is_opt_str_or_null(parser, k) { return .Err("parser.$k invalid") }
+    }
+
+    // regions
+    let regions = vc_field(v, "regions")
+    if !regions.is_array() { return .Err("regions must be array") }
+    for i in 0..regions.len() {
+        let r = regions.at(i) catch { NotFound => return .Err("region missing") }
+        if !r.is_object() { return .Err("region $i not object") }
+        if !vc_field(r, "id").is_str() { return .Err("region $i id invalid") }
+        let rk = vc_field(r, "kind").as_str() ?? ""
+        if rk != "text" && rk != "icon" { return .Err("region $i kind invalid: $rk") }
+        if !vc_field(r, "interactive").is_bool() { return .Err("region $i interactive must be bool") }
+        let conf = vc_field(r, "confidence").as_f64() ?? -1.0
+        if !std.f64.is_finite(conf) || conf < 0.0 || conf > 1.0 { return .Err("region $i confidence out of [0,1]") }
+        let b = vc_field(r, "bounds")
+        if !b.is_object() { return .Err("region $i bounds missing") }
+        if !vc_is_int_ge(vc_field(b, "x"), 0) { return .Err("region $i bounds.x invalid") }
+        if !vc_is_int_ge(vc_field(b, "y"), 0) { return .Err("region $i bounds.y invalid") }
+        if !vc_is_int_ge(vc_field(b, "width"), 1) { return .Err("region $i bounds.width invalid") }
+        if !vc_is_int_ge(vc_field(b, "height"), 1) { return .Err("region $i bounds.height invalid") }
+        if !vc_is_opt_str_or_null(r, "label") { return .Err("region $i label invalid") }
+        if !vc_is_opt_str_or_null(r, "text") { return .Err("region $i text invalid") }
+        if !vc_is_opt_str_or_null(r, "parent_id") { return .Err("region $i parent_id invalid") }
+        if !vc_is_opt_str_or_null(r, "group_id") { return .Err("region $i group_id invalid") }
+        if !vc_is_opt_int_ge_or_null(r, "reading_order", 0) { return .Err("region $i reading_order invalid") }
+    }
+
+    // timing
+    let timing = vc_field(v, "timing")
+    if !timing.is_object() { return .Err("timing missing") }
+    if !vc_is_int_ge(vc_field(timing, "duration_ms"), 0) { return .Err("timing.duration_ms invalid") }
+    if !vc_is_opt_int_ge_or_null(timing, "inference_ms", 0) { return .Err("timing.inference_ms invalid") }
+    if !vc_is_opt_int_ge_or_null(timing, "preprocess_ms", 0) { return .Err("timing.preprocess_ms invalid") }
+
+    // warnings (optional)
+    if vc_obj_has(v, "warnings") {
+        let warns = vc_field(v, "warnings")
+        if !warns.is_array() { return .Err("warnings must be array") }
+        for i in 0..warns.len() {
+            let w = warns.at(i) catch { NotFound => return .Err("warning missing") }
+            if !w.is_object() { return .Err("warning $i not object") }
+            if !vc_field(w, "code").is_str() { return .Err("warning $i code missing") }
+            if !vc_field(w, "message").is_str() { return .Err("warning $i message missing") }
+            if !vc_is_opt_str_or_null(w, "detail") { return .Err("warning $i detail invalid") }
+        }
+    }
+    .Ok(())
+}
+
+/// Validates an error/refusal response against contract/tools/parse_visual_regions.json outputSchema.anyOf[1].
+priv fn vc_validate_err_schema(v: std.json.Value) -> Result<(), str> {
+    if !v.is_object() { return .Err("error response is not an object") }
+    if vc_obj_has(v, "refusal") || vc_obj_has(v, "status") || vc_obj_has(v, "code") {
+        return .Ok(())
+    }
+    .Err("error response must have refusal, status, or code")
+}
+
+// =========================================================================
+// Embedded 8x16 VGA bitmap font for pure-Blood transparent PNG text rendering
+// Covers every letter in "Open the settings window" and "Delete account forever".
+// =========================================================================
+
+priv fn vc_glyph_8x16(ch: u8) -> [u8; 16] {
+    match ch {
+        'O' => [0x00, 0x00, 0x38, 0x6c, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x6c, 0x38, 0x00, 0x00, 0x00, 0x00],
+        'D' => [0x00, 0x00, 0xf8, 0x6c, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x6c, 0xf8, 0x00, 0x00, 0x00, 0x00],
+        'a' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x0c, 0x7c, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00],
+        'c' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0xcc, 0xc0, 0xc0, 0xc0, 0xcc, 0x78, 0x00, 0x00, 0x00, 0x00],
+        'd' => [0x00, 0x00, 0x1c, 0x0c, 0x0c, 0x7c, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00],
+        'e' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0xcc, 0xfc, 0xc0, 0xc0, 0xcc, 0x78, 0x00, 0x00, 0x00, 0x00],
+        'f' => [0x00, 0x00, 0x38, 0x6c, 0x60, 0xf0, 0x60, 0x60, 0x60, 0x60, 0x60, 0xf0, 0x00, 0x00, 0x00, 0x00],
+        'g' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x7c, 0x0c, 0xcc, 0x78, 0x00],
+        'h' => [0x00, 0x00, 0xe0, 0x60, 0x60, 0x6c, 0x76, 0x66, 0x66, 0x66, 0x66, 0xe6, 0x00, 0x00, 0x00, 0x00],
+        'i' => [0x00, 0x00, 0x18, 0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00],
+        'l' => [0x00, 0x00, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00],
+        'n' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xdc, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00],
+        'o' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x78, 0x00, 0x00, 0x00, 0x00],
+        'p' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xdc, 0x66, 0x66, 0x66, 0x66, 0x66, 0x7c, 0x60, 0x60, 0xf0, 0x00],
+        'r' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xdc, 0x76, 0x66, 0x60, 0x60, 0x60, 0xf0, 0x00, 0x00, 0x00, 0x00],
+        's' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x7c, 0xc6, 0x60, 0x38, 0x0c, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00],
+        't' => [0x00, 0x00, 0x10, 0x30, 0x30, 0xfc, 0x30, 0x30, 0x30, 0x30, 0x36, 0x1c, 0x00, 0x00, 0x00, 0x00],
+        'u' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00],
+        'v' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0x6c, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00],
+        'w' => [0x00, 0x00, 0x00, 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xd6, 0xd6, 0xfe, 0x6c, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+priv fn vc_draw_text(mut pixels: Vec<u8>, img_w: u32, img_h: u32, start_x: u32, start_y: u32, text: str, ink: VcRgba) {
+    let scale: u32 = 2u32
+    let advance: u32 = 18u32
+    let bytes = std.bytes.of_str(text)
+    for ci in 0..bytes.len() {
+        let glyph = vc_glyph_8x16(bytes[ci])
+        let gx = start_x + ci.to_u32() * advance
+        for row in 0..16u32 {
+            let bits = glyph[row.to_u64()]
+            for col in 0..8u32 {
+                if ((bits >> (7u32 - col).to_u8()) & 1u8) == 0u8 { continue }
+                for sy in 0..scale {
+                    let py = start_y + row * scale + sy
+                    if py >= img_h { continue }
+                    for sx in 0..scale {
+                        let px = gx + col * scale + sx
+                        if px >= img_w { continue }
+                        let off = ((py * img_w + px) * 4u32).to_u64()
+                        pixels[off] = ink.r
+                        pixels[off + 1] = ink.g
+                        pixels[off + 2] = ink.b
+                        pixels[off + 3] = ink.a
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn vc_encode_text_png(w: u32, h: u32, ink0: VcRgba, ink1: VcRgba, back: VcRgba) -> Result<Vec<u8>, str> {
+    let total = (w * h * 4u32).to_u64()
+    let pixels = Vec.with_capacity<u8>(total)
+    for _ in 0..(w * h).to_u64() {
+        pixels.push(back.r)
+        pixels.push(back.g)
+        pixels.push(back.b)
+        pixels.push(back.a)
+    }
+    vc_draw_text(mut pixels, w, h, 40u32, 60u32, "Open the settings window", ink0)
+    vc_draw_text(mut pixels, w, h, 40u32, 150u32, "Delete account forever", ink1)
+    let img = image.Image { w, h, pixels }
+    let encoded = image.png_encode(img) catch {
+        e => return .Err("png_encode failed: $e"),
+    }
+    .Ok(encoded)
+}
+
+// =========================================================================
+// Subprocess runners for vision add-on
+// =========================================================================
+
+priv fn vc_run_serve(
+    program: str,
+    model: str,
+    requests: [str],
+    before: [str],
+) -> Result<Vec<std.json.Value>, str> needs { std.sys.Process } {
+    let prog = if before.is_empty() { program.clone() } else { before[0].clone() }
+    let cmd = std.sys.command(prog)
+    if !before.is_empty() {
+        for i in 1..before.len() { cmd.args.push(before[i].clone()) }
+        cmd.args.push(program.clone())
+    }
+    cmd.args.push("serve")
+    cmd.args.push("--model")
+    cmd.args.push(model.clone())
+    cmd.timeout_ns = 300_000_000_000u64
+
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return .Err("failed spawning vision serve"),
+    }
+    let payload = std.bytes.Bytes.new()
+    for r in requests {
+        payload.push_str(r)
+        if !r.ends_with("\n") { payload.push_byte('\n') }
+    }
+    child.write_all(payload.view_of()) ?? ()
+    child.close_stdin()
+    let out = child.close() catch {
+        std.sys.IoError { .. } => return .Err("vision serve timed out or failed"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("vision serve exited non-zero: ${out.stderr}")
+    }
+    let parsed: Vec<std.json.Value> = []
+    for line in out.stdout.lines() {
+        if line.is_empty() { continue }
+        let v = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => return .Err("invalid JSON line from vision serve: $line"),
+        }
+        parsed.push(v)
+    }
+    .Ok(parsed)
+}
+
+priv fn vc_run_warm(program: str, model: str, before: [str]) -> Result<(u8, std.json.Value), str> needs { std.sys.Process } {
+    let prog = if before.is_empty() { program.clone() } else { before[0].clone() }
+    let cmd = std.sys.command(prog)
+    if !before.is_empty() {
+        for i in 1..before.len() { cmd.args.push(before[i].clone()) }
+        cmd.args.push(program.clone())
+    }
+    cmd.args.push("warm")
+    cmd.args.push("--model")
+    cmd.args.push(model.clone())
+    cmd.timeout_ns = 300_000_000_000u64
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed running vision warm"),
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+    let val = std.json.Value.parse(out.stdout) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON from vision warm: ${out.stdout}"),
+    }
+    .Ok((code, val))
+}
+
+priv fn vc_region_fact(q: std.json.Value) -> str {
+    let kind = vc_field(q, "kind").encode()
+    let label = vc_field(q, "label").encode()
+    let text = vc_field(q, "text").encode()
+    let b = vc_field(q, "bounds")
+    let bx = vc_field(b, "x").encode()
+    let by = vc_field(b, "y").encode()
+    let bw = vc_field(b, "width").encode()
+    let bh = vc_field(b, "height").encode()
+    let inter = vc_field(q, "interactive").encode()
+    "$kind|$label|$text|$bx,$by,$bw,$bh|$inter"
+}
+
+priv fn vc_region_facts(r: std.json.Value) -> Vec<str> {
+    let regs = vc_field(r, "regions")
+    let out: Vec<str> = []
+    for i in 0..regs.len() {
+        let q = regs.at(i) catch { NotFound => continue }
+        out.push(vc_region_fact(q))
+    }
+    out
+}
+
+priv fn vc_is_ordered_subseq(full: Vec<str>, sub: Vec<str>) -> bool {
+    let pos: u64 = 0
+    for want in sub {
+        let found = false
+        while pos < full.len() {
+            if full[pos] == want {
+                pos += 1
+                found = true
+                break
+            }
+            pos += 1
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv struct VcReqTemplate {
+    png_b64: str
+    capture_json: str
+}
+
+priv fn vc_req_json(tpl: VcReqTemplate, id_json: str, opts_json: str) -> str {
+    if opts_json.is_empty() {
+        "{\"id\":$id_json,\"png\":\"${tpl.png_b64}\",\"capture\":${tpl.capture_json}}"
+    } else {
+        "{\"id\":$id_json,\"png\":\"${tpl.png_b64}\",\"capture\":${tpl.capture_json},\"options\":$opts_json}"
+    }
+}
+
+priv fn vc_run_contract_inner(args: [str]) -> Result<str, (u8, str)> needs { std.sys.Fs, std.sys.Process } {
+    if args.len() < 3 {
+        return .Err((2u8, "usage: vision-contract PROGRAM MODEL_DIR PICTURE.png"))
+    }
+    let program = args[0].clone()
+    let model = args[1].clone()
+    let picture = args[2].clone()
+
+    let png = std.sys.Fs.read(picture) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot read picture $picture")),
+    }
+    let png_b64 = std.enc.base64_str(png.view_of(), .Standard)
+    let png_sha = std.enc.hex_32(std.crypto.sha256(png.view_of()))
+    let capture_json = "{\"capture_id\":\"capture-1\",\"source\":{\"kind\":\"window\",\"pid\":844,\"window_id\":10725},\"action_coordinate_space\":{\"kind\":\"screenshot_pixels\"},\"captured_at\":\"2026-12-24T12:00:00Z\"}"
+    let capture_val = std.json.Value.parse(capture_json) catch {
+        std.json.Bad { .. } => return .Err((1u8, "internal capture JSON error")),
+    }
+    let tpl = VcReqTemplate { png_b64, capture_json }
+    let no_before: Vec<str> = []
+
+    // 1. Main batch
+    let batch1: Vec<str> = [
+        vc_req_json(tpl, "\"a\"", ""),
+        vc_req_json(tpl, "\"b\"", "{\"max_regions\":3}"),
+        vc_req_json(tpl, "\"c\"", "{\"kinds\":[\"icon\"]}"),
+        vc_req_json(tpl, "\"d\"", "{\"min_confidence\":0.9}"),
+        vc_req_json(VcReqTemplate { png_b64: "AAAA", capture_json: tpl.capture_json.clone() }, "\"e\"", ""),
+        "this is not JSON\n",
+        vc_req_json(tpl, "\"f\"", "{\"max_regions\":-1}"),
+    ]
+    let res1 = match vc_run_serve(program, model, batch1.view_of(), no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    if res1.len() != 8 { return .Err((1u8, "expected 8 responses in main batch, got ${res1.len()}")) }
+    if vc_field(res1[0], "ready").as_bool() != .Some(true) {
+        return .Err((1u8, "ready response was not true"))
+    }
+    for idx in 1..5u64 {
+        match vc_validate_ok_schema(res1[idx]) {
+            .Ok(_) => (),
+            .Err(why) => return .Err((1u8, "schema validation failed on response $idx: $why")),
+        }
+    }
+    for idx in 5..8u64 {
+        match vc_validate_err_schema(res1[idx]) {
+            .Ok(_) => (),
+            .Err(why) => return .Err((1u8, "error schema validation failed on response $idx: $why")),
+        }
+    }
+
+    let a = res1[1]
+    let few = res1[2]
+    let only = res1[3]
+    let sure = res1[4]
+    let bad = res1[5]
+    let noise = res1[6]
+    let big = res1[7]
+
+    let a_cap = vc_field(a, "capture")
+    let a_shot = vc_field(a_cap, "screenshot")
+    if vc_field(a_shot, "sha256").as_str() != .Some(png_sha) {
+        return .Err((1u8, "screenshot sha256 mismatch"))
+    }
+    let cap_keys: [str; 4] = ["capture_id", "source", "action_coordinate_space", "captured_at"]
+    for k in cap_keys {
+        if vc_field(a_cap, k) != vc_field(capture_val, k) {
+            return .Err((1u8, "capture.$k was not echoed back"))
+        }
+    }
+    let w = vc_field(a_shot, "width").as_u64() ?? 0u64
+    let h = vc_field(a_shot, "height").as_u64() ?? 0u64
+    let a_regs = vc_field(a, "regions")
+    let id_count = a_regs.len()
+    let seen_ids: Set<str> = Set.new()
+    let has_text = false
+    let has_icon = false
+    for i in 0..id_count {
+        let r = a_regs.at(i) catch { NotFound => return .Err((1u8, "missing region")) }
+        let rid = vc_field(r, "id").as_str() ?? ""
+        if !seen_ids.insert(rid.clone()) { return .Err((1u8, "duplicate region id: $rid")) }
+        let rk = vc_field(r, "kind").as_str() ?? ""
+        if rk == "text" { has_text = true } else if rk == "icon" { has_icon = true }
+        let pid_val = vc_field(r, "parent_id")
+        if !pid_val.is_null() {
+            let pid = pid_val.as_str() ?? ""
+            if !seen_ids.contains(pid) || pid == rid {
+                return .Err((1u8, "parent_id $pid did not precede region $rid"))
+            }
+        }
+        let b = vc_field(r, "bounds")
+        let rx = vc_field(b, "x").as_u64() ?? 0u64
+        let ry = vc_field(b, "y").as_u64() ?? 0u64
+        let rw = vc_field(b, "width").as_u64() ?? 0u64
+        let rh = vc_field(b, "height").as_u64() ?? 0u64
+        if rx + rw > w || ry + rh > h { return .Err((1u8, "region $rid out of image bounds")) }
+        if vc_field(r, "reading_order").as_u64() != .Some(i) {
+            return .Err((1u8, "region $rid reading_order != $i"))
+        }
+    }
+    if !has_text || !has_icon {
+        return .Err((1u8, "expected both text and icon regions"))
+    }
+    if vc_field(few, "regions").len() != 3u64 {
+        return .Err((1u8, "max_regions=3 did not return 3 regions"))
+    }
+    let few_w0 = (vc_field(few, "warnings").at(0) catch { NotFound => .Null })
+    if vc_field(few_w0, "code").as_str() != .Some("regions_limited") {
+        return .Err((1u8, "max_regions=3 missing regions_limited warning"))
+    }
+    let only_regs = vc_field(only, "regions")
+    if only_regs.len() == 0u64 { return .Err((1u8, "kinds=[icon] returned no regions")) }
+    for i in 0..only_regs.len() {
+        let r = only_regs.at(i) catch { NotFound => continue }
+        if vc_field(r, "kind").as_str() != .Some("icon") { return .Err((1u8, "kinds=[icon] returned non-icon")) }
+    }
+    let sure_regs = vc_field(sure, "regions")
+    for i in 0..sure_regs.len() {
+        let r = sure_regs.at(i) catch { NotFound => continue }
+        if (vc_field(r, "confidence").as_f64() ?? 0.0) < 0.9 {
+            return .Err((1u8, "min_confidence=0.9 returned lower confidence"))
+        }
+    }
+    if vc_field(bad, "code").as_str() != .Some("invalid_png")
+        || vc_field(noise, "code").as_str() != .Some("invalid_arguments")
+        || vc_field(big, "code").as_str() != .Some("invalid_arguments")
+        || vc_field(big, "request_id").as_str() != .Some("f")
+    {
+        return .Err((1u8, "bad/noise/big error codes mismatch"))
+    }
+
+    // 2. Nonexistent model
+    let batch2: Vec<str> = [
+        vc_req_json(tpl, "\"a\"", ""),
+        vc_req_json(tpl, "\"a\"", "{\"kinds\":[\"icon\"]}"),
+    ]
+    let res2 = match vc_run_serve(program, "/nonexistent", batch2.view_of(), no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    if res2.len() != 3 { return .Err((1u8, "expected 3 responses for /nonexistent")) }
+    match vc_validate_ok_schema(res2[1]) {
+        .Ok(_) => (),
+        .Err(why) => return .Err((1u8, "nonexistent model ok schema failed: $why")),
+    }
+    let n_w0 = vc_field(res2[1], "warnings").at(0) catch { NotFound => .Null }
+    if vc_field(n_w0, "code").as_str() != .Some("icon_model_missing")
+        || vc_field(res2[2], "code").as_str() != .Some("not_installed")
+    {
+        return .Err((1u8, "nonexistent model warning/code mismatch"))
+    }
+
+    // 3. Option stability / monotonicity
+    let wishes: [str; 5] = [
+        "{\"kinds\":[\"text\"]}",
+        "{\"kinds\":[\"icon\"]}",
+        "{\"min_confidence\":0.9}",
+        "{\"max_regions\":20}",
+        "{\"kinds\":[\"text\"],\"max_regions\":10}",
+    ]
+    let batch3: Vec<str> = [vc_req_json(tpl, "\"a\"", "")]
+    for o in wishes { batch3.push(vc_req_json(tpl, "\"a\"", o)) }
+    let res3 = match vc_run_serve(program, model, batch3.view_of(), no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    if res3.len() != 7 { return .Err((1u8, "expected 7 responses in monotonicity batch")) }
+    let full_regs = vc_field(res3[1], "regions")
+    let has_inter_text = false
+    let full_text_count: u64 = 0
+    for i in 0..full_regs.len() {
+        let q = full_regs.at(i) catch { NotFound => continue }
+        if vc_field(q, "kind").as_str() == .Some("text") {
+            full_text_count += 1
+            if vc_field(q, "interactive").as_bool() == .Some(true) { has_inter_text = true }
+        }
+    }
+    if !has_inter_text { return .Err((1u8, "PICTURE has no text on a button")) }
+    let full_facts = vc_region_facts(res3[1])
+    for i in 0..5u64 {
+        let part_facts = vc_region_facts(res3[2 + i])
+        if part_facts.is_empty() || !vc_is_ordered_subseq(full_facts, part_facts) {
+            return .Err((1u8, "option filter $i changed or reordered kept regions"))
+        }
+    }
+    if vc_field(res3[2], "regions").len() != full_text_count {
+        return .Err((1u8, "kinds=[text] count did not match text regions in full"))
+    }
+
+    // 4. ID types
+    let batch4: Vec<str> = [
+        vc_req_json(tpl, "7", ""),
+        vc_req_json(tpl, "[7]", ""),
+    ]
+    let res4 = match vc_run_serve(program, model, batch4.view_of(), no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    if res4.len() != 3
+        || vc_field(res4[1], "request_id").as_str() != .Some("7")
+        || vc_field(res4[2], "code").as_str() != .Some("invalid_arguments")
+    {
+        return .Err((1u8, "id type handling failed"))
+    }
+
+    // 5. Broken PNGs (5%, 50%, 80%, 99%, corrupted middle 200 bytes, truncated file path)
+    let pcts: [u64; 4] = [5, 50, 80, 99]
+    let broken_reqs: Vec<str> = []
+    let half_slice: Vec<u8> = []
+    for p in pcts {
+        let cut = png.len() * p / 100u64
+        let slice = png.slice(0, cut)
+        if p == 50 { half_slice = slice.clone() }
+        let b64 = std.enc.base64_str(slice.view_of(), .Standard)
+        broken_reqs.push("{\"png\":\"$b64\"}")
+    }
+    let mid = png.len() / 2u64
+    let corrupted = png.clone()
+    let end_corrupt = if mid + 200u64 < corrupted.len() { mid + 200u64 } else { corrupted.len() }
+    for idx in mid..end_corrupt {
+        corrupted[idx] = corrupted[idx] ^ 255u8
+    }
+    let corr_b64 = std.enc.base64_str(corrupted.view_of(), .Standard)
+    broken_reqs.push("{\"png\":\"$corr_b64\"}")
+
+    let tmp_td = std.r#test.TempDir.new_in("/tmp", "vc-") catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot create temp dir")),
+    }
+    defer { tmp_td.close_quiet() }
+    let tmp_png = std.path.join(tmp_td.path(), "half.png")
+    std.sys.Fs.write(tmp_png, half_slice) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot write temp broken png")),
+    }
+    broken_reqs.push("{\"path\":\"$tmp_png\"}")
+
+    let res5 = match vc_run_serve(program, model, broken_reqs.view_of(), no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    if res5.len() != 7 { return .Err((1u8, "expected 7 responses in broken png batch")) }
+    for i in 1..7u64 {
+        if vc_field(res5[i], "code").as_str() != .Some("invalid_png") {
+            return .Err((1u8, "broken png case $i did not return invalid_png"))
+        }
+    }
+
+    // 6. Text on transparent pictures
+    let black = VcRgba { r: 0, g: 0, b: 0, a: 255 }
+    let white = VcRgba { r: 255, g: 255, b: 255, a: 255 }
+    let gray = VcRgba { r: 128, g: 128, b: 128, a: 255 }
+    let clear = VcRgba { r: 0, g: 0, b: 0, a: 0 }
+    let clear_white = VcRgba { r: 255, g: 255, b: 255, a: 0 }
+
+    let sizes: [(u32, u32); 2] = [(900u32, 300u32), (1800u32, 600u32)]
+    let palettes: [(VcRgba, VcRgba, VcRgba); 6] = [
+        (black, black, white),
+        (black, black, clear),
+        (white, white, clear),
+        (gray, gray, clear),
+        (black, white, clear),
+        (black, black, clear_white),
+    ]
+    let want_texts: Vec<str> = ["Open the settings window", "Delete account forever"]
+    for sz in sizes {
+        let (sw, sh) = sz
+        for pal in palettes {
+            let (i0, i1, bg) = pal
+            let drawn = match vc_encode_text_png(sw, sh, i0, i1, bg) {
+                .Ok(bytes) => bytes,
+                .Err(why) => return .Err((1u8, why)),
+            }
+            let db64 = std.enc.base64_str(drawn.view_of(), .Standard)
+            let reqs: Vec<str> = ["{\"png\":\"$db64\"}"]
+            let res6 = match vc_run_serve(program, model, reqs.view_of(), no_before.view_of()) {
+                .Ok(v) => v,
+                .Err(why) => return .Err((1u8, why)),
+            }
+            if res6.len() != 2 { return .Err((1u8, "transparent png test returned wrong count")) }
+            let got_texts: Vec<str> = []
+            let regs = vc_field(res6[1], "regions")
+            for ri in 0..regs.len() {
+                let q = regs.at(ri) catch { NotFound => continue }
+                if vc_field(q, "kind").as_str() == .Some("text") {
+                    got_texts.push(vc_field(q, "text").as_str() ?? "")
+                }
+            }
+            if got_texts != want_texts {
+                return .Err((1u8, "transparent png text mismatch for ${sw}x${sh}: got ${std.text.join(got_texts, ", ")}"))
+            }
+        }
+    }
+
+    // 7. Warm and sandbox-exec tests
+    let blocked: Vec<str> = [
+        "/usr/bin/sandbox-exec",
+        "-p",
+        "(version 1)(allow default)(deny file-read* (subpath \"/System/Library/PrivateFrameworks/TextRecognition.framework\"))",
+    ]
+    let warm_ok = match vc_run_warm(program, model, no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    if warm_ok.0 != 0u8 || vc_field(warm_ok.1, "ready").as_bool() != .Some(true) || vc_obj_has(warm_ok.1, "problem") && !vc_field(warm_ok.1, "problem").is_null() || vc_field(warm_ok.1, "warnings").len() != 0u64 {
+        return .Err((1u8, "warm ok case failed"))
+    }
+    let warm_miss = match vc_run_warm(program, "/nonexistent", no_before.view_of()) {
+        .Ok(v) => v,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    let wm_w0 = vc_field(warm_miss.1, "warnings").at(0) catch { NotFound => .Null }
+    if warm_miss.0 != 0u8 || vc_field(warm_miss.1, "ready").as_bool() != .Some(true) || vc_field(wm_w0, "code").as_str() != .Some("icon_model_missing") {
+        return .Err((1u8, "warm missing model case failed"))
+    }
+    if std.sys.Fs.exists("/usr/bin/sandbox-exec") ?? false {
+        let warm_blk = match vc_run_warm(program, model, blocked.view_of()) {
+            .Ok(v) => v,
+            .Err(why) => return .Err((1u8, why)),
+        }
+        let prob = vc_field(warm_blk.1, "problem")
+        if warm_blk.0 != 1u8 || vc_field(warm_blk.1, "ready").as_bool() != .Some(false) || vc_field(prob, "code").as_str() != .Some("inference_failed") {
+            return .Err((1u8, "warm sandbox-exec blocked case failed"))
+        }
+        let one_req: Vec<str> = [vc_req_json(tpl, "\"a\"", "")]
+        let res_blk = match vc_run_serve(program, model, one_req.view_of(), blocked.view_of()) {
+            .Ok(v) => v,
+            .Err(why) => return .Err((1u8, why)),
+        }
+        if res_blk.len() != 2 { return .Err((1u8, "blocked serve returned wrong count")) }
+        let hint = vc_field(vc_field(res_blk[0], "problem"), "hint").as_str() ?? ""
+        if hint.is_empty() || vc_field(res_blk[1], "code").as_str() != .Some("inference_failed") {
+            return .Err((1u8, "blocked serve problem/code mismatch"))
+        }
+    }
+
+    .Ok("the answers match the contract: $id_count regions")
+}
+
+/// Runs the vision add-on contract verification suite (replaces vision/contract_check.py).
+pub fn run_vision_contract(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    match vc_run_contract_inner(args) {
+        .Ok(msg) => {
+            println_out(msg)
+            0
+        }
+        .Err((code, why)) => {
+            std.sys.Stdio.eprintln(why)
+            code
+        }
+    }
+}
+
+// =========================================================================
+// Unit tests for schema validation and transparent PNG rendering
+// =========================================================================
+
+test "vc: schema validator accepts valid ok and err responses and rejects bad ones" {
+    let ok_json = """
+{"schema":"cua.visual_regions_v1","request_id":"a","capture":{"capture_id":"capture-1","source":{"kind":"window","pid":844,"window_id":10725},"screenshot":{"reference":"mem","width":800,"height":600,"mime_type":"image/png","sha256":"abc"},"action_coordinate_space":{"kind":"screenshot_pixels"},"captured_at":"2026-12-24T12:00:00Z"},"parser":{"extension_id":"perception","extension_version":"0.1.0","model_id":"icons","model_version":"1"},"regions":[{"id":"r0","kind":"text","text":"OK","label":null,"bounds":{"x":10,"y":20,"width":40,"height":18},"confidence":0.95,"interactive":true,"parent_id":null,"group_id":null,"reading_order":0}],"timing":{"duration_ms":12,"inference_ms":8,"preprocess_ms":2},"warnings":[]}
+"""
+    assert vc_validate_ok_schema(std.json.Value.parse(ok_json)?).is_ok()
+    let bad_schema = ok_json.replace("cua.visual_regions_v1", "wrong")
+    assert vc_validate_ok_schema(std.json.Value.parse(bad_schema)?).is_err()
+    assert vc_validate_err_schema(std.json.Value.parse("{\"code\":\"invalid_png\"}")?).is_ok()
+    assert vc_validate_err_schema(std.json.Value.parse("{\"other\":1}")?).is_err()
+}
+
+test "vc: pure-blood transparent text png encodes valid png" {
+    let black = VcRgba { r: 0, g: 0, b: 0, a: 255 }
+    let clear = VcRgba { r: 0, g: 0, b: 0, a: 0 }
+    let png = match vc_encode_text_png(900u32, 300u32, black, black, clear) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+    assert png.len() > 100u64
+    assert png[0] == 0x89u8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+}

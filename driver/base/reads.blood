@@ -1,0 +1,107 @@
+namespace drive
+
+// The rows of the last reads of each window, for `since`, and the number that a window's tree has, for `ui_tree_revision`.
+// The limits and the rules follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/window_state_view.rs
+// and ui_tree_revision.rs).
+
+const READS_KEPT: u64 = 32
+const READS_OF_WINDOW: u64 = 8
+const READS_LIFE: u64 = 900_000_000_000
+const REVISIONS_KEPT: u64 = 64
+const VIEWS_OF_WINDOW: u64 = 4
+
+/// One read: `view` names the query and the limits, because only reads with the same ones compare. `rows` holds the lines of its
+/// tree, and `named` its controls by name.
+pub struct PastRead { pub id: u32, pub session: str, pub window: u32, pub view: str, pub rows: Vec<str>, pub named: Vec<PastRow> = [], pub born: u64 }
+
+/// A control with a row number. `name` is its title or its label, exactly as the app has it, or nothing: a value is no name, because
+/// it can change. A line of the tree cannot give the name back, because a quote in it looks like the end of it.
+pub struct PastRow { pub row: u64, pub role: str, pub name: str }
+
+priv struct ViewMark { view: str, hash: u64 }
+
+priv struct Revision { window: u32, number: u64, views: Vec<ViewMark> }
+
+pub struct Reads { past: Vec<PastRead> = [], revisions: Vec<Revision> = [] }
+
+/// The read that `since` names, or the word for `since_status`.
+pub enum Baseline { Found(PastRead), Not(str) }
+
+/// The reads that a session can still name, the oldest first.
+pub fn Reads.mine(r: Reads, session: str, now: u64) -> Vec<PastRead> { r.past.filter { p => p.session == session && now - std.num.min(now, p.born) < READS_LIFE } }
+
+pub fn Reads.baseline(r: Reads, since: str, session: str, window: u32, view: str, now: u64) -> Baseline {
+    let mine = r.mine(session, now)
+    if since == "latest" {
+        for back in 0..mine.len() {
+            let p = mine[mine.len() - 1 - back].clone()
+            if p.window == window && p.view == view { return .Found(p) }
+        }
+        return .Not("no_baseline")
+    }
+    match mine.find_index({ p => "s${hex8(p.id)}" == since }) {
+        .Some(at) => if mine[at].window != window { .Not("other_window") } else if mine[at].view != view { .Not("view_changed") } else { .Found(mine[at].clone()) }
+        .None => .Not("unknown_snapshot")
+    }
+}
+
+/// Keeps a read and returns the revision of the window. The number moves on when the rows of a view differ from its last read.
+pub fn Reads.keep(mut r: Reads, move p: PastRead, wall_us: u64) -> u64 {
+    let hash = hash_of(p.rows)
+    let (window, view) = (p.window, p.view.clone())
+    let same = r.past.filter({ o => o.window == window && o.session == p.session })
+    if same.len() >= READS_OF_WINDOW { let oldest = same[0].id; r.past = r.past.filter({ o => o.id != oldest }) }
+    if r.past.len() >= READS_KEPT { r.past.drop_front(1) }
+    r.past.push(move p)
+    let at = match r.revisions.find_index({ v => v.window == window }) {
+        .Some(at) => at
+        .None => {
+            if r.revisions.len() >= REVISIONS_KEPT { r.revisions.drop_front(1) }
+            r.revisions.push(Revision { window, number: wall_us, views: [] })
+            r.revisions.len() - 1
+        }
+    }
+    match r.revisions[at].views.find_index({ v => v.view == view }) {
+        .Some(i) => if r.revisions[at].views[i].hash != hash {
+            // The clock can go back, and the number never does.
+            r.revisions[at].number = std.num.max(r.revisions[at].number + 1, wall_us)
+            // The other views show an older tree now, so they say nothing until their next read.
+            r.revisions[at].views.clear()
+            r.revisions[at].views.push(ViewMark { view, hash })
+        }
+        .None => {
+            if r.revisions[at].views.len() >= VIEWS_OF_WINDOW { r.revisions[at].views.drop_front(1) }
+            r.revisions[at].views.push(ViewMark { view, hash })
+        }
+    }
+    r.revisions[at].number
+}
+
+pub fn Reads.revision(r: Reads, window: u32) -> Option<u64> {
+    match r.revisions.find_index({ v => v.window == window }) { .Some(at) => .Some(r.revisions[at].number), .None => .None }
+}
+
+/// The same control in the newest read of its window, for a token of an older read: the only one with the same role and name, in
+/// both reads. Agents often keep the tokens of one list while a script reads the window again.
+pub fn Reads.heir(r: Reads, id: u32, row: u64) -> Option<(u32, u64)> {
+    let old = r.past.find({ p => p.id == id }) ?? return .None
+    let one = old.named.find({ n => n.row == row }) ?? return .None
+    if one.name.trim().is_empty() || old.named.filter({ n => n.role == one.role && n.name == one.name }).len() != 1 { return .None }
+    let later = r.past.filter({ p => p.session == old.session && p.window == old.window })
+    let last = later[later.len() - 1].clone()
+    let same = last.named.filter({ n => n.role == one.role && n.name == one.name })
+    if last.id == id || same.len() != 1 { .None } else { .Some((last.id, same[0].row)) }
+}
+
+pub fn Reads.forget(mut r: Reads, session: str) { r.past = r.past.filter({ p => p.session != session }) }
+
+/// FNV-1a over all rows.
+@overflow(wrap)
+priv fn hash_of(rows: Vec<str>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for row in rows {
+        for b in std.bytes.of_str(row) { h = (h ^ b.to_u64()) * 0x100000001b3 }
+        h = (h ^ 10) * 0x100000001b3
+    }
+    h
+}

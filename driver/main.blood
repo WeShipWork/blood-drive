@@ -1,0 +1,353 @@
+namespace drive
+
+pub const HELP: str = """
+blood-drive: lets an agent see and use the native apps on this computer, in the background
+
+  blood-drive mcp [--full] [--limits FILE]
+                                    connect an agent with the tools apps and computer;
+                                    --full lists every single tool instead,
+                                    --limits lets it use only the apps and tools in FILE
+  blood-drive call TOOL [JSON]      run one tool; commands that belong together need the same
+                                    "session" in their JSON. For a password use - in the place of
+                                    JSON: it comes from standard input then, so that no other
+                                    program and no history of the shell shows it
+  blood-drive permissions           show what Blood Drive may do here, and on macOS switch on its two
+                                    permissions with the dialogs of macOS
+  blood-drive permissions grant     on KDE and GNOME with Wayland: let Blood Drive take pictures and use
+                                    the pointer there; "revoke" takes this back
+  blood-drive guide [TOPIC]         print the guide for agents: its topics, or one of them
+  blood-drive vision [install]      show the vision add-on: what it is, where it comes from and
+                                    whether it is installed. With "install", show the same, ask
+                                    "Install it?" and install it after the answer yes
+  blood-drive recording start FOLDER [--video]
+                                    record into FOLDER what each agent does from now on;
+                                    "blood-drive recording stop" ends that, and
+                                    "blood-drive recording" alone says whether one runs
+  blood-drive serve                 run the app in this terminal
+  blood-drive stop                  stop the app; the next command starts it again
+  blood-drive version
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.ProcSys, std.sys.Random } {
+    let args = std.os.args()
+    let verb = if args.is_empty() { "serve" } else { args[0].clone() }
+    // A word that nobody reads could be the one that matters.
+    if args.len() > match verb { "mcp" => std.u64.MAX, "call" | "put-in-place" | "film" => 3, "recording" => 4, "guide" | "vision" => 2, "film-feed" => 5, "key-guard" | "drag-guard" | "door-guard" | "keep-addon" => 4, "hold-guard" => 5, "ask" | "clipboard" | "picture" | "start-app" | "window-picture" => 2, "permissions" => if std.os.target() is .MacOs { 1 } else { 2 }, "serve" | "stop" | "version" | "--version" | "grants" | "key-layout" => 1, _ => 0 } { std.sys.Stdio.eprintln(HELP); return 2 }
+    provide { std.Unsafe } {
+        // The compiler leaves out the other branch, and with it every call of the other system. `Native` stands in both, because
+        // `World` names it: on Linux nothing that runs there may use it, or the link fails with the name of the call.
+        if std.os.target() is .MacOs {
+            provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.os.Libc } { obey(verb, args) }
+        } else if std.os.target() is .Windows {
+            let held = Shared.new_mutex<WinHeld>(WinHeld {})
+            defer { Shared.release_mutex(move held) }
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, before the first window: else Windows gives wrong places on a dense display.
+            provide { Native, LandPool.Empty, System.OnWindows(provide { Panes } { let _ = Win.count_pixels(-4); WinKit.open() }, held.share()), std.tasks.PoolTasks, std.os.Libc } { obey(verb, args) }
+        } else {
+            let seat = provide { std.os.Libc } { LinuxSeat.here() }
+            let held = Shared.new_mutex<LinuxHeld>(LinuxHeld {})
+            defer { Shared.release_mutex(move held) }
+            let lines = Shared.new_mutex<LandLines>(LandLines.new())
+            defer { Shared.release_mutex(move lines) }
+            provide { Native, LandPool.Kept(lines.share()), System.OnLinux(seat, held.share()), std.tasks.PoolTasks, std.os.Libc } { obey(verb, args) }
+        }
+    }
+}
+
+/// Everything that a command may use.
+pub bundle Whole = { World, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.ProcSys, std.sys.Random }
+
+priv fn obey(verb: str, args: Vec<str>) -> u8 needs { Whole } {
+    match verb {
+        "serve" => run_app()
+        "mcp" => {
+            let options = Options.read(args.slice(1, args.len())) catch { BadWords { why } => { std.sys.Stdio.eprintln("$why. No agent was started.\n$HELP"); return 2 } }
+            let limits = match options.limits { .Some(file) => limits_from(file) ?? return 2, .None => "" }
+            let fd = match reach() { .Some(fd) => fd, .None => { say_no_app(); return 1 } }
+            relay(move fd, "{\"hello\":\"mcp\",\"full\":${options.full}$limits}")
+            0
+        }
+        "call" => {
+            if args.len() < 2 { std.sys.Stdio.eprintln(HELP); return 2 }
+            let json = if args.len() > 2 { args[2].clone() } else { "{}" }
+            // Every user of the Mac can read the words of a command while it runs.
+            once(args[1], if json == "-" { (std.sys.Stdio.read_all_bytes(std.u64.MAX) ?? std.bytes.Bytes.new()).to_str() ?? "" } else { json })
+        }
+        "guide" => match guide_page(if args.len() > 1 { args[1].clone() } else { "" }) {
+            .Ok(text) => { say(text); 0 }
+            .Err(why) => { std.sys.Stdio.eprintln(why); 2 }
+        }
+        "vision" => order_vision(args)
+        "recording" => match recording_order(args.slice(1, args.len())) {
+            .Some((tool, json)) => once(tool, json)
+            .None => { std.sys.Stdio.eprintln(HELP); 2 }
+        }
+        "stop" => stop_app()
+        "version" | "--version" => { say("blood-drive $VERSION"); 0 }
+        _ => if std.os.target() is .MacOs { obey_on_mac(verb, args) } else if std.os.target() is .Windows { if verb == "film" && args.len() > 2 { make_film(args[1], args[2]) } else if verb == "drag-guard" && args.len() > 2 { keep_hold_guard(args); 0 } else if verb == "window-picture" && args.len() == 2 { tell_window_pixels(args[1]) } else if verb == "hold-guard" && args.len() == 5 { keep_button_guard_on_windows(args); 0 } else if verb == "permissions" && args.len() == 1 { tell_permissions() } else { std.sys.Stdio.eprintln(HELP); 2 } } else if verb == "start-app" && args.len() > 1 {
+            // Not for people: launch_app runs this, so that a started app is no child of Blood Drive.
+            say(start_for_agent(args[1]))
+            0
+        } else if verb == "film" && args.len() > 2 {
+            film_for_app(args[1], args[2])
+            1
+        } else if verb == "film-feed" && args.len() > 4 {
+            feed_film(args[1], args[2], args[3], args[4])
+            1
+        } else if verb == "keep-addon" && args.len() > 3 {
+            keep_addon_on_linux(args[1], args[2], args[3])
+            1
+        } else if verb == "permissions" && args.len() > 1 {
+            let (good, words) = let_in_on_linux(LinuxSeat.here(), args[1], System.program(std.sys.Process.pid().to_i32()))
+            if good { say(words); 0 } else { std.sys.Stdio.eprintln(words); 1 }
+        } else if verb == "permissions" {
+            tell_permissions()
+        } else { std.sys.Stdio.eprintln(HELP); 2 }
+    }
+}
+
+/// Says what works on this desktop. A person reads this, so it is the text and not the JSON.
+priv fn tell_permissions() -> u8 needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let r = ask_app("check_permissions", "{}") ?? return 1
+    say((Args { value: r.part("content").value.at(0) ?? .Null }).text("text"))
+    0
+}
+
+/// The part of the greeting that holds the limits of a file, or nothing when nobody can use the file. An agent without the limits
+/// that its person wrote must not start.
+priv fn limits_from(file: str) -> Option<str> needs { System, std.sys.Fs, std.sys.Stdio } {
+    // The app runs in another folder, and it must know which file it has to keep safe.
+    let place = std.sys.Fs.resolve(file) ?? file.clone()
+    let l = read_limits(place) ?? Limits { place: place.clone(), broken: "there is no such file" }
+    if !l.broken.is_empty() { std.sys.Stdio.eprintln("Blood Drive cannot use the limits in $file: ${l.broken}."); return .None }
+    // A bundle id can belong to an app that comes later, so this is a word to the person and no refusal.
+    if l.apps is .Some(apps) { for one in apps { if !is_full_path(one) && System.program_for(one).is_empty() { std.sys.Stdio.eprintln("Blood Drive finds no app with the bundle id $one, which $file names.") } } }
+    let o = Out.new()
+    o.object("")
+    o.put("limits_file", place)
+    o.object("limits")
+    o.int("version", 1)
+    if l.tools is .Some(tools) { o.list("tools"); for one in tools { o.put("", one) }; o.end_list() }
+    if l.apps is .Some(apps) { o.list("apps"); for one in apps { o.put("", one) }; o.end_list() }
+    o.list("write")
+    for one in l.write { o.put("", one) }
+    o.end_list()
+    o.end_object()
+    o.end_object()
+    let text = o.done()
+    .Some(",${text[1..text.len() - 1]}")
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n")) ?? () }
+
+/// How many threads of the app run at once.
+const THREADS: str = "200"
+
+/// Starts this program again in the same process, with room for more threads. Blood counts a thread that waits in macOS as one that
+/// computes, and by itself it lets only as many run as the Mac has processors. A few agents with slow calls then kept everybody else
+/// out: the next agent, `blood-drive stop`, and the look at the clipboard for a password. Blood reads this word from the start of the
+/// process alone.
+priv fn start_with_threads() needs { System, std.sys.Process, std.sys.Env, std.sys.ProcSys } {
+    // Windows cannot put another program into the same process: `open_on_windows` gives it the word at its start.
+    if std.os.target() is .Windows { return }
+    if std.sys.Env.var("BLOOD_THREADS") == .Some(THREADS) { return }
+    let program = System.program(std.sys.Process.pid().to_i32())
+    let words: Vec<str> = [program.clone()]
+    for one in std.os.args() { words.push(one.clone()) }
+    let env = std.sys.Env.snapshot().set("BLOOD_THREADS", THREADS) catch { std.Malformed { .. } => return }
+    // Without it the app works too, and serves fewer agents at once.
+    std.sys.exec_replace(program, words, env) ?? ()
+}
+
+/// The app: the main thread belongs to the system, and agents are served on other threads.
+priv fn run_app() -> u8 needs { Whole } {
+    start_with_threads()
+    if is_replaced(System.program(std.sys.Process.pid().to_i32())) { return 1 }
+    let high = start_fault()
+    if !high.is_empty() { std.sys.Stdio.eprintln(high); return 1 }
+    let (home, run) = (home_folder(), socket_folder())
+    for folder in [home.clone(), run.clone()] {
+        if !(std.sys.Fs.exists(folder) ?? false) {
+            // A new user can lack the folders above ours too.
+            std.sys.Fs.make_dir_all(folder_above(folder) ?? "/") ?? ()
+            if std.os.target() is .Windows { let _ = new_own_folder(folder) } else { std.sys.Fs.create_dir_mode(folder, 0o700) ?? () }
+        }
+        // Before the first look at the socket: in a folder that is open to others, another program can listen there.
+        let fault = folder_fault(folder)
+        if !fault.is_empty() { std.sys.Stdio.eprintln(fault); return 1 }
+    }
+    if dial() is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Stdio.eprintln("Blood Drive runs already.")
+        return 0
+    }
+    if !hold_app_lock(app_lock_path()) {
+        std.sys.Stdio.eprintln("Blood Drive runs already, and it does not answer. End it with blood-drive stop.")
+        return 1
+    }
+    // An installer moves the app first and asks for the lock afterwards. So it finds this process, or this process finds the move.
+    if is_replaced(System.program(std.sys.Process.pid().to_i32())) { return 1 }
+    let (listener, door) = listen_here(run) ?? return 1
+    let raw = std.os.into_raw(move listener)
+    let desk = Desk.new(person_folder(), home)
+    desk.with { mut st => st.run = run.clone(); st.door = door.clone() }
+    desk.load_settings()
+    desk.load_limits()
+    let first = first_read(wall_ms())
+    desk.with { mut st => st.next = first }
+    let path = std.sys.Env.var("BLOOD_DRIVE_FAST_PATH") ?? ""
+    if setting_fault("fast_path", .Str { value: path.clone() }).is_empty() { desk.with { mut st => st.fast_path = path.clone() } }
+    let releases = std.sys.Env.var("BLOOD_DRIVE_RELEASES") ?? ""
+    let vision = std.sys.Env.var("BLOOD_DRIVE_VISION") ?? ""
+    desk.with { mut st => st.releases = releases.clone(); st.vision = vision.clone() }
+    match std.os.target() { .MacOs => stand_on_mac(raw, move desk), .Windows => stand_on_windows(raw, move desk), _ => stand_on_linux(raw, move desk) }
+    0
+}
+
+/// Opens the socket of the app, and gives what each connection has to say first, or nothing where the socket is a file.
+priv fn listen_here(run: str) -> Option<(std.os.Fd, str)> needs { std.sys.Unix, std.sys.Env, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
+    if std.os.target() is .Windows {
+        let open = open_door(run)
+        if open is .None { std.sys.Stdio.eprintln("Blood Drive cannot listen on this computer, or cannot write to $run.") }
+        return move open
+    }
+    std.sys.Fs.remove(socket_path()) ?? ()
+    let listener = std.sys.Unix.listen_with_mode(socket_path(), 16, 0o600) catch { std.sys.IoError { path, .. } => {
+        std.sys.Stdio.eprintln("Blood Drive cannot listen at $path.")
+        return .None
+    } }
+    .Some((move listener, ""))
+}
+
+/// Stops the app, and with it the work of every agent that is connected. An app that does not end by itself within ten seconds is
+/// ended by force. "stopped" is true: the process is gone.
+pub fn stop_app() -> u8 needs { World, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let path = app_lock_path()
+    let first: i32 = 0
+    let told = false
+    for _ in 0..100u64 {
+        let now = app_process(path)
+        if first == 0 { first = now ?? 0 }
+        // An agent that calls again starts the app again at once. That is another process, and nobody asked to end it.
+        if first != 0 && now != .Some(first) { say("Blood Drive stopped."); return 0 }
+        // One request is enough. More of them would only fill the queue of an app that hangs.
+        if !told || now.is_none() {
+            match dial() {
+                .Some(fd) => {
+                    if !told { std.sys.Net.send(fd, std.bytes.of_str("{\"hello\":\"stop\"}\n")) ?? () }
+                    std.sys.Net.close_quiet(move fd)
+                    told = true
+                }
+                .None => { if now.is_none() { say(if told { "Blood Drive stopped." } else { "Blood Drive does not run." }); return 0 } }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if first > 1 {
+        end_by_force(first)
+        for _ in 0..50u64 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            if app_process(path) != .Some(first) { say("Blood Drive stopped. It did not answer, so it was ended by force."); return 0 }
+        }
+    }
+    std.sys.Stdio.eprintln("Blood Drive still runs, and it does not end. Log out of this computer to end it.")
+    1
+}
+
+/// Says why `reach` found no app.
+priv fn say_no_app() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, WinCore } {
+    let fault = folder_fault(socket_folder())
+    let high = start_fault()
+    std.sys.Stdio.eprintln(if !fault.is_empty() { fault } else if app_process(app_lock_path()).is_some() { "Blood Drive runs, and it does not answer. Run blood-drive stop, then try again." } else if !high.is_empty() { high } else { "Blood Drive is not running, and it did not start." })
+}
+
+/// A connection to the running app, if there is one.
+priv fn dial() -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Env, std.sys.Net, std.sys.Fs, std.os.Libc, WinCore } {
+    if std.os.target() is .Windows { return knock(socket_folder()) }
+    let fd = std.sys.Unix.connect(socket_path()) catch { std.sys.IoError { .. } => return .None }
+    .Some(move fd)
+}
+
+/// A connection to the app. When the app does not run, this starts it and waits.
+priv fn reach() -> Option<std.os.Fd> needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix } {
+    if !folder_fault(socket_folder()).is_empty() { return .None }
+    if dial() is .Some(fd) { return .Some(move fd) }
+    if !start_fault().is_empty() { return .None }
+    // Shortly after an app was killed, macOS still counts it as running, and starts nothing and says nothing.
+    for _ in 0..5u64 {
+        if !(match std.os.target() { .MacOs => open_on_mac(), .Windows => open_on_windows(), _ => open_on_linux() }) { return .None }
+        for _ in 0..20u64 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            if dial() is .Some(fd) { return .Some(move fd) }
+        }
+    }
+    .None
+}
+
+/// Runs one tool and prints its structured result, or its text when it has none. The exit status is 1 when the tool refused.
+priv fn once(tool: str, json: str) -> u8 needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let sent = Args.parse(json) catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("The arguments are not JSON."); return 2 } }
+    let r = ask_app(tool, json) ?? return 1
+    // A combined tool answers in text alone.
+    say(if r.has("structuredContent") { std.json.format_pretty(r.json("structuredContent")) ?? "{}" } else { (Args { value: (r.part("content").value.at(0) ?? .Null) }).text("text") })
+    let code = r.part("structuredContent").text("code")
+    if (code == "stale_element_token" || code == "screenshot_context_missing") && session_label(sent).is_empty() { std.sys.Stdio.eprintln("What one command reads is gone when it ends. Give the commands that belong together the same session, such as {\"session\": \"work\"}.") }
+    if r.flag("isError", false) { 1 } else { 0 }
+}
+
+/// Shows the vision add-on, and with `install` installs it after the person said yes. No agent has a tool for this: a program
+/// comes onto the computer only when the person at the terminal agrees to what the command showed.
+priv fn order_vision(args: Vec<str>) -> u8 needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    if args.len() > 1 && args[1] != "install" { std.sys.Stdio.eprintln(HELP); return 2 }
+    // Both questions have one session, so that the app knows which add-on it showed before the yes.
+    let shown = ask_method(VISION_METHOD, "{\"session\":\"blood-drive vision\"}") ?? return 1
+    say(std.json.format_pretty(shown.json("structuredContent")) ?? "{}")
+    if shown.flag("isError", false) { return 1 }
+    if args.len() < 2 { return 0 }
+    std.sys.Stdio.eprintln("Install it? Type yes:")
+    if typed_line().trim() != "yes" { std.sys.Stdio.eprintln("Nothing was installed."); return 1 }
+    let done = ask_method(VISION_METHOD, "{\"session\":\"blood-drive vision\",\"confirm\":true}") ?? return 1
+    say(std.json.format_pretty(done.json("structuredContent")) ?? "{}")
+    if done.flag("isError", false) { 1 } else { 0 }
+}
+
+/// The first line that the person types, or nothing when the input ends before.
+priv fn typed_line() -> str needs { std.sys.Stdio } {
+    let held = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut held) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 || ends_line(held, n) { break }
+    }
+    cut_line(mut held) ?? (held.to_str() ?? "")
+}
+
+/// Sends one call of a tool to the app and returns its result, or says why none came and returns nothing.
+pub fn ask_app(tool: str, json: str) -> Option<Args> needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let o = Out.new()
+    o.object("")
+    o.put("name", tool)
+    o.raw("arguments", json.replace("\n", " "))
+    o.end_object()
+    ask_method("tools/call", o.done())
+}
+
+/// Sends one request to the app and returns its result, or says why none came and returns nothing. `params` is JSON on one line.
+priv fn ask_method(method: str, params: str) -> Option<Args> needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let fd = match reach() { .Some(fd) => fd, .None => { say_no_app(); return .None } }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let ask = "{\"hello\":\"cli\",\"full\":true}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":${std.json.encode<str>(method)},\"params\":$params}\n"
+    // An app that takes no more of a message that is too long has written down the reason before it closed.
+    std.sys.Net.send(fd, std.bytes.of_str(ask)) ?? ()
+    let held = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Net.recv(fd, mut held) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { std.sys.Stdio.eprintln("Blood Drive closed the connection before it answered."); return .None }
+        if !ends_line(held, n) { continue }
+        if cut_line(mut held) is .Some(line) {
+            let m = Args.parse(line) catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("Blood Drive sent an answer that is no JSON."); return .None } }
+            if m.has("error") { std.sys.Stdio.eprintln(m.part("error").text("message")); return .None }
+            return .Some(m.part("result"))
+        }
+    }
+    .None
+}

@@ -1,0 +1,207 @@
+namespace drive
+
+// A date or a number in a page: a browser shows a date as one small field for each part, and each part takes digits.
+
+@derive(Copy) struct DatePart { el: u64, kind: PartKind, goal: i32 }
+
+/// The parts of WebKit, which tells no greatest number and only a name in the language of the person. `shown` is the number of
+/// each part, and 0 for an empty one. `day` is true when the control shows a date. Nothing for a part that neither its English
+/// name nor its number tells apart.
+priv fn named_kinds(names: Vec<str>, shown: Vec<f64>, day: bool) -> Vec<Option<PartKind>> {
+    let out: Vec<Option<PartKind>> = [kind_by_name(n) for n in names]
+    // The field for AM and PM has no name.
+    if names.len() > 2 && names[names.len() - 1].is_empty() { out[names.len() - 1] = .Some(.Half) }
+    let half = out.contains(.Some(.Half))
+    let dates: u64 = if day && names.len() >= 3 { 3 } else { 0 }
+    let times = [PartKind.Hour, .Minute, .Second]
+    for i in 0..out.len() {
+        if half && out[i] == .Some(PartKind.Hour) { out[i] = .Some(.Hour12) }
+        if out[i].is_some() { continue }
+        if i >= dates { if i - dates < 3 { out[i] = .Some(times[i - dates]) } } else if shown[i] > 31.0 { out[i] = .Some(.Year) } else if shown[i] > 12.0 { out[i] = .Some(.Day) }
+    }
+    // With the day known, the third part is the month.
+    if dates == 3 { for i in 0..3 { if out[i].is_none() && out.slice(0, 3).contains(.Some(.Day)) && out.slice(0, 3).contains(.Some(.Year)) { out[i] = .Some(.Month) } } }
+    out
+}
+
+priv fn kind_by_name(name: str) -> Option<PartKind> {
+    match std.text.lower(name) {
+        "year" => .Some(.Year)
+        "month" => .Some(.Month)
+        "day" => .Some(.Day)
+        "hour" | "hours" => .Some(.Hour)
+        "minute" | "minutes" => .Some(.Minute)
+        "second" | "seconds" => .Some(.Second)
+        _ => .None
+    }
+}
+
+/// The lowest and the highest number of a part.
+priv fn part_range(kind: PartKind) -> (f64, f64) {
+    match kind { .Year => (1.0, 9999.0), .Month | .Hour12 => (1.0, 12.0), .Day => (1.0, 31.0), .Hour => (0.0, 23.0), .Minute | .Second => (0.0, 59.0), .Half => (1.0, 2.0) }
+}
+
+/// What each small field of a date is.
+priv fn kinds_of(date: u64, small: Vec<u64>) -> Vec<Option<PartKind>> needs { Mac } {
+    let most = [number_at(one, "AXMaxValue") ?? 0.0 for one in small]
+    if most.any({ m => m > NO_LIMIT }) { return named_kinds([control_name(one) for one in small], [number_at(one, "AXValue") ?? 0.0 for one in small], shows_day(date)) }
+    let day = most.any({ m => m > 1000.0 })
+    let seen: Vec<PartKind> = []
+    let out: Vec<Option<PartKind>> = []
+    for m in most {
+        let kind = part_kind(m, seen, day)
+        if kind is .Some(one) { seen.push(one) }
+        out.push(kind)
+    }
+    out
+}
+
+/// Whether a date of WebKit has a day, a month and a year. Each of them is one bit of a number.
+priv fn shows_day(date: u64) -> bool needs { Mac } { ((number_at(date, "AXDateTimeComponents") ?? 0.0).to_i64() & 224) != 0 }
+
+/// WebKit names a number of this size when it has no limit.
+const NO_LIMIT: f64 = 1000000000.0
+
+/// The small fields of a date, in the order of the page.
+priv fn parts_below(el: u64, depth: u64) -> Vec<u64> needs { Mac } {
+    let out: Vec<u64> = []
+    if el == 0 { return out }
+    for one in children(el, "AXChildren") {
+        if attribute_text(one, "AXRole") == "AXIncrementor" { out.push(one); continue }
+        if depth < 4 { for more in parts_below(one, depth + 1) { out.push(more) } }
+        Mac.release(one)
+    }
+    out
+}
+
+pub fn release_all(rows: Vec<u64>) needs { Mac } { for one in rows { Mac.release(one) } }
+
+/// Waits until a small field shows its number.
+priv fn part_shows(app: u64, el: u64, goal: f64) -> bool needs { Mac, std.sys.Clock } {
+    comes_true(800_000_000, 25) { wake_point(app, el); (number_at(el, "AXValue") ?? -1.0) == goal }
+}
+
+/// Finds out which part is the day and which one the month, in a language that we do not know: one step of a part changes
+/// one of the two in the date of macOS. All parts get their new numbers right after this.
+priv fn Setting.learn_kinds(mut s: Setting, d: Desk, small: Vec<u64>) -> Vec<Option<PartKind>> needs { Ground } fails { Refused } {
+    if small.len() < 3 { return kinds_of(s.el, small) }
+    // An empty part takes a number with its first step.
+    for one in small.slice(0, 3) { if (number_at(one, "AXValue") ?? 0.0) == 0.0 { let _ = s.act(d, one, "AXIncrement")?; std.sys.Clock.sleep(std.time.millis(40)) } }
+    let out = kinds_of(s.el, small)
+    let open = [i for i in 0..3 if out[i].is_none()]
+    if open.len() != 2 { return out }
+    for step in ["AXIncrement", "AXDecrement"] {
+        let old = date_words(date_at(s.el) ?? return out)
+        let _ = s.act(d, small[open[0]], step)?
+        let now = old.clone()
+        let until = std.sys.Clock.now() + 300_000_000
+        while now == old && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(20)); now = date_words(date_at(s.el) ?? return out) }
+        let month = now[5..7] != old[5..7]
+        // Exactly one of the two moved.
+        if month == (now[8..10] != old[8..10]) { continue }
+        out[open[0]] = .Some(if month { .Month } else { .Day })
+        out[open[1]] = .Some(if month { .Day } else { .Month })
+        return out
+    }
+    out
+}
+
+/// Whether a date of WebKit holds the wish. WebKit gives the whole of it as a date of macOS.
+priv fn Setting.holds_wish(s: Setting, wish: WantedDate) -> bool needs { Ground } {
+    let now = date_at(s.el) ?? return false
+    std.f64.abs(now - wish.on(now)) < 60.0
+}
+
+/// Sets the field for AM and PM in WebKit. Its letters depend on the language, so it takes steps. False when the date is still
+/// another one.
+priv fn Setting.turn_half(mut s: Setting, d: Desk, half: u64, wish: WantedDate) -> bool needs { Ground } fails { Refused } {
+    for _ in 0..2 {
+        if s.holds_wish(wish) { return true }
+        let _ = s.act(d, half, "AXIncrement")?
+        let _ = comes_true(400_000_000, 20) { s.holds_wish(wish) }
+    }
+    s.holds_wish(wish)
+}
+
+/// Types the wanted parts of a date. Each part takes the keyboard by itself, and a digit goes in as a key, so that the page
+/// hears it as from a person. Returns how many parts do not show their number afterwards.
+priv fn Setting.type_parts(mut s: Setting, d: Desk, c: Caller, todo: Vec<DatePart>) -> u64 needs { Ground } fails { Refused } {
+    let w = open_writer(d, s.t)?
+    defer { w.close(d) }
+    d.lead(s.t, .Text, 300.0, 0.0)
+    let wrong: u64 = 0
+    for p in todo {
+        if d.over(c) { return wrong + 1 }
+        let pid = s.t.pid
+        if !(s.send(d) { give_keys(pid, p.el) }?) { wrong += 1; continue }
+        w.t = w.t.under_way()
+        if !w.push(d, p.el, .Pieces(text_pieces(part_keys(p.kind, p.goal), true))) || !part_shows(w.room.app, p.el, p.goal.to_f64()) { wrong += 1 }
+    }
+    wrong
+}
+
+/// The date around one of its parts, for the caller to release, or 0.
+priv fn date_around(el: u64) -> u64 needs { Mac } {
+    // The page itself ends the search.
+    let at = first_around(el, 6) { one => match attribute_text(one, "AXRole") { "AXDateField" | "AXDateTimeArea" | "AXTimeField" | "AXWebArea" => true, _ => false } }
+    if at == 0 || attribute_text(at, "AXRole") != "AXWebArea" { return at }
+    Mac.release(at)
+    0
+}
+
+/// Sets one part of a date.
+pub fn Setting.part(mut s: Setting, d: Desk, c: Caller) -> Done needs { Ground } fails { Refused } {
+    let goal = wanted_number(s.value) ?? { fail Refused { reply: s.wrong("takes a number.", "Send the number alone, such as \"9\".") } }
+    let date = date_around(s.el)
+    defer { if date != 0 { Mac.release(date) } }
+    let small: Vec<u64> = parts_below(date, 0)
+    if small.is_empty() { small.push(Mac.retain(s.el)) }
+    defer { release_all(small) }
+    let at = small.find_index({ one => Mac.same(one, s.el) != 0 }) ?? 0
+    let least = number_at(s.el, "AXMinValue") ?? goal
+    let most = number_at(s.el, "AXMaxValue") ?? goal
+    // Two digits fill a part, so 9 of 31 days is 09. A part without a name counts as minutes here: only the digits matter.
+    let kind = kinds_of(date, small)[at] ?? if most > 1000.0 && most < NO_LIMIT { PartKind.Year } else { .Minute }
+    // WebKit counts AM as 0 and PM as 1, and Chromium counts them as 1 and 2.
+    let steps = kind == .Half && most > NO_LIMIT
+    if steps { least = 0.0; most = 1.0 } else if most > NO_LIMIT { let (low, high) = part_range(kind); least = low; most = high }
+    if goal < least || goal > most || goal != std.f64.floor(goal) { fail Refused { reply: refuse("value_out_of_range", "${s.who} takes a whole number from ${number(least)} to ${number(most)}. Nothing was sent.", "Send a number in this range.").with("minimum", number(least)).with("maximum", number(most)) } }
+    let old = number_at(s.el, "AXValue")
+    if old == .Some(goal) { return s.same("it is ${number(goal)}") }
+    let wrong: u64 = 0
+    if steps { let _ = s.act(d, s.el, "AXIncrement")?; let _ = number_after(s.el, 1.0 - goal, goal, 1.0, 400_000_000) } else { wrong = s.type_parts(d, c, [DatePart { el: small[at], kind, goal: goal.to_i32() }])? }
+    let now = number_at(s.el, "AXValue")
+    if wrong == 0 && now == .Some(goal) { return Done { route: .Events, ..s.done(.Confirmed, "it is ${number(goal)} now", "unproven") } }
+    Done { route: .Events, hint: "The page did not take it. Click its place with x and y, then type the digits with type_text.", ..s.done(if now == old { .SuspectedNoop } else { .Partial }, if now is .Some(n) { "it is ${number(n)}" } else { "" }, "unproven") }
+}
+
+/// Sets a date or a time in a page, part by part.
+pub fn Setting.parts(mut s: Setting, d: Desk, c: Caller) -> Done needs { Ground } fails { Refused } {
+    let wish = s.wanted_day()?
+    let small = parts_below(s.el, 0)
+    defer { release_all(small) }
+    let todo: Vec<DatePart> = []
+    let kinds = kinds_of(s.el, small)
+    let typed = runs_chromium(s.t.pid)
+    if !typed && wish.day.is_some() && kinds.any({ k => k.is_none() }) { kinds = s.learn_kinds(d, small)? }
+    if wish.day.is_some() && kinds.any({ k => k.is_none() }) { fail Refused { reply: refuse("set_value_unavailable", "${s.who} does not tell which of its parts is which. Nothing was sent.", "Read the window for the rows of its parts, and set each one with its number.").because("value_not_settable") } }
+    for i in 0..small.len() {
+        let kind = kinds[i] ?? continue
+        if kind == .Half && !typed { continue }
+        if part_goal(wish, kind) is .Some(goal) { todo.push(DatePart { el: small[i], kind, goal }) }
+    }
+    if todo.is_empty() { fail s.no_parts() }
+    let wrong = s.type_parts(d, c, todo)?
+    if !typed && wish.time.is_some() && kinds.find_index({ k => k == .Some(PartKind.Half) }) is .Some(i) {
+        if !s.holds_wish(wish) {
+            if !s.turn_half(d, small[i], wish)? { wrong += 1 }
+            // A page hears a step as the end of a change only. The last part goes in again, as keys.
+            wrong += s.type_parts(d, c, [todo[todo.len() - 1]])?
+        }
+    }
+    // A page can change a date as a whole after its last part came.
+    std.sys.Clock.sleep(std.time.millis(60))
+    for p in todo { if wrong == 0 && (number_at(p.el, "AXValue") ?? -1.0) != p.goal.to_f64() { wrong += 1 } }
+    if !typed && wrong == 0 && !s.holds_wish(wish) { wrong += 1 }
+    s.dated(wrong == 0, [number(number_at(p.el, "AXValue") ?? 0.0) for p in todo])
+}

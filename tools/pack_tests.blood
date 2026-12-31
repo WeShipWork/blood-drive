@@ -1,0 +1,768 @@
+/// Pure-Blood port of all 19 tests from driver/app/pack_tests.py.
+namespace tools
+
+priv const PK_NAME: str = "Developer ID Application: Somebody (ABCDE12345)"
+priv const PK_WANTS: str = "identifier \"work.weship.blood-drive\" and anchor apple generic and certificate leaf[subject.OU] = ABCDE12345"
+
+priv struct PkPackOut {
+    code: u8
+    stdout: str
+    stderr: str
+    files: Map<str, str>
+    log: str
+}
+
+priv struct PkWinOut {
+    code: u8
+    stdout: str
+    stderr: str
+    files: Map<str, Vec<u8>>
+}
+
+priv struct PkReleaseOut {
+    code: u8
+    stdout: str
+    stderr: str
+    files: Vec<str>
+    rest_exists: bool
+}
+
+priv fn pk_repo_root() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("driver/app/pack.sh") ?? false) {
+        return std.sys.Fs.resolve(".") ?? "."
+    }
+    if (std.sys.Fs.exists("../driver/app/pack.sh") ?? false) {
+        return std.sys.Fs.resolve("..") ?? ".."
+    }
+    std.sys.Fs.resolve(".") ?? "."
+}
+
+priv fn pk_plist_answer(status: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>id</key>\n\t<string>7</string>\n\t<key>status</key>\n\t<string>$status</string>\n</dict>\n</plist>\n"
+}
+
+priv fn pk_plist_info(version: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>CFBundleShortVersionString</key>\n\t<string>$version</string>\n</dict>\n</plist>\n"
+}
+
+priv fn pk_chmod(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("chmod")
+    cmd.args.push(mode.clone())
+    cmd.args.push(path.clone())
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+priv fn pk_exit_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}
+
+priv fn pk_write_tool(tools_dir: str, name: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let p = std.path.join(tools_dir, name)
+    let content = "#!/bin/sh\necho \"$name $$*\" >> \"$$LOG\"\n$body\n"
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+    pk_chmod(p, "755")?
+}
+
+priv fn pk_play_tools(work: str, status: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let answer = std.path.join(work, "answer")
+    std.sys.Fs.write(answer, std.bytes.of_str(pk_plist_answer(status)))?
+    let tools_dir = std.path.join(work, "tools")
+    std.sys.Fs.make_dir_all(tools_dir)?
+
+    pk_write_tool(tools_dir, "codesign", "case \"$$*\" in *-r-*) echo \"designated => $$WANTS\" ;; *-vvv*) echo CDHash=abc >&2 ;; esac")?
+    pk_write_tool(tools_dir, "security", "echo '  1) 0123 \"$PK_NAME\"'")?
+    pk_write_tool(tools_dir, "spctl", ":")?
+    pk_write_tool(tools_dir, "xcrun", "case \"$$2\" in submit) cat \"$$ANSWER\" ;; log) echo 'the fault' ;; esac")?
+
+    let env: Vec<(str, str)> = [
+        ("PATH", "$tools_dir:/usr/bin:/bin"),
+        ("LOG", std.path.join(work, "log")),
+        ("ANSWER", answer),
+        ("WANTS", PK_WANTS),
+    ]
+    env
+}
+
+priv fn pk_build_env(base: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<str> {
+    let m: Map<str, str> = Map.new()
+    for pair in base {
+        let (k, v) = pair
+        m.insert(k.clone(), v.clone())
+    }
+    for pair in overrides {
+        let (k, v) = pair
+        m.insert(k.clone(), v.clone())
+    }
+    let out: Vec<str> = []
+    for k in m.keys_view() {
+        let v = m.lookup(k) ?? ""
+        out.push("$k=$v")
+    }
+    out
+}
+
+priv fn pk_inherited_env_with(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let base = std.sys.Env.vars()
+    pk_build_env(base, overrides)
+}
+
+priv fn pk_run_pack(status: str, said: str, extra_env: Vec<(str, str)>) -> PkPackOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let here = std.path.join(pk_repo_root(), "driver/app")
+    let work_td = std.r#test.TempDir.with_prefix("pk-")?
+    defer { work_td.close_quiet() }
+    let work = work_td.path()
+
+    let macos_dir = std.path.join(work, "Blood Drive.app/Contents/MacOS")
+    std.sys.Fs.make_dir_all(macos_dir)?
+    let prog = std.path.join(macos_dir, "blood-drive")
+    std.sys.Fs.write(prog, std.bytes.of_str("#!/bin/sh\necho $said\n"))?
+    pk_chmod(prog, "755")?
+    std.sys.Fs.write(std.path.join(work, "Blood Drive.app/Contents/Info.plist"), std.bytes.of_str(pk_plist_info("1.2.3")))?
+
+    let scripts = std.path.join(work, "scripts")
+    std.sys.Fs.make_dir_all(scripts)?
+    let _ = std.sys.Fs.copy_file(std.path.join(here, "pack.sh"), std.path.join(scripts, "pack.sh"))?
+    let _ = std.sys.Fs.copy_file(std.path.join(here, "install.sh"), std.path.join(scripts, "install.sh"))?
+
+    let env_entries = pk_build_env(pk_play_tools(work, status)?, extra_env)
+    let cmd = std.sys.command("sh")
+    cmd.args.push(std.path.join(scripts, "pack.sh"))
+    cmd.args.push(std.path.join(work, "Blood Drive.app"))
+    cmd.args.push(std.path.join(work, "out"))
+    cmd.env = .Some(env_entries)
+    let done = std.sys.Process.run_status(cmd)?
+
+    let files: Map<str, str> = Map.new()
+    let out_dir = std.path.join(work, "out")
+    if std.sys.Fs.exists(out_dir) ?? false {
+        for e in std.sys.Fs.list(out_dir)? {
+            let full = std.path.join(out_dir, e.name)
+            if e.name.ends_with(".zip") {
+                files.insert(e.name.clone(), "")
+            } else if e.kind == .File {
+                let txt = std.sys.Fs.read_text(full)?
+                files.insert(e.name.clone(), txt)
+            }
+        }
+    }
+    let log_path = std.path.join(work, "log")
+    let log_text = if std.sys.Fs.exists(log_path) ?? false {
+        std.sys.Fs.read_text(log_path)?
+    } else {
+        ""
+    }
+    PkPackOut {
+        code: pk_exit_code(done.status),
+        stdout: done.stdout,
+        stderr: done.stderr,
+        files,
+        log: log_text,
+    }
+}
+
+priv fn pk_sorted_keys(m: Map<str, str>) -> Vec<str> {
+    let ks: Vec<str> = []
+    for k in m.keys_view() { ks.push(k.clone()) }
+    ks.sort()
+    ks
+}
+
+priv fn pk_sorted_byte_keys(m: Map<str, Vec<u8>>) -> Vec<str> {
+    let ks: Vec<str> = []
+    for k in m.keys_view() { ks.push(k.clone()) }
+    ks.sort()
+    ks
+}
+
+priv fn pk_win_pe_prefix() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MZ")
+    for _ in 0..58u64 { b.push_byte('0') }
+    b.push_byte(0x40u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_str("PE")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn pk_run_pack_windows(program: [u8], sign: str) -> PkWinOut needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError, zip.Error } {
+    let here = std.path.join(pk_repo_root(), "driver/app")
+    let work_td = std.r#test.TempDir.with_prefix("pkw-")?
+    defer { work_td.close_quiet() }
+    let work = work_td.path()
+
+    let prog_path = std.path.join(work, "my program")
+    std.sys.Fs.write(prog_path, program.to_vec())?
+    let sign_path = std.path.join(work, "sign")
+    std.sys.Fs.write(sign_path, std.bytes.of_str("#!/bin/sh\nprintf signed >> \"$$1\"\n"))?
+    pk_chmod(sign_path, "755")?
+
+    let sign_val = if sign.is_empty() { "" } else { std.path.join(work, sign) }
+    let env_entries = pk_inherited_env_with([("DRIVE_SIGN_WINDOWS", sign_val)])
+    let cmd = std.sys.command("sh")
+    cmd.args.push(std.path.join(here, "pack_windows.sh"))
+    cmd.args.push(prog_path)
+    cmd.args.push(std.path.join(work, "out"))
+    cmd.env = .Some(env_entries)
+    let done = std.sys.Process.run_status(cmd)?
+
+    let files: Map<str, Vec<u8>> = Map.new()
+    let out_dir = std.path.join(work, "out")
+    if std.sys.Fs.exists(out_dir) ?? false {
+        let entries = std.sys.Fs.list(out_dir)?
+        for e in entries {
+            if e.kind != .File { continue }
+            let full = std.path.join(out_dir, e.name)
+            let raw = std.sys.Fs.read(full)?
+            files.insert(e.name.clone(), raw.clone())
+            if e.name.ends_with(".zip") {
+                let arch = zip.Archive.from_bytes(raw.view_of())?
+                let opts = zip.Options.default()
+                for ze in arch.entries() {
+                    let zbytes = arch.bytes(ze.path, opts)?
+                    files.insert(ze.path.clone(), zbytes)
+                }
+            }
+        }
+    }
+    PkWinOut {
+        code: pk_exit_code(done.status),
+        stdout: done.stdout,
+        stderr: done.stderr,
+        files,
+    }
+}
+
+priv fn pk_extract_const(text: str, marker: str) -> str fails { NotFound } {
+    let at = text.find(marker)?
+    let start = at + marker.len()
+    let end = text.find_from("\"", start)?
+    text[start..end].clone()
+}
+
+priv fn pk_git(root: str, env_entries: Vec<str>, words: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-c")
+    cmd.args.push("user.name=Test")
+    cmd.args.push("-c")
+    cmd.args.push("user.email=test@example.invalid")
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.cwd = root.clone()
+    cmd.env = .Some(env_entries.clone())
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn pk_setup_release_repo(work: str) -> (str, Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let here = std.path.join(pk_repo_root(), "driver/app")
+    let root = std.path.join(work, "repo")
+    let base_env = pk_play_tools(work, "Accepted")?
+    let extra: Vec<(str, str)> = [
+        ("HOME", work.clone()),
+        ("DRIVE_SIGN", PK_NAME),
+        ("DRIVE_NOTARY", "mine"),
+        ("EYES", "linux-arm64 linux-x86_64"),
+        ("WINDOWS_EYE", "windows-x86_64"),
+        ("DRIVE_WINDOWS_HOST", "somewhere.invalid"),
+    ]
+    for pair in extra { base_env.push((pair.0.clone(), pair.1.clone())) }
+
+    let app = std.path.join(root, "driver/app")
+    std.sys.Fs.make_dir_all(app)?
+    let scripts: Vec<str> = ["pack.sh", "install.sh", "release.sh", "pack_linux.sh", "install-linux.sh", "pack_windows.sh", "install.ps1"]
+    for s in scripts {
+        let _ = std.sys.Fs.copy_file(std.path.join(here, s), std.path.join(app, s))?
+    }
+    std.sys.Fs.write(std.path.join(app, "licenses.sh"), std.bytes.of_str("echo licenses\n"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "driver/base"))?
+    std.sys.Fs.write(std.path.join(root, "driver/base/rpc.blood"), std.bytes.of_str("pub const VERSION: str = \"1.2.3\"\n"))?
+    std.sys.Fs.write(std.path.join(app, "Info.plist"), std.bytes.of_str(pk_plist_info("1.2.3")))?
+    std.sys.Fs.write(
+        std.path.join(app, "bundle.sh"),
+        std.bytes.of_str("mkdir -p \"$$1/Blood Drive.app/Contents/MacOS\"\ncp driver/app/Info.plist \"$$1/Blood Drive.app/Contents/\"\ncp dist/blood-drive \"$$1/Blood Drive.app/Contents/MacOS/\"\n"),
+    )?
+    let fake_drive = "#!/bin/sh\nmkdir -p dist/vision\neye() { for one; do touch dist/vision/eye-$$one.zip dist/vision/eye-$$one.json; done; }\nif [ $$1 = vision ]; then eye macos-arm64; exit; fi\nif [ \"$$1 $$2\" = \"linux vision\" ]; then eye $$EYES; exit; fi\nif [ \"$$1 $$2\" = \"windows vision\" ]; then eye $$WINDOWS_EYE; exit; fi\nif [ $$1 = linux ]; then\n  mkdir -p dist/linux\n  printf '123456789012345678\\267\\000' > dist/linux/blood-drive-aarch64\n  printf '123456789012345678\\076\\000' > dist/linux/blood-drive-x86_64\n  exit\nfi\nif [ $$1 = windows ]; then\n  mkdir -p dist/windows\n  printf 'MZ%058d@\\000\\000\\000PE\\000\\000d\\206' 0 > dist/windows/blood-drive.exe\n  exit\nfi\nprintf '#!/bin/sh\\necho blood-drive 1.2.3\\n' > dist/blood-drive\nchmod 755 dist/blood-drive\n"
+    let drive_path = std.path.join(root, "drive")
+    std.sys.Fs.write(drive_path, std.bytes.of_str(fake_drive))?
+    pk_chmod(drive_path, "755")?
+    std.sys.Fs.write(std.path.join(root, ".gitignore"), std.bytes.of_str("/dist\n"))?
+
+    let git_env = pk_build_env(base_env, [])
+    let init_args: Vec<str> = ["init", "-q"]
+    let add_args: Vec<str> = ["add", "-A"]
+    let commit_args: Vec<str> = ["commit", "-q", "-m", "state"]
+    pk_git(root, git_env, init_args.view_of())?
+    pk_git(root, git_env, add_args.view_of())?
+    pk_git(root, git_env, commit_args.view_of())?
+    (root, base_env)
+}
+
+priv fn pk_run_release(root: str, base_env: Vec<(str, str)>, extra: Vec<(str, str)>) -> PkReleaseOut needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let env_entries = pk_build_env(base_env, extra)
+    let cmd = std.sys.command("sh")
+    cmd.args.push("driver/app/release.sh")
+    cmd.cwd = root.clone()
+    cmd.env = .Some(env_entries)
+    let done = std.sys.Process.run_status(cmd)?
+    let files: Vec<str> = []
+    let rel_dir = std.path.join(root, "dist/release")
+    if std.sys.Fs.exists(rel_dir) ?? false {
+        for e in std.sys.Fs.list(rel_dir)? {
+            files.push(e.name.clone())
+        }
+        files.sort()
+    }
+    let rest_exists = std.sys.Fs.exists(std.path.join(root, "dist/release-app")) ?? false
+    PkReleaseOut {
+        code: pk_exit_code(done.status),
+        stdout: done.stdout,
+        stderr: done.stderr,
+        files,
+        rest_exists,
+    }
+}
+
+priv fn pk_count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let at = hay.find_from(needle, pos) catch { NotFound => break }
+        count += 1
+        pos = at + needle.len()
+    }
+    count
+}
+
+priv fn pk_sh_syntax_ok(text: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args.push("-n")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    child.write_all(std.bytes.of_str(text).view_of()) ?? ()
+    child.close_stdin()
+    let out = child.close()?
+    out.status is .Code { code: 0 }
+}
+
+// =========================================================================
+// Pack tests (5)
+// =========================================================================
+
+test "pk 01: a public package goes to apple and gets its ticket" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let signs: Vec<str> = [PK_NAME, "0123"]
+        for sign in signs {
+            let res = pk_run_pack("Accepted", "blood-drive 1.2.3", [("DRIVE_SIGN", sign.clone()), ("DRIVE_NOTARY", "mine")])?
+            assert res.code == 0u8
+            assert res.stdout.contains("This is a PUBLIC package")
+            let expected: Vec<str> = ["Blood-Drive-1.2.3.zip", "Blood-Drive-1.2.3.zip.sha256", "install.sh"]
+            assert pk_sorted_keys(res.files) == expected
+
+            let s1 = res.log.find("--options runtime --timestamp --sign")?
+            let s2 = res.log.find("notarytool submit")?
+            let s3 = res.log.find("stapler staple")?
+            let s4 = res.log.find("spctl --assess")?
+            assert s1 < s2 && s2 < s3 && s3 < s4
+            assert res.log.contains("--keychain-profile mine --wait")
+
+            let install_sh = res.files.get("install.sh")?
+            assert install_sh.contains("signer='$PK_WANTS'")
+            assert install_sh.contains("version='1.2.3'")
+        }
+    }
+}
+
+test "pk 02: no package comes out when apple refuses" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let res = pk_run_pack("Invalid", "blood-drive 1.2.3", [("DRIVE_SIGN", PK_NAME), ("DRIVE_NOTARY", "mine")])?
+        assert res.code != 0u8
+        assert res.stdout.contains("the fault")
+        assert !res.files.contains("install.sh")
+        assert !res.log.contains("stapler")
+    }
+}
+
+test "pk 03: a developer id needs the check of apple" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let res = pk_run_pack("Accepted", "blood-drive 1.2.3", [("DRIVE_SIGN", PK_NAME)])?
+        assert res.stderr.contains("needs DRIVE_NOTARY")
+        assert res.files.len() == 0u64
+    }
+}
+
+test "pk 04: the other kinds say what they are" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let test_pkg = pk_run_pack("Accepted", "blood-drive 1.2.3", [])?
+        assert test_pkg.stdout.contains("This is a TEST package")
+        let priv_pkg = pk_run_pack("Accepted", "blood-drive 1.2.3", [("DRIVE_SIGN", "My own")])?
+        assert priv_pkg.stdout.contains("This is a PRIVATE package")
+    }
+}
+
+test "pk 05: two versions in one app are refused" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let res = pk_run_pack("Accepted", "blood-drive 1.2.4", [])?
+        assert res.stderr.contains("the program says: blood-drive 1.2.4")
+    }
+}
+
+// =========================================================================
+// PackWindows tests (2)
+// =========================================================================
+
+test "pk 06: windows installer holds hash of archive with signed program" {
+    provide { std.sys.Host } {
+        let root = pk_repo_root()
+        let rpc_text = std.sys.Fs.read_text(std.path.join(root, "driver/base/rpc.blood"))?
+        let version = pk_extract_const(rpc_text, "VERSION: str = \"")?
+        let archive = "Blood-Drive-$version-windows-x64.zip"
+
+        let x64 = pk_win_pe_prefix()
+        x64.push('d')
+        x64.push(0x86u8)
+
+        let sign_cases: Vec<str> = ["", "sign"]
+        for sign in sign_cases {
+            let res = pk_run_pack_windows(x64.view_of(), sign)?
+            assert res.code == 0u8
+            let expected: Vec<str> = [archive.clone(), "LICENSES.txt", "blood-drive.exe", "install.ps1"]
+            expected.sort()
+            assert pk_sorted_byte_keys(res.files) == expected
+
+            let exe_bytes = res.files.get("blood-drive.exe")?
+            let suffix = std.bytes.of_str("signed")
+            let ends_signed = exe_bytes.len() >= suffix.len()
+                && exe_bytes.slice(exe_bytes.len() - suffix.len(), exe_bytes.len()) == suffix
+            assert ends_signed == !sign.is_empty()
+
+            let lic = std.text.from_utf8(res.files.get("LICENSES.txt")?)?
+            assert lic.contains("==== Blood Drive")
+
+            let arch_bytes = res.files.get(archive)?
+            let arch_sha = std.enc.hex_32(std.crypto.sha256(arch_bytes.view_of()))
+            let ps1 = std.text.from_utf8(res.files.get("install.ps1")?)?
+            assert ps1.contains("$$sha256 = '$arch_sha'")
+            assert ps1.contains("$$version = '$version'")
+        }
+    }
+}
+
+test "pk 07: program for another system or processor makes no package" {
+    provide { std.sys.Host } {
+        let arm64 = pk_win_pe_prefix()
+        arm64.push('d')
+        arm64.push(0xaau8)
+        let sh_script = std.bytes.of_str("#!/bin/sh\n")
+
+        let cases: Vec<Vec<u8>> = [sh_script, arm64]
+        for prog in cases {
+            let res = pk_run_pack_windows(prog.view_of(), "")?
+            assert res.stderr.contains("no program of Windows for x64")
+            assert res.code == 1u8
+            assert res.files.len() == 0u64
+        }
+    }
+}
+
+// =========================================================================
+// Release tests (5)
+// =========================================================================
+
+test "pk 08: another signer makes no package" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let work_td = std.r#test.TempDir.with_prefix("pkr-")?
+        defer { work_td.close_quiet() }
+        let work = work_td.path()
+        let (root, base_env) = pk_setup_release_repo(work)?
+
+        let whole: Vec<str> = [
+            "Blood-Drive-1.2.3-linux-arm64.tar.gz",
+            "Blood-Drive-1.2.3-linux-x86_64.tar.gz",
+            "Blood-Drive-1.2.3-windows-x64.zip",
+            "Blood-Drive-1.2.3.zip",
+            "Blood-Drive-1.2.3.zip.sha256",
+            "eye-linux-arm64.json",
+            "eye-linux-arm64.zip",
+            "eye-linux-x86_64.json",
+            "eye-linux-x86_64.zip",
+            "eye-macos-arm64.json",
+            "eye-macos-arm64.zip",
+            "eye-windows-x86_64.json",
+            "eye-windows-x86_64.zip",
+            "install-linux.sh",
+            "install.ps1",
+            "install.sh",
+        ]
+        let r1 = pk_run_release(root, base_env, [])?
+        assert r1.code == 0u8
+        assert r1.files == whole
+        assert !r1.rest_exists
+
+        let linux_sh_bytes = std.sys.Fs.read(std.path.join(root, "dist/release/install-linux.sh"))?
+        let linux_sh_sha = std.enc.hex_32(std.crypto.sha256(linux_sh_bytes.view_of()))
+        let install_sh = std.sys.Fs.read_text(std.path.join(root, "dist/release/install.sh"))?
+        assert install_sh.contains(linux_sh_sha)
+
+        let win_zip_bytes = std.sys.Fs.read(std.path.join(root, "dist/release/Blood-Drive-1.2.3-windows-x64.zip"))?
+        let win_zip_sha = std.enc.hex_32(std.crypto.sha256(win_zip_bytes.view_of()))
+        let install_ps1 = std.sys.Fs.read_text(std.path.join(root, "dist/release/install.ps1"))?
+        assert install_ps1.contains(win_zip_sha)
+
+        assert r1.stdout.contains("cp dist/signer.txt driver/app/signer.txt")
+        let _ = std.sys.Fs.copy_file(std.path.join(root, "dist/signer.txt"), std.path.join(root, "driver/app/signer.txt"))?
+        let git_env = pk_build_env(base_env, [])
+        let add_args: Vec<str> = ["add", "-A"]
+        let commit_args: Vec<str> = ["commit", "-q", "-m", "state"]
+        pk_git(root, git_env, add_args.view_of())?
+        pk_git(root, git_env, commit_args.view_of())?
+
+        let wrong_wants = PK_WANTS.replace("ABCDE12345", "ZZZZZ99999")
+        let r2 = pk_run_release(root, base_env, [("WANTS", wrong_wants)])?
+        assert r2.stderr.contains("the signer is not the one of the last release")
+        assert !r2.stdout.contains("PUBLIC")
+        assert r2.code == 1u8
+        assert r2.files.is_empty()
+        assert !r2.rest_exists
+
+        let log_txt = std.sys.Fs.read_text(std.path.join(work, "log"))?
+        assert pk_count_substr(log_txt, "notarytool submit") == 1u64
+
+        let r3 = pk_run_release(root, base_env, [])?
+        assert r3.code == 0u8
+        assert r3.files == whole
+        assert !r3.stdout.contains("first public package")
+    }
+}
+
+test "pk 09: a refused app leaves no file to upload" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let work_td = std.r#test.TempDir.with_prefix("pkr-")?
+        defer { work_td.close_quiet() }
+        let work = work_td.path()
+        let (root, base_env) = pk_setup_release_repo(work)?
+        std.sys.Fs.write(std.path.join(work, "answer"), std.bytes.of_str(pk_plist_answer("Invalid")))?
+        let r = pk_run_release(root, base_env, [])?
+        assert r.code == 1u8
+        assert r.files.is_empty()
+        assert !r.rest_exists
+    }
+}
+
+test "pk 10: a release without one add-on is no release" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let work_td = std.r#test.TempDir.with_prefix("pkr-")?
+        defer { work_td.close_quiet() }
+        let work = work_td.path()
+        let (root, base_env) = pk_setup_release_repo(work)?
+
+        let r1 = pk_run_release(root, base_env, [("EYES", "linux-arm64")])?
+        assert r1.code == 1u8
+        assert r1.files.is_empty()
+        assert !r1.rest_exists
+
+        let r2 = pk_run_release(root, base_env, [("WINDOWS_EYE", "")])?
+        assert r2.code == 1u8
+        assert r2.files.is_empty()
+        assert !r2.rest_exists
+    }
+}
+
+test "pk 11: a release without a windows machine says so at once" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let work_td = std.r#test.TempDir.with_prefix("pkr-")?
+        defer { work_td.close_quiet() }
+        let work = work_td.path()
+        let (root, base_env) = pk_setup_release_repo(work)?
+        let r = pk_run_release(root, base_env, [("DRIVE_WINDOWS_HOST", "")])?
+        assert r.stderr.contains("DRIVE_WINDOWS_HOST is empty")
+        assert r.code == 1u8
+        assert r.files.is_empty()
+        assert !(std.sys.Fs.exists(std.path.join(root, "dist")) ?? false)
+    }
+}
+
+test "pk 12: a changed file makes no package" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host } {
+        let work_td = std.r#test.TempDir.with_prefix("pkr-")?
+        defer { work_td.close_quiet() }
+        let work = work_td.path()
+        let (root, base_env) = pk_setup_release_repo(work)?
+        std.sys.Fs.write(std.path.join(root, "new"), std.bytes.of_str(""))?
+        let r = pk_run_release(root, base_env, [])?
+        assert r.stderr.contains("committed files only")
+        assert r.code == 1u8
+        assert r.files.is_empty()
+    }
+}
+
+// =========================================================================
+// Script tests (4)
+// =========================================================================
+
+test "pk 13: everything stands in one bracket" {
+    provide { std.sys.Host } {
+        let here = std.path.join(pk_repo_root(), "driver/app")
+        let names: Vec<str> = ["install.sh", "install-linux.sh"]
+        for name in names {
+            let text = std.sys.Fs.read_text(std.path.join(here, name))?
+            let first = ""
+            for line in text.lines() {
+                if !line.is_empty() && !line.starts_with("#") {
+                    first = line.clone()
+                    break
+                }
+            }
+            assert first == "{"
+            assert text.ends_with("\nmain \"$$@\"; }\n")
+            assert pk_sh_syntax_ok(text)?
+
+            let brace_at = text.find("\n{\n")?
+            let n: u64 = brace_at + 2
+            while n + 1 < text.len() {
+                let end = text.floor_char_boundary(n)
+                let prefix = text[0..end].clone()
+                assert !pk_sh_syntax_ok(prefix)?
+                n += 97
+            }
+        }
+    }
+}
+
+test "pk 14: the block for the agent lists tools" {
+    provide { std.sys.Host } {
+        let here = std.path.join(pk_repo_root(), "driver/app")
+        let text = std.sys.Fs.read_text(std.path.join(here, "install.sh"))?
+        let start = text.find("{\"mcpServers\"")?
+        let end = text.find_from("\n", start) catch { NotFound => text.len() }
+        let line = text[start..end].clone()
+        let block = std.json.Value.parse(line)?
+        let args = block.get("mcpServers")?.get("blood-drive")?.get("args")?
+        assert args.len() == 1u64
+        assert args.at(0)?.as_str() == .Some("mcp")
+    }
+}
+
+test "pk 15: installer and update check name the same files" {
+    provide { std.sys.Host } {
+        let root = pk_repo_root()
+        let here = std.path.join(root, "driver/app")
+        let update = std.sys.Fs.read_text(std.path.join(root, "driver/tools/check_for_update.blood"))?
+        let install_sh = std.sys.Fs.read_text(std.path.join(here, "install.sh"))?
+        let install_linux = std.sys.Fs.read_text(std.path.join(here, "install-linux.sh"))?
+        let health = std.sys.Fs.read_text(std.path.join(root, "driver/windows/health.blood"))?
+        let install_ps1 = std.sys.Fs.read_text(std.path.join(here, "install.ps1"))?
+        let pack_win = std.sys.Fs.read_text(std.path.join(here, "pack_windows.sh"))?
+
+        assert update.contains("\"Blood-Drive-$${out.latest}$$kind\"")
+        assert update.contains(".MacOs => \".zip\", ")
+        assert update.contains("_ => \"-linux-")
+        assert install_sh.contains("/Blood-Drive-$$version.zip")
+        assert install_linux.contains("name=Blood-Drive-$$version-linux-$$chip.tar.gz")
+        assert update.contains(".Windows => \"-windows-$$WINDOWS_CHIP.zip\"")
+
+        let chip = pk_extract_const(health, "WINDOWS_CHIP: str = \"")?
+        assert install_ps1.contains("\"Blood-Drive-$$version-windows-$chip.zip\"")
+        assert pack_win.contains("Blood-Drive-$$version-windows-$chip.zip")
+        assert update.contains("irm https://github.com/$$UPDATE_PLACE/releases/download/v$$version/install.ps1 | iex")
+
+        let update_place = pk_extract_const(update, "UPDATE_PLACE: str = \"")?
+        assert update.contains("curl -fsSL https://github.com/$$UPDATE_PLACE/releases/download/v$$version/install.sh")
+        let expected_place = "place=\"https://github.com/$update_place/releases/download/v$$version\""
+        let pack_scripts: Vec<str> = ["pack.sh", "pack_linux.sh", "pack_windows.sh"]
+        for script in pack_scripts {
+            let txt = std.sys.Fs.read_text(std.path.join(here, script))?
+            assert txt.contains(expected_place)
+        }
+    }
+}
+
+test "pk 16: the steps of a release name the command by its place" {
+    provide { std.sys.Host } {
+        let root = pk_repo_root()
+        let steps = std.sys.Fs.read_text(std.path.join(root, "docs/releasing.md"))?
+        let m = regex.Matcher.compile("(?m)^ *blood-drive .*$$", regex.CompileOptions {})?
+        assert !m.matches(steps)
+    }
+}
+
+// =========================================================================
+// PowerShellScript tests (3)
+// =========================================================================
+
+test "pk 17: powershell everything stands in one block" {
+    provide { std.sys.Host } {
+        let here = std.path.join(pk_repo_root(), "driver/app")
+        let raw = std.sys.Fs.read(std.path.join(here, "install.ps1"))?
+        for b in raw { assert b < 0x80u8 }
+        let text = std.text.from_utf8(raw)?
+        let lines: Vec<str> = []
+        for line in text.lines() {
+            if !line.is_empty() && !line.starts_with(" ") && !line.starts_with("#") {
+                lines.push(line.clone())
+            }
+        }
+        let expected: Vec<str> = ["& {", "} @args"]
+        assert lines == expected
+        assert text.ends_with("\n} @args\n")
+    }
+}
+
+test "pk 18: powershell nothing ends the terminal of the person" {
+    provide { std.sys.Host } {
+        let here = std.path.join(pk_repo_root(), "driver/app")
+        let text = std.sys.Fs.read_text(std.path.join(here, "install.ps1"))?
+        let m = regex.Matcher.compile("^[^#]*\\bexit\\b", regex.CompileOptions {})?
+        for line in text.lines() {
+            if m.matches(line) {
+                assert line.contains("\"exit\"")
+            }
+        }
+    }
+}
+
+test "pk 19: powershell first lines name each option" {
+    provide { std.sys.Host } {
+        let here = std.path.join(pk_repo_root(), "driver/app")
+        let text = std.sys.Fs.read_text(std.path.join(here, "install.ps1"))?
+        let sep = "\n& {\n"
+        let at = text.find(sep)?
+        let head = text[0..at].clone()
+        let code = text[at + sep.len()..text.len()].clone()
+        let first_line = match try code.find("\n") {
+            .Ok(nl) => code[0..nl].clone(),
+            .Err(_) => code,
+        }
+        let m = regex.Matcher.compile("\\[switch\\]\\$$(\\w+)", regex.CompileOptions {})?
+        let caps = m.captures_all(first_line)
+        assert caps.len() == 4u64
+        for c in caps {
+            let opt = c.text(first_line, 1) ?? ""
+            assert !opt.is_empty()
+            assert head.contains("\n#   -$opt ")
+        }
+    }
+}

@@ -1,0 +1,1352 @@
+/// Wayland-specific desktop proofs for Linux (port of `tests/linux/guest/wayland.py`).
+///
+/// Proves what the cases cannot see on Wayland: covered windows, calm idle
+/// wakeup counts, early apps, Chromium guidance, cursor drop visibility and
+/// persistence under load, dense Wayland/X11 displays, twin windows, compositor
+/// grabs, hot-corner overview avoidance, live GNOME teller updates, clipboard
+/// reads from Wayland apps, COSMIC permission refusal, and X11 drag window kind.
+namespace linux_harness
+
+const WP_START_PREFIX: str = "const target = "
+const WP_START_SUFFIX: str = ", said = {};\nconst app = await drive.getApp({pid: target.pid, windowId: target.window_id});\nconst go = async (what, act) => { try { const r = await act(); said[what] = {effect: r.effect ?? 'done'}; } catch (e) { said[what] = {code: e.code, why: e.message}; } };\n"
+
+/// Parsed CLI arguments for `linux-harness wayland`.
+pub struct WpArgs {
+    pub managers: Vec<str>
+    pub parts: Vec<str>
+}
+
+pub fn wp_j_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn wp_j_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn wp_j_u64(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn wp_j_f64(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+pub fn wp_j_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn wp_j_list(move xs: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: xs.items }
+}
+
+/// All 15 Wayland proof part names in canonical order.
+pub fn wp_all_part_names() -> Vec<str> {
+    [
+        "covered", "calm", "early", "chromium", "cursor", "cursor_again",
+        "dense", "dense_x11", "twins", "taken", "corner", "update",
+        "copied", "unasked", "drag_kind",
+    ]
+}
+
+/// Desktops on which each Wayland proof part runs.
+pub fn wp_part_desktops(part: str) -> Vec<str> {
+    match part {
+        "covered" => ["sway"]
+        "calm" => ["sway", "labwc", "kde", "gnome", "cosmic"]
+        "early" => ["sway"]
+        "chromium" => ["sway", "kde", "gnome", "cosmic"]
+        "cursor" => ["sway", "kde", "gnome", "cosmic"]
+        "cursor_again" => ["sway"]
+        "dense" => ["sway", "kde", "gnome", "cosmic"]
+        "dense_x11" => ["sway", "kde", "gnome", "cosmic"]
+        "twins" => ["labwc", "kde", "gnome", "cosmic"]
+        "taken" => ["kde", "gnome", "cosmic"]
+        "corner" => ["kde", "gnome"]
+        "update" => ["gnome"]
+        "copied" => ["kde", "gnome"]
+        "unasked" => ["cosmic"]
+        "drag_kind" => ["sway"]
+        _ => []
+    }
+}
+
+/// Whether `part` starts apps before Blood Drive (`early`).
+pub fn wp_part_is_early(part: str) -> bool {
+    part == "early"
+}
+
+/// Whether `part` sets the Wayland toolkit environment variables (`OF_WAYLAND`).
+pub fn wp_part_uses_wayland_env(part: str) -> bool {
+    part != "dense_x11" && part != "drag_kind"
+}
+
+/// Display scale factor for `part`.
+pub fn wp_part_scale(part: str) -> i64 {
+    if part == "dense" || part == "dense_x11" { 2 } else { 1 }
+}
+
+/// Parses `--wm NAME,..` and optional part names for `wayland`.
+pub fn wp_parse_args(args: Vec<str>) -> Result<WpArgs, str> {
+    let managers: Vec<str> = ["sway", "labwc", "kde", "gnome"]
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--wm" {
+            if i + 1u64 >= args.len() { return .Err("--wm requires a value") }
+            managers = []
+            for m in args[i + 1u64].split(",") {
+                if !m.is_empty() { managers.push(m.clone()) }
+            }
+            i += 2u64
+        } else {
+            parts.push(a)
+            i += 1u64
+        }
+    }
+    pf_known_check(parts, wp_all_part_names())?
+    .Ok(WpArgs { managers: managers, parts: parts })
+}
+
+/// Builds the ordered `(part, manager)` job matrix for `wayland`.
+pub fn wp_select_jobs(cfg: WpArgs) -> Vec<(str, str)> {
+    let jobs: Vec<(str, str)> = []
+    for part in wp_all_part_names() {
+        if !cfg.parts.is_empty() && !cfg.parts.contains(part) { continue }
+        for mgr in wp_part_desktops(part) {
+            if cfg.managers.contains(mgr) {
+                jobs.push((part.clone(), mgr.clone()))
+            }
+        }
+    }
+    jobs
+}
+
+/// Checks whether a refused JS result has `code` and contains all `words` in its JSON text.
+pub fn wp_refused_check(said: std.json.Value, code: str, words: Vec<str>) -> Result<(), str> {
+    let got_code = match said.get_view("code") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+    if got_code != code {
+        return .Err("expected code '$code', got ${jc_py_json_dumps_utf8(said)}")
+    }
+    let dump = jc_py_json_dumps_utf8(said)
+    for w in words {
+        if !dump.contains(w) {
+            return .Err("expected '$w' in $dump")
+        }
+    }
+    .Ok(())
+}
+
+/// Checks whether a BGR pixel matches the red agent cursor drop color.
+pub fn wp_drop_color_matches(blue: u8, green: u8, red: u8) -> bool {
+    red > 170u8 && green < 60u8 && blue < 80u8
+}
+
+/// Parses `voluntary_ctxt_switches:` from `/proc/<pid>/task/<tid>/status`.
+pub fn wp_parse_proc_voluntary_switches(status_text: str) -> Option<i64> {
+    for line in status_text.split("\n") {
+        if line.starts_with("voluntary_ctxt_switches:") {
+            let rest = line[24u64..line.len()].trim()
+            let tok = rest.split(" ")[0].trim()
+            let n: Option<i64> = try std.num.parse_i64(tok)
+            return n
+        }
+    }
+    .None
+}
+
+pub fn wp_clip_str(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let cut = s.floor_char_boundary(max_len)
+    s[0u64..cut].clone()
+}
+
+/// Strips the trailing space-delimited token from a witness front string (matching `rsplit(" ", 1)[0]`).
+pub fn wp_strip_front_tail(front: str) -> str {
+    let last_sp: Option<u64> = .None
+    let i: u64 = 0
+    while i < front.len() {
+        if front.byte(i) == ' ' { last_sp = .Some(i) }
+        i += 1u64
+    }
+    match last_sp {
+        .Some(pos) => front[0u64..pos].clone()
+        .None => front.clone()
+    }
+}
+
+fn wp_make_app(name: str, app: str, x: i64, y: i64, w: i64, h: i64, page: Option<str>, quiet: bool) -> std.json.Value {
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("name", wp_j_str(name))
+    m.insert("app", wp_j_str(app))
+    m.insert("at", wp_j_list(move [wp_j_i64(x), wp_j_i64(y)]))
+    m.insert("size", wp_j_list(move [wp_j_i64(w), wp_j_i64(h)]))
+    if page is .Some(p) { m.insert("page", wp_j_str(p)) }
+    if quiet { m.insert("flags", wp_j_list(move [wp_j_str("--quiet")])) }
+    jc_obj_from_map(m)
+}
+
+fn wp_donor_app(page: Option<str>) -> std.json.Value {
+    wp_make_app("Donor", "donor", 200, 100, 640, 480, page, false)
+}
+
+fn wp_cover_app() -> std.json.Value {
+    wp_make_app("Cover", "cover", 860, 100, 500, 400, .None, true)
+}
+
+fn wp_part_apps(part: str) -> (Vec<std.json.Value>, bool) {
+    match part {
+        "early" | "update" | "unasked" => ([wp_donor_app(.Some("text")), wp_cover_app()], false)
+        "chromium" => ([wp_make_app("Donor", "chromium", 200, 100, 640, 480, .None, false), wp_cover_app()], false)
+        "dense" | "dense_x11" | "taken" | "corner" => ([wp_donor_app(.Some("canvas")), wp_cover_app()], false)
+        "twins" => ([wp_cover_app()], true)
+        "copied" => ([wp_donor_app(.Some("text"))], false)
+        "drag_kind" => ([wp_cover_app()], false)
+        _ => ([wp_donor_app(.None), wp_cover_app()], false)
+    }
+}
+
+fn wp_json_i64_field(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => lh_json_i64(x.to_owned())
+        .None => 0
+    }
+}
+
+fn wp_json_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+fn wp_json_is_error(reply: std.json.Value) -> bool {
+    match reply.get_view("isError") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+}
+
+fn wp_name_i64(stage: Scene, key: str) -> i64 {
+    match stage.names.get_view(key) {
+        .Some(v) => lh_json_i64(v.to_owned())
+        .None => 0
+    }
+}
+
+fn wp_fill_f64(mut stage: Scene, expr: str) -> f64 needs { std.sys.Fs } {
+    let v = stage.fill(wp_j_str(expr))
+    jc_num_f64(v) ?? 0.0
+}
+
+fn wp_round_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+fn wp_target_json(pid: i64, wid: i64) -> std.json.Value {
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("pid", wp_j_i64(pid))
+    m.insert("window_id", wp_j_i64(wid))
+    jc_obj_from_map(m)
+}
+
+/// Live Wayland test desktop + MCP agent + scene for one part.
+struct WpWork {
+    home: str
+    stage: Scene
+    agent: McpAgent
+    twins_log: str
+    twins_pid: i32
+    has_target: bool
+    target_pid: i64
+    target_wid: i64
+    first: str
+}
+
+fn WpWork.start(
+    home: str,
+    mut desk: Session,
+    apps: Vec<std.json.Value>,
+    has_twins: bool,
+    early: bool,
+) -> WpWork needs { HarnessSys } fails { HarnessFault } {
+    let twins_log = ""
+    let twins_pid: i32 = 0
+    let case_m: Map<str, std.json.Value> = Map.new()
+    case_m.insert("apps", wp_j_list(move apps.clone()))
+    case_m.insert("wayland", jc_obj_from_map(Map.new()))
+    let case_val = jc_obj_from_map(case_m)
+
+    if early {
+        let stage = Scene.start(home, mut desk, case_val, Map.new())?
+        lh_sleep_ms(1200u64)
+        let agent = McpAgent.start(mut desk, home, "Blood Drive", false)?
+        let has_target = stage.app_pids.contains("Donor")
+        let target_pid = if has_target { wp_name_i64(stage, "Donor.pid") } else { 0 }
+        let target_wid = if has_target { wp_name_i64(stage, "Donor.window") } else { 0 }
+        let st_r = try stage.state()
+        let st = match st_r {
+            .Ok(v) => v
+            .Err(e) => { agent.close(); fail e }
+        }
+        return WpWork {
+            home: home.clone(),
+            stage: stage,
+            agent: agent,
+            twins_log: twins_log,
+            twins_pid: twins_pid,
+            has_target: has_target,
+            target_pid: target_pid,
+            target_wid: target_wid,
+            first: wp_json_str_field(st, "front"),
+        }
+    }
+
+    let agent = McpAgent.start(mut desk, home, "Blood Drive", false)?
+    let setup_r = try {
+        let _ = pf_mcp_tool(mut agent, "list_windows", jc_obj_from_map(Map.new()))?
+        if has_twins {
+            twins_log = std.path.join(desk.folder, "twins.log")
+            let cmd = pf_resolve_app_cmd(home, "twins", desk.env)
+            if cmd.is_empty() {
+                fail HarnessFault { code: "twins", message: "could not resolve twins app binary" }
+            }
+            let cargs: Vec<str> = []
+            for idx in 1..cmd.len() { cargs.push(cmd[idx].clone()) }
+            cargs.push("--log")
+            cargs.push(twins_log.clone())
+            twins_pid = desk.spawn_detached(cmd[0], cargs, desk.env)?
+            let dead = lh_now_ms() + 20_000u64
+            let ready = false
+            while lh_now_ms() < dead {
+                if lh_read_text_lossy(twins_log).contains("ready") { ready = true; break }
+                lh_sleep_ms(50u64)
+            }
+            if !ready {
+                fail HarnessFault { code: "twins", message: "timed out waiting for the twins" }
+            }
+        }
+        let stage = Scene.start(home, mut desk, case_val, Map.new())?
+        let st = stage.state()?
+        (stage, wp_json_str_field(st, "front"))
+    }
+    match setup_r {
+        .Ok(pair) => {
+            let (stage, first) = pair
+            let has_target = stage.app_pids.contains("Donor")
+            let target_pid = if has_target { wp_name_i64(stage, "Donor.pid") } else { 0 }
+            let target_wid = if has_target { wp_name_i64(stage, "Donor.window") } else { 0 }
+            WpWork {
+                home: home.clone(),
+                stage: stage,
+                agent: agent,
+                twins_log: twins_log,
+                twins_pid: twins_pid,
+                has_target: has_target,
+                target_pid: target_pid,
+                target_wid: target_wid,
+                first: first,
+            }
+        }
+        .Err(e) => {
+            agent.close()
+            fail e
+        }
+    }
+}
+
+fn WpWork.close(move w: WpWork) needs { std.sys.Process } {
+    w.agent.close()
+}
+
+fn WpWork.target_val(w: WpWork) -> std.json.Value {
+    if w.has_target { wp_target_json(w.target_pid, w.target_wid) } else { std.json.Value.Null }
+}
+
+fn WpWork.over(w: WpWork, desk: Session, name: str, x: i64, y: i64) needs { HarnessSys } fails { HarnessFault } {
+    let wid = wp_name_i64(w.stage, "$name.window")
+    if pf_is_teller(desk.manager) {
+        let st = w.stage.state()?
+        let wins = match st.get_view("windows") {
+            .Some(v) => jc_list_items(v.to_owned())
+            .None => []
+        }
+        let sign = ""
+        for one in wins {
+            if wp_json_i64_field(one, "id") == wid {
+                sign = wp_json_str_field(one, "sign")
+                break
+            }
+        }
+        if sign.is_empty() {
+            fail HarnessFault { code: "over", message: "window '$name' ($wid) not found in state" }
+        }
+        pf_teller_put(desk.env, desk.manager, desk.scale, sign, x, y, .None)?
+        if desk.manager == "cosmic" {
+            land_park(desk.env, 1000, 740, 1440, 900)?
+        }
+        lh_sleep_ms(500u64)
+        return
+    }
+    let con_id = wid.to_u64() & 0x7FFF_FFFFu64
+    let _ = pf_run_ok("swaymsg", ["[con_id=$con_id] move absolute position $x $y"], desk.env, 10u64)?
+    lh_sleep_ms(300u64)
+}
+
+fn WpWork.script(mut w: WpWork, words: str) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let target_s = jc_py_json_dumps_utf8(w.target_val())
+    let full_script = "$WP_START_PREFIX$target_s$WP_START_SUFFIX$words\nreturn said;"
+    let args_m: Map<str, std.json.Value> = Map.new()
+    args_m.insert("script", wp_j_str(full_script))
+    args_m.insert("timeout_ms", wp_j_i64(30000))
+    let reply = pf_mcp_tool(mut w.agent, "run_script", jc_obj_from_map(args_m))?
+    if wp_json_is_error(reply) {
+        let dump = jc_py_json_dumps_utf8(reply)
+        let cut = wp_clip_str(dump, 1500u64)
+        fail HarnessFault { code: "script", message: cut }
+    }
+    let told = jc_told(reply)
+    let said = match told.get_view("value") {
+        .Some(v) => v.to_owned()
+        .None => std.json.Value.Null
+    }
+    lh_println(jc_py_json_dumps_utf8(said))
+    said
+}
+
+fn WpWork.came(w: WpWork, events: Vec<str>) -> Vec<(str, str, str)> needs { std.sys.Fs, std.sys.Clock } {
+    lh_sleep_ms(400u64)
+    let all = w.stage.lines()
+    let out: Vec<(str, str, str)> = []
+    let i = w.stage.mark
+    while i < all.len() {
+        let ev = wp_json_str_field(all[i], "event")
+        if events.contains(ev) {
+            out.push((
+                wp_json_str_field(all[i], "app"),
+                ev,
+                wp_json_str_field(all[i], "control"),
+            ))
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn WpWork.stayed(w: WpWork) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    let now = wp_json_str_field(w.stage.state()?, "front")
+    if now != w.first {
+        fail HarnessFault { code: "front", message: "front changed: first='${w.first}' now='$now'" }
+    }
+}
+
+fn wp_drop(desk: Session, place_x: i64, place_y: i64, x: i64, y: i64) -> (bool, u8, u8, u8) needs { WireSys } fails { HarnessFault } {
+    let (raw, wide, _) = land_picture(desk.env, .None)?
+    let px = (place_x + x + 9) * desk.scale
+    let py = (place_y + y + 11) * desk.scale
+    let at = ((py * wide + px) * 4).to_u64()
+    if at + 3u64 > raw.len() {
+        return (false, 0u8, 0u8, 0u8)
+    }
+    let blue = raw[at]
+    let green = raw[at + 1u64]
+    let red = raw[at + 2u64]
+    (wp_drop_color_matches(blue, green, red), red, green, blue)
+}
+
+fn wp_window_place(w: WpWork) -> (i64, i64) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    let st = w.stage.state()?
+    let wins = match st.get_view("windows") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    for one in wins {
+        if wp_json_i64_field(one, "id") == w.target_wid {
+            return (wp_json_i64_field(one, "x"), wp_json_i64_field(one, "y"))
+        }
+    }
+    fail HarnessFault { code: "window", message: "target window ${w.target_wid} not found" }
+}
+
+fn wp_assert_refused(said: std.json.Value, code: str, words: Vec<str>) fails { HarnessFault } {
+    if wp_refused_check(said, code, words) is .Err(msg) {
+        fail HarnessFault { code: "refused", message: msg }
+    }
+}
+
+fn wp_covered(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let x = wp_fill_f64(mut w.stage, "$$Donor.donate.x").to_i64()
+    let y = wp_fill_f64(mut w.stage, "$$Donor.donate.y").to_i64()
+    w.over(desk, "Cover", 180, 80)?
+    w.first = wp_json_str_field(w.stage.state()?, "front")
+    let said = w.script("await go('press', () => app.click({role: 'button', name: 'Donate'}));\nsaid.picture = (await app.getState()).screenshot_width ?? null;\nawait go('point', () => app.click([$x, $y]));")?
+    let got = w.came(["press", "down"])
+    if got.len() != 1u64 || got[0].0 != "Donor" || got[0].1 != "press" || got[0].2 != "donate" {
+        fail HarnessFault { code: "covered", message: "unexpected events count=${got.len()}" }
+    }
+    let pic_null = match said.get_view("picture") {
+        .Some(v) => v.is_null()
+        .None => true
+    }
+    if !pic_null {
+        fail HarnessFault { code: "covered", message: "expected null picture: ${jc_py_json_dumps_utf8(said)}" }
+    }
+    let pt = match said.get_view("point") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    wp_assert_refused(pt, "screenshot_context_missing", ["Hint: "])?
+    w.stayed()?
+}
+
+fn wp_early(mut w: WpWork) needs { HarnessSys } fails { HarnessFault } {
+    let said = w.script("await go('type', () => app.typeText('Mono', {name: 'Full name'}));\nawait go('key', () => app.pressKey('a'));")?
+    let type_v = match said.get_view("type") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    if type_v.get_view("code").is_some() {
+        fail HarnessFault { code: "early", message: "typeText failed: ${jc_py_json_dumps_utf8(said)}" }
+    }
+    let all = w.stage.lines()
+    let last_val = ""
+    let has_val = false
+    let i = w.stage.mark
+    while i < all.len() {
+        if wp_json_str_field(all[i], "event") == "change" {
+            last_val = wp_json_str_field(all[i], "value")
+            has_val = true
+        }
+        i += 1u64
+    }
+    if !has_val || !last_val.contains("Mono") {
+        fail HarnessFault { code: "early", message: "expected 'Mono' in last change value, got '$last_val'" }
+    }
+    let key_v = match said.get_view("key") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    wp_assert_refused(key_v, "background_unavailable", ["started before"])?
+    w.stayed()?
+}
+
+fn wp_chromium(mut w: WpWork) needs { HarnessSys } fails { HarnessFault } {
+    let said = w.script("await app.getState(); await go('point', () => app.doubleClick([200, 200])); await go('key', () => app.pressKey('a'));")?
+    let map = jc_obj_map(said)
+    for k in map.keys_view() {
+        let v = map.get_view(k)
+        if v is .Some(one) {
+            wp_assert_refused(one.to_owned(), "background_unavailable", ["--ozone-platform=x11"])?
+        }
+    }
+    w.stayed()?
+}
+
+fn wp_twins(mut w: WpWork) needs { HarnessSys } fails { HarnessFault } {
+    let st = w.stage.state()?
+    let wins = match st.get_view("windows") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    let both: Vec<i64> = []
+    for one in wins {
+        if wp_json_str_field(one, "title") == "Twin" {
+            both.push(wp_json_i64_field(one, "id"))
+        }
+    }
+    if both.len() != 2u64 {
+        fail HarnessFault { code: "twins", message: "expected 2 Twin windows, found ${both.len()}" }
+    }
+    for wid in both {
+        w.has_target = true
+        w.target_pid = w.twins_pid.to_i64()
+        w.target_wid = wid
+        let said = w.script("said.box = ((await app.getState()).tree_markdown.match(/This is window (\\d)/) ?? [])[1] ?? null;\nawait go('type', () => app.typeText('Mono ', {name: 'Note'}, {delivery_mode: 'foreground'}));")?
+        lh_sleep_ms(400u64)
+        let after: Map<str, str> = Map.new()
+        let txt = lh_read_text_lossy(w.twins_log)
+        for line in txt.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let row = std.json.decode<std.json.Value>(trimmed) catch { std.json.Bad { .. } => continue }
+            let ctrl = wp_json_str_field(row, "control")
+            if ctrl.starts_with("note-") {
+                after.insert(ctrl, wp_json_str_field(row, "value"))
+            }
+        }
+        let number = wp_json_str_field(said, "box")
+        let type_v = match said.get_view("type") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        let good = if type_v.get_view("code").is_none() {
+            let key = "note-$number"
+            let got_v = match after.get_view(key) { .Some(s) => s.to_owned(), .None => "" }
+            got_v.contains("Mono")
+        } else {
+            let code = wp_json_str_field(type_v, "code")
+            let why = wp_json_str_field(type_v, "why")
+            code == "ambiguous_window" || why.contains("does not tell them apart")
+        }
+        if !good {
+            fail HarnessFault { code: "twins", message: "twin check failed: ${jc_py_json_dumps_utf8(said)}" }
+        }
+    }
+    w.stayed()?
+}
+
+fn wp_cursor(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let x = wp_round_i64(wp_fill_f64(mut w.stage, "$$Donor.donate.x"))
+    let y = wp_round_i64(wp_fill_f64(mut w.stage, "$$Donor.donate.y"))
+    let (px, py) = wp_window_place(w)?
+    let mot: Map<str, std.json.Value> = Map.new()
+    mot.insert("idle_hide_ms", wp_j_i64(0))
+    let cur_args: Map<str, std.json.Value> = Map.new()
+    cur_args.insert("motion", jc_obj_from_map(mot))
+    let _ = pf_mcp_tool(mut w.agent, "set_agent_cursor", jc_obj_from_map(cur_args))?
+    let said = w.script("await app.getState(); await go('press', () => app.click([$x, $y]));")?
+    let press_v = match said.get_view("press") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    if press_v.get_view("code").is_some() {
+        fail HarnessFault { code: "cursor", message: "click failed: ${jc_py_json_dumps_utf8(said)}" }
+    }
+    lh_sleep_ms(1500u64)
+    let (ok1, r1, g1, b1) = wp_drop(desk, px, py, x, y)?
+    if !ok1 { fail HarnessFault { code: "cursor", message: "drop missing initially rgb=($r1,$g1,$b1)" } }
+    w.over(desk, "Cover", px - 20, py - 20)?
+    lh_sleep_ms(700u64)
+    let (ok2, r2, g2, b2) = wp_drop(desk, px, py, x, y)?
+    if ok2 { fail HarnessFault { code: "cursor", message: "drop still visible over Cover rgb=($r2,$g2,$b2)" } }
+    w.over(desk, "Cover", 860, 100)?
+    lh_sleep_ms(700u64)
+    let (ok3, r3, g3, b3) = wp_drop(desk, px, py, x, y)?
+    if !ok3 { fail HarnessFault { code: "cursor", message: "drop did not return after moving Cover rgb=($r3,$g3,$b3)" } }
+    w.stayed()?
+}
+
+fn wp_cursor_again(mut w: WpWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let x = wp_round_i64(wp_fill_f64(mut w.stage, "$$Donor.donate.x"))
+    let y = wp_round_i64(wp_fill_f64(mut w.stage, "$$Donor.donate.y"))
+    let (px, py) = wp_window_place(w)?
+    let st_args: Map<str, std.json.Value> = Map.new()
+    st_args.insert("session", wp_j_str("again"))
+    st_args.insert("pid", wp_j_i64(w.target_pid))
+    st_args.insert("window_id", wp_j_i64(w.target_wid))
+    let _ = pf_mcp_tool(mut w.agent, "get_window_state", jc_obj_from_map(st_args))?
+    let mot: Map<str, std.json.Value> = Map.new()
+    mot.insert("idle_hide_ms", wp_j_i64(0))
+    let cur_args: Map<str, std.json.Value> = Map.new()
+    cur_args.insert("session", wp_j_str("again"))
+    cur_args.insert("motion", jc_obj_from_map(mot))
+    let _ = pf_mcp_tool(mut w.agent, "set_agent_cursor", jc_obj_from_map(cur_args))?
+    let clk_args: Map<str, std.json.Value> = Map.new()
+    clk_args.insert("session", wp_j_str("again"))
+    clk_args.insert("pid", wp_j_i64(w.target_pid))
+    clk_args.insert("window_id", wp_j_i64(w.target_wid))
+    clk_args.insert("x", wp_j_i64(x))
+    clk_args.insert("y", wp_j_i64(y))
+    let said = pf_mcp_tool(mut w.agent, "click", jc_obj_from_map(clk_args))?
+    if wp_json_is_error(said) {
+        fail HarnessFault { code: "cursor_again", message: "click failed: ${jc_py_json_dumps_utf8(said)}" }
+    }
+    let show_dead = lh_now_ms() + 5000u64
+    let shown0 = false
+    while lh_now_ms() < show_dead {
+        let (ok, _, _, _) = wp_drop(desk, px, py, x, y)?
+        if ok { shown0 = true; break }
+        lh_sleep_ms(50u64)
+    }
+    if !shown0 { fail HarnessFault { code: "cursor_again", message: "drop did not appear on the screen" } }
+
+    let stop_file = std.path.join(desk.folder, "stop_sway_busy")
+    let busy_pids: Vec<i32> = []
+    for _ in 0..4u64 {
+        let pid = desk.spawn_detached("sh", ["-c", "while [ ! -f \"$1\" ]; do swaymsg -t get_tree >/dev/null 2>&1; done", "_", stop_file.clone()], desk.env)?
+        busy_pids.push(pid)
+    }
+    let lost: Vec<str> = []
+    let loop_r = try {
+        for turn in 0..100u64 {
+            for shows in [false, true] {
+                let en_args: Map<str, std.json.Value> = Map.new()
+                en_args.insert("session", wp_j_str("again"))
+                en_args.insert("enabled", wp_j_bool(shows))
+                let _ = pf_mcp_tool(mut w.agent, "set_agent_cursor", jc_obj_from_map(en_args))?
+                let end = lh_now_ms() + 2000u64
+                let cur_ok = false
+                while lh_now_ms() < end {
+                    let (ok, _, _, _) = wp_drop(desk, px, py, x, y)?
+                    if ok == shows { cur_ok = true; break }
+                    lh_sleep_ms(20u64)
+                }
+                if !cur_ok {
+                    let (ok, _, _, _) = wp_drop(desk, px, py, x, y)?
+                    if ok != shows { lost.push("($turn, $shows)") }
+                }
+            }
+        }
+    }
+    let _ = std.sys.write_text(stop_file, "stop") catch { std.sys.IoError { .. } => () }
+    for pid in busy_pids { desk.end_pid(pid) }
+    loop_r?
+    if !lost.is_empty() {
+        let preview: Vec<str> = []
+        let n = if lost.len() < 20u64 { lost.len() } else { 20u64 }
+        for idx in 0..n { preview.push(lost[idx].clone()) }
+        fail HarnessFault {
+            code: "cursor_again",
+            message: "the screen was wrong after ${lost.len()} of 200 changes: ${std.text.join(preview, ", ")}",
+        }
+    }
+    w.stayed()?
+}
+
+fn wp_dense(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let x = wp_fill_f64(mut w.stage, "$$Donor.canvas.x").to_i64()
+    let y = wp_fill_f64(mut w.stage, "$$Donor.canvas.y").to_i64()
+    let donor_w = wp_name_i64(w.stage, "Donor.width")
+    let gdk = lh_env_get(desk.env, "GDK_BACKEND")
+    let denom = if desk.manager == "cosmic" && gdk != "wayland" { donor_w / 2 } else { donor_w }
+    let mode = if pf_is_teller(desk.manager) && gdk == "wayland" { "foreground" } else { "background" }
+    let words = "const seen = await app.getState(), wide = seen.screenshot_width, by = wide / $denom;\nsaid.wide = wide;\nawait go('point', () => app.click([$x * by, $y * by], {delivery_mode: '$mode'}));\nconst all = await drive.call('get_desktop_state', {});\nsaid.desktop = all.screenshot_width;"
+    let said = w.script(words)?
+    let ds_args: Map<str, std.json.Value> = Map.new()
+    ds_args.insert("metadata_only", wp_j_str("display"))
+    let size_v = jc_told(pf_mcp_tool(mut w.agent, "get_desktop_state", jc_obj_from_map(ds_args))?)
+    let sf = wp_json_i64_field(size_v, "scale_factor")
+    let dw = wp_json_i64_field(size_v, "width")
+    let want_sf: i64 = if pf_is_teller(desk.manager) { 1 } else { 2 }
+    let want_dw: i64 = if pf_is_teller(desk.manager) { 2880 } else { 1440 }
+    if sf != want_sf || dw != want_dw {
+        fail HarnessFault { code: "dense", message: "expected ($want_sf, $want_dw), got ($sf, $dw): ${jc_py_json_dumps_utf8(size_v)}" }
+    }
+    lh_sleep_ms(400u64)
+    let all = w.stage.lines()
+    let downs: Vec<(i64, i64)> = []
+    let i = w.stage.mark
+    while i < all.len() {
+        if wp_json_str_field(all[i], "event") == "down" {
+            let dx = match all[i].get_view("x") { .Some(v) => wp_round_i64(jc_num_f64(v.to_owned()) ?? 0.0), .None => 0 }
+            let dy = match all[i].get_view("y") { .Some(v) => wp_round_i64(jc_num_f64(v.to_owned()) ?? 0.0), .None => 0 }
+            downs.push((dx, dy))
+        }
+        i += 1u64
+    }
+    let pt_v = match said.get_view("point") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    if pt_v.get_view("code").is_some() || downs.len() != 1u64 {
+        fail HarnessFault { code: "dense", message: "point failed or wrong downs count=${downs.len()}: ${jc_py_json_dumps_utf8(said)}" }
+    }
+    let dx0 = if downs[0].0 >= x { downs[0].0 - x } else { x - downs[0].0 }
+    let dy0 = if downs[0].1 >= y { downs[0].1 - y } else { y - downs[0].1 }
+    if dx0 > 1 || dy0 > 1 {
+        fail HarnessFault { code: "dense", message: "down at (${downs[0].0}, ${downs[0].1}) expected ($x, $y)" }
+    }
+    w.stayed()?
+}
+
+fn wp_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let last = hay.len() - needle.len()
+    let i: u64 = 0
+    while i <= last {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn wp_env_contains_entry(env_bytes: [u8], entry: [u8]) -> bool {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= env_bytes.len() {
+        if i == env_bytes.len() || env_bytes[i] == 0u8 {
+            if i - start == entry.len() {
+                let ok = true
+                let j: u64 = 0
+                while j < entry.len() {
+                    if env_bytes[start + j] != entry[j] { ok = false; break }
+                    j += 1u64
+                }
+                if ok { return true }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn wp_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn wp_wakes(desk: Session) -> Map<str, i64> needs { std.sys.Fs } fails { HarnessFault } {
+    let home_entry = std.bytes.of_str("HOME=${desk.folder}")
+    let cmd_pat = std.bytes.Bytes.new()
+    cmd_pat.push_str("blood-drive")
+    cmd_pat.push_byte(0u8)
+    cmd_pat.push_str("serve")
+    let entries = std.sys.Fs.list("/proc") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "proc", message: "could not list /proc" }
+    }
+    for ent in entries {
+        if !wp_is_all_digits(ent.name) { continue }
+        let pdir = "/proc/${ent.name}"
+        let cmd = std.sys.Fs.read("$pdir/cmdline") catch { std.sys.IoError { .. } => continue }
+        if !wp_bytes_contains(cmd.view_of(), cmd_pat.view_of()) { continue }
+        let envb = std.sys.Fs.read("$pdir/environ") catch { std.sys.IoError { .. } => continue }
+        if !wp_env_contains_entry(envb.view_of(), home_entry.view_of()) { continue }
+        let tasks = std.sys.Fs.list("$pdir/task") catch { std.sys.IoError { .. } => continue }
+        let out: Map<str, i64> = Map.new()
+        for t in tasks {
+            let st = lh_read_text_lossy("$pdir/task/${t.name}/status")
+            if wp_parse_proc_voluntary_switches(st) is .Some(n) {
+                out.insert(t.name.clone(), n)
+            }
+        }
+        return out
+    }
+    fail HarnessFault { code: "wakes", message: "Blood Drive does not run on this desktop." }
+}
+
+fn wp_calm(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let _ = w.script("await go('press', () => app.pressKey('end'));")?
+    lh_sleep_ms(4000u64)
+    let before = wp_wakes(desk)?
+    lh_sleep_ms(3000u64)
+    let after = wp_wakes(desk)?
+    let total: i64 = 0
+    let parts: Vec<str> = []
+    for tid in after.keys_view() {
+        let a = after.lookup(tid) ?? 0
+        let b = before.lookup(tid) ?? 0
+        let per_s = wp_round_i64((a - b).to_f64() / 3.0)
+        total += per_s
+        parts.push("$tid:$per_s")
+    }
+    lh_println("wakes a second: {${std.text.join(parts, ", ")}}")
+    if total >= 60 {
+        fail HarnessFault {
+            code: "calm",
+            message: "Blood Drive wakes up $total times a second after its work is done.",
+        }
+    }
+}
+
+fn wp_taken(mut w: WpWork) needs { HarnessSys } fails { HarnessFault } {
+    let _ = pf_mcp_tool(mut w.agent, "get_window_state", w.target_val())?
+    let args_m: Map<str, std.json.Value> = Map.new()
+    args_m.insert("pid", wp_j_i64(w.target_pid))
+    args_m.insert("window_id", wp_j_i64(w.target_wid))
+    args_m.insert("x", wp_j_i64(260))
+    args_m.insert("y", wp_j_i64(199))
+    args_m.insert("delivery_mode", wp_j_str("foreground"))
+    args_m.insert("modifier", wp_j_list(move [wp_j_str("cmd")]))
+    let said = pf_mcp_tool(mut w.agent, "click", jc_obj_from_map(args_m))?
+    wp_assert_refused(jc_told(said), "compositor_refused", ["for itself"])?
+    for l in w.stage.lines() {
+        let ev = wp_json_str_field(l, "event")
+        if ev == "down" || ev == "mouse_down" {
+            fail HarnessFault { code: "taken", message: "a press came" }
+        }
+    }
+    w.stayed()?
+}
+
+fn wp_overview(env: Map<str, str>, manager: str) -> bool needs { WireSys } fails { HarnessFault } {
+    if manager == "gnome" {
+        let sh = GnomeShell.open(env)?
+        let res = try sh.ask("return Main.overview.visible;")
+        sh.close()
+        let v = res?
+        return v.as_bool() ?? false
+    }
+    let addr = lh_env_get(env, "DBUS_SESSION_BUS_ADDRESS")
+    let bus = BusConn.open(addr)?
+    let spot = BusSpot { name: "org.kde.KWin", path: "/Effects" }
+    let res = try bus.ask(
+        spot,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        [BusWord.Text { s: "org.kde.kwin.Effects" }, BusWord.Text { s: "activeEffects" }],
+    )
+    bus.close()
+    let vals = res?
+    if vals.is_empty() { return false }
+    for item in vals[0].list() {
+        if item.text() == "overview" { return true }
+    }
+    false
+}
+
+fn wp_teller_move(env: Map<str, str>, manager: str, x: i64, y: i64) needs { WireSys } fails { HarnessFault } {
+    if manager == "gnome" {
+        let sh = GnomeShell.open(env)?
+        let r = try sh.move_ptr(x, y)
+        sh.close()
+        r?
+    } else {
+        let kw = KwinClient.open(env)?
+        let r = try kw.move_ptr(x.to_f64(), y.to_f64())
+        kw.close()
+        r?
+    }
+}
+
+fn wp_teller_key(env: Map<str, str>, manager: str, code: u32, down: u32) needs { WireSys } fails { HarnessFault } {
+    if manager == "gnome" {
+        let sh = GnomeShell.open(env)?
+        let r = try sh.key(code, down)
+        sh.close()
+        r?
+    } else {
+        let kw = KwinClient.open(env)?
+        let r = try kw.key(code, down)
+        kw.close()
+        r?
+    }
+}
+
+fn wp_teller_pointer(env: Map<str, str>, manager: str) -> (i64, i64) needs { WireSys } fails { HarnessFault } {
+    if manager == "gnome" {
+        let sh = GnomeShell.open(env)?
+        let r = try sh.pointer()
+        sh.close()
+        r?
+    } else {
+        let kw = KwinClient.open(env)?
+        let r = try kw.pointer()
+        kw.close()
+        r?
+    }
+}
+
+fn wp_corner(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let mgr = desk.manager
+    let pts: Vec<(i64, i64)> = [(0, 0), (1, 1), (0, 0)]
+    for pt in pts {
+        wp_teller_move(desk.env, mgr, pt.0, pt.1)?
+        lh_sleep_ms(1000u64)
+        if wp_overview(desk.env, mgr)? {
+            wp_teller_key(desk.env, mgr, 1u32, 1u32)?
+            wp_teller_key(desk.env, mgr, 1u32, 0u32)?
+            let dead = lh_now_ms() + 15_000u64
+            while lh_now_ms() < dead {
+                if !wp_overview(desk.env, mgr)? { break }
+                lh_sleep_ms(100u64)
+            }
+            if wp_overview(desk.env, mgr)? {
+                fail HarnessFault { code: "corner", message: "timed out waiting for the end of the overview" }
+            }
+            lh_sleep_ms(500u64)
+        }
+        let spot = wp_teller_pointer(desk.env, mgr)?
+        if spot.0 > 1 || spot.1 > 1 {
+            fail HarnessFault { code: "corner", message: "pointer not in corner: (${spot.0}, ${spot.1})" }
+        }
+        w.stage.mark = w.stage.lines().len()
+        let _ = pf_mcp_tool(mut w.agent, "get_window_state", w.target_val())?
+        let clk_m: Map<str, std.json.Value> = Map.new()
+        clk_m.insert("pid", wp_j_i64(w.target_pid))
+        clk_m.insert("window_id", wp_j_i64(w.target_wid))
+        clk_m.insert("x", wp_j_i64(260))
+        clk_m.insert("y", wp_j_i64(199))
+        clk_m.insert("delivery_mode", wp_j_str("foreground"))
+        let _ = pf_mcp_tool(mut w.agent, "click", jc_obj_from_map(clk_m))?
+        for _ in 0..8u64 {
+            lh_sleep_ms(100u64)
+            if wp_overview(desk.env, mgr)? {
+                fail HarnessFault { code: "corner", message: "the overview opened" }
+            }
+        }
+        let got = w.came(["down"])
+        if got.len() != 1u64 || got[0].0 != "Donor" || got[0].1 != "down" || got[0].2 != "canvas" {
+            fail HarnessFault { code: "corner", message: "expected Donor down canvas, got count=${got.len()}" }
+        }
+        let now_spot = wp_teller_pointer(desk.env, mgr)?
+        if now_spot.0 != spot.0 || now_spot.1 != spot.1 {
+            fail HarnessFault { code: "corner", message: "pointer moved from (${spot.0},${spot.1}) to (${now_spot.0},${now_spot.1})" }
+        }
+        let now_front = wp_json_str_field(w.stage.state()?, "front")
+        if wp_strip_front_tail(now_front) != wp_strip_front_tail(w.first) {
+            fail HarnessFault { code: "corner", message: "front changed: '${w.first}' -> '$now_front'" }
+        }
+    }
+}
+
+fn wp_update(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let xdg = lh_env_get(desk.env, "XDG_DATA_HOME")
+    let ext_root = std.path.join(xdg, "gnome-shell/extensions")
+    let entries = std.sys.Fs.list(ext_root) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "update", message: "could not list $ext_root" }
+    }
+    let folder = ""
+    for e in entries {
+        if e.name.starts_with("blood-drive") {
+            folder = std.path.join(ext_root, e.name)
+            break
+        }
+    }
+    if folder.is_empty() {
+        fail HarnessFault { code: "update", message: "blood-drive extension dir not found in $ext_root" }
+    }
+    let files = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "update", message: "could not list $folder" }
+    }
+    let part_name = ""
+    for f in files {
+        if f.name.starts_with("teller-") && f.name.ends_with(".js") {
+            part_name = f.name.clone()
+            break
+        }
+    }
+    if part_name.is_empty() {
+        fail HarnessFault { code: "update", message: "teller-*.js not found in $folder" }
+    }
+    let now = part_name[7u64..part_name.len() - 3u64]
+    let part_path = std.path.join(folder, part_name)
+    let src = lh_read_text_lossy(part_path)
+    let older_src = src.replace("held: Main.modalCount > 0", "held: true")
+    std.sys.write_text(std.path.join(folder, "teller-older.js"), older_src) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "update", message: "write teller-older.js failed" }
+    }
+    std.sys.Fs.remove(part_path) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "update", message: "remove $part_path failed" }
+    }
+    std.sys.write_text(std.path.join(folder, "made"), "older") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "update", message: "write made failed" }
+    }
+    let ours = "const ours = Main.extensionManager.lookup('blood-drive@weship.work').stateObj; "
+    let sh1 = GnomeShell.open(desk.env)?
+    let r1 = try sh1.ask("${ours}await ours.load(); return [ours.teller.made, ours.teller.scene().held];")
+    sh1.close()
+    let v1 = jc_list_items(r1?)
+    let v1_made = if v1.len() >= 1u64 { v1[0].as_str() ?? "" } else { "" }
+    let v1_held = if v1.len() >= 2u64 { v1[1].as_bool() ?? false } else { false }
+    if v1_made != "older" || !v1_held {
+        fail HarnessFault { code: "update", message: "expected ['older', true], got ['$v1_made', $v1_held]" }
+    }
+    let pk_m: Map<str, std.json.Value> = Map.new()
+    pk_m.insert("pid", wp_j_i64(w.target_pid))
+    pk_m.insert("window_id", wp_j_i64(w.target_wid))
+    pk_m.insert("key", wp_j_str("a"))
+    pk_m.insert("delivery_mode", wp_j_str("foreground"))
+    let said = pf_mcp_tool(mut w.agent, "press_key", jc_obj_from_map(pk_m))?
+    if wp_json_is_error(said) {
+        fail HarnessFault { code: "update", message: "press_key failed: ${jc_py_json_dumps_utf8(said)}" }
+    }
+    let sh2 = GnomeShell.open(desk.env)?
+    let r2 = try sh2.ask("${ours}return ours.teller.made;")
+    sh2.close()
+    let made_after = r2?.as_str() ?? ""
+    if made_after != now {
+        fail HarnessFault { code: "update", message: "expected made='$now', got '$made_after'" }
+    }
+    let after_files = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "update", message: "list after failed" }
+    }
+    let tellers: Vec<str> = []
+    for f in after_files {
+        if f.name.starts_with("teller-") { tellers.push(f.name.clone()) }
+    }
+    tellers.sort()
+    if tellers.len() != 1u64 || tellers[0] != part_name {
+        fail HarnessFault { code: "update", message: "expected [$part_name], got [${std.text.join(tellers, ", ")}]" }
+    }
+    w.stayed()?
+}
+
+fn wp_copied(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let mgr = desk.manager
+    let control: u32 = 29u32
+    let seq: Vec<(u32, u32)> = [(0u32, 35u32), (0u32, 23u32), (control, 30u32), (control, 46u32)]
+    for pair in seq {
+        let held = pair.0
+        let code = pair.1
+        for step in [(held, 1u32), (code, 1u32), (code, 0u32), (held, 0u32)] {
+            if step.0 != 0u32 {
+                wp_teller_key(desk.env, mgr, step.0, step.1)?
+                lh_sleep_ms(50u64)
+            }
+        }
+    }
+    lh_sleep_ms(500u64)
+    let args_m: Map<str, std.json.Value> = Map.new()
+    args_m.insert("include_text", wp_j_bool(true))
+    let said = pf_mcp_tool(mut w.agent, "clipboard_read", jc_obj_from_map(args_m))?
+    let txt = wp_json_str_field(jc_told(said), "text")
+    if txt != "hi" {
+        fail HarnessFault { code: "copied", message: "expected clipboard text 'hi', got '$txt'" }
+    }
+    w.stayed()?
+}
+
+fn wp_unasked(mut w: WpWork, desk: Session, program: str) needs { HarnessSys } fails { HarnessFault } {
+    let rev_env = desk.env.clone()
+    rev_env.insert("HOME", desk.folder.clone())
+    let (rc, out, err) = pf_run_cmd(program, ["permissions", "revoke"], rev_env, 20u64)?
+    if rc != 0i32 {
+        fail HarnessFault { code: "unasked", message: "permissions revoke failed rc=$rc: $out$err" }
+    }
+    let said = w.script("await app.setValue({name: 'Full name'}, 'Mo');\nawait app.getState();\nawait go('type', () => app.typeText('no', {name: 'Full name'}, {delivery_mode: 'foreground'}));\nawait go('point', () => app.click([260, 199], {delivery_mode: 'foreground', modifier: ['shift']}));")?
+    lh_sleep_ms(400u64)
+    let all = w.stage.lines()
+    let last_change = ""
+    let saw_down = false
+    let i = w.stage.mark
+    while i < all.len() {
+        let ev = wp_json_str_field(all[i], "event")
+        if ev == "change" { last_change = wp_json_str_field(all[i], "value") }
+        if ev == "down" { saw_down = true }
+        i += 1u64
+    }
+    let type_v = match said.get_view("type") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    if type_v.get_view("code").is_some() || last_change != "noMo" {
+        fail HarnessFault { code: "unasked", message: "expected last_change='noMo', got '$last_change': ${jc_py_json_dumps_utf8(said)}" }
+    }
+    let pt_v = match said.get_view("point") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    wp_assert_refused(pt_v, "permission_missing", ["permissions grant"])?
+    if saw_down {
+        fail HarnessFault { code: "unasked", message: "a down event arrived despite missing permission" }
+    }
+    w.stayed()?
+}
+
+fn wp_x11_hear_step(mut x11: PfX11Wire, mut made: Vec<u32>, mut left_count: u64, wait_ms: u64) needs { WireSys } fails { HarnessFault } {
+    x11.pump_events(wait_ms)
+    for ev in x11.take_events() {
+        if ev.len() < 2u64 { continue }
+        let kind = ev[0] & 127u8
+        if kind == 4u8 && made.is_empty() {
+            let b = x11.create_window(700i16, 500i16, 60u16, 60u16, x11.white_pixel, true, 0u32)?
+            x11.sync()?
+            made.push(b)
+        }
+        if kind == 10u8 && ev[1] == 0u8 {
+            left_count += 1u64
+        }
+    }
+}
+
+fn wp_x11_loses_focus(mut x11: PfX11Wire, win: u32) -> bool needs { WireSys } fails { HarnessFault } {
+    let made: Vec<u32> = [win]
+    let left_count: u64 = 0
+    let end1 = lh_now_ms() + 400u64
+    while lh_now_ms() < end1 {
+        wp_x11_hear_step(mut x11, mut made, mut left_count, 10u64)?
+    }
+    left_count = 0u64
+    x11.map_window(win)?
+    x11.sync()?
+    let end2 = lh_now_ms() + 400u64
+    while lh_now_ms() < end2 {
+        wp_x11_hear_step(mut x11, mut made, mut left_count, 10u64)?
+    }
+    x11.unmap_window(win)?
+    x11.sync()?
+    let end3 = lh_now_ms() + 400u64
+    while lh_now_ms() < end3 {
+        wp_x11_hear_step(mut x11, mut made, mut left_count, 10u64)?
+    }
+    left_count > 0u64
+}
+
+fn wp_drag_kind(mut w: WpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let x11 = PfX11Wire.open(desk.env)?
+    let r = try {
+        let mask: u32 = (1u32 << 2u32) | (1u32 << 3u32) | (1u32 << 21u32)
+        let own = x11.create_window(300i16, 300i16, 400u16, 300u16, x11.white_pixel, false, mask)?
+        x11.change_prop_bytes(own, 39u32, 31u32, std.bytes.of_str("Dragged").view_of())?
+        let wm_class = std.bytes.Bytes.new()
+        wm_class.push_str("dragged")
+        wm_class.push_byte(0u8)
+        wm_class.push_str("Dragged")
+        wm_class.push_byte(0u8)
+        x11.change_prop_bytes(own, 67u32, 31u32, wm_class.view_of())?
+        let net_pid = x11.intern("_NET_WM_PID")?
+        let self_pid = LinuxPosix.getpid()
+        x11.change_prop_u32(own, net_pid, 6u32, [self_pid.to_u32()])?
+        x11.map_window(own)?
+        x11.sync()?
+
+        let dead = lh_now_ms() + 15_000u64
+        let t_pid: i64 = 0
+        let t_wid: i64 = 0
+        while lh_now_ms() < dead {
+            let reply = pf_mcp_tool(mut w.agent, "list_windows", jc_obj_from_map(Map.new()))?
+            let told = jc_told(reply)
+            let wins = match told.get_view("windows") {
+                .Some(v) => jc_list_items(v.to_owned())
+                .None => []
+            }
+            for one in wins {
+                if wp_json_str_field(one, "title") == "Dragged" {
+                    t_pid = wp_json_i64_field(one, "pid")
+                    t_wid = wp_json_i64_field(one, "window_id")
+                    break
+                }
+            }
+            if t_wid != 0 { break }
+            lh_sleep_ms(100u64)
+        }
+        if t_wid == 0 {
+            fail HarnessFault { code: "drag_kind", message: "timed out waiting for the window of X11" }
+        }
+        let gws_m: Map<str, std.json.Value> = Map.new()
+        gws_m.insert("pid", wp_j_i64(t_pid))
+        gws_m.insert("window_id", wp_j_i64(t_wid))
+        gws_m.insert("include_accessibility_tree", wp_j_bool(false))
+        let _ = pf_mcp_tool(mut w.agent, "get_window_state", jc_obj_from_map(gws_m))?
+
+        let drag_args: Map<str, std.json.Value> = Map.new()
+        drag_args.insert("pid", wp_j_i64(t_pid))
+        drag_args.insert("window_id", wp_j_i64(t_wid))
+        drag_args.insert("from_x", wp_j_i64(100))
+        drag_args.insert("from_y", wp_j_i64(100))
+        drag_args.insert("to_x", wp_j_i64(250))
+        drag_args.insert("to_y", wp_j_i64(180))
+        let call_m: Map<str, std.json.Value> = Map.new()
+        call_m.insert("name", wp_j_str("drag"))
+        call_m.insert("arguments", jc_obj_from_map(drag_args))
+        let req_id = pf_mcp_send_request(mut w.agent, "tools/call", jc_obj_from_map(call_m))?
+
+        let made: Vec<u32> = []
+        let left_count: u64 = 0
+        let drag_reply: Option<std.json.Value> = .None
+        let drag_dead = lh_now_ms() + 30_000u64
+        while lh_now_ms() < drag_dead {
+            wp_x11_hear_step(mut x11, mut made, mut left_count, 10u64)?
+            if pf_mcp_try_read_reply(mut w.agent, req_id, 10u64)? is .Some(rep) {
+                drag_reply = .Some(rep)
+                break
+            }
+        }
+        let rep = match drag_reply {
+            .Some(v) => v
+            .None => fail HarnessFault { code: "drag_kind", message: "timed out waiting for drag reply" }
+        }
+        if wp_json_is_error(rep) {
+            fail HarnessFault { code: "drag_kind", message: "drag failed: ${jc_py_json_dumps_utf8(rep)}" }
+        }
+        if made.is_empty() {
+            fail HarnessFault { code: "drag_kind", message: "no press came to the window" }
+        }
+        let atom_type = x11.intern("_NET_WM_WINDOW_TYPE")?
+        let atom_dnd = x11.intern("_NET_WM_WINDOW_TYPE_DND")?
+        let kind = x11.get_prop_u32(made[0], atom_type)?
+        if kind.len() != 1u64 || kind[0] != atom_dnd {
+            fail HarnessFault { code: "drag_kind", message: "unexpected _NET_WM_WINDOW_TYPE on drag window (len=${kind.len()})" }
+        }
+        let bare_win = x11.create_window(700i16, 500i16, 60u16, 60u16, x11.white_pixel, true, 0u32)?
+        x11.sync()?
+        if !wp_x11_loses_focus(mut x11, bare_win)? {
+            fail HarnessFault { code: "drag_kind", message: "a window without a kind took no keyboard: this desktop does not show the fault" }
+        }
+        if wp_x11_loses_focus(mut x11, made[0])? {
+            fail HarnessFault { code: "drag_kind", message: "the app lost the keyboard to the window that it made during the drag" }
+        }
+    }
+    x11.close()
+    r?
+}
+
+fn wp_run_part(part: str, mut w: WpWork, mut desk: Session, program: str) needs { HarnessSys } fails { HarnessFault } {
+    match part {
+        "covered" => wp_covered(mut w, desk)?
+        "calm" => wp_calm(mut w, desk)?
+        "early" => wp_early(mut w)?
+        "chromium" => wp_chromium(mut w)?
+        "cursor" => wp_cursor(mut w, desk)?
+        "cursor_again" => wp_cursor_again(mut w, mut desk)?
+        "dense" | "dense_x11" => wp_dense(mut w, desk)?
+        "twins" => wp_twins(mut w)?
+        "taken" => wp_taken(mut w)?
+        "corner" => wp_corner(mut w, desk)?
+        "update" => wp_update(mut w, desk)?
+        "copied" => wp_copied(mut w, desk)?
+        "unasked" => wp_unasked(mut w, desk, program)?
+        "drag_kind" => wp_drag_kind(mut w, desk)?
+        _ => fail HarnessFault { code: "part", message: "unknown wayland part '$part'" }
+    }
+}
+
+fn wp_play(
+    home: str,
+    base_env: Map<str, str>,
+    self_exe: str,
+    program: str,
+    part: str,
+    manager: str,
+) -> str needs { HarnessSys } {
+    let began = lh_now_ms()
+    let cfg = SessionConfig {
+        manager: manager.clone(),
+        server: "xvfb",
+        scale: wp_part_scale(part),
+        run_before_grant: true,
+    }
+    let desk_r = try Session.start_with_env(cfg, base_env, home, self_exe)
+    let desk = match desk_r {
+        .Ok(d) => d
+        .Err(e) => return "FAIL  $part on $manager: ${e.code}: ${e.message}"
+    }
+    if wp_part_uses_wayland_env(part) {
+        pf_apply_wayland_env(mut desk.env)
+    }
+    let r = try {
+        pf_install_desktop_files(home, mut desk)?
+        let (apps, has_twins) = wp_part_apps(part)
+        let w = WpWork.start(home, mut desk, apps, has_twins, wp_part_is_early(part))?
+        let run_r = try wp_run_part(part, mut w, mut desk, program)
+        w.close()
+        run_r?
+    }
+    pf_stop_driver(home, desk)
+    desk.close()
+    match r {
+        .Ok(_) => {
+            let secs = (lh_now_ms() - began) / 1000u64
+            "pass  $part on $manager in $secs s"
+        }
+        .Err(e) => {
+            let msg = wp_clip_str(e.message, 1500u64)
+            "FAIL  $part on $manager: ${e.code}: $msg"
+        }
+    }
+}
+
+/// CLI entrypoint for `linux-harness wayland [--wm NAME,..] [PART..]`.
+pub fn cmd_wayland(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let cfg = match wp_parse_args(args) {
+        .Ok(c) => c
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let program = pf_build_blood_drive(home, base_env) catch {
+        HarnessFault { code, message } => {
+            lh_eprintln("$code: $message")
+            return 1u8
+        }
+    }
+    let jobs = wp_select_jobs(cfg)
+    let final_lines = std.tasks.for_n_bounded(jobs.len(), 4u64, { idx =>
+        let (part, mgr) = jobs[idx].clone()
+        wp_play(home, base_env, self_exe, program, part, mgr)
+    })
+    let all_ok = true
+    for line in final_lines {
+        lh_println(line)
+        if !line.starts_with("pass") { all_ok = false }
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}

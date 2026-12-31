@@ -1,0 +1,340 @@
+namespace drive
+
+// What one cursor looks like at one moment, painted into memory. A system that plays no moves by itself shows such a picture again and
+// again. mac/stage.blood hands the same drop, the same times and the same places to Core Animation instead.
+
+/// One cursor with all that decides about its look. `size` is how many pixels a point of the drop has. `name` is its pill, painted
+/// already, or nothing when no font has the letters.
+pub struct Sketch {
+    pub art: Art
+    pub cursor: Cursor
+    pub looks: CursorLooks
+    pub company: Company
+    pub way: Turning = Turning {}
+    /// Whether the pointer of the person is on the drop.
+    pub under: bool = false
+    pub name: Option<Canvas> = .None
+    pub size: f64 = 1.0
+}
+
+/// One thing in the picture, from back to front.
+priv enum Part {
+    Shape { edge: Outline, washes: Vec<Wash>, share: f64 }
+    Glow { at: Point, radius: f64, ink: Ink, places: Vec<f64>, alphas: Vec<f64>, share: f64 }
+    Pill { left: i64, top: i64, share: f64 }
+}
+
+/// The drop hangs from its tip, and swings and stretches there as a whole.
+@derive(Copy) priv struct Hang { tip: Point, size: f64, drift: Drift }
+
+priv fn Hang.of(h: Hang, p: Point) -> Point {
+    let q = Pose { angle: h.drift.swing, length: 1.0, breadth: 1.0 }.of(Point { x: p.x, y: p.y * (1.0 + h.drift.longer) })
+    Point { x: h.tip.x + q.x * h.size, y: h.tip.y + q.y * h.size }
+}
+
+/// How fast the picture has to follow, in milliseconds.
+const FAST_FRAME: f64 = 16.0
+const HEART_FRAME: f64 = 42.0
+const CARET_FRAME: f64 = 50.0
+
+/// Paints the picture for this moment on a canvas that is just large enough, or nothing when the cursor does not show.
+pub fn Sketch.at(s: Sketch, now: u64) -> Option<Canvas> {
+    let parts = s.parts(now)
+    let all = Rect.zero()
+    for p in parts { all = all.joined(s.around(p)) }
+    if all.width <= 0.0 { return .None }
+    let k = Canvas.new(all)
+    for p in parts {
+        match p {
+            .Shape { edge, washes, share } => k.paint(edge, washes, share)
+            .Glow { at, radius, ink, places, alphas, share } => k.glow(at, radius, ink, places, alphas, share)
+            .Pill { left, top, share } => if s.name is .Some(pill) { k.lay(pill, left, top, share) }
+        }
+    }
+    .Some(move k)
+}
+
+priv fn Sketch.around(s: Sketch, p: Part) -> Rect {
+    match p {
+        .Shape { edge, washes, .. } => {
+            let reach = 0.0
+            for w in washes { reach = std.f64.max(reach, w.how.reach()) }
+            edge.around.wider(reach)
+        }
+        .Glow { at, radius, .. } => Rect { x: at.x - radius, y: at.y - radius, width: 2.0 * radius, height: 2.0 * radius }
+        .Pill { left, top, .. } => match s.name { .Some(pill) => Rect { x: left.to_f64(), y: top.to_f64(), width: pill.width.to_f64(), height: pill.height.to_f64() }, .None => Rect.zero() }
+    }
+}
+
+/// How much of the whole cursor shows: less and less while it fades.
+priv fn fade_of(scene: Scene, now: u64) -> f64 { if scene.look is .Fading { std.f64.clamp(ms_between(now, scene.until) / ms_between(scene.since, scene.until), 0.0, 1.0) } else { 1.0 } }
+
+priv fn Sketch.parts(s: Sketch, now: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let c = s.cursor
+    let scene = c.scene(now)
+    if scene.look is .Hidden { return out }
+    let fade = fade_of(scene, now)
+    let ms = ms_between(c.leaves, now)
+    let moves = scene.look is .Moving && c.is_going(now)
+    let turn = if moves { turn_after(s.way.turns, ms, s.way.ms) } else { 0.0 }
+    let hang = Hang { tip: c.trip.at(ms), size: s.size, drift: s.drift(scene, now) }
+    if moves { s.add_glow(ms, turn, fade, mut out) }
+    s.add_light(now, fade, mut out)
+    if moves && c.motion.trail() && !c.still { s.add_trail(ms, fade, mut out) }
+    s.add_rings(now, fade, mut out)
+    s.add_drop(scene, now, turn, hang, fade, mut out)
+    s.add_badge(scene, now, fade, mut out)
+    out
+}
+
+/// The slow swing around the tip, at rest and on the way.
+priv fn Sketch.drift(s: Sketch, scene: Scene, now: u64) -> Drift {
+    let c = s.cursor
+    if !s.looks.float || c.still { return Drift {} }
+    match scene.look {
+        .Idle => {
+            let (gone, rest) = (ms_between(scene.since, now), if scene.until == NEVER { HEART_MS } else { ms_between(scene.since, scene.until) })
+            if gone < rest { float_at_rest(gone, rest - gone) } else { Drift {} }
+        }
+        .Moving => {
+            if !c.is_going(now) { return Drift {} }
+            let d = float_on_way(c.drift, ms_between(c.leaves, now), c.trip.arrival, c.trip.at(0.0).far(c.trip.at(c.trip.length())))
+            // A cursor that always stands upright on the way does not swing there.
+            if s.looks.facing == .Upright { Drift { swing: 0.0, ..d } } else { d }
+        }
+        _ => Drift {}
+    }
+}
+
+priv fn Sketch.pose(s: Sketch, scene: Scene, now: u64, turn: f64) -> Pose {
+    match scene.look {
+        .Moving => Pose { angle: s.art.moving.angle + turn, ..s.art.moving }
+        .Pressing => if s.cursor.motion.squish() && !s.cursor.still { s.art.pressing } else { s.art.idle }
+        .Typing => s.art.typing
+        .Idle => {
+            let gone = ms_between(scene.since, now)
+            if s.cursor.still || (scene.until == NEVER && gone >= HEART_MS) { s.art.idle } else { s.art.beat(gone) }
+        }
+        _ => s.art.idle
+    }
+}
+
+/// The pose of the heart so long after its first beat.
+pub fn Art.beat(a: Art, ms: f64) -> Pose {
+    let t = std.f64.rem_euclid(ms, a.period)
+    let old = a.beats[0]
+    for b in a.beats {
+        if b.ms > t {
+            let part = (t - old.ms) / std.f64.max(b.ms - old.ms, 1.0)
+            return Pose { angle: old.pose.angle, length: old.pose.length + (b.pose.length - old.pose.length) * part, breadth: old.pose.breadth + (b.pose.breadth - old.pose.breadth) * part }
+        }
+        old = b
+    }
+    old.pose
+}
+
+priv fn Sketch.wash(s: Sketch, c: Coat) -> Wash { Wash { how: if c.blur > 0.0 { .Soft(c.blur / 2.0 * s.size) } else if c.width > 0.0 { .Line(c.width * s.size) } else { .Fill }, ink: c.ink } }
+
+priv fn Sketch.add_drop(s: Sketch, scene: Scene, now: u64, turn: f64, hang: Hang, fade: f64, mut out: Vec<Part>) {
+    let pose = s.pose(scene, now, turn)
+    if s.looks.halo { out.push(.Glow { at: hang.of(pose.of(DROP_MIDDLE)), radius: HALO_RADIUS * s.size, ink: s.art.bead_fill, places: [0.0, 0.55, 1.0], alphas: [a for a in HALO_STOPS], share: fade }) }
+    if scene.look is .Typing {
+        for m in s.art.marks {
+            // The caret blinks.
+            if m.period > 0.0 && !s.cursor.still && std.f64.rem_euclid(ms_between(scene.since, now), m.period) >= m.on { continue }
+            out.push(.Shape { edge: Outline.of(m.shape, { p => hang.of(p) }), washes: [s.wash(m)], share: fade })
+        }
+    }
+    // Coats of one shape at one place need the way to its edge only once.
+    let i: u64 = 0
+    while i < s.art.body.len() {
+        let first = s.art.body[i].clone()
+        let washes: Vec<Wash> = [s.wash(first)]
+        i += 1
+        while i < s.art.body.len() && s.art.body[i].shape == first.shape && s.art.body[i].offset == first.offset { washes.push(s.wash(s.art.body[i])); i += 1 }
+        let off = first.offset
+        out.push(.Shape { edge: Outline.of(first.shape, { p => { let q = pose.of(p); hang.of(Point { x: q.x + off.x, y: q.y + off.y }) } }), washes, share: fade })
+    }
+}
+
+priv fn Sketch.add_trail(s: Sketch, ms: f64, fade: f64, mut out: Vec<Part>) {
+    for b in s.art.beads {
+        let then = std.f64.max(ms - b.lag, 0.0)
+        let (tip, tail) = (s.cursor.trip.at(then), s.art.turned(Point { x: 0.0, y: s.art.bottom }, turn_after(s.way.turns, then, s.way.ms)))
+        let (x, y, r) = (tip.x + tail.x * s.size, tip.y + tail.y * s.size, b.radius * s.size)
+        // The rim lies outside of the circle, and the fill goes over its inner half.
+        out.push(.Shape { edge: ball(x, y, r), washes: [Wash { how: .Line(2.0 * s.art.bead_width * s.size), ink: s.art.bead_rim }, Wash { how: .Fill, ink: s.art.bead_fill }], share: b.opacity * fade })
+    }
+}
+
+priv fn ball(x: f64, y: f64, r: f64) -> Outline { Outline.of(round_box(Rect { x: x - r, y: y - r, width: 2.0 * r, height: 2.0 * r }, r), { p => p }) }
+
+priv fn Sketch.add_rings(s: Sketch, now: u64, fade: f64, mut out: Vec<Part>) {
+    let art = s.art
+    for r in s.cursor.rings {
+        let gone = ms_between(r.since, now) / art.ring_ms
+        if gone < 0.0 || gone >= 1.0 { continue }
+        let left = 1.0 - gone
+        let radius = art.ring_from + (art.ring_to - art.ring_from) * (1.0 - left * left * left)
+        for stroke in art.ring { out.push(.Shape { edge: Outline.of(stroke.shape, { p => Point { x: r.at.x + p.x * radius * s.size, y: r.at.y + p.y * radius * s.size } }), washes: [s.wash(stroke)], share: left * fade }) }
+    }
+}
+
+/// The soft light behind a fast drop, with the numbers of mac/stage.blood.
+priv fn Sketch.add_glow(s: Sketch, ms: f64, turn: f64, fade: f64, mut out: Vec<Part>) {
+    if !s.cursor.motion.glow() || s.cursor.still { return }
+    let (tip, go) = (s.cursor.trip.at(ms), s.cursor.trip.speed(ms))
+    let fast = std.f64.hypot(go.x, go.y)
+    let back = if fast > 0.0 { std.f64.min(fast * 0.009, 18.0) / fast } else { 0.0 }
+    let middle = s.art.turned(DROP_MIDDLE, turn)
+    out.push(.Glow { at: Point { x: tip.x + (middle.x - go.x * back) * s.size, y: tip.y + (middle.y - go.y * back) * s.size }, radius: 36.0 * s.size, ink: s.art.bead_fill, places: [0.0, 0.5, 1.0], alphas: [1.0, 0.35, 0.0], share: std.f64.min(fast * 0.00014, 0.42) * fade })
+}
+
+/// The control around which a light shows, for the magnetic style.
+priv fn Cursor.lit(c: Cursor) -> Rect {
+    let end = c.trip.at(c.trip.length())
+    (c.target ?? Rect { x: end.x - 12.0, y: end.y - 12.0, width: 24.0, height: 24.0 }).wider(6.0)
+}
+
+/// How much of that light is left, from 1 to 0.
+priv fn Cursor.light_left(c: Cursor, now: u64) -> f64 {
+    let lock = c.trip.lock ?? return 0.0
+    if !c.motion.magnet() || c.still { return 0.0 }
+    let gone = ms_between(after_ms(c.leaves, lock), now)
+    if gone < 0.0 { 0.0 } else { std.f64.max(1.0 - gone / LIGHT_MS, 0.0) }
+}
+
+priv fn Sketch.add_light(s: Sketch, now: u64, fade: f64, mut out: Vec<Part>) {
+    let left = s.cursor.light_left(now)
+    if left <= 0.0 { return }
+    let r = s.cursor.lit()
+    let edge = Outline.of(round_box(r, std.f64.min(8.0, std.f64.min(r.width, r.height) / 2.0)), { p => p })
+    // A line that is blurred is a soft fill with a hole, and a wide and weak line comes close to it.
+    let soft = [Wash { how: .Line(w * s.size), ink: Ink { alpha: 0.12, ..s.art.bead_fill } } for w in [14.0f64, 10.0, 6.0]]
+    soft.push(Wash { how: .Line(2.0 * s.size), ink: s.art.bead_fill })
+    out.push(.Shape { edge, washes: soft, share: left * fade })
+}
+
+/// How much of the name shows. It shows while the drop rests: for a moment after its first arrival, under the pointer of the person, and
+/// always when there is more than one cursor to tell apart.
+priv fn Sketch.name_share(s: Sketch, scene: Scene, now: u64) -> f64 {
+    let c = s.cursor
+    if !c.label || s.company.badges == .Off || !(scene.look is .Idle | .Fading) { return 0.0 }
+    if s.company.crowd || s.under { return 1.0 }
+    let gone = ms_between(std.num.max(c.named, scene.since), now) / TAG_MS
+    if gone < 0.0 { 0.0 } else { std.f64.clamp((1.0 - gone) / 0.08, 0.0, 1.0) }
+}
+
+priv fn Sketch.tile_share(s: Sketch, now: u64) -> f64 {
+    let c = s.cursor
+    if c.act == .Idle || now < c.starts { return 0.0 }
+    if now <= c.ends { 1.0 } else { std.f64.max(1.0 - ms_between(c.ends, now) / TILE_FADE_MS, 0.0) }
+}
+
+/// A place for something beside the drop. The rules count in points of the drop, so a larger drop sees a smaller screen.
+priv fn Sketch.beside(s: Sketch, tip: Point, f: (Point, Rect) -> Point from { f }) -> Point {
+    let (n, r) = (s.size, s.cursor.screen)
+    let at = f(Point { x: tip.x / n, y: tip.y / n }, Rect { x: r.x / n, y: r.y / n, width: r.width / n, height: r.height / n })
+    Point { x: at.x * n, y: at.y * n }
+}
+
+priv fn Sketch.name_place(s: Sketch) -> Point {
+    let wide = match s.name { .Some(p) => p.width.to_f64() / s.size, .None => 0.0 }
+    s.beside(s.cursor.trip.at(s.cursor.trip.length()), { tip, screen => tag_place(tip, wide, screen) })
+}
+
+priv fn Sketch.tiles(s: Sketch) -> (Vec<Mark>, Point) {
+    let marks = s.company.badges.tiles(s.cursor.marks)
+    let wide = marks.len().to_f64() * (TAG_HEIGHT + TAG_GAP) - TAG_GAP
+    let at = s.beside(s.cursor.trip.at(s.cursor.trip.length()), { tip, screen => tiles_place(tip, wide, screen) })
+    (marks, at)
+}
+
+priv fn Sketch.add_badge(s: Sketch, scene: Scene, now: u64, fade: f64, mut out: Vec<Part>) {
+    let tip = s.cursor.trip.at(s.cursor.trip.length())
+    // The tip of a cursor that points at something beyond the edge of the display has no badge.
+    if s.cursor.screen.inside(tip, 0.0) != tip { return }
+    let shows = s.name_share(scene, now)
+    if shows > 0.0 && s.name.is_some() {
+        let at = s.name_place()
+        out.push(.Pill { left: std.f64.round(at.x).to_i64(), top: std.f64.round(at.y).to_i64(), share: shows * fade })
+    }
+    let share = s.tile_share(now) * fade
+    if share <= 0.0 { return }
+    let (marks, at) = s.tiles()
+    for i in 0..marks.len() {
+        let corner = Point { x: at.x + i.to_f64() * (TAG_HEIGHT + TAG_GAP) * s.size, y: at.y }
+        // How the action goes in is filled with blood, and what it aims at is dark.
+        let ground = if marks[i] == .Background || marks[i] == .Foreground { s.art.bead_fill } else { TAG_GROUND }
+        let box = round_box(Rect { x: 0.0, y: 0.0, width: TAG_HEIGHT, height: TAG_HEIGHT }, 5.0)
+        out.push(.Shape { edge: Outline.of(box, { p => Point { x: corner.x + p.x * s.size, y: corner.y + p.y * s.size } }), washes: [Wash { how: .Fill, ink: ground }], share })
+        out.push(.Shape { edge: Outline.of(sign_of(marks[i]), { p => Point { x: corner.x + p.x * s.size, y: corner.y + p.y * s.size } }), washes: [Wash { how: .Line(1.4 * s.size), ink: TAG_INK }], share })
+    }
+}
+
+/// All pixels that the cursor can touch until its next move: its way, the rings, the light around the target and what shows beside it.
+pub fn Sketch.room(s: Sketch) -> Rect {
+    let c = s.cursor
+    if c.trip.steps.is_empty() { return Rect.zero() }
+    let all = Rect.zero()
+    for step in c.trip.steps { all = all.joined(dot_at(step.at)) }
+    all = all.wider(62.0 * s.size)
+    for r in c.rings { all = all.joined(dot_at(r.at).wider(20.0 * s.size)) }
+    if c.trip.lock.is_some() && c.motion.magnet() { all = all.joined(c.lit().wider(10.0 * s.size)) }
+    if s.name is .Some(pill) {
+        let at = s.name_place()
+        all = all.joined(Rect { x: at.x - 1.0, y: at.y - 1.0, width: pill.width.to_f64() + 2.0, height: pill.height.to_f64() + 2.0 })
+    }
+    // Room for all tiles, because the action that brings them comes after the move.
+    let at = s.beside(c.trip.at(c.trip.length()), { tip, screen => tiles_place(tip, 2.0 * TAG_HEIGHT + TAG_GAP, screen) })
+    all.joined(Rect { x: at.x, y: at.y, width: (2.0 * TAG_HEIGHT + TAG_GAP) * s.size, height: TAG_HEIGHT * s.size }.wider(2.0))
+}
+
+/// A rectangle around one point.
+priv fn dot_at(p: Point) -> Rect { Rect { x: p.x - 0.5, y: p.y - 0.5, width: 1.0, height: 1.0 } }
+
+/// When the picture looks different, seen from now. NEVER while nothing moves.
+pub fn Sketch.next(s: Sketch, now: u64) -> u64 {
+    let c = s.cursor
+    let scene = c.scene(now)
+    if scene.look is .Hidden { return scene.until }
+    let soon = scene.until
+    let fast = after_ms(now, FAST_FRAME)
+    if scene.look is .Fading || (scene.look is .Moving && c.is_going(now)) || c.light_left(now) > 0.0 { return std.num.min(soon, fast) }
+    for r in c.rings { if ms_between(r.since, now) < s.art.ring_ms { soon = std.num.min(soon, if now < r.since { r.since } else { fast }) } }
+    if c.act != .Idle { if now < c.starts { soon = std.num.min(soon, c.starts) } else if now < c.ends { soon = std.num.min(soon, c.ends) } else if s.tile_share(now) > 0.0 { soon = std.num.min(soon, fast) } }
+    if c.label && s.company.badges != .Off && !s.company.crowd && !s.under {
+        let since = std.num.max(c.named, scene.since)
+        let (fades, gone) = (after_ms(since, TAG_MS * 0.92), after_ms(since, TAG_MS))
+        soon = std.num.min(soon, if now < since { since } else if now < fades { fades } else if now < gone { fast } else { NEVER })
+    }
+    if c.still { return soon }
+    if scene.look is .Typing { return std.num.min(soon, after_ms(now, CARET_FRAME)) }
+    if scene.look is .Idle && (scene.until != NEVER || ms_between(scene.since, now) < HEART_MS) { soon = std.num.min(soon, after_ms(now, HEART_FRAME)) }
+    soon
+}
+
+/// Paints the pill with a name in the letters of this font, or nothing when the font lacks one of them.
+pub fn Face.pill(f: Face, words: str, size: f64) -> Option<Canvas> {
+    let em = TAG_FONT * size
+    let glyphs: Vec<u64> = []
+    let wide = 0.0
+    for letter in words.chars() {
+        let g = f.glyph(letter)
+        if g == 0 { return .None }
+        glyphs.push(g)
+        wide += f.advance(g) * em
+    }
+    let r = Rect { x: 0.0, y: 0.0, width: std.f64.ceil(wide + 14.0 * size), height: std.f64.round(TAG_HEIGHT * size) }
+    let k = Canvas.new(r)
+    k.paint(Outline.of(round_box(r, r.height / 2.0), { p => p }), [Wash { how: .Fill, ink: TAG_GROUND }], 1.0)
+    // The line of the letters stands on a whole pixel, so that they are sharp.
+    let line = std.f64.round((r.height + (f.rise - f.fall) * em) / 2.0)
+    let left = 7.0 * size
+    for g in glyphs {
+        k.paint(Outline.of(f.shape(g), { p => Point { x: left + p.x * em, y: line + p.y * em } }), [Wash { how: .Fill, ink: TAG_INK }], 1.0)
+        left += f.advance(g) * em
+    }
+    .Some(move k)
+}

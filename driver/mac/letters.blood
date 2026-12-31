@@ -1,0 +1,98 @@
+namespace drive
+
+/// The calls of Vision, the framework of macOS that reads the text of pictures. All of them are messages to objects; these forms have the types of
+/// their arguments.
+shareable extern service Letters {
+    fn attempt(to: u64, sel: u64, a: u64, mut error: u64) -> u64 = "objc_msgSend"
+    fn place(to: u64, sel: u64) -> Rect = "objc_msgSend"
+    fn width(image: u64) -> u64 = "CGImageGetWidth"
+    fn height(image: u64) -> u64 = "CGImageGetHeight"
+    fn colors() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    fn canvas(base: u64, w: u64, h: u64, bits: u64, row: u64, colors: u64, info: u32) -> u64 = "CGBitmapContextCreate"
+    fn quality(canvas: u64, q: i32) = "CGContextSetInterpolationQuality"
+    fn draw(canvas: u64, x: f64, y: f64, width: f64, height: f64, image: u64) = "CGContextDrawImage"
+    fn snapshot(canvas: u64) -> u64 = "CGBitmapContextCreateImage"
+}
+
+/// The reader misses small words, so a picture up to this size goes in at twice its size.
+const LETTERS_SMALL: u64 = 1600
+
+/// The picture at twice its size, or 0 when macOS has no memory for it. The caller releases it.
+priv fn twice(image: u64, w: u64, h: u64) -> u64 needs { Mac, Letters } {
+    let colors = Letters.colors()
+    defer { Mac.release(colors) }
+    // Four bytes for each pixel, and the last one counts for nothing.
+    let c = Letters.canvas(0, w * 2, h * 2, 8, 0, colors, 5)
+    if c == 0 { return 0 }
+    defer { Mac.release(c) }
+    Letters.quality(c, 3)
+    Letters.draw(c, 0.0, 0.0, (w * 2).to_f64(), (h * 2).to_f64(), image)
+    Letters.snapshot(c)
+}
+
+/// Reads the text of an encoded picture. Nothing when the bytes are no picture or macOS cannot read it.
+pub fn prints_on_mac(p: Picture) -> Option<Prints> needs { Mac, Gray, Letters } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let image = image_of(p)
+    if image == 0 { return .None }
+    defer { Mac.release(image) }
+    let (w, h) = (Letters.width(image), Letters.height(image))
+    let out = Prints { width: w.to_f64(), height: h.to_f64() }
+    // No letter fits into this, and the reader stops with an error.
+    if std.num.min(w, h) < 3 { return .Some(out) }
+    if Mac.dlopen(c"/System/Library/Frameworks/Vision.framework/Vision", 1) == 0 { return .None }
+    let large = if std.num.max(w, h) <= LETTERS_SMALL { twice(image, w, h) } else { 0 }
+    defer { if large != 0 { Mac.release(large) } }
+    let request = Mac.send(Mac.class(c"VNRecognizeTextRequest"), Mac.sel(c"new"))
+    if request == 0 { return .None }
+    defer { Mac.release(request) }
+    let _ = Mac.send1(request, Mac.sel(c"setRecognitionLevel:"), 0)
+    // Interfaces hold names and codes that no word list has, so nothing may "correct" them.
+    let _ = Mac.send1(request, Mac.sel(c"setUsesLanguageCorrection:"), 0)
+    let _ = Mac.send1(request, Mac.sel(c"setAutomaticallyDetectsLanguage:"), 1)
+    let options = Mac.send(Mac.class(c"NSDictionary"), Mac.sel(c"dictionary"))
+    let handler = Mac.send2(Mac.send(Mac.class(c"VNImageRequestHandler"), Mac.sel(c"alloc")), Mac.sel(c"initWithCGImage:options:"), if large != 0 { large } else { image }, options)
+    if handler == 0 { return .None }
+    defer { Mac.release(handler) }
+    let list = Mac.array(0, [request], 1, 0)
+    defer { Mac.release(list) }
+    let error: u64 = 0
+    if Letters.attempt(handler, Mac.sel(c"performRequests:error:"), list, mut error) & 0xFF == 0 { return .None }
+    let found = Mac.send(request, Mac.sel(c"results"))
+    if found == 0 { return .Some(out) }
+    let i: i64 = 0
+    while i < Mac.count(found) {
+        let one = Mac.at(found, i)
+        i += 1
+        let best = Mac.send1(one, Mac.sel(c"topCandidates:"), 1)
+        if best == 0 || Mac.count(best) == 0 { continue }
+        let candidate = Mac.at(best, 0)
+        let text = text_of(Mac.send(candidate, Mac.sel(c"string")))
+        if text.trim().is_empty() { continue }
+        let line = Print { text: text.clone(), place: from_below(Letters.place(one, Mac.sel(c"boundingBox")), out.width, out.height) }
+        for (from, count) in word_spans(text) {
+            let part = Mac.send3(candidate, Mac.sel(c"boundingBoxForRange:error:"), from, count, 0)
+            // Without the place of each word, the line counts only as a whole.
+            if part == 0 { line.words.clear(); break }
+            line.words.push(from_below(Letters.place(part, Mac.sel(c"boundingBox")), out.width, out.height))
+        }
+        if line.without_marks() is .Some(clean) { out.lines.push(clean) }
+    }
+    .Some(out)
+}
+
+/// Where each word of a text starts and how long it is, in the 16-bit units that macOS counts.
+pub fn word_spans(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (at, from) = (0u64, 0u64)
+    for c in text.chars() {
+        if c == 32 { if at > from { out.push((from, at - from)) }; from = at + 1 }
+        at += if c > 0xFFFF { 2 } else { 1 }
+    }
+    if at > from { out.push((from, at - from)) }
+    out
+}
+
+/// Vision counts from the left bottom and from 0 to 1.
+pub fn from_below(r: Rect, w: f64, h: f64) -> Rect { Rect { x: r.x * w, y: (1.0 - r.y - r.height) * h, width: r.width * w, height: r.height * h } }

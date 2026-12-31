@@ -1,0 +1,358 @@
+namespace drive
+
+/// A connection to the X server over its socket. Requests wait in `out` until somebody needs an answer, so many questions cost
+/// one trip. The layout of each request comes from the X protocol and from the protocol of its extension.
+pub linear struct XWire {
+    pipe: WirePipe
+    out: std.bytes.Bytes
+    /// The number of the last request. The server counts in 16 bits, and we widen its number.
+    sent: u64
+    replies: Map<u64, Vec<u8>>
+    /// Requests that the server refused, by number.
+    faults: Map<u64, str>
+    /// The requests whose window can be gone. An error of one of these is none.
+    farewells: Vec<u64>
+    /// The answers of apps to questions through the server, each by the number that we gave with the question.
+    heard: Vec<u32>
+    id_base: u32
+    id_mask: u32
+    ids: u32
+    pub root: u32
+    pub width: i64
+    pub height: i64
+    /// The size in millimeters that the server told at the start, for the pixels in one inch.
+    wide_mm: i64
+    high_mm: i64
+    /// The displays, as `measure` found them. The screen can be larger, and no pointer reaches a place between them.
+    frames: Vec<Rect>
+    /// The kind of picture with an alpha for each pixel, or 0 when the server has none.
+    pub deep: u32
+    pub first_key: u8
+    pub last_key: u8
+    atoms: Map<str, u32>
+    ops: Map<str, u8>
+    /// A pair of ours is still here that has to go. `XWire.tend` takes it away.
+    pub owes: bool
+    /// A property of the root window or a window changed since the last look, for a connection that called `hear_front` or `hear_windows`.
+    stirred: bool
+    /// The events that a connection for the clipboard still has to read. It collects them only when `keeps` says so.
+    keeps: bool
+    mail: Vec<Vec<u8>>
+    /// What the app does with a drag of ours, while one runs.
+    watch: XDragWatch
+    /// The person's keyboard and the window with its focus, while the server keeps the keys.
+    held: Option<(u16, u32)>
+    /// When the person gets the keys back in any case.
+    held_until: u64
+    /// Where this desktop is, the connection to its compositor, and the two pairs of devices there.
+    pub seat: LinuxSeat
+    pub land: LandWire
+    /// What lies over the windows of COSMIC, since the first look (cosmic_layers.blood).
+    layers: Option<Vec<LandLayer>>
+    /// When that look was.
+    layers_at: u64
+    /// Whether this action sent something with the devices of the person on COSMIC already.
+    sent_any: bool
+    /// The names that the teller has for the windows of its last answer, by their numbers.
+    pub told: Map<u32, str>
+    /// An answer of the teller about what the desktop shows, which another thread got a moment ago. While it is there, `told_desk` reads it
+    /// and asks nothing. Only the thread that draws the cursors sets it, because it must not wait for a desktop.
+    pub scene: str
+    /// How many pixels of the X server a point of the teller has, or 0 before its first answer. All places in the driver count in pixels.
+    pub grain: f64
+    /// How many points one step of the wheel has for "fake input". The X server makes one line for its apps out of 10 points, and a real
+    /// wheel sends 15 to the apps of Wayland.
+    pub notch: f64
+    /// The bus on which the teller of KDE or GNOME answers. On other desktops it leads nowhere.
+    pub helper: BusWire
+    /// Events of the person's devices that the shell of GNOME did not get yet.
+    pub queued: Vec<str>
+    /// Events of the person's devices for COSMIC, whose keyboard and pointer go two ways: kind, key or button, and place.
+    waits: Vec<(u8, u8, i64, i64)>
+    /// Whether the pointer of the person on COSMIC opened, or still works, in this use of the connection.
+    points: bool
+    pub person: LandHands
+    pub agent: LandHands
+}
+
+const X_WAIT: u64 = 5000
+
+/// Where the X servers of this computer have their sockets.
+const X_FILES: str = "/tmp/.X11-unix/"
+
+/// The socket of the display that `DISPLAY` names, and the number of the display. A display on another computer has none.
+pub fn x_socket(display: str) -> Option<(str, str)> {
+    let s = if display.starts_with("unix:") { display[4..].clone() } else { display.clone() }
+    if !s.starts_with(":") { return .None }
+    let s = s[1..].clone()
+    let number = s.split(".")
+    let n = std.num.parse_u64(number[0]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 65535 { return .None }
+    .Some(("${X_FILES}X$n", number[0].clone()))
+}
+
+/// The cookie for a display from an Xauthority file, or nothing when the file has none.
+pub fn x_cookie(file: [u8], number: str) -> Vec<u8> {
+    let r = std.bytes.Reader.new(file)
+    while !r.is_empty() {
+        let family = r.u16_be() ?? return []
+        let parts: Vec<Vec<u8>> = []
+        for _ in 0..4u64 {
+            let n = r.u16_be() ?? return []
+            let part: Vec<u8> = []
+            part.push_bytes(r.take(n.to_u64()) ?? return [])
+            parts.push(move part)
+        }
+        // 256 is this computer and 65535 is any computer. An entry without a number is for every display.
+        let ours = family == 256 || family == 65535
+        if ours && (parts[1].is_empty() || same_bytes(parts[1], std.bytes.of_str(number))) && same_bytes(parts[2], std.bytes.of_str(X_COOKIE)) { return parts[3].clone() }
+    }
+    []
+}
+
+const X_COOKIE: str = "MIT-MAGIC-COOKIE-1"
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool { a == b }
+
+pub fn XWire.open(seat: LinuxSeat) -> XWire needs { Wires } fails { WireFault } {
+    let .Some((path, number)) = x_socket(seat.display) else { fail WireFault { code: "no_display", message: "DISPLAY is \"${seat.display}\", which names no X server on this computer." } }
+    let cookie = x_cookie(std.sys.Fs.read(seat.authority) ?? [], number)
+    let pipe = WirePipe.open(path, "the X server")?
+    errdefer { pipe.close() }
+    let hello = std.bytes.Bytes.new()
+    hello.push_bytes([0x6c, 0, 11, 0, 0, 0])
+    hello.push_u16_le(if cookie.is_empty() { 0 } else { X_COOKIE.len().to_u16() })
+    hello.push_u16_le(cookie.len().to_u16())
+    hello.push_u16_le(0)
+    if !cookie.is_empty() { hello.push_str(X_COOKIE); x_pad(mut hello); hello.push_bytes(cookie); x_pad(mut hello) }
+    pipe.send(hello)?
+    pipe.need(8, X_WAIT)?
+    let head = pipe.take(8)
+    let more = std.bytes.load_u16_le(head, 6).to_u64() * 4
+    pipe.need(more, X_WAIT)?
+    let b = pipe.take(more)
+    if head[0] != 1 { fail WireFault { code: "x_refused", message: "The X server lets nobody in without its cookie: ${std.text.from_utf8_lossy(b[0..std.num.min(head[1].to_u64(), b.len())])}" } }
+    let vendor = std.bytes.load_u16_le(b, 16).to_u64()
+    let screen = 32 + (vendor + 3) / 4 * 4 + b[21].to_u64() * 8
+    // Without this bus there is no window of Wayland, and those of X11 still work.
+    let helper = if seat.is_told() { BusWire.open(seat.bus) catch { WireFault { .. } => BusWire.none() } } else { BusWire.none() }
+    XWire {
+        pipe: move pipe, out: std.bytes.Bytes.new(), sent: 0, replies: Map.new(), faults: Map.new(), farewells: [], layers: .None, layers_at: 0, sent_any: false, heard: [],
+        id_base: std.bytes.load_u32_le(b, 4), id_mask: std.bytes.load_u32_le(b, 8), ids: 0,
+        root: std.bytes.load_u32_le(b, screen),
+        width: std.bytes.load_u16_le(b, screen + 20).to_i64(), height: std.bytes.load_u16_le(b, screen + 22).to_i64(),
+        wide_mm: std.bytes.load_u16_le(b, screen + 24).to_i64(), high_mm: std.bytes.load_u16_le(b, screen + 26).to_i64(), frames: [],
+        deep: x_deep_visual(b, screen), first_key: b[26], last_key: b[27], atoms: Map.new(), ops: Map.new(), owes: false, stirred: false, keeps: false, mail: [], watch: XDragWatch {}, held: .None, held_until: 0,
+        seat: seat.clone(), told: Map.new(), scene: "", grain: 0.0, notch: 15.0, queued: [], waits: [], points: false, land: LandWire {}, helper: move helper, person: LandHands {}, agent: LandHands {},
+    }
+}
+
+/// Looks through the kinds of pictures of a screen for one with 32 bits and true colors.
+priv fn x_deep_visual(b: [u8], screen: u64) -> u32 {
+    let at = screen + 40
+    for _ in 0..b[screen + 39] {
+        if at + 8 > b.len() { return 0 }
+        let n = std.bytes.load_u16_le(b, at + 2).to_u64()
+        for i in 0..n { let one = at + 8 + i * 24; if b[at] == 32 && one + 24 <= b.len() && b[one + 4] == 4 { return std.bytes.load_u32_le(b, one) } }
+        at += 8 + n * 24
+    }
+    0
+}
+
+/// Sends what waits and ends the connection. The server drops our windows and gives a held server grab back.
+pub fn XWire.close(move x: XWire) needs { Wires } {
+    let XWire { pipe, out, land, helper, .. } = move x
+    if !out.is_empty() { pipe.send(out) ?? () }
+    land.leave()
+    helper.close()
+    pipe.close()
+}
+
+pub fn x_pad(mut b: std.bytes.Bytes) { while b.len() % 4 != 0 { b.push_byte(0) } }
+
+/// A new number for a thing of ours.
+pub fn XWire.new_id(mut x: XWire) -> u32 { x.ids += 1; x.id_base | (x.ids & x.id_mask) }
+
+/// Puts one request in the queue and gives its number. `body` starts after the length.
+pub fn XWire.put(mut x: XWire, op: u8, second: u8, body: [u8]) -> u64 {
+    x.out.push_byte(op)
+    x.out.push_byte(second)
+    x.out.push_u16_le(((body.len() + 3) / 4 + 1).to_u16())
+    x.out.push_bytes(body)
+    x_pad(mut x.out)
+    x.sent += 1
+    x.sent
+}
+
+pub fn XWire.flush(mut x: XWire) needs { std.sys.Net } fails { WireFault } {
+    if x.out.is_empty() { return }
+    x.pipe.send(x.out)?
+    x.out.clear()
+}
+
+/// The answer to request `n`.
+pub fn XWire.reply(mut x: XWire, n: u64) -> Vec<u8> needs { Wires } fails { WireFault } {
+    x.flush()?
+    while true {
+        if x.replies.remove(n) is .Some(r) { return move r }
+        if x.faults.remove(n) is .Some(why) { fail WireFault { code: "x_error", message: why } }
+        x.read_one()?
+    }
+    []
+}
+
+pub fn XWire.ask(mut x: XWire, op: u8, second: u8, body: [u8]) -> Vec<u8> needs { Wires } fails { WireFault } { let n = x.put(op, second, body); x.reply(n)? }
+
+/// Waits until the server did everything we asked, and reports the first thing that it refused. Answers that nobody took go away.
+pub fn XWire.settle(mut x: XWire) needs { Wires } fails { WireFault } {
+    if x.land.fd >= 0 { x.sync_land()? }
+    let asked = x.put(43, 0, [])
+    let _ = x.reply(asked)?
+    let first: Option<str> = .None
+    for n in x.faults.keys_view() { if first.is_none() { first = x.faults.lookup(n) } }
+    // An event that came with this answer can have sent a request that may fail (`mark_picture`). The server answers it later.
+    x.farewells = x.farewells.filter({ n => n > asked })
+    x.faults.clear()
+    x.replies.clear()
+    if first is .Some(why) { fail WireFault { code: "x_error", message: why } }
+}
+
+pub fn XWire.read_one(mut x: XWire) needs { Wires } fails { WireFault } {
+    x.pipe.need(32, X_WAIT)?
+    let head = x.pipe.look()
+    let kind = head[0]
+    let n = x_wide(x.sent, std.bytes.load_u16_le(head, 2).to_u64())
+    let long = if kind == 1 || kind & 0x7f == 35 { 32 + std.bytes.load_u32_le(head, 4).to_u64() * 4 } else { 32 }
+    x.pipe.need(long, X_WAIT)?
+    let all = x.pipe.take(long)
+    if x.keeps && kind > 1 { x.mail.push(all.clone()) }
+    match kind {
+        0 => if !x.farewells.contains(n) { x.faults.insert(n, "The X server refused request ${all[10]}.${std.bytes.load_u16_le(all, 8)} with the error ${all[1]} for the value ${std.bytes.load_u32_le(all, 4)}.") }
+        1 => x.replies.insert(n, move all)
+        // "No" to a question for the clipboard, and a ping that came back. `x11_pair.blood` asks for both.
+        31 | 159 => x.heard.push(std.bytes.load_u32_le(all, 8))
+        33 | 161 => { x.heard.push(std.bytes.load_u32_le(all, 16)); x.watch.told(all) }
+        // A window opened, closed, moved or changed its place in the order, for a connection that called `hear_windows`.
+        // A window that no manager handles gets the mark of a drag when its program makes it, and again when it shows (`mark_picture`).
+        16 | 17 | 18 | 19 | 21 | 22 | 26 | 28 => { x.stirred = true; if (kind == 16 && all[22] == 1) || (kind == 19 && all[12] == 1) { x.mark_picture(std.bytes.load_u32_le(all, 8))? } }
+        // The few events that go to every program change nothing for us.
+        _ => if x.watch.fixes != 0 && kind & 0x7f == x.watch.fixes { x.hear_lift(std.bytes.load_u32_le(all, 8)) }
+    }
+}
+
+/// Asks the server to tell each change of the active window and of the order of all windows. The window manager writes both down as
+/// properties of the root window.
+pub fn XWire.hear_front(mut x: XWire) needs { Wires } fails { WireFault } {
+    let b = x_word(x.root)
+    b.push_u32_le(0x800)
+    b.push_u32_le(0x40_0000)
+    let _ = x.put(2, 0, b)
+    x.settle()?
+    x.stirred = true
+}
+
+/// Waits up to `ms` for such a change.
+pub fn XWire.has_news(mut x: XWire, ms: u64) -> bool needs { Wires } fails { WireFault } {
+    if !x.stirred && x.pipe.wait(ms * 1_000_000) { x.read_one()? }
+    let news = x.stirred
+    x.stirred = false
+    news
+}
+
+/// Whether something changed since the last question, without a wait.
+pub fn XWire.takes_stir(mut x: XWire) -> bool { let stirred = x.stirred; x.stirred = false; stirred }
+
+/// Reads all that waits on the connection.
+pub fn XWire.hear_all(mut x: XWire) needs { Wires } fails { WireFault } { while x.pipe.wait(0) { x.read_one()? } }
+
+pub fn XWire.socket(x: XWire) -> i32 { x.pipe.number() }
+
+/// The full number of a request from its last 16 bits. No answer is for a request that we did not send yet.
+pub fn x_wide(sent: u64, low: u64) -> u64 {
+    let near = sent / 65536 * 65536 + low
+    if near > sent && near >= 65536 { near - 65536 } else { near }
+}
+
+/// Takes the size of the screen again. A person can add a display while our connection lives.
+pub fn XWire.measure(mut x: XWire) needs { Wires } fails { WireFault } {
+    let root = x.root
+    let r = x.ask(14, 0, x_word(root))?
+    x.width = std.bytes.load_u16_le(r, 16).to_i64()
+    x.height = std.bytes.load_u16_le(r, 18).to_i64()
+    x.frames = x.screens()?
+}
+
+/// Whether a display shows this place.
+pub fn XWire.shows(x: XWire, px: i64, py: i64) -> bool { px >= 0 && py >= 0 && px < x.width && py < x.height && (x.frames.is_empty() || x.frames.any({ r => r.has(Point { x: px.to_f64(), y: py.to_f64() }) })) }
+
+pub fn XWire.atom(mut x: XWire, name: str) -> u32 needs { Wires } fails { WireFault } {
+    if x.atoms.lookup(name) is .Some(known) { return known }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0)
+    b.push_str(name)
+    let a = std.bytes.load_u32_le(x.ask(16, 0, b)?, 8)
+    x.atoms.insert(name.clone(), a)
+    a
+}
+
+/// The first byte of the requests of an extension.
+pub fn XWire.extension(mut x: XWire, name: str) -> u8 needs { Wires } fails { WireFault } {
+    if x.ops.lookup(name) is .Some(known) { return known }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0)
+    b.push_str(name)
+    let r = x.ask(98, 0, b)?
+    if r[8] == 0 { fail WireFault { code: "no_extension", message: "The X server has no $name." } }
+    x.ops.insert(name.clone(), r[9])
+    r[9]
+}
+
+/// Asks for a property. `property_of` reads the answer.
+pub fn XWire.ask_property(mut x: XWire, window: u32, atom: u32) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for v in [window, atom, 0, 0, 1_000_000u32] { b.push_u32_le(v) }
+    x.put(20, 0, b)
+}
+
+/// Queues bytes for a property of this type, in the place of the old ones.
+pub fn XWire.put_bytes(mut x: XWire, window: u32, atom: u32, kind: u32, bytes: [u8]) {
+    let b = x_word(window)
+    b.push_u32_le(atom)
+    b.push_u32_le(kind)
+    b.push_u32_le(8)
+    b.push_u32_le(bytes.len().to_u32())
+    b.push_bytes(bytes)
+    x_pad(mut b)
+    let _ = x.put(18, 0, b)
+}
+
+/// Queues numbers for a property: 0 takes the place of the old ones, and 2 goes behind them.
+pub fn XWire.put_property(mut x: XWire, window: u32, atom: u32, mode: u8, numbers: Vec<u32>) {
+    let b = x_word(window)
+    b.push_u32_le(atom)
+    // The type is CARDINAL, and each number has 32 bits.
+    b.push_u32_le(6)
+    b.push_u32_le(32)
+    b.push_u32_le(numbers.len().to_u32())
+    for v in numbers { b.push_u32_le(v) }
+    let _ = x.put(18, mode, b)
+}
+
+pub fn XWire.drop_property(mut x: XWire, window: u32, atom: u32) { let b = x_word(window); b.push_u32_le(atom); let _ = x.put(19, 0, b) }
+
+/// The bytes of a property, or nothing when the window does not have it.
+pub fn x_property(r: [u8]) -> [u8] {
+    let n = std.bytes.load_u32_le(r, 16).to_u64() * (r[1].to_u64() / 8)
+    if 32 + n > r.len() { return r[0..0] }
+    r[32..32 + n]
+}
+
+pub fn x_numbers(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..b.len() / 4 { out.push(std.bytes.load_u32_le(b, i * 4)) }
+    out
+}
+
+pub fn x_word(v: u32) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_u32_le(v); b }

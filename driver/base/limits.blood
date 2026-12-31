@@ -1,0 +1,381 @@
+namespace drive
+
+// The strict mode: the person who runs Blood Drive names the apps and tools that an agent may use, and everything else is refused.
+// The idea, a list that can only narrow and that no tool can change, and the two codes follow the capability manifest of Cua
+// Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/session_manifest.rs). README.md tells the person how to write one.
+
+pub const LIMITS_FILE: str = "limits.json"
+/// The place for limits that only an administrator can change.
+priv fn shared_limits() -> str { match std.os.target() { .MacOs => "/Library/Application Support/Blood Drive/limits.json", .Windows => shared_limits_on_windows(), _ => "/etc/blood-drive/limits.json" } }
+
+/// One list. A call must pass each list that applies to it. A missing list of tools or apps limits nothing; an empty one allows none.
+@derive(Eq)
+pub struct Limits {
+    /// Where the person changes it.
+    pub place: str
+    pub tools: Option<Vec<str>> = .None
+    /// Bundle ids, and paths of apps or programs.
+    pub apps: Option<Vec<str>> = .None
+    /// The folders where a tool may write a file. An agent with a list writes nowhere else.
+    pub write: Vec<str> = []
+    /// Why the list cannot be read. It then refuses every call, because nobody knows what the person meant.
+    pub broken: str = ""
+}
+
+pub fn Limits.parse(text: str, place: str) -> Limits {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return bad_limits(place, "it is not whole JSON") }
+    let a = Args { value: move v }
+    let keys: Vec<str> = match a.value { .Object { keys, .. } => [keys[i].clone() for i in 0..keys.len()], _ => return bad_limits(place, "it is not a JSON object") }
+    for i in 0..keys.len() {
+        if !(keys[i] == "version" || keys[i] == "apps" || keys[i] == "tools" || keys[i] == "write") { return bad_limits(place, "it has the unknown member ${keys[i]}") }
+        for k in 0..i { if keys[k] == keys[i] { return bad_limits(place, "it has ${keys[i]} two times") } }
+    }
+    if a.int("version") != .Some(1) { return bad_limits(place, "it needs \"version\": 1") }
+    if !a.has("tools") && !a.has("apps") && !a.has("write") { return bad_limits(place, "it has neither apps nor tools nor write") }
+    let out = Limits { place: place.clone() }
+    if keys.contains("tools") {
+        let names = names_in(a, "tools") ?? return bad_limits(place, "tools must be a list of names")
+        for name in names { if !is_tool(name) { return bad_limits(place, "there is no tool $name") } }
+        out.tools = .Some(move names)
+    }
+    if keys.contains("apps") {
+        let names = names_in(a, "apps") ?? return bad_limits(place, "apps must be a list of bundle ids and paths")
+        for name in names {
+            // Two apps can have the same name, so a name approves nobody.
+            if !is_full_path(name) && !(if std.os.target() is .Windows { is_windows_id(name) } else { name.contains(".") && !name.contains("/") && !name.contains(" ") && !std.text.lower(name).ends_with(".app") }) {
+                return bad_limits(place, "$name is neither a bundle id, such as ${if std.os.target() is .Windows { "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App" } else { "com.apple.TextEdit" }}, nor a full path, such as ${if std.os.target() is .Windows { "C:\\Windows\\System32\\notepad.exe" } else { "/Applications/Notes.app" }}")
+            }
+        }
+        out.apps = .Some(move names)
+    }
+    if keys.contains("write") {
+        let names = names_in(a, "write") ?? return bad_limits(place, "write must be a list of folders")
+        for name in names { if !is_full_path(name) { return bad_limits(place, "$name is not the full path of a folder, such as ${if std.os.target() is .Windows { "C:\\Users\\ada\\Pictures" } else { "/Users/ada/Pictures" }}") } }
+        out.write = move names
+    }
+    out
+}
+
+priv fn bad_limits(place: str, why: str) -> Limits { Limits { place: place.clone(), broken: why.clone() } }
+
+priv fn names_in(a: Args, key: str) -> Option<Vec<str>> {
+    let v = a.value.get_view(key) ?? return .None
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let name = (v.at_view(i) ?? return .None).as_str() ?? return .None
+        if name.trim().is_empty() { return .None }
+        out.push(without_end(name))
+    }
+    .Some(out)
+}
+
+/// A path without the sign at its end. A root, such as `/` or `C:\\`, keeps it.
+priv fn without_end(path: str) -> str {
+    let ends = path.ends_with("/") || (is_windows_path(path) && path.ends_with("\\"))
+    if !ends || path.len() == 1 || (is_windows_path(path) && path.len() == 3) { path.clone() } else { path[0..path.len() - 1].clone() }
+}
+
+/// Reads one file of limits. No file means no limits. A path in the list that leads nowhere is a mistake of the person, who would
+/// otherwise wait for an app that no agent can reach.
+pub fn read_limits(path: str) -> Option<Limits> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return .None }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Some(Limits { place: path.clone(), broken: "Blood Drive cannot read it" }) }
+    let l = Limits.parse(text, path)
+    // macOS tells the path of a running program without links in it.
+    if l.apps is .Some(apps) {
+        for app in apps { if is_full_path(app) && !(std.sys.Fs.exists(app) ?? false) { return .Some(bad_limits(path, "there is no app at $app")) } }
+        l.apps = .Some([if is_full_path(app) { std.sys.Fs.resolve(app) ?? app.clone() } else { app.clone() } for app in apps])
+    }
+    let folders = [std.sys.Fs.resolve(folder) ?? folder.clone() for folder in l.write]
+    for i in 0..folders.len() { if !is_folder(folders[i]) { return .Some(bad_limits(path, "there is no folder ${l.write[i]}")) } }
+    l.write = move folders
+    .Some(l)
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.stat(path) ?? return false).kind == .Dir }
+
+/// What tells one version of a file from the next one. A file that is not there has a mark too.
+priv fn file_mark(path: str) -> str needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) ?? return "none"
+    "${s.dev}:${s.inode}:${s.len}:${s.modified.ns}:${s.changed.ns}"
+}
+
+/// Reads the limits for all agents when the app starts, and again when one of the files has changed, so a list holds from the
+/// moment when the person saves it. While the app runs, a new list only narrows: each good list stays until the app stops. An
+/// agent that got an approved editor to change the file has then gained nothing.
+pub fn Desk.load_limits(d: Desk) needs { std.sys.Fs, WinCore } {
+    for path in [shared_limits(), std.path.join(d.folder(), LIMITS_FILE)] {
+        let mark = file_mark(path)
+        if d.with({ mut st => st.limit_marks.lookup(path) == .Some(mark.clone()) }) { continue }
+        let fresh = if !(std.os.target() is .Windows) || path != shared_limits() { read_limits(path) } else {
+            match limits_guard(path) { .Good => read_limits(path), .Foreign => Option<Limits>.None, .Open => Option.Some(Limits { place: path.clone(), broken: "another user of this computer can change it" }) }
+        }
+        d.with { mut st => st.hold(path, mark, fresh) }
+    }
+}
+
+/// Adds the newest list of one file to those that hold. A list that nobody can read holds only until the person has corrected it.
+priv fn State.hold(mut st: State, path: str, mark: str, fresh: Option<Limits>) {
+    st.limit_marks.insert(path.clone(), mark.clone())
+    st.limits = st.limits.filter { l => l.place != path || l.broken.is_empty() }
+    if fresh is .Some(l) { if !st.limits.contains(l) { st.limits.push(l.clone()) } }
+}
+
+/// The single tools that a combined tool runs. Who approves the combined tool approves these.
+pub fn parts_of_tool(name: str) -> Vec<str> {
+    match name {
+        "apps" => ["list_apps", "list_windows", "launch_app"]
+        "computer" => ["get_window_state", "list_windows", "click", "hover", "drag", "scroll", "type_text", "press_key", "set_value", "invoke_menu"]
+        _ => []
+    }
+}
+
+/// Whether the person named this tool, by itself or with the combined tool that runs it.
+pub fn Limits.names(l: Limits, tool: str) -> bool {
+    match l.tools { .Some(tools) => tools.any({ t => t == tool || parts_of_tool(t).contains(tool) }), .None => false }
+}
+
+/// Whether an agent may call this tool at all. A combined tool stays open while one of its parts is, because each part is checked again.
+pub fn Limits.opens(l: Limits, tool: str) -> bool {
+    if !l.broken.is_empty() { return false }
+    l.tools.is_none() || l.names(tool) || parts_of_tool(tool).any({ part => l.names(part) })
+}
+
+/// The limits of one call: those of the app, and those of the connection.
+pub fn Desk.limits_of(d: Desk, c: Caller) -> Vec<Limits> needs { WinCore, std.sys.Fs } {
+    d.load_limits()
+    let all = d.with { mut st => st.limits.clone() }
+    for l in c.limits { all.push(l.clone()) }
+    all
+}
+
+/// The tools that this agent sees, each as JSON: only those that every list opens.
+pub fn Desk.open_tools(d: Desk, c: Caller) -> Vec<str> needs { WinCore, std.sys.Fs } {
+    let limits = d.limits_of(c)
+    let all = listed(c.full)
+    if limits.is_empty() { return all }
+    all.filter { one => { let name = (Args.parse(one) ?? return false).text("name"); !limits.any({ l => !l.opens(name) || l.closes(name) }) } }
+}
+
+/// Who an app is: its bundle id and the path of its program.
+/// On Linux several apps can share one process, such as the parts of an office. Then `others` holds the ids of all of them.
+@derive(Eq)
+pub struct AppId { pub bundle: str = "", pub program: str = "", pub others: Vec<str> = [] }
+
+/// Whether a list approves an app. macOS does not tell the letters of bundle ids apart in upper and lower case.
+/// A path approves the program at that path, or each program inside the app at that path.
+pub fn AppId.is_in(app: AppId, list: Vec<str>) -> bool {
+    list.any { one => if is_windows_path(one) { is_at_windows_path(app.program, one) } else if one.starts_with("/") { app.program == one || app.program.starts_with("$one/") } else { (!app.bundle.is_empty() && std.text.lower(one) == std.text.lower(app.bundle)) || app.others.any({ o => std.text.lower(o) == std.text.lower(one) }) } }
+}
+
+/// Tools that touch no app: they answer about the driver itself, the screen, the agent's own session or its own cursor. active_context
+/// names the app in front, and nothing of an app that the person did not approve.
+priv fn touches_no_app(tool: str) -> bool {
+    match tool { "start_session" | "get_session" | "list_sessions" | "end_session" | "get_config" | "check_permissions" | "health_report" | "get_guide" | "check_for_update" | "set_agent_cursor" | "get_agent_cursor_state" | "get_recording_state" | "stop_recording" | "screen_lock" | "active_context" => true, _ => false }
+}
+
+/// Tools that reach further than one app. A list of apps closes them, unless the person names them too. set_config is one of
+/// them, because its settings hold for every agent and stay when this one is gone.
+priv fn reaches_all(tool: str) -> bool { match tool { "set_config" | "get_desktop_state" | "start_recording" | "clipboard_read" | "clipboard_write" | "agent_display" => true, _ => false } }
+
+/// Whether a list of apps closes a tool that reaches further.
+priv fn Limits.closes(l: Limits, tool: str) -> bool { l.apps.is_some() && reaches_all(tool) && !l.names(tool) }
+
+/// Tools that only run other tools. Each call that they make goes through `call` and is checked there; contract/build.py proves
+/// that they have no other way.
+pub fn runs_others(tool: str) -> bool { match tool { "run_steps" | "run_script" | "apps" | "computer" => true, _ => false } }
+
+/// What a call points at.
+@derive(Eq)
+pub enum Pointed { Pid(i64), Window(i64), Token(str), Capture(str), Bundle(str), Path(str), Unclear(str) }
+
+/// Everything that the arguments of a call point at, at any depth. A member that comes twice counts twice, because the tool may
+/// read either.
+pub fn aims_in(v: std.json.Value) -> Vec<Pointed> {
+    let out: Vec<Pointed> = []
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
+            if values[i].is_null() { continue }
+            let text = values[i].as_str() ?? ""
+            match keys[i] {
+                "pid" => out.push(match whole_in(values[i]) { .Some(n) => .Pid(n), .None => .Unclear("a pid that is no number") })
+                "window_id" => out.push(match whole_in(values[i]) { .Some(n) => .Window(n), .None => .Unclear("a window_id that is no number") })
+                "element_token" => out.push(.Token(text.clone()))
+                "capture_id" => out.push(.Capture(text.clone()))
+                "bundle_id" => out.push(.Bundle(text.clone()))
+                "scope" | "kind" => if std.text.lower(text.trim()) == "desktop" { out.push(.Unclear("the whole desktop")) }
+                _ => ()
+            }
+            for one in aims_in(values[i]) { out.push(one.clone()) }
+        }
+        .List { items } => for i in 0..items.len() { for one in aims_in(items[i]) { out.push(one.clone()) } }
+        _ => ()
+    }
+    out
+}
+
+/// What a call of launch_app points at. A name is no proof, because two apps can share it, but a path is.
+priv fn launch_aims(a: Args) -> Vec<Pointed> {
+    let out = aims_in(a.value)
+    if a.has("name") { out.push(if is_full_path(a.text("name")) { .Path(a.text("name")) } else { .Unclear("an app by its name") }) }
+    out
+}
+
+/// The refusal for a call that the person did not allow, or nothing.
+pub fn Desk.barred(d: Desk, tool: str, a: Args, c: Caller) -> Option<Reply> needs { Ground } {
+    for l in d.limits_of(c) {
+        if !l.broken.is_empty() { return .Some(refuse("permission_denied", "Blood Drive must limit agents, but it cannot use the list in ${l.place}: ${l.broken}.", "Ask the person to correct the file.")) }
+        if !l.opens(tool) { return .Some(refuse("permission_denied", "The person who runs Blood Drive did not approve ${if is_tool(tool) { "the tool $tool" } else { "this tool" }}.", "Use one of the tools of tools/list. Only the person can change this, in ${l.place}.")) }
+        let apps = match l.apps { .Some(apps) => apps.clone(), .None => continue }
+        if touches_no_app(tool) || runs_others(tool) || tool == "list_apps" || tool == "list_windows" { continue }
+        // An app that the person approved can start any other program, when its start arguments say so: a terminal runs a command.
+        if tool == "launch_app" && (!a.texts("additional_arguments").is_empty() || a.has("webkit_inspector_port")) { return .Some(refuse("bounded_resource_outside_manifest", "The person who runs Blood Drive approved some apps only, and start arguments can make an approved app run something else.", "Call launch_app without additional_arguments and webkit_inspector_port. Only the person can change the list, in ${l.place}.")) }
+        let aims = if tool == "launch_app" { launch_aims(a) } else { aims_in(a.value) }
+        let wrong = if l.closes(tool) { if tool == "set_config" { "set_config changes the settings of every agent" } else { "$tool reaches more than the approved apps" } } else if aims.is_empty() && !reaches_all(tool) { "this call names no app" } else { "" }
+        for aim in aims { if wrong.is_empty() { wrong = d.outside(aim, apps) } }
+        if !wrong.is_empty() { return .Some(refuse("bounded_resource_outside_manifest", "The person who runs Blood Drive approved some apps only, and $wrong.", "Name an approved app by pid and window_id from list_windows, or by bundle_id for launch_app. Only the person can change the list, in ${l.place}.")) }
+    }
+    .None
+}
+
+/// Why an aim lies outside of the approved apps, or nothing.
+priv fn Desk.outside(d: Desk, aim: Pointed, apps: Vec<str>) -> str needs { Ground } {
+    match aim {
+        .Pid(n) => if n > 0 && n <= std.i32.MAX.to_i64() && System.app_of(n.to_i32()).is_in(apps) { "" } else { "pid $n is none of them" }
+        .Window(n) => {
+            if n > 0 && n <= std.u32.MAX.to_i64() { if System.window(n.to_u32()) is .Some(w) { if System.app_of(w.pid).is_in(apps) { return "" } } }
+            "window $n belongs to none of them"
+        }
+        .Token(token) => {
+            let found = d.find_any(token) ?? return "this element_token belongs to none of them"
+            System.let_go(found.row.el)
+            if System.app_of(found.pid).is_in(apps) { "" } else { "this element_token belongs to none of them" }
+        }
+        .Capture(id) => match d.with({ mut st => st.pictures.window_of(id) }) {
+            .None => "this capture_id belongs to none of them"
+            .Some(DESKTOP) => "this capture_id shows the whole desktop"
+            .Some(w) => d.outside(.Window(w.to_i64()), apps)
+        }
+        .Bundle(id) => if (AppId { bundle: id.clone(), program: System.program_for(id) }).is_in(apps) { "" } else { "$id is none of them" }
+        .Path(path) => {
+            let real = std.sys.Fs.resolve(path) ?? path.clone()
+            if (AppId { bundle: System.id_at(real), program: real }).is_in(apps) { "" } else { "$path is none of them" }
+        }
+        .Unclear(what) => "this call uses $what, which proves no app"
+    }
+}
+
+/// Takes the apps that the person did not approve out of the answer of list_apps or list_windows.
+pub fn Desk.trimmed(d: Desk, tool: str, move r: Reply, c: Caller) -> Reply needs { Ground } {
+    let member = match tool { "list_apps" => "apps", "list_windows" => "windows", _ => return r }
+    if r.failed { return r }
+    for l in d.limits_of(c) {
+        let apps = match l.apps { .Some(apps) => apps.clone(), .None => continue }
+        let all = r.facts()
+        let kept: Vec<str> = []
+        let lines: Vec<str> = []
+        let seen: std.Map<i64, bool> = std.Map.new()
+        let ids: Vec<str> = []
+        for one in all.items(member) {
+            let pid = one.int("pid") ?? 0
+            if !seen.contains(pid) { seen.insert(pid, pid > 0 && pid <= std.i32.MAX.to_i64() && System.app_of(pid.to_i32()).is_in(apps)) }
+            // An app that does not run has no pid. Its place on the disk says who it is.
+            let good = if pid != 0 { seen.get(pid) ?? false } else { (AppId { bundle: one.text("bundle_id"), program: one.text("launch_path") }).is_in(apps) }
+            if !good { continue }
+            ids.push(one.text("bundle_id"))
+            lines.push(flat_text(if tool == "list_apps" { "${one.text("name")} · pid $pid · ${one.text("bundle_id")}" } else { "window ${one.int("window_id") ?? 0} · pid $pid · ${one.text("app_name")} · ${one.text("title")}" }))
+            kept.push(one.value.encode())
+        }
+        r.text = "${lines.len()} ${member} of the approved apps\n${std.text.join(lines, "\n")}"
+        let data = with_member(all.value, member, .Some(std.json.Value.parse("[${std.text.join(kept, ",")}]") ?? .Null))
+        if all.has("default_apps") {
+            // The app for a kind of work is named only when it is one of the approved apps.
+            let usual: Vec<str> = []
+            let pairs: Vec<(str, str)> = []
+            for kind in USUAL_KINDS.split(" ") {
+                let one = all.part("default_apps").part(kind)
+                let id = one.text("identifier")
+                if id.is_empty() || !ids.contains(id) { continue }
+                usual.push("${std.json.encode<str>(kind)}:${one.value.encode()}")
+                pairs.push((kind.clone(), one.text("name")))
+            }
+            data = with_member(data, "default_apps", if usual.is_empty() { .None } else { .Some(std.json.Value.parse("{${std.text.join(usual, ",")}}") ?? .Null) })
+            let line = usual_line(pairs)
+            if !line.is_empty() { r.text.push("\n$line") }
+        }
+        r.data = data.encode()
+    }
+    r
+}
+
+/// The inputs that name a file or folder which a tool writes.
+const WRITTEN: str = "screenshot_out_file debug_image_out output_dir"
+
+/// Refuses a tool that would write where it must not. In every mode, it writes neither into the folder of Blood Drive, where the
+/// settings and the limits live, nor over a file that is no picture: that file belongs to the person, and it can be the list that
+/// limits another agent. An agent with limits writes only into the folders that its lists name.
+pub fn Desk.guards_files(d: Desk, a: Args, c: Caller) -> Option<Reply> needs { Ground } {
+    let given = WRITTEN.split(" ").filter { key => !a.text(key).is_empty() }
+    if given.is_empty() { return .None }
+    let (home, folder, run) = d.with { mut st => (st.home.clone(), st.folder.clone(), st.run.clone()) }
+    for key in given {
+        let path = a.text(key)
+        if path == "~" || path.starts_with("~/") { path = "$home${path[1..path.len()]}" }
+        let at = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => return .Some(unresolved_refusal(key, kind)) }
+        if lies_in(at, folder) || (!run.is_empty() && lies_in(at, run)) { return .Some(refuse("path_protected", "$key points into the folder where Blood Drive keeps its own files.", "Choose another folder.")) }
+        if key != "output_dir" && holds_other_data(at) { return .Some(refuse("path_protected", "$path is a file that holds no picture, and $key would replace it.", "Choose the name of a new file.")) }
+        for l in d.limits_of(c) {
+            if !is_full_path(path) || !l.write.any({ one => lies_in(at, one) }) { return .Some(refuse("bounded_resource_outside_manifest", "The person who runs Blood Drive did not approve that $key writes to $path.", "${if l.write.is_empty() { "Leave $key out" } else { "Write into ${std.text.join(l.write, " or ")}" }}. Only the person can change this, in ${l.place}.")) }
+            if lies_in(l.place, at) { return .Some(refuse("path_protected", "$key points to the list that limits this agent.", "Choose another path.")) }
+        }
+    }
+    .None
+}
+
+/// The refusal of a path that leads nowhere. A name that the system does not take is no missing folder. Windows takes no colon in a
+/// name, and it drops a dot or a space at the end, so such a name can stand for a folder that is protected.
+pub fn unresolved_refusal(key: str, kind: std.sys.IoKind) -> Reply {
+    if kind != .Invalid { return refuse("path_protected", "$key leads through a folder that does not exist.", "Choose a path in a folder that exists.") }
+    refuse("path_protected", "$key holds a name that ${system_name()} does not take for a file or a folder.", "Choose a path of plain names${if std.os.target() is .Windows { ": no colon in a name, and no dot or space at its end" } else { "" }}.")
+}
+
+/// Whether a file or folder is `folder` or lies in it. The numbers of the folders tell the truth where a path can have other
+/// letters or lead through a link.
+priv fn lies_in(path: str, folder: str) -> bool needs { std.sys.Fs } {
+    let wanted = (std.sys.Fs.stat(std.sys.Fs.resolve(folder) ?? return false) ?? return false).file_id() ?? return false
+    let at = std.sys.Fs.resolve(path) ?? return false
+    while true {
+        if (try std.sys.Fs.stat(at)) is .Ok(s) { if s.file_id() == .Some(wanted) { return true } }
+        let up = folder_above(at) ?? break
+        if up == at { break }
+        at = up
+    }
+    false
+}
+
+/// Whether a file is there that is neither empty nor a PNG or JPEG picture. One that Blood Drive cannot read counts.
+priv fn holds_other_data(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) ?? return false
+    if s.kind != .File || s.len == 0 { return false }
+    let head = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read) ?? return true
+    let _ = std.sys.Fs.read_at(fd, 0, 8, mut head) ?? 0
+    std.sys.Fs.close_quiet(move fd)
+    !(head.view_of().starts_with([0x89, 'P', 'N', 'G']) || head.view_of().starts_with([0xFF, 0xD8, 0xFF]))
+}
+
+/// Whether a program is at a place of Windows: the program itself, or a folder around it. Windows takes large and small letters for the same.
+pub fn is_at_windows_path(program: str, place: str) -> bool {
+    let (all, part) = (long_free(program), long_free(place))
+    all == part || all.starts_with(if part.ends_with("\\") { part } else { "$part\\" })
+}
+/// In small letters, and without the sign for a long path.
+priv fn long_free(path: str) -> str {
+    let out = std.text.lower(path).replace("/", "\\")
+    if out.starts_with("\\\\?\\unc\\") { "\\\\${out[8..out.len()]}" } else if out.starts_with("\\\\?\\") { out[4..out.len()].clone() } else { out }
+}
+
+/// Whether a word can be the id of an app of Windows, such as `MSEdge`, `Family!App`, or a path that begins with a GUID. Only these paths
+/// have spaces.
+pub fn is_windows_id(name: str) -> bool { !name.contains("/") && (!name.contains(" ") || (name.starts_with("{") && name.contains("}\\"))) }

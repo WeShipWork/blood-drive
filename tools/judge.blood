@@ -1,0 +1,1727 @@
+/// Schema validation, reply and log matching, cursor look analysis, and comparison judging.
+namespace tools
+
+// ============================================================================
+// Part A: JSON Schema validation (replaces tests/vm/guest/schema.py)
+// ============================================================================
+
+priv fn jg_py_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value } => if cs_is_json_float_text(value.text) { "float" } else { "int" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn jg_py_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "'$value'",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        _ => cs_py_json_dumps(v),
+    }
+}
+
+priv fn jg_py_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => {
+            if cs_is_json_float_text(value.text) {
+                cs_py_json_dumps(v)
+            } else if value.text == "-0" {
+                "0"
+            } else {
+                value.text.clone()
+            }
+        }
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        _ => cs_py_json_dumps(v),
+    }
+}
+
+priv fn jg_num_f64(v: std.json.Value) -> Option<f64> {
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+        return .Some(f)
+    }
+    .None
+}
+
+pub fn jg_schema_is_kind(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_str(),
+        "boolean" => v.is_bool(),
+        "null" => v.is_null(),
+        "number" => v.is_number(),
+        "integer" => {
+            if v is .Number { value } {
+                if !cs_is_json_float_text(value.text) {
+                    return true
+                }
+                let f = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                std.f64.is_finite(f) && std.f64.trunc(f) == f
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+priv fn jg_regex_search(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false,
+    }
+    regex.find(m, text).is_some()
+}
+
+/// Every way in which `value` breaks `schema`, as short texts.
+pub fn jg_schema_faults(value: std.json.Value, schema: std.json.Value, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            kinds.push(s)
+        } else if tv.is_array() {
+            for item in cs_list_items(tv.to_owned()) {
+                if item.as_str() is .Some(s) { kinds.push(s) }
+            }
+        }
+    }
+    if !kinds.is_empty() {
+        let ok_kind = false
+        for k in kinds {
+            if jg_schema_is_kind(value, k) { ok_kind = true }
+        }
+        if !ok_kind {
+            out.push("$at is ${jg_py_type_name(value)}, not ${std.text.join(kinds, " or ")}")
+            return out
+        }
+    }
+    if schema.get_view("const") is .Some(cv) {
+        let c = cv.to_owned()
+        if !cs_json_eq(value, c) {
+            out.push("$at is not ${jg_py_repr(c)}")
+        }
+    }
+    if schema.get_view("enum") is .Some(ev) {
+        let items = cs_list_items(ev.to_owned())
+        let matched = false
+        for item in items {
+            if cs_json_eq(value, item) { matched = true }
+        }
+        if !matched {
+            out.push("$at is ${jg_py_repr(value)}, not one of ${cs_py_json_dumps(ev.to_owned())}")
+        }
+    }
+    for word in ["anyOf", "oneOf"] {
+        if schema.get_view(word) is .Some(ov) {
+            let opts = cs_list_items(ov.to_owned())
+            let tries: Vec<Vec<str>> = []
+            let all_bad = true
+            for opt in opts {
+                let res = jg_schema_faults(value, opt, at)
+                if res.is_empty() { all_bad = false }
+                tries.push(res)
+            }
+            if !tries.is_empty() && all_bad {
+                let parts: Vec<str> = []
+                for t in tries {
+                    let lim = if t.len() < 3 { t.len() } else { 3 }
+                    parts.push(std.text.join(t.slice(0, lim), "; "))
+                }
+                out.push("$at fits no option: ${std.text.join(parts, " | ")}")
+            }
+        }
+    }
+    if value.as_str() is .Some(s) {
+        if schema.get_view("pattern") is .Some(pv) {
+            if pv.as_str() is .Some(pat) {
+                if !jg_regex_search(pat, s) {
+                    out.push("$at does not match $pat")
+                }
+            }
+        }
+    }
+    if jg_num_f64(value) is .Some(num) {
+        let min_v = match schema.get_view("minimum") {
+            .Some(mv) => jg_num_f64(mv.to_owned()) ?? num,
+            .None => num,
+        }
+        let max_v = match schema.get_view("maximum") {
+            .Some(mv) => jg_num_f64(mv.to_owned()) ?? num,
+            .None => num,
+        }
+        if num < min_v || num > max_v {
+            out.push("$at is out of range")
+        }
+    }
+    if value.is_object() {
+        let vm = cs_obj_map(value)
+        let known = match schema.get_view("properties") {
+            .Some(pv) => cs_obj_map(pv.to_owned()),
+            .None => Map.new<str, std.json.Value>(),
+        }
+        if schema.get_view("required") is .Some(rv) {
+            for ritem in cs_list_items(rv.to_owned()) {
+                if ritem.as_str() is .Some(req) {
+                    if !vm.contains(req) {
+                        out.push("$at lacks $req")
+                    }
+                }
+            }
+        }
+        let add_prop: Option<std.json.Value> = match schema.get_view("additionalProperties") {
+            .Some(ap) => .Some(ap.to_owned()),
+            .None => .None,
+        }
+        for name in vm.keys_view() {
+            let .Some(item) = vm.get_view(name) else { continue }
+            if known.get_view(name) is .Some(sub_schema) {
+                for f in jg_schema_faults(item.to_owned(), sub_schema.to_owned(), "$at.$name") {
+                    out.push(f.clone())
+                }
+            } else if add_prop is .Some(ap) {
+                if ap.as_bool() == Option<bool>.Some(false) {
+                    out.push("$at has an unknown member $name")
+                } else if ap.is_object() {
+                    for f in jg_schema_faults(item.to_owned(), ap, "$at.$name") {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    if value.is_array() {
+        if schema.get_view("items") is .Some(iv) {
+            if iv.is_object() {
+                let isch = iv.to_owned()
+                let items = cs_list_items(value)
+                for i in 0..items.len() {
+                    for f in jg_schema_faults(items[i], isch, "$at[$i]") {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn jg_lstrip_dots(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() && bs[i] == 46 {
+        i += 1
+    }
+    s[i..s.len()].clone()
+}
+
+/// The members of a reply that the contract names and that hold something, as paths such as `windows[].title`.
+pub fn jg_schema_members(value: std.json.Value, schema: std.json.Value, at: str) -> Set<str> {
+    let known = Map.new<str, std.json.Value>()
+    let parts: Vec<std.json.Value> = [schema.clone()]
+    for word in ["anyOf", "oneOf"] {
+        if schema.get_view(word) is .Some(ov) {
+            for item in cs_list_items(ov.to_owned()) {
+                parts.push(item.clone())
+            }
+        }
+    }
+    for part in parts {
+        if part.get_view("properties") is .Some(pv) {
+            let pm = cs_obj_map(pv.to_owned())
+            for k in pm.keys_view() {
+                if pm.get_view(k) is .Some(sub) {
+                    known.insert(k.clone(), sub.to_owned())
+                }
+            }
+        }
+    }
+    let out = Set.new<str>()
+    if value.is_object() {
+        let vm = cs_obj_map(value)
+        for name in vm.keys_view() {
+            let .Some(item) = vm.get_view(name) else { continue }
+            if known.get_view(name) is .Some(sub_schema) {
+                if !item.is_null() {
+                    let next_at = "$at.$name"
+                    let _ = out.insert(jg_lstrip_dots(next_at))
+                    for sub in jg_schema_members(item.to_owned(), sub_schema.to_owned(), next_at).items_view() {
+                        let _ = out.insert(jg_lstrip_dots(sub))
+                    }
+                }
+            }
+        }
+    }
+    if value.is_array() {
+        if schema.get_view("items") is .Some(iv) {
+            if iv.is_object() {
+                let isch = iv.to_owned()
+                for item in cs_list_items(value) {
+                    for sub in jg_schema_members(item, isch, "${at}[]").items_view() {
+                        let _ = out.insert(jg_lstrip_dots(sub))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Part B: Log and reply matching (replaces tests/vm/guest/match.py)
+// ============================================================================
+
+priv fn jg_is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn jg_is_coord_key(k: str) -> bool {
+    if k == "x" || k == "y" { return true }
+    let bs = std.bytes.of_str(k)
+    let n = bs.len()
+    if n < 3 { return false }
+    let last = bs[n - 1]
+    if last != 120 && last != 121 { return false } // 'x' or 'y'
+    if bs[n - 2] != 95 { return false } // '_'
+    for i in 0..(n - 2) {
+        if !jg_is_word_byte(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn jg_in_quiet_kinds(kind: str) -> bool {
+    match kind {
+        "control" | "window" | "app" | "menu" => true,
+        _ => false,
+    }
+}
+
+priv fn jg_is_quiet_event(kind: str, event: str) -> bool {
+    match kind {
+        "control" => match event { "focus" | "enter" | "leave" | "move" | "up" => true, _ => false },
+        "window" => match event { "key" | "resign_key" | "main" | "resign_main" | "visible" | "hidden" => true, _ => false },
+        "app" => match event { "ready" | "loaded" | "places" | "page" | "active" | "inactive" => true, _ => false },
+        "menu" => event == "read",
+        _ => false,
+    }
+}
+
+/// A list means any of its items, and a text that starts with `~` is a regular expression.
+pub fn jg_meets(value: std.json.Value, wanted: std.json.Value) -> bool {
+    if wanted.is_array() && !cs_json_eq(value, wanted) {
+        for w in cs_list_items(wanted) {
+            if jg_meets(value, w) { return true }
+        }
+        return false
+    }
+    if wanted.as_str() is .Some(ws) {
+        if ws.starts_with("~") {
+            let pat = ws[1..ws.len()]
+            let hay = match value.as_str() {
+                .Some(s) => s,
+                .None => cs_py_json_dumps(value),
+            }
+            return jg_regex_search(pat, hay)
+        }
+    }
+    cs_json_eq(value, wanted)
+}
+
+/// Whether a log line has all wanted members. A point may lie one pixel off.
+pub fn jg_fits(line: std.json.Value, wanted: std.json.Value) -> bool {
+    let wm = cs_obj_map(wanted)
+    for k in wm.keys_view() {
+        if k == "many" { continue }
+        let .Some(wv) = wm.get_view(k) else { continue }
+        let lv = match line.get_view(k) {
+            .Some(v) => v.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if jg_is_coord_key(k) && !wv.is_null() {
+            let .Some(lf) = jg_num_f64(lv) else { return false }
+            let .Some(wf) = jg_num_f64(wv.to_owned()) else { return false }
+            if std.f64.abs(lf - wf) > 1.0 { return false }
+        } else if !jg_meets(lv, wv.to_owned()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jg_frame_wh(line: std.json.Value) -> (f64, f64) {
+    if line.get_view("frame") is .Some(fv) {
+        let items = cs_list_items(fv.to_owned())
+        if items.len() >= 4 {
+            let w = jg_num_f64(items[2]) ?? 0.0
+            let h = jg_num_f64(items[3]) ?? 0.0
+            return (w, h)
+        }
+    }
+    (0.0, 0.0)
+}
+
+pub fn jg_is_effect(line: std.json.Value) -> bool {
+    let kind = match line.get_view("kind") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let event = match line.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let win = match line.get_view("window") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let untitled = kind == "window" && win.is_empty()
+    let (fw, fh) = jg_frame_wh(line)
+    let hidden = untitled && (event == "move" || event == "resize" || (event == "close" && (fh == 30.0 || (fw == 500.0 && fh == 500.0))))
+    jg_in_quiet_kinds(kind) && !jg_is_quiet_event(kind, event) && !hidden
+}
+
+pub fn jg_is_title_bar(line: std.json.Value) -> bool {
+    let kind = match line.get_view("kind") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let win = match line.get_view("window") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let (fw, fh) = jg_frame_wh(line)
+    kind == "window" && win == "Window" && fw == 66.0 && fh == 20.0
+}
+
+priv struct JgPlace {
+    here: u64,
+    has_inside: bool,
+    inside: Vec<JgPlace>,
+}
+
+priv fn jg_place_start() -> JgPlace {
+    JgPlace { here: 0, has_inside: false, inside: [] }
+}
+
+priv fn jg_place_eq(a: JgPlace, b: JgPlace) -> bool {
+    if a.here != b.here || a.has_inside != b.has_inside || a.inside.len() != b.inside.len() {
+        return false
+    }
+    for i in 0..a.inside.len() {
+        if !jg_place_eq(a.inside[i], b.inside[i]) { return false }
+    }
+    true
+}
+
+priv fn jg_is_many(item: std.json.Value) -> bool {
+    match item.get_view("many") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn jg_missing(wanted: Vec<std.json.Value>, at: JgPlace) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if at.here >= wanted.len() { return out }
+    for n in 0..(wanted.len() - at.here) {
+        let item = wanted[at.here + n].clone()
+        if item.get_view("mixed") is .Some(mv) {
+            let rows = cs_list_items(mv.to_owned())
+            for k in 0..rows.len() {
+                let row = cs_list_items(rows[k])
+                let sub_place = if at.has_inside && n == 0 && k < at.inside.len() {
+                    at.inside[k].clone()
+                } else {
+                    jg_place_start()
+                }
+                for w in jg_missing(row, sub_place) {
+                    out.push(w.clone())
+                }
+            }
+        } else {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn jg_taken(line: std.json.Value, wanted: Vec<std.json.Value>, at: JgPlace) -> Option<JgPlace> {
+    let here = at.here
+    if here < wanted.len() {
+        if wanted[here].get_view("mixed") is .Some(mv) {
+            let raw_rows = cs_list_items(mv.to_owned())
+            let rows: Vec<Vec<std.json.Value>> = []
+            for r in raw_rows { rows.push(cs_list_items(r)) }
+            let inside: Vec<JgPlace> = if at.has_inside {
+                at.inside.clone()
+            } else {
+                let init: Vec<JgPlace> = []
+                for _ in 0..rows.len() { init.push(jg_place_start()) }
+                init
+            }
+            let steps: Vec<Option<JgPlace>> = []
+            for i in 0..rows.len() {
+                steps.push(jg_taken(line, rows[i], inside[i]))
+            }
+            // Prefer a row that advances (step != inside[n]) over one consumed by `many` (step == inside[n]).
+            let best: Option<u64> = .None
+            for n in 0..steps.len() {
+                if steps[n] is .Some(st) {
+                    if !jg_place_eq(st, inside[n]) {
+                        best = .Some(n)
+                        break
+                    }
+                    if best.is_none() {
+                        best = .Some(n)
+                    }
+                }
+            }
+            if best is .Some(bi) {
+                let next_inside: Vec<JgPlace> = []
+                for i in 0..inside.len() {
+                    if i == bi {
+                        if steps[i] is .Some(st) {
+                            next_inside.push(st.clone())
+                        } else {
+                            next_inside.push(inside[i].clone())
+                        }
+                    } else {
+                        next_inside.push(inside[i].clone())
+                    }
+                }
+                return .Some(JgPlace { here: here, has_inside: true, inside: next_inside })
+            }
+            let done = true
+            for i in 0..rows.len() {
+                for w in jg_missing(rows[i], inside[i]) {
+                    if !jg_is_many(w) { done = false }
+                }
+            }
+            if done {
+                return jg_taken(line, wanted, JgPlace { here: here + 1, has_inside: false, inside: [] })
+            }
+            return .None
+        }
+    }
+    let many = here < wanted.len() && jg_is_many(wanted[here])
+    let after = here + (if many { 1 } else { 0 })
+    if after < wanted.len() && jg_fits(line, wanted[after]) {
+        return .Some(JgPlace { here: after + 1, has_inside: false, inside: [] })
+    }
+    if many && jg_fits(line, wanted[here]) {
+        return .Some(at.clone())
+    }
+    .None
+}
+
+/// Reads the log against the wanted lines, in order. Returns `(extra_effects, missing_wanted)`.
+pub fn jg_compared(lines: Vec<std.json.Value>, wanted: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<std.json.Value>) {
+    let extra: Vec<std.json.Value> = []
+    let at = jg_place_start()
+    for line in lines {
+        if jg_taken(line, wanted, at) is .Some(step) {
+            at = step
+        } else if jg_is_effect(line) && !jg_is_title_bar(line) {
+            extra.push(line.clone())
+        }
+    }
+    let miss: Vec<std.json.Value> = []
+    for w in jg_missing(wanted, at) {
+        if !jg_is_many(w) {
+            miss.push(w.clone())
+        }
+    }
+    (extra, miss)
+}
+
+pub fn jg_brief(line: std.json.Value) -> std.json.Value {
+    let skip = Set.new<str>()
+    for k in ["seq", "time_ms", "pid", "window_id", "kind"] {
+        let _ = skip.insert(k.clone())
+    }
+    cs_without(line, skip)
+}
+
+// Scanner for `NAME = r"\$([A-Za-z]\w*(?:\.[\w-]+(?=\.))?(?:\.\w+)?)(?:([+-])(\d+))?"`
+priv struct JgNameMatch {
+    end: u64,
+    key: str,
+    op: u8, // 0 none, 43 '+', 45 '-'
+    delta: i64,
+}
+
+priv fn jg_scan_name_at(s: str, bs: [u8], pos: u64) -> Option<JgNameMatch> {
+    let n = bs.len()
+    if pos + 1 >= n || bs[pos] != 36 { return .None } // '$'
+    let c1 = bs[pos + 1]
+    if !((c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122)) { return .None }
+    let i = pos + 2
+    while i < n && jg_is_word_byte(bs[i]) { i += 1 }
+    // Optional `(?:\.[\w-]+(?=\.))?` then optional `(?:\.\w+)?`
+    if i < n && bs[i] == 46 {
+        let j = i + 1
+        while j < n && (jg_is_word_byte(bs[j]) || bs[j] == 45) { j += 1 }
+        if j > i + 1 && j < n && bs[j] == 46 {
+            // Middle segment matched; now try optional `(?:\.\w+)?`
+            i = j
+            if i + 1 < n && jg_is_word_byte(bs[i + 1]) {
+                i += 2
+                while i < n && jg_is_word_byte(bs[i]) { i += 1 }
+            }
+        } else if i + 1 < n && jg_is_word_byte(bs[i + 1]) {
+            i += 2
+            while i < n && jg_is_word_byte(bs[i]) { i += 1 }
+        }
+    }
+    let key = s[pos + 1..i].clone()
+    let op: u8 = 0
+    let delta: i64 = 0
+    if i + 1 < n && (bs[i] == 43 || bs[i] == 45) && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
+        op = bs[i]
+        let ds = i + 1
+        let de = ds
+        while de < n && bs[de] >= 48 && bs[de] <= 57 { de += 1 }
+        delta = std.num.parse_i64(s[ds..de]) catch {
+            std.Malformed => 0,
+            std.Overflow => 0,
+        }
+        i = de
+    }
+    .Some(JgNameMatch { end: i, key: key, op: op, delta: delta })
+}
+
+priv fn jg_apply_name_match(m: JgNameMatch, names: Map<str, std.json.Value>) -> std.json.Value {
+    let base = names.lookup(m.key) ?? std.json.Value.Null
+    if m.op == 0 {
+        return base
+    }
+    let signed = if m.op == 45 { -m.delta } else { m.delta }
+    if base is .Number { value } {
+        if !cs_is_json_float_text(value.text) {
+            let iv = std.num.parse_i64(value.text) catch {
+                std.Malformed => return base,
+                std.Overflow => return base,
+            }
+            return std.json.Value.from_i64(iv + signed)
+        }
+        let fv = std.num.parse_f64(value.text) catch { std.Malformed => return base }
+        return std.json.Value.from_f64(fv + signed.to_f64())
+    }
+    base
+}
+
+/// Puts values in the place of `$Name.member`, `$Name.control.member`, and `$Name.member+12`.
+pub fn jg_fill(thing: std.json.Value, names: Map<str, std.json.Value>) -> std.json.Value {
+    match thing {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let fk = jg_fill(std.json.Value.Str { value: keys[i].clone() }, names)
+                nk.push(jg_py_str(fk))
+                nv.push(jg_fill(values[i], names))
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                ni.push(jg_fill(items[i], names))
+            }
+            std.json.Value.List { items: ni.items }
+        }
+        .Str { value } => {
+            let bs = std.bytes.of_str(value)
+            let n = bs.len()
+            if n > 0 && bs[0] == 36 {
+                if jg_scan_name_at(value, bs, 0) is .Some(m) {
+                    if m.end == n {
+                        return jg_apply_name_match(m, names)
+                    }
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < n {
+                if bs[i] == 36 {
+                    if jg_scan_name_at(value, bs, i) is .Some(m) {
+                        out.push_str(jg_py_str(jg_apply_name_match(m, names)))
+                        i = m.end
+                        continue
+                    }
+                }
+                out.push_byte(bs[i])
+                i += 1
+            }
+            let text = out.to_str() catch { std.Malformed => value.clone() }
+            std.json.Value.Str { value: text }
+        }
+        _ => thing.clone(),
+    }
+}
+
+priv fn jg_reach_steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(path)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 46 {
+            i += 1
+            continue
+        }
+        if bs[i] == 91 { // '['
+            let start = i
+            i += 1
+            while i < n && bs[i] != 93 { i += 1 }
+            if i < n { i += 1 }
+            out.push(path[start..i].clone())
+        } else {
+            let start = i
+            while i < n && bs[i] != 46 && bs[i] != 91 { i += 1 }
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn jg_is_empty_helper_window(item: std.json.Value) -> bool {
+    if !item.is_object() { return false }
+    let title = match item.get_view("title") {
+        .Some(tv) => match tv.as_str() { .Some(s) => s, .None => return false },
+        .None => return false,
+    }
+    if !title.is_empty() { return false }
+    let bounds = match item.get_view("bounds") {
+        .Some(bv) => if bv.is_object() { bv.to_owned() } else { return false },
+        .None => return false,
+    }
+    let w = match bounds.get_view("width") { .Some(v) => jg_num_f64(v.to_owned()) ?? 0.0, .None => 0.0 }
+    let h = match bounds.get_view("height") { .Some(v) => jg_num_f64(v.to_owned()) ?? 0.0, .None => 0.0 }
+    w == 0.0 && h == 0.0
+}
+
+/// The value at a path such as `windows.[title=Donor].bounds.x` or `windows.sorted`.
+pub fn jg_reach(data: std.json.Value, path: str) -> std.json.Value {
+    let cur = data.clone()
+    for step in jg_reach_steps(path) {
+        if step.starts_with("[") && step.ends_with("]") {
+            let inner = step[1..step.len() - 1]
+            let eq_pos = inner.find("=") catch { NotFound => inner.len() }
+            let key = inner[0..eq_pos]
+            let wanted = if eq_pos < inner.len() { inner[eq_pos + 1..inner.len()] } else { "" }
+            let found = std.json.Value.Null
+            if cur.is_array() {
+                for item in cs_list_items(cur) {
+                    let actual = match item.get_view(key) {
+                        .Some(v) => jg_py_str(v.to_owned()),
+                        .None => "None",
+                    }
+                    if actual == wanted {
+                        found = item.clone()
+                        break
+                    }
+                }
+            }
+            cur = found
+        } else if cur.is_array() && step == "sorted" {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for item in cs_list_items(cur) {
+                if !jg_is_empty_helper_window(item) {
+                    pairs.push((cs_py_json_dumps(item), item.clone()))
+                }
+            }
+            pairs.sort_by({ a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            })
+            let sorted_items: Vec<std.json.Value> = []
+            for p in pairs { sorted_items.push(p.1.clone()) }
+            cur = std.json.Value.List { items: sorted_items.items }
+        } else if cur.is_array() {
+            let idx = std.num.parse_u64(step) catch {
+                std.Malformed => { cur = .Null; continue },
+                std.Overflow => { cur = .Null; continue },
+            }
+            let items = cs_list_items(cur)
+            cur = if idx < items.len() { items[idx].clone() } else { .Null }
+        } else if cur.is_object() {
+            cur = match cur.get_view(step) {
+                .Some(v) => v.to_owned(),
+                .None => .Null,
+            }
+        } else {
+            cur = .Null
+        }
+    }
+    cur
+}
+
+/// What a reply says to a program.
+pub fn jg_told(reply: std.json.Value) -> std.json.Value {
+    if reply.get_view("structuredContent") is .Some(sc) {
+        return sc.to_owned()
+    }
+    let texts: Vec<str> = []
+    let pictures: i64 = 0
+    if reply.get_view("content") is .Some(cv) {
+        for c in cs_list_items(cv.to_owned()) {
+            let t = match c.get_view("text") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+            texts.push(t)
+            let kind = match c.get_view("type") { .Some(kv) => kv.as_str() ?? "", .None => "" }
+            if kind == "image" { pictures += 1 }
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    let view_val = std.json.Value.Null
+    let view_re = regex.Matcher.compile("^(?:View|.*Current view) (\\d+)", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => {
+            let out_m = Map.new<str, std.json.Value>()
+            out_m.insert("text", std.json.Value.Str { value: text })
+            out_m.insert("view", .Null)
+            out_m.insert("pictures", std.json.Value.from_i64(pictures))
+            return cs_obj_from_map(out_m)
+        }
+    }
+    for line in text.split("\n") {
+        if view_re.captures(line) is .Some(cap) {
+            if cap.text(line, 1) is .Some(num_s) {
+                let parsed_n: Option<i64> = try std.num.parse_i64(num_s)
+                if parsed_n is .Some(n) {
+                    view_val = std.json.Value.from_i64(n)
+                }
+            }
+        }
+    }
+    let out_m = Map.new<str, std.json.Value>()
+    if reply.get_view("_meta") is .Some(mv) {
+        let meta_m = cs_obj_map(mv.to_owned())
+        for k in meta_m.keys_view() {
+            if k.ends_with("blood-drive/turn") {
+                if meta_m.get_view(k) is .Some(nv) {
+                    let note_m = cs_obj_map(nv.to_owned())
+                    for nk in note_m.keys_view() {
+                        if note_m.get_view(nk) is .Some(val) {
+                            out_m.insert(nk.clone(), val.to_owned())
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    out_m.insert("text", std.json.Value.Str { value: text })
+    out_m.insert("view", view_val)
+    out_m.insert("pictures", std.json.Value.from_i64(pictures))
+    cs_obj_from_map(out_m)
+}
+
+priv fn jg_is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0,
+        .Str { value } => !value.is_empty(),
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+/// A refusal with its code in `code`. Cua Driver puts the code of some refusals into `refusal.code`.
+pub fn jg_refusal(data: std.json.Value) -> std.json.Value {
+    let inner = jg_reach(data, "refusal.code")
+    let has_code = match data.get_view("code") {
+        .Some(cv) => jg_is_truthy(cv.to_owned()),
+        .None => false,
+    }
+    if jg_is_truthy(inner) && !has_code {
+        let m = cs_obj_map(data)
+        m.insert("code", inner)
+        return cs_obj_from_map(m)
+    }
+    data.clone()
+}
+
+/// The changes of settings among the calls that a case did not come to.
+pub fn jg_unsent(calls: Vec<std.json.Value>, answered: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if answered >= calls.len() { return out }
+    for i in answered..calls.len() {
+        let tool = match calls[i].get_view("tool") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if tool == "set_config" {
+            out.push(calls[i].clone())
+        }
+    }
+    out
+}
+
+priv fn jg_regex_replace_all(pattern: str, text: str, repl: str) -> str {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    let spans = regex.find_all(m, text)
+    if spans.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        out.push_str(text[prev..sp.lo])
+        out.push_str(repl)
+        prev = sp.hi
+    }
+    out.push_str(text[prev..text.len()])
+    out.to_str() catch { std.Malformed => text.clone() }
+}
+
+/// Hides what differs in each run: tokens, process and window numbers, and notes about menus and partial trees.
+pub fn jg_scrub(thing: std.json.Value, names: Map<str, std.json.Value>) -> std.json.Value {
+    match thing {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                nk.push(keys[i].clone())
+                nv.push(jg_scrub(values[i], names))
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                ni.push(jg_scrub(items[i], names))
+            }
+            std.json.Value.List { items: ni.items }
+        }
+        .Str { value } => {
+            let s = jg_regex_replace_all("\\n\\W*PARTIAL TREE:[^\\n]*\\n?", value, "\nPARTIAL TREE")
+            s = jg_regex_replace_all("\\n\\W*\\d+ row\\(s\\) scrolled out of view are not listed\\.[^\\n]*\\n?", s, "\nPARTIAL TREE")
+            s = jg_regex_replace_all("\\bs[0-9a-f]{8}\\b", s, "SNAPSHOT")
+            s = jg_regex_replace_all("\\(menus collapsed:[^)]*\\)", s, "(menus collapsed)")
+            std.json.Value.Str { value: s }
+        }
+        _ => {
+            if thing.as_bool() == Option<bool>.Some(true) {
+                return thing.clone()
+            }
+            for k in names.keys_view() {
+                if k.ends_with(".pid") || k.ends_with(".window") {
+                    if names.get_view(k) is .Some(v) {
+                        if cs_json_eq(v.to_owned(), thing) {
+                            return std.json.Value.Str { value: k.clone() }
+                        }
+                    }
+                }
+            }
+            thing.clone()
+        }
+    }
+}
+
+priv fn jg_plain_watch_line(line: str) -> str {
+    let head = match try line.find(" menu of ") {
+        .Ok(pos) => line[0..pos].clone(),
+        .Err(_) => line.clone(),
+    }
+    jg_regex_replace_all(" window=\\S+", head, "")
+}
+
+/// What the watcher wrote while the front app, front window, or pointer was not where it began.
+pub fn jg_strayed(first: str, seen: Vec<(f64, str)>, returns: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let since: Option<f64> = .None
+    let plain_first = jg_plain_watch_line(first)
+    for i in 0..seen.len() {
+        let (at, line) = seen[i].clone()
+        if line == first {
+            since = .None
+            continue
+        }
+        let s_at = match since {
+            .Some(s) => s,
+            .None => {
+                since = .Some(at)
+                at
+            }
+        }
+        let back: Option<f64> = .None
+        for j in 0..seen.len() {
+            let (t, l) = seen[j].clone()
+            if t >= at && l == first {
+                back = .Some(t)
+                break
+            }
+        }
+        let excused = if returns && jg_plain_watch_line(line) == plain_first {
+            match back {
+                .Some(bt) => bt != 0.0 && (bt - s_at) <= 0.5,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !excused {
+            out.push(line)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Part C: Comparison judging (replaces tests/vm/compare.py judge helpers)
+// ============================================================================
+
+/// A tree of Blood Drive without the names of the title bar buttons.
+pub fn jg_bare_title_bar(v: std.json.Value) -> std.json.Value {
+    if v.as_str() is .Some(s) {
+        let stripped = jg_regex_replace_all("\\] AXButton \\((?:Close window|Minimize window|Zoom window|Full screen)\\)", s, "] AXButton")
+        return std.json.Value.Str { value: stripped }
+    }
+    v.clone()
+}
+
+priv fn jg_diff_lines(v: std.json.Value) -> Vec<str> {
+    if v.as_str() is .Some(s) {
+        let out: Vec<str> = []
+        let bs = std.bytes.of_str(s)
+        let n = bs.len()
+        let i: u64 = 0
+        while i < n {
+            let start = i
+            while i < n && bs[i] != 10 && bs[i] != 13 { i += 1 }
+            out.push(s[start..i].clone())
+            if i < n {
+                if bs[i] == 13 && i + 1 < n && bs[i + 1] == 10 { i += 2 } else { i += 1 }
+            }
+        }
+        return out
+    }
+    let single: Vec<str> = [cs_py_json_dumps_utf8(v)]
+    single
+}
+
+/// Only the lines that differ (`-` Cua Driver, `+` Blood Drive), indented with 6 spaces.
+pub fn jg_difference(theirs: std.json.Value, ours: std.json.Value) -> str {
+    let a = jg_diff_lines(theirs)
+    let b = jg_diff_lines(ours)
+    let m = a.len()
+    let n = b.len()
+    let cols = n + 1
+    let dp = Vec.filled<u64>((m + 1) * cols, 0)
+    let i = m
+    while i > 0 {
+        i -= 1
+        let j = n
+        while j > 0 {
+            j -= 1
+            if a[i] == b[j] {
+                dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                let d1 = dp[(i + 1) * cols + j]
+                let d2 = dp[i * cols + (j + 1)]
+                dp[i * cols + j] = if d1 >= d2 { d1 } else { d2 }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let x: u64 = 0
+    let y: u64 = 0
+    while x < m || y < n {
+        if x < m && y < n && a[x] == b[y] {
+            x += 1
+            y += 1
+        } else if x < m && (y == n || dp[(x + 1) * cols + y] >= dp[x * cols + (y + 1)]) {
+            out.push("      -${a[x]}")
+            x += 1
+        } else {
+            out.push("      +${b[y]}")
+            y += 1
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Judges one case and returns `(sorted_failed_checks, formatted_log_output)`.
+pub fn jg_judge_text(name: str, ran: std.json.Value, better: Vec<std.json.Value>) -> (Vec<str>, str) {
+    let lines: Vec<str> = []
+    let blood = match ran.get_view("Blood Drive") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items },
+    }
+    let blood_failed = match blood.get_view("failed") {
+        .Some(v) => cs_obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    if ran.get_view("Cua Driver").is_none() {
+        let status = if blood_failed.len() > 0 { "FAIL" } else { "pass" }
+        let line = "$status  $name  (Blood Drive alone)"
+        for k in blood_failed.keys_view() {
+            let what = match blood_failed.get_view(k) { .Some(v) => jg_py_str(v.to_owned()), .None => "" }
+            line.push("\n      Blood Drive: $k: $what")
+        }
+        lines.push(line)
+        let bad: Vec<str> = []
+        for k in blood_failed.keys_view() { bad.push(k.clone()) }
+        bad.sort()
+        return (bad, "${std.text.join(lines, "\n")}\n")
+    }
+    let cua = match ran.get_view("Cua Driver") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items },
+    }
+    let cua_failed = match cua.get_view("failed") {
+        .Some(v) => cs_obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let known = Map.new<str, str>()
+    let some = Map.new<str, str>()
+    for one in better {
+        let cname = match one.get_view("case") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if cname != name { continue }
+        let why = match one.get_view("why") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if one.get_view("fails") is .Some(fv) {
+            for item in cs_list_items(fv.to_owned()) {
+                if item.as_str() is .Some(chk) {
+                    known.insert(chk, why.clone())
+                }
+            }
+        }
+        let seen = match one.get_view("seen") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if one.get_view("some") is .Some(sv) {
+            for item in cs_list_items(sv.to_owned()) {
+                if item.as_str() is .Some(chk) {
+                    some.insert(chk, seen.clone())
+                }
+            }
+        }
+    }
+
+    let failed = Map.new<str, str>()
+    for k in cua_failed.keys_view() {
+        let what = match cua_failed.get_view(k) { .Some(v) => jg_py_str(v.to_owned()), .None => "" }
+        failed.insert(k.clone(), "Cua Driver: $k: $what")
+    }
+    let made = Set.new<str>()
+    if cua.get_view("ran") is .Some(rv) {
+        for item in cs_list_items(rv.to_owned()) {
+            if item.as_str() is .Some(chk) { let _ = made.insert(chk) }
+        }
+    }
+    if !blood_failed.contains("answer") && !cua_failed.contains("answer") {
+        let _ = made.insert("same")
+        let _ = made.insert("members")
+        let blood_same = match blood.get_view("same") { .Some(v) => cs_list_items(v.to_owned()), .None => [] }
+        let cua_same = match cua.get_view("same") { .Some(v) => cs_list_items(v.to_owned()), .None => [] }
+        let pair_n = if blood_same.len() < cua_same.len() { blood_same.len() } else { cua_same.len() }
+        let differs: Vec<str> = []
+        for i in 0..pair_n {
+            let bp = cs_list_items(blood_same[i])
+            let cp = cs_list_items(cua_same[i])
+            if bp.len() >= 2 && cp.len() >= 2 {
+                let what = jg_py_str(bp[0])
+                let ours = bp[1].clone()
+                let theirs = cp[1].clone()
+                if !cs_json_eq(jg_bare_title_bar(ours), theirs) {
+                    differs.push("same: $what differs (- Cua Driver, + Blood Drive)\n${jg_difference(theirs, ours)}")
+                }
+            }
+        }
+        if !differs.is_empty() {
+            failed.insert("same", std.text.join(differs, "\n      "))
+        }
+        let blood_gives = match blood.get_view("gives") { .Some(v) => cs_list_items(v.to_owned()), .None => [] }
+        let cua_gives = match cua.get_view("gives") { .Some(v) => cs_list_items(v.to_owned()), .None => [] }
+        let gives_n = if blood_gives.len() < cua_gives.len() { blood_gives.len() } else { cua_gives.len() }
+        let absent_set = Set.new<str>()
+        for i in 0..gives_n {
+            let ours_set = Set.new<str>()
+            for item in cs_list_items(blood_gives[i]) {
+                if item.as_str() is .Some(s) { let _ = ours_set.insert(s) }
+            }
+            for item in cs_list_items(cua_gives[i]) {
+                if item.as_str() is .Some(s) {
+                    if !ours_set.contains(s) { let _ = absent_set.insert(s) }
+                }
+            }
+        }
+        let absent: Vec<str> = []
+        for s in absent_set.items_view() { absent.push(s.clone()) }
+        absent.sort()
+        if !absent.is_empty() {
+            failed.insert("members", "members: Cua Driver fills these and Blood Drive does not: ${std.text.join(absent, ", ")}")
+        }
+    }
+
+    let bad_set = Set.new<str>()
+    for k in blood_failed.keys_view() { let _ = bad_set.insert(k.clone()) }
+    for k in failed.keys_view() {
+        if !known.contains(k) { let _ = bad_set.insert(k.clone()) }
+    }
+    let problems: Vec<str> = []
+    for k in blood_failed.keys_view() {
+        let what = match blood_failed.get_view(k) { .Some(v) => jg_py_str(v.to_owned()), .None => "" }
+        problems.push("Blood Drive: $k: $what")
+    }
+    for k in failed.keys_view() {
+        if !known.contains(k) {
+            let what = failed.lookup(k) ?? ""
+            let tail = if what.starts_with("Cua Driver:") {
+                "\n      If the case is right, add this to contract/differences.json."
+            } else {
+                ""
+            }
+            problems.push("$what$tail")
+        }
+    }
+    let stopped = some.contains("answer") && failed.contains("answer")
+    for chk in known.keys_view() {
+        if failed.contains(chk) || some.contains(chk) || stopped {
+            continue
+        }
+        let _ = bad_set.insert(chk.clone())
+        if made.contains(chk) {
+            problems.push("contract/differences.json lists '$chk' for this case, and Cua Driver passed it.\n      Take the check out of `fails`, and out of `why` the sentence about it. If the fault comes in some runs only, name the check in `some`, give the date of a run that showed it in `seen`, and start the sentence about it with \"In some runs\".")
+        } else {
+            problems.push("contract/differences.json lists '$chk' for this case, and the check never ran, because Cua Driver failed 'answer' before it.\n      A check that never ran proves nothing. Take it out of `fails`, and out of `why` the sentence about it.")
+        }
+    }
+
+    let status = if problems.is_empty() { "pass" } else { "FAIL" }
+    lines.push("$status  $name")
+    for problem in problems {
+        lines.push("      $problem")
+    }
+    for chk in known.keys_view() {
+        let why = known.lookup(chk) ?? ""
+        if failed.contains(chk) {
+            let desc = cs_check_desc(chk) ?? ""
+            lines.push("      diff: $desc. $why")
+        } else if some.lookup(chk) is .Some(seen_day) {
+            let verb = if made.contains(chk) { "passed" } else { "did not come to" }
+            lines.push("      note: this time Cua Driver $verb '$chk'. contract/differences.json marks it as a fault of some runs, last seen $seen_day.")
+        } else if stopped {
+            lines.push("      note: this time '$chk' proves nothing, because Cua Driver failed 'answer' before the last call, which contract/differences.json marks as a fault of some runs.")
+        }
+    }
+    let bad: Vec<str> = []
+    for k in bad_set.items_view() { bad.push(k.clone()) }
+    bad.sort()
+    (bad, "${std.text.join(lines, "\n")}\n")
+}
+
+pub fn jg_judge(name: str, ran: std.json.Value, better: Vec<std.json.Value>) -> Vec<str> needs { std.sys.Stdio } {
+    let (bad, text) = jg_judge_text(name, ran, better)
+    write_stdout(text)
+    bad
+}
+
+// ============================================================================
+// Part D: Cursor visual look analysis (replaces tests/vm/guest/look.py)
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub struct JgRgb {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+}
+
+pub const JG_BLOOD: JgRgb = JgRgb { r: 211, g: 10, b: 30 }
+pub const JG_SHADE: JgRgb = JgRgb { r: 142, g: 4, b: 32 }
+priv const JG_FAINT: f64 = 0.03
+priv const JG_CLEAR: f64 = 0.5
+priv const JG_UPRIGHT: f64 = -40.0
+priv const JG_MIDDLE_X: f64 = 8.7
+priv const JG_MIDDLE_Y: f64 = 10.3
+
+pub struct JgBitmap {
+    pub raw: Vec<u8>,
+    pub start: u64,
+    pub width: i64,
+    pub height: i64,
+    pub upward: bool,
+    pub step: u64,
+    pub stride: u64,
+}
+
+priv fn jg_u16_le(raw: [u8], at: u64) -> u64 {
+    raw[at].to_u64() | (raw[at + 1].to_u64() << 8)
+}
+
+priv fn jg_u32_le(raw: [u8], at: u64) -> u64 {
+    raw[at].to_u64() | (raw[at + 1].to_u64() << 8) | (raw[at + 2].to_u64() << 16) | (raw[at + 3].to_u64() << 24)
+}
+
+priv fn jg_i32_le(raw: [u8], at: u64) -> i64 {
+    let u = jg_u32_le(raw, at)
+    if u >= 2147483648 { u.to_i64() - 4294967296 } else { u.to_i64() }
+}
+
+pub fn JgBitmap.from_bytes(move raw: Vec<u8>) -> JgBitmap {
+    let start = jg_u32_le(raw.view_of(), 10)
+    let width = jg_i32_le(raw.view_of(), 18)
+    let high = jg_i32_le(raw.view_of(), 22)
+    let bits = jg_u16_le(raw.view_of(), 28)
+    let height = if high < 0 { -high } else { high }
+    let upward = high > 0
+    let step = bits / 8
+    let stride = ((width.to_u64() * step + 3) / 4) * 4
+    JgBitmap {
+        raw: raw,
+        start: start,
+        width: width,
+        height: height,
+        upward: upward,
+        step: step,
+        stride: stride,
+    }
+}
+
+priv fn jg_row_offset(b: JgBitmap, y: i64) -> u64 {
+    let row_idx = if b.upward { b.height - 1 - y } else { y }
+    b.start + row_idx.to_u64() * b.stride
+}
+
+pub fn JgBitmap.at(b: JgBitmap, x: i64, y: i64) -> JgRgb {
+    if x < 0 || x >= b.width || y < 0 || y >= b.height {
+        return JgRgb { r: -999, g: -999, b: -999 }
+    }
+    let off = jg_row_offset(b, y) + x.to_u64() * b.step
+    JgRgb {
+        r: b.raw[off + 2].to_i64(),
+        g: b.raw[off + 1].to_i64(),
+        b: b.raw[off].to_i64(),
+    }
+}
+
+priv fn jg_abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn jg_apart(one: JgRgb, other: JgRgb) -> i64 {
+    let dr = jg_abs_i64(one.r - other.r)
+    let dg = jg_abs_i64(one.g - other.g)
+    let db = jg_abs_i64(one.b - other.b)
+    let m = if dr >= dg { dr } else { dg }
+    if m >= db { m } else { db }
+}
+
+priv fn jg_hex_byte(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() { return .None }
+    let sub = s[at..at + 2]
+    let v = std.num.parse_i64_radix(sub, 16) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    .Some(v)
+}
+
+pub fn jg_alike(one: str, other: str) -> bool {
+    if !one.starts_with("#") || !other.starts_with("#") { return false }
+    for idx in [1u64, 3, 5] {
+        let .Some(a) = jg_hex_byte(one, idx) else { return false }
+        let .Some(b) = jg_hex_byte(other, idx) else { return false }
+        if jg_abs_i64(a - b) >= 48 { return false }
+    }
+    true
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct JgPt {
+    x: i64,
+    y: i64,
+}
+
+@derive(Copy)
+priv struct JgChangedPx {
+    pt: JgPt,
+    now: JgRgb,
+    old: JgRgb,
+}
+
+priv fn jg_changed(now: JgBitmap, rest: JgBitmap) -> Vec<JgChangedPx> {
+    let out: Vec<JgChangedPx> = []
+    let row_bytes = now.width.to_u64() * now.step
+    for y in 0..now.height {
+        let noff = jg_row_offset(now, y)
+        let roff = jg_row_offset(rest, y)
+        let same = for k in 0..row_bytes {
+            if now.raw[noff + k] != rest.raw[roff + k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same { continue }
+        let x: i64 = 0
+        while x < now.width {
+            let p = x.to_u64() * now.step
+            let nb = now.raw[noff + p]
+            let ng = now.raw[noff + p + 1]
+            let nr = now.raw[noff + p + 2]
+            let ob = rest.raw[roff + p]
+            let og = rest.raw[roff + p + 1]
+            let or_ = rest.raw[roff + p + 2]
+            if nb != ob || ng != og || nr != or_ {
+                out.push(JgChangedPx {
+                    pt: JgPt { x: x, y: y },
+                    now: JgRgb { r: nr.to_i64(), g: ng.to_i64(), b: nb.to_i64() },
+                    old: JgRgb { r: or_.to_i64(), g: og.to_i64(), b: ob.to_i64() },
+                })
+            }
+            x += 1
+        }
+    }
+    out
+}
+
+priv fn jg_share_of_blood(color: JgRgb, ground: JgRgb) -> f64 {
+    let cs = [color.r, color.g, color.b]
+    let gs = [ground.r, ground.g, ground.b]
+    let bs = [JG_BLOOD.r, JG_BLOOD.g, JG_BLOOD.b]
+    let shares: Vec<f64> = []
+    let close_ok = true
+    for i in 0..3 {
+        let diff = jg_abs_i64(bs[i] - gs[i])
+        if diff > 40 {
+            shares.push((cs[i] - gs[i]).to_f64() / (bs[i] - gs[i]).to_f64())
+        } else if jg_abs_i64(cs[i] - gs[i]) >= 24 {
+            close_ok = false
+        }
+    }
+    if shares.is_empty() || !close_ok { return 0.0 }
+    let lo = shares[0]
+    let hi = shares[0]
+    let sum = 0.0
+    for s in shares {
+        if s < lo { lo = s }
+        if s > hi { hi = s }
+        sum += s
+    }
+    if hi - lo < 0.06 { sum / shares.len().to_f64() } else { 0.0 }
+}
+
+priv fn jg_pieces(points: Vec<JgPt>) -> Vec<Vec<JgPt>> {
+    let left = Set.new<JgPt>()
+    for p in points { let _ = left.insert(p) }
+    let out: Vec<Vec<JgPt>> = []
+    for seed in points {
+        if !left.contains(seed) { continue }
+        let _ = left.remove(seed)
+        let todo: Vec<JgPt> = [seed]
+        let group: Vec<JgPt> = []
+        while !todo.is_empty() {
+            let cur = todo.pop() catch { NotFound => break }
+            group.push(cur)
+            for dx in [-1i64, 0, 1] {
+                for dy in [-1i64, 0, 1] {
+                    let near = JgPt { x: cur.x + dx, y: cur.y + dy }
+                    if left.remove(near) {
+                        todo.push(near)
+                    }
+                }
+            }
+        }
+        out.push(group)
+    }
+    out
+}
+
+priv fn jg_away(points: Vec<JgPt>, left: i64, top: i64, right: i64, bottom: i64, least: i64) -> bool {
+    for p in points {
+        let d1 = left - p.x
+        let d2 = p.x - right
+        let d3 = top - p.y
+        let d4 = p.y - bottom
+        let m1 = if d1 >= d2 { d1 } else { d2 }
+        let m2 = if d3 >= d4 { d3 } else { d4 }
+        let m = if m1 >= m2 { m1 } else { m2 }
+        if m < least { return false }
+    }
+    true
+}
+
+priv fn jg_body(picture: JgBitmap, points: Vec<JgPt>) -> Vec<JgPt> {
+    let out: Vec<JgPt> = []
+    for p in points {
+        let col = picture.at(p.x, p.y)
+        let d1 = jg_apart(col, JG_BLOOD)
+        let d2 = jg_apart(col, JG_SHADE)
+        let m = if d1 <= d2 { d1 } else { d2 }
+        if m < 60 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn jg_middle(points: Vec<JgPt>) -> (f64, f64) {
+    let sx: i64 = 0
+    let sy: i64 = 0
+    for p in points {
+        sx += p.x
+        sy += p.y
+    }
+    let n = points.len().to_f64()
+    (sx.to_f64() / n, sy.to_f64() / n)
+}
+
+priv fn jg_drop_at(picture: JgBitmap, tip_x: i64, tip_y: i64, near: Vec<JgPt>) -> Vec<JgPt> {
+    let px = tip_x.to_f64() + JG_MIDDLE_X
+    let py = tip_y.to_f64() + JG_MIDDLE_Y
+    let groups = jg_pieces(jg_body(picture, near))
+    if groups.is_empty() { return [] }
+    let best_i: u64 = 0
+    let (mx0, my0) = jg_middle(groups[0])
+    let best_d = std.f64.hypot(mx0 - px, my0 - py)
+    for i in 1..groups.len() {
+        let (mx, my) = jg_middle(groups[i])
+        let d = std.f64.hypot(mx - px, my - py)
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    groups[best_i].clone()
+}
+
+priv fn jg_turned(picture: JgBitmap, rest: JgBitmap, tip_x: i64, tip_y: i64) -> Option<f64> {
+    let away_pts: Vec<JgPt> = []
+    for ch in jg_changed(picture, rest) {
+        let dx = jg_abs_i64(ch.pt.x - tip_x)
+        let dy = jg_abs_i64(ch.pt.y - tip_y)
+        let m = if dx >= dy { dx } else { dy }
+        if m >= 40 {
+            away_pts.push(ch.pt)
+        }
+    }
+    let groups = jg_pieces(jg_body(picture, away_pts))
+    if groups.is_empty() { return .None }
+    let best_i: u64 = 0
+    for i in 1..groups.len() {
+        if groups[i].len() > groups[best_i].len() {
+            best_i = i
+        }
+    }
+    let drop = groups[best_i].clone()
+    if drop.len() < 120 { return .None }
+    let (mx, my) = jg_middle(drop)
+    let far = 0.0
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far { far = d }
+    }
+    let tips: Vec<JgPt> = []
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far - 1.5 { tips.push(p) }
+    }
+    let (tx, ty) = jg_middle(tips)
+    let deg = std.f64.atan2(tx - mx, my - ty) * 180.0 / std.f64.PI
+    .Some(std.f64.rem_euclid(deg - JG_UPRIGHT + 180.0, 360.0) - 180.0)
+}
+
+/// How the drop turns on its way: `heading`, `lean`, or not at all.
+pub fn jg_on_way(pictures: Vec<JgBitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let out = Set.new<str>()
+    if pictures.len() < 2 { return out }
+    let rest = pictures[pictures.len() - 1].clone()
+    let turns: Vec<f64> = []
+    for i in 0..(pictures.len() - 1) {
+        if jg_turned(pictures[i], rest, tip_x, tip_y) is .Some(t) {
+            turns.push(std.f64.abs(t))
+        }
+    }
+    if turns.len() <= 1 { return out }
+    turns.sort_by({ a, b =>
+        if a > b { .Less } else if a < b { .Greater } else { .Equal }
+    })
+    let most = turns[1]
+    if most > 45.0 {
+        let _ = out.insert("heading")
+    } else if most > 6.0 {
+        let _ = out.insert("lean")
+    }
+    out
+}
+
+/// What a resting drop shows on a ground of one color: `halo` and `float`.
+pub fn jg_at_rest(pictures: Vec<JgBitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let found = Set.new<str>()
+    if pictures.is_empty() { return found }
+    let near: Vec<JgPt> = []
+    let dx: i64 = -16
+    while dx < 40 {
+        let dy: i64 = -10
+        while dy < 38 {
+            near.push(JgPt { x: tip_x + dx, y: tip_y + dy })
+            dy += 1
+        }
+        dx += 1
+    }
+    let ground = pictures[0].at(tip_x - 40, tip_y)
+    let halo_ok = true
+    for a_deg in [-40.0f64, 0.0, 90.0, 140.0] {
+        let rad = a_deg * std.f64.PI / 180.0
+        let ca = std.f64.cos(rad)
+        let sa = std.f64.sin(rad)
+        let dir_ok = for r in 13..19 {
+            let rf = r.to_f64()
+            let px = tip_x + std.f64.round_ties_even(JG_MIDDLE_X + rf * ca).to_i64()
+            let py = tip_y + std.f64.round_ties_even(JG_MIDDLE_Y + rf * sa).to_i64()
+            let sh = jg_share_of_blood(pictures[0].at(px, py), ground)
+            if sh > 0.06 && sh < JG_CLEAR {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dir_ok { halo_ok = false }
+    }
+    if halo_ok { let _ = found.insert("halo") }
+
+    let up_rad = JG_UPRIGHT * std.f64.PI / 180.0
+    let cu = std.f64.cos(up_rad)
+    let su = std.f64.sin(up_rad)
+    let min_side: f64 = 0.0
+    let max_side: f64 = 0.0
+    for i in 0..pictures.len() {
+        let grp = jg_drop_at(pictures[i], tip_x, tip_y, near)
+        let (mx, my) = if grp.is_empty() { (0.0f64, 0.0f64) } else { jg_middle(grp) }
+        let side = mx * cu + my * su
+        if i == 0 {
+            min_side = side
+            max_side = side
+        } else {
+            if side < min_side { min_side = side }
+            if side > max_side { max_side = side }
+        }
+    }
+    if max_side - min_side > 1.0f64 {
+        let _ = found.insert("float")
+    }
+    found
+}
+
+/// Whether the resting drop changes from one picture to another.
+pub fn jg_beats(pictures: Vec<JgBitmap>, tip_x: i64, tip_y: i64) -> bool {
+    if pictures.len() < 2 { return false }
+    let first = pictures[0].clone()
+    for i in 1..pictures.len() {
+        let dx: i64 = -4
+        while dx < 28 {
+            let dy: i64 = -2
+            while dy < 28 {
+                if jg_apart(first.at(tip_x + dx, tip_y + dy), pictures[i].at(tip_x + dx, tip_y + dy)) > 24 {
+                    return true
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+    false
+}
+
+/// The cursor effects shown across `pictures` (last picture is at rest).
+pub fn jg_effects(pictures: Vec<JgBitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let found = Set.new<str>()
+    if pictures.len() < 2 { return found }
+    let rest = pictures[pictures.len() - 1].clone()
+    let ways: Vec<(f64, f64)> = [
+        (-1.0, 0.18),
+        (-1.0, 0.0),
+        (-0.98, -0.17),
+        (-0.87, -0.5),
+        (-0.71, -0.71),
+        (-0.5, -0.87),
+        (-0.17, -0.98),
+        (0.0, -1.0),
+        (0.17, -0.98),
+    ]
+    let magnet_pts: Vec<(i64, i64)> = [
+        (-18, -8),
+        (-18, 0),
+        (-18, 8),
+        (-8, -18),
+        (0, -18),
+        (8, -18),
+        (18, -8),
+    ]
+
+    for pi in 0..(pictures.len() - 1) {
+        let p = pictures[pi].clone()
+        // ripple
+        let ripple = for r in 5..16 {
+            let rf = r.to_f64()
+            let hits: u64 = 0
+            for w in ways {
+                let dx = std.f64.round_ties_even(rf * w.0).to_i64()
+                let dy = std.f64.round_ties_even(rf * w.1).to_i64()
+                if jg_apart(p.at(tip_x + dx, tip_y + dy), rest.at(tip_x + dx, tip_y + dy)) > 24 {
+                    hits += 1
+                }
+            }
+            if hits >= ways.len() - 1 {
+                break true
+            }
+        } else {
+            false
+        }
+        if ripple { let _ = found.insert("ripple") }
+
+        // magnet
+        let magnet = for mp in magnet_pts {
+            if jg_apart(p.at(tip_x + mp.0, tip_y + mp.1), rest.at(tip_x + mp.0, tip_y + mp.1)) <= 24 {
+                break false
+            }
+        } else {
+            true
+        }
+        if magnet { let _ = found.insert("magnet") }
+
+        // squish
+        if jg_apart(p.at(tip_x + 5, tip_y + 6), JG_BLOOD) < 60 {
+            let low = p.at(tip_x + 12, tip_y + 15)
+            if jg_apart(low, JG_BLOOD) > 60 && jg_apart(low, JG_SHADE) > 60 {
+                let _ = found.insert("squish")
+            }
+        }
+
+        // trail & glow
+        let diff = jg_changed(p, rest)
+        let blood_far: Vec<JgPt> = []
+        let glow_count: u64 = 0
+        for ch in diff {
+            let near32 = jg_abs_i64(ch.pt.x - tip_x) < 32 && jg_abs_i64(ch.pt.y - tip_y) < 32
+            if !near32 && jg_apart(ch.now, JG_BLOOD) < 48 {
+                blood_far.push(ch.pt)
+            }
+            let near48 = jg_abs_i64(ch.pt.x - tip_x) < 48 && jg_abs_i64(ch.pt.y - tip_y) < 48
+            if !near48 {
+                let sh = jg_share_of_blood(ch.now, ch.old)
+                if sh > JG_FAINT && sh < JG_CLEAR {
+                    glow_count += 1
+                }
+            }
+        }
+        let groups = jg_pieces(blood_far)
+        groups.sort_by({ a, b =>
+            if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+        })
+        if !groups.is_empty() && groups[groups.len() - 1].len() > 60 {
+            let last = groups[groups.len() - 1].clone()
+            let min_x = last[0].x
+            let max_x = last[0].x
+            let min_y = last[0].y
+            let max_y = last[0].y
+            for pt in last {
+                if pt.x < min_x { min_x = pt.x }
+                if pt.x > max_x { max_x = pt.x }
+                if pt.y < min_y { min_y = pt.y }
+                if pt.y > max_y { max_y = pt.y }
+            }
+            for gi in 0..(groups.len() - 1) {
+                let gl = groups[gi].len()
+                if gl >= 4 && gl <= 60 && jg_away(groups[gi], min_x, min_y, max_x, max_y, 12) {
+                    let _ = found.insert("trail")
+                    break
+                }
+            }
+        }
+        if glow_count > 1400 {
+            let _ = found.insert("glow")
+        }
+    }
+    found
+}

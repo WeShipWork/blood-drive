@@ -1,0 +1,853 @@
+/// Proves that the vision add-on lives and ends with Blood Drive on Linux
+/// (port of `tests/linux/guest/addon.py`), including pure-Blood fake add-on and HTTP release server modes.
+namespace linux_harness
+
+/// Parsed CLI mode for `linux-harness addon`.
+@derive(std.Eq)
+pub enum AddonMode {
+    Fake { place: str }
+    Serve { folder: str }
+    Run { parts: Vec<str> }
+}
+
+pub fn addon_all_parts() -> Vec<str> {
+    ["real", "alone", "again", "together", "released"]
+}
+
+/// Parses `addon` arguments into `--fake PLACE`, `--serve FOLDER`, or a validated part selection.
+pub fn addon_parse_args(args: Vec<str>) -> Result<AddonMode, str> {
+    if args.len() >= 2u64 && args[0] == "--fake" {
+        return .Ok(.Fake { place: args[1].clone() })
+    }
+    if args.len() >= 2u64 && args[0] == "--serve" {
+        return .Ok(.Serve { folder: args[1].clone() })
+    }
+    let known = addon_all_parts()
+    if args.is_empty() {
+        return .Ok(.Run { parts: known })
+    }
+    for a in args {
+        if !known.contains(a) {
+            return .Err("unknown addon part: $a")
+        }
+    }
+    let selected: Vec<str> = []
+    for k in known {
+        if args.contains(k) { selected.push(k.clone()) }
+    }
+    .Ok(.Run { parts: selected })
+}
+
+/// Extracts and parses the last top-level JSON object from concatenated CLI output (e.g. `blood-drive vision install`).
+pub fn addon_last_json(text: str) -> std.json.Value {
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let i: u64 = 0u64
+    let last_obj = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    while i < n {
+        while i < n && (bs[i] == 32u8 || bs[i] == 9u8 || bs[i] == 10u8 || bs[i] == 13u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        if bs[i] != 123u8 {
+            i += 1u64
+            continue
+        }
+        let start = i
+        let depth: i64 = 0
+        let in_str = false
+        let esc = false
+        while i < n {
+            let c = bs[i]
+            if in_str {
+                if esc {
+                    esc = false
+                } else if c == 92u8 {
+                    esc = true
+                } else if c == 34u8 {
+                    in_str = false
+                }
+            } else {
+                if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 {
+                    depth += 1
+                } else if c == 125u8 {
+                    depth -= 1
+                    if depth == 0 {
+                        i += 1u64
+                        break
+                    }
+                }
+            }
+            i += 1u64
+        }
+        let chunk = text[start..i].clone()
+        if (try std.json.Value.parse(chunk)) is .Ok(v) {
+            last_obj = v
+        }
+    }
+    last_obj
+}
+
+/// Builds the tiny POSIX shell exec shim that replaces the Python fake add-on script without invoking `python3`.
+pub fn addon_fake_shim(self_exe: str, place: str) -> str {
+    let q_exe = self_exe.replace("'", "'\\''")
+    let q_place = place.replace("'", "'\\''")
+    "#!/bin/sh\nexec '$q_exe' addon --fake '$q_place'\n"
+}
+
+/// Checks whether a fake add-on's observed environment keys leak anything beyond `HOME`/`PATH` (ignoring shell-added keys).
+pub fn addon_check_isolated_env(env_keys: Vec<str>) -> bool {
+    let has_home = false
+    let has_path = false
+    for k in env_keys {
+        match k {
+            "HOME" => has_home = true
+            "PATH" => has_path = true
+            "LC_CTYPE" | "PWD" | "SHLVL" | "_" => {}
+            _ => return false
+        }
+    }
+    has_home && has_path
+}
+
+/// Checks whether any file descriptor path leaked into the vision add-on.
+pub fn addon_leaked_fds(fds: Vec<str>, place: str) -> Vec<str> {
+    let more: Vec<str> = []
+    for f in fds {
+        let ok = f.starts_with("pipe:")
+            || f.starts_with("/dev/null")
+            || f.starts_with("/proc/")
+            || f.starts_with(place)
+        if !ok { more.push(f.clone()) }
+    }
+    more
+}
+
+// ============================================================================
+// Pure-Blood fake vision add-on (`linux-harness addon --fake <place>`)
+// ============================================================================
+
+priv fn addon_append_text(path: str, suffix: str) needs { std.sys.Fs } {
+    let prev = lh_read_text_lossy(path)
+    std.sys.write_text(path, "$prev$suffix") ?? ()
+}
+
+priv fn addon_run_fake(place: str) -> u8 needs { HarnessSys, std.sys.Env } {
+    let kind = lh_read_text_lossy(std.path.join(place, "kind")).trim().clone()
+    addon_append_text(std.path.join(place, "started"), "x")
+
+    // Record observed env keys, NoNewPrivs, and open fds into `<place>/seen`.
+    let env_keys: Vec<str> = []
+    for pair in std.sys.Env.vars() { env_keys.push(pair.0.clone()) }
+    env_keys.sort()
+    let env_vals: Vec<std.json.Value> = []
+    for k in env_keys { env_vals.push(std.json.Value.Str { value: k.clone() }) }
+
+    let rights = ""
+    for line in lh_read_text_lossy("/proc/self/status").lines() {
+        if line.starts_with("NoNewPrivs:") {
+            rights = line[11..line.len()].trim().clone()
+            break
+        }
+    }
+
+    let fd_links: Vec<str> = []
+    for e in (std.sys.Fs.list("/proc/self/fd") ?? []) {
+        let fp = "/proc/self/fd/${e.name}"
+        if lh_readlink(fp) is .Some(target) {
+            fd_links.push(target)
+        }
+    }
+    fd_links.sort()
+    let fd_vals: Vec<std.json.Value> = []
+    for fl in fd_links { fd_vals.push(std.json.Value.Str { value: fl.clone() }) }
+
+    let seen_m = Map.new<str, std.json.Value>()
+    seen_m.insert("env", std.json.Value.List { items: env_vals.items })
+    seen_m.insert("rights", std.json.Value.Str { value: rights })
+    seen_m.insert("files", std.json.Value.List { items: fd_vals.items })
+    std.sys.write_text(std.path.join(place, "seen"), jc_py_json_dumps_utf8(jc_obj_from_map(seen_m))) ?? ()
+
+    if kind == "mute" {
+        lh_sleep_ms(600_000u64)
+        return 0u8
+    }
+    lh_println("{\"ready\":true,\"warm_ms\":1,\"version\":\"0.1.0\",\"model_version\":\"0.1.0\",\"warnings\":[]}")
+
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let bv = pending.view_of()
+        let nl_pos: Option<u64> = .None
+        for i in 0..bv.len() {
+            if bv[i] == 10u8 { nl_pos = .Some(i); break }
+        }
+        if nl_pos is .Some(pos) {
+            let line = std.text.from_utf8_lossy(bv[0..pos])
+            pending.consume(pos + 1u64)
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let ask = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => continue }
+            let asked_path = std.path.join(place, "asked")
+            addon_append_text(asked_path, "x")
+            let asked_sz = match try std.sys.Fs.stat(asked_path) { .Ok(s) => s.len, .Err(_) => 0u64 }
+            if kind == "crash_once" && asked_sz == 1u64 {
+                if std.os.target() is .Linux {
+                    LinuxPosix.exit_now(9i32)
+                }
+                return 9u8
+            }
+            if kind == "silent" {
+                lh_sleep_ms(600_000u64)
+                return 0u8
+            }
+            let png_b64 = match ask.get_view("png") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let png: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(png_b64).view_of(), .Standard) catch {
+                std.Malformed { .. } => []
+            }
+            let width: u32 = if png.len() >= 24u64 { std.bytes.load_u32_be(png.view_of(), 16u64) } else { 0u32 }
+            let height: u32 = if png.len() >= 24u64 { std.bytes.load_u32_be(png.view_of(), 20u64) } else { 0u32 }
+            let sha = std.enc.hex_32(std.crypto.sha256(png.view_of()))
+            let req_id = match ask.get_view("id") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            let cap_m = match ask.get_view("capture") { .Some(v) => jc_obj_map(v.to_owned()), .None => Map.new<str, std.json.Value>() }
+            let ss_m = Map.new<str, std.json.Value>()
+            ss_m.insert("reference", std.json.Value.Str { value: "png-sha256:x" })
+            ss_m.insert("mime_type", std.json.Value.Str { value: "image/png" })
+            ss_m.insert("width", std.json.Value.from_u64(width.to_u64()))
+            ss_m.insert("height", std.json.Value.from_u64(height.to_u64()))
+            ss_m.insert("sha256", std.json.Value.Str { value: sha })
+            cap_m.insert("screenshot", jc_obj_from_map(ss_m))
+            let resp_m = Map.new<str, std.json.Value>()
+            resp_m.insert("schema", std.json.Value.Str { value: "cua.visual_regions_v1" })
+            resp_m.insert("request_id", req_id)
+            resp_m.insert("capture", jc_obj_from_map(cap_m))
+            let parser_v = std.json.Value.parse("{\"extension_id\":\"fake\",\"extension_version\":\"1\",\"model_id\":\"m\",\"model_version\":\"1\"}") catch {
+                std.json.Bad { .. } => std.json.Value.Null,
+            }
+            let timing_v = std.json.Value.parse("{\"duration_ms\":1}") catch {
+                std.json.Bad { .. } => std.json.Value.Null,
+            }
+            let reg_v = std.json.Value.parse("[{\"id\":\"r1\",\"kind\":\"text\",\"text\":\"Fake\",\"label\":null,\"bounds\":{\"x\":5,\"y\":5,\"width\":10,\"height\":10},\"confidence\":1.0,\"interactive\":false,\"parent_id\":null,\"group_id\":null,\"reading_order\":0}]") catch {
+                std.json.Bad { .. } => std.json.Value.Null,
+            }
+            resp_m.insert("parser", parser_v)
+            resp_m.insert("timing", timing_v)
+            resp_m.insert("warnings", std.json.Value.List { items: Vec.new<std.json.Value>().items })
+            resp_m.insert("regions", reg_v)
+            lh_println(jc_py_json_dumps_utf8(jc_obj_from_map(resp_m)))
+            continue
+        }
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        pending.push_bytes(chunk.view_of())
+    }
+    0u8
+}
+
+// ============================================================================
+// Pure-Blood HTTP/1.1 static file server (`linux-harness addon --serve <folder>`)
+// ============================================================================
+
+/// Parses the request path from an HTTP/1.1 request line (e.g. `GET /release.json HTTP/1.1` -> `release.json`).
+pub fn addon_http_req_file(request: str) -> Option<str> {
+    let first_line = ""
+    for line in request.lines() {
+        first_line = line.trim().clone()
+        break
+    }
+    let parts = first_line.split(" ")
+    if parts.len() < 2u64 || (parts[0] != "GET" && parts[0] != "HEAD") { return .None }
+    let raw = parts[1].clone()
+    let qpos = raw.find("?") catch { NotFound => raw.len() }
+    let clean = raw[0..qpos].clone()
+    let stripped = if clean.starts_with("/") { clean[1..clean.len()].clone() } else { clean }
+    if stripped.is_empty() || stripped.contains("..") || stripped.contains("/") {
+        return .None
+    }
+    .Some(stripped)
+}
+
+priv fn addon_run_serve(folder: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        std.sys.IoError { .. } => {
+            lh_eprintln("addon serve: could not bind")
+            return 1u8
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+    lh_println("http://127.0.0.1:$port")
+    loop {
+        let conn = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let req = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(conn, mut req) catch { std.sys.IoError { .. } => 0u64 }
+        let req_txt = std.text.from_utf8_lossy(req.view_of())
+        let sent = false
+        if addon_http_req_file(req_txt) is .Some(fname) {
+            let full = std.path.join(folder, fname)
+            if (try std.sys.Fs.read(full)) is .Ok(body) {
+                let ctype = if fname.ends_with(".json") { "application/json" } else { "application/octet-stream" }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: $ctype\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+                let out = std.bytes.Bytes.with_capacity(hdr.len() + body.len())
+                out.push_str(hdr)
+                out.push_bytes(body.view_of())
+                let _ = try std.sys.Net.send(conn, out.view_of())
+                sent = true
+            }
+        }
+        if !sent {
+            let nf = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str(nf).view_of())
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    0u8
+}
+
+// ============================================================================
+// Addon proof parts (`real`, `alone`, `again`, `together`, `released`)
+// ============================================================================
+
+priv fn addon_find_card(home: str) -> Option<str> needs { std.sys.Fs } {
+    let eye_dir = std.path.join(home, "eye")
+    for e in (std.sys.Fs.list(eye_dir) ?? []) {
+        if e.name.ends_with(".json") {
+            return .Some(std.path.join(eye_dir, e.name))
+        }
+    }
+    .None
+}
+
+priv struct AddonWork {
+    home: str
+    program: str
+    card: str
+    self_exe: str
+    place: str
+    desk: Session
+    agent: Option<McpAgent>
+}
+
+priv fn AddonWork.new(home: str, program: str, card: str, self_exe: str, move desk: Session) -> AddonWork needs { HarnessSys } fails { HarnessFault } {
+    desk.env.insert("BLOOD_DRIVE_VISION", card.clone())
+    let w = AddonWork {
+        home: home.clone(),
+        program: program.clone(),
+        card: card.clone(),
+        self_exe: self_exe.clone(),
+        place: "",
+        desk,
+        agent: .None,
+    }
+    let init_r = try {
+        w.fresh()?
+        let info = w.vision([])?
+        w.place = match info.get_view("destination") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if w.place.is_empty() {
+            fail HarnessFault { code: "no_destination", message: "blood-drive vision gave no destination" }
+        }
+    }
+    if init_r is .Err(e) {
+        w.close()
+        fail e
+    }
+    w
+}
+
+priv fn AddonWork.close(move w: AddonWork) needs { HarnessSys } {
+    let AddonWork { program, desk, agent, .. } = move w
+    match move agent {
+        .Some(a) => a.close()
+        .None => {}
+    }
+    let stop_env = desk.env.clone()
+    stop_env.insert("HOME", desk.folder.clone())
+    let _ = std.sys.Process.run(lh_make_cmd(program, ["stop"], stop_env, .None)) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output, .. } => output,
+    }
+    desk.close()
+}
+
+priv fn AddonWork.fresh(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    let old = std.mem.replace(mut w.agent, .None)
+    match move old {
+        .Some(a) => a.close()
+        .None => {}
+    }
+    let a = McpAgent.start(mut w.desk, w.home, "Blood Drive", true)?
+    let prev = std.mem.replace(mut w.agent, .Some(a))
+    match move prev {
+        .Some(p) => p.close()
+        .None => {}
+    }
+}
+
+priv fn AddonWork.vision(w: AddonWork, words: Vec<str>) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let args: Vec<str> = ["vision"]
+    for wd in words { args.push(wd.clone()) }
+    let env = w.desk.env.clone()
+    env.insert("HOME", w.desk.folder.clone())
+    let cmd = lh_make_cmd(w.program, args, env, .None)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn", message: "could not spawn blood-drive vision" },
+    }
+    let _ = try child.write_all(std.bytes.of_str("yes\n").view_of())
+    child.close_stdin()
+    let out = child.close() catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "wait", message: "blood-drive vision failed" },
+    }
+    addon_last_json(out.stdout)
+}
+
+priv fn AddonWork.hand(mut w: AddonWork, tool: str, args: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let params_m = Map.new<str, std.json.Value>()
+    params_m.insert("name", std.json.Value.Str { value: tool.clone() })
+    params_m.insert("arguments", args.clone())
+    let params = jc_obj_from_map(params_m)
+    let reply = match move w.agent {
+        .Some(a) => {
+            let res = try a.ask("tools/call", params)
+            w.agent = .Some(a)
+            res?
+        }
+        .None => {
+            w.agent = .None
+            fail HarnessFault { code: "no_agent", message: "no agent started" }
+        }
+    }
+    match reply.get_view("structuredContent") {
+        .Some(sc) => sc.to_owned()
+        .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    }
+}
+
+priv fn AddonWork.read(mut w: AddonWork) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let empty_obj = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    let ds = w.hand("get_desktop_state", empty_obj)?
+    let cap_id = match ds.get_view("capture_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let args_m = Map.new<str, std.json.Value>()
+    args_m.insert("capture_id", std.json.Value.Str { value: cap_id })
+    w.hand("parse_visual_regions", jc_obj_from_map(args_m))?
+}
+
+priv fn AddonWork.ask_nowait(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    let empty_obj = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    let ds = w.hand("get_desktop_state", empty_obj)?
+    let cap_id = match ds.get_view("capture_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":9000,\"method\":\"tools/call\",\"params\":{\"name\":\"parse_visual_regions\",\"arguments\":{\"capture_id\":\"$cap_id\"}}}\n"
+    match move w.agent {
+        .Some(a) => {
+            let res = try a.child.write_all(std.bytes.of_str(line).view_of())
+            w.agent = .Some(a)
+            if res is .Err(_) {
+                fail HarnessFault { code: "write", message: "could not write async parse_visual_regions" }
+            }
+        }
+        .None => {
+            w.agent = .None
+            fail HarnessFault { code: "no_agent", message: "no agent started" }
+        }
+    }
+}
+
+priv fn AddonWork.fake(w: AddonWork, kind: str) needs { HarnessSys } fails { HarnessFault } {
+    lh_remove_tree(w.place)
+    std.sys.Fs.make_dir_all(w.place) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create ${w.place}" },
+    }
+    std.sys.write_text(std.path.join(w.place, "kind"), kind) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write kind" },
+    }
+    let bin_path = std.path.join(w.place, "blood-drive-vision")
+    let shim = addon_fake_shim(w.self_exe, w.place)
+    std.sys.write_text(bin_path, shim) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write fake blood-drive-vision" },
+    }
+    inst_chmod_755(bin_path)
+    let body = std.bytes.of_str(shim)
+    let sha = std.enc.hex_32(std.crypto.sha256(body.view_of()))
+    let orig_card = jc_parse_file(w.card) ?? std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    let cm = jc_obj_map(orig_card)
+    let fm = Map.new<str, std.json.Value>()
+    fm.insert("path", std.json.Value.Str { value: "blood-drive-vision" })
+    fm.insert("size", std.json.Value.from_u64(body.len()))
+    fm.insert("sha256", std.json.Value.Str { value: sha })
+    let flist: Vec<std.json.Value> = [jc_obj_from_map(fm)]
+    cm.insert("files", std.json.Value.List { items: flist.items })
+    std.sys.write_text(std.path.join(w.place, "card.json"), jc_py_json_dumps_utf8(jc_obj_from_map(cm))) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write card.json" },
+    }
+}
+
+priv fn addon_bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    let lim = hay.len() - needle.len() + 1u64
+    for i in 0..lim {
+        let hit = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn addon_proc_state_is_zombie(stat_txt: str) -> bool {
+    let rp: Option<u64> = .None
+    let bs = std.bytes.of_str(stat_txt)
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 41u8 { rp = .Some(i); break }
+    }
+    let .Some(pos) = rp else { return false }
+    let tail = stat_txt[pos + 1u64..stat_txt.len()].trim()
+    tail.starts_with("Z")
+}
+
+priv fn AddonWork.with_words(w: AddonWork, words: Vec<str>) -> Vec<i32> needs { std.sys.Fs, LinuxPosix } {
+    let my_pid = if std.os.target() is .Linux { LinuxPosix.getpid() } else { 0i32 }
+    let out: Vec<i32> = []
+    for e in (std.sys.Fs.list("/proc") ?? []) {
+        let pid_opt: Option<i64> = try std.num.parse_i64(e.name)
+        let .Some(pid64) = pid_opt else { continue }
+        let pid = pid64.to_i32()
+        if pid == my_pid { continue }
+        let cmdline = std.sys.Fs.read("/proc/${e.name}/cmdline") catch { std.sys.IoError { .. } => continue }
+        let all_match = true
+        for wd in words {
+            if !addon_bytes_contains(cmdline.view_of(), std.bytes.of_str(wd).view_of()) {
+                all_match = false
+                break
+            }
+        }
+        if !all_match { continue }
+        let stat_txt = lh_read_text_lossy("/proc/${e.name}/stat")
+        if addon_proc_state_is_zombie(stat_txt) { continue }
+        out.push(pid)
+    }
+    out
+}
+
+priv fn AddonWork.addons(w: AddonWork) -> Vec<i32> needs { std.sys.Fs, LinuxPosix } {
+    w.with_words([w.place.clone()])
+}
+
+priv fn AddonWork.app_pid(w: AddonWork) -> i32 needs { std.sys.Fs, LinuxPosix } fails { HarnessFault } {
+    let mine = "XDG_RUNTIME_DIR=${w.desk.folder}\0"
+    let mine_bs = std.bytes.of_str(mine)
+    for pid in w.with_words(["blood-drive\0serve"]) {
+        let env_bs = std.sys.Fs.read("/proc/$pid/environ") catch { std.sys.IoError { .. } => continue }
+        if addon_bytes_contains(env_bs.view_of(), mine_bs.view_of()) {
+            return pid
+        }
+    }
+    fail HarnessFault { code: "no_app", message: "could not find blood-drive serve process for ${w.desk.folder}" }
+}
+
+priv fn AddonWork.end_app(w: AddonWork, sig: i32, use_stop: bool) needs { HarnessSys } fails { HarnessFault } {
+    let pid = w.app_pid()?
+    if use_stop {
+        let env = w.desk.env.clone()
+        env.insert("HOME", w.desk.folder.clone())
+        let _ = std.sys.Process.run(lh_make_cmd(w.program, ["stop"], env, .None)) catch {
+            std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+            std.sys.Nonzero { output, .. } => output,
+        }
+    } else {
+        lh_kill_proc(pid, sig)
+    }
+    let deadline = lh_now_ms() + 5000u64
+    while lh_now_ms() < deadline {
+        let exists = std.sys.Fs.exists("/proc/$pid") ?? false
+        if !exists || !w.with_words(["serve"]).contains(pid) { return }
+        lh_sleep_ms(50u64)
+    }
+    fail HarnessFault { code: "timeout", message: "waited 5 s for the end of the app" }
+}
+
+priv fn addon_wait_no_addons(w: AddonWork, what: str, seconds: u64) needs { std.sys.Fs, std.sys.Clock, LinuxPosix } fails { HarnessFault } {
+    let deadline = lh_now_ms() + seconds * 1000u64
+    while lh_now_ms() < deadline {
+        if w.addons().is_empty() { return }
+        lh_sleep_ms(50u64)
+    }
+    fail HarnessFault { code: "timeout", message: "waited $seconds s for $what" }
+}
+
+priv fn addon_part_real(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    let got = w.vision(["install"])?
+    if jc_reach(got, "installed").as_bool() != Option<bool>.Some(true) {
+        fail HarnessFault { code: "install_failed", message: jc_py_json_dumps_utf8(got) }
+    }
+    let sc_cfg = std.json.Value.parse("{\"apps\":[{\"name\":\"Donor\",\"app\":\"donor\",\"at\":[200,150]}]}") catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "json", message: "bad scene json" },
+    }
+    let _scene = Scene.start(w.home, mut w.desk, sc_cfg, Map.new())?
+    let first = w.read()?
+    let first_regions = jc_reach(first, "regions")
+    let has_donate = for reg in jc_list_items(first_regions) {
+        if jc_reach(reg, "text").as_str() == Option<str>.Some("Donate") { break true }
+    } else {
+        false
+    }
+    if !has_donate {
+        fail HarnessFault { code: "no_donate", message: jc_py_json_dumps_utf8(first) }
+    }
+    let procs = w.addons()
+    if procs.len() != 1u64 {
+        fail HarnessFault { code: "addon_count", message: "expected 1 addon process, got ${procs.len()}" }
+    }
+    let second = w.read()?
+    if !jc_json_eq(jc_reach(second, "regions"), first_regions) || w.addons() != procs {
+        fail HarnessFault { code: "reused_failed", message: "the second question went to another program" }
+    }
+    let ended = lh_now_secs()
+    addon_wait_no_addons(w, "the rest of the add-on", 50u64)?
+    let took = lh_now_secs() - ended
+    if !(took > 25.0 && took < 40.0) {
+        fail HarnessFault { code: "rest_time", message: "it ended after $took s, and half a minute was wanted" }
+    }
+    let third = w.read()?
+    if !jc_json_eq(jc_reach(third, "regions"), first_regions) {
+        fail HarnessFault { code: "after_rest", message: "after its rest it reads something else" }
+    }
+    w.end_app(9i32, false)?
+    addon_wait_no_addons(w, "the end of the add-on with the app", 3u64)?
+}
+
+priv fn addon_part_alone(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    w.fake("answers")?
+    let r = w.read()?
+    if jc_reach(r, "regions.0.text").as_str() != Option<str>.Some("Fake") {
+        fail HarnessFault { code: "fake_read", message: jc_py_json_dumps_utf8(r) }
+    }
+    let seen = jc_parse_file(std.path.join(w.place, "seen")) ?? std.json.Value.Null
+    let env_keys: Vec<str> = []
+    for v in jc_list_items(jc_reach(seen, "env")) {
+        if v.as_str() is .Some(s) { env_keys.push(s) }
+    }
+    if !addon_check_isolated_env(env_keys) {
+        fail HarnessFault { code: "env_leak", message: jc_py_json_dumps_utf8(seen) }
+    }
+    if jc_reach(seen, "rights").as_str() != Option<str>.Some("1") {
+        fail HarnessFault { code: "rights", message: jc_py_json_dumps_utf8(seen) }
+    }
+    let fds: Vec<str> = []
+    for v in jc_list_items(jc_reach(seen, "files")) {
+        if v.as_str() is .Some(s) { fds.push(s) }
+    }
+    let leaked = addon_leaked_fds(fds, w.place)
+    if !leaked.is_empty() {
+        fail HarnessFault { code: "fd_leak", message: "it holds files of the app: ${std.text.join(leaked, ", ")}" }
+    }
+}
+
+priv fn addon_part_again(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    w.fake("crash_once")?
+    let r = w.read()?
+    if jc_reach(r, "regions.0.text").as_str() != Option<str>.Some("Fake") {
+        fail HarnessFault { code: "crash_once_read", message: jc_py_json_dumps_utf8(r) }
+    }
+    let started = lh_read_text_lossy(std.path.join(w.place, "started"))
+    if started != "xx" {
+        fail HarnessFault { code: "started_count", message: "expected 'xx', got '$started'" }
+    }
+}
+
+priv fn addon_part_together(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    for kind in ["mute", "silent"] {
+        for way in [(15i32, false, "SIGTERM"), (9i32, false, "SIGKILL"), (0i32, true, "stop")] {
+            w.fake(kind)?
+            w.fresh()?
+            w.ask_nowait()?
+            let marker = std.path.join(w.place, if kind == "mute" { "started" } else { "asked" })
+            session_wait_file("the start of $kind", marker, 10u64)?
+            let cur = w.addons()
+            if cur.len() != 1u64 {
+                fail HarnessFault { code: "addon_count", message: "expected 1 addon for $kind, got ${cur.len()}" }
+            }
+            w.end_app(way.0, way.1)?
+            addon_wait_no_addons(w, "the end of $kind after ${way.2}", 3u64)?
+        }
+    }
+}
+
+priv fn addon_part_released(mut w: AddonWork) needs { HarnessSys } fails { HarnessFault } {
+    let rel_dir = std.path.join(w.desk.folder, "release")
+    std.sys.Fs.make_dir_all(rel_dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $rel_dir" },
+    }
+    // Start our pure-Blood static HTTP server as a child process so shutdown closes the socket immediately.
+    let srv_cmd = lh_make_cmd(w.self_exe, ["addon", "--serve", rel_dir.clone()], w.desk.env, .None)
+    let srv_child = std.sys.spawn_io(srv_cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "serve_spawn", message: "could not spawn addon --serve" },
+    }
+    let srv_buf = std.bytes.Bytes.new()
+    let before_stop = try {
+        let place = rc_read_child_line(mut srv_child, mut srv_buf, 10u64)?.trim().clone()
+
+        let card_doc = jc_parse_file(w.card) ?? std.json.Value.Null
+        let archive_name = jc_reach(card_doc, "archive.name").as_str() ?? ""
+        let card_dir = std.path.parent(w.card) catch { NotFound => w.home.clone() }
+        let card_parts = w.card.split("/")
+        let card_name = if card_parts.is_empty() { "card.json" } else { card_parts[card_parts.len() - 1u64].clone() }
+        let card_bytes = std.sys.Fs.read(w.card) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "read", message: "could not read card" },
+        }
+        let archive_bytes = std.sys.Fs.read(std.path.join(card_dir, archive_name)) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "read", message: "could not read archive $archive_name" },
+        }
+        std.sys.Fs.write(std.path.join(rel_dir, card_name), card_bytes) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write release card" },
+        }
+        std.sys.Fs.write(std.path.join(rel_dir, archive_name), archive_bytes) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write release archive" },
+        }
+
+        let assets: Vec<std.json.Value> = []
+        for pair in [(card_name.clone(), card_bytes.clone()), (archive_name.clone(), archive_bytes.clone())] {
+            let am = Map.new<str, std.json.Value>()
+            am.insert("name", std.json.Value.Str { value: pair.0.clone() })
+            am.insert("browser_download_url", std.json.Value.Str { value: "$place/${pair.0}" })
+            am.insert("digest", std.json.Value.Str { value: "sha256:${std.enc.hex_32(std.crypto.sha256(pair.1.view_of()))}" })
+            assets.push(jc_obj_from_map(am))
+        }
+        let rel_m = Map.new<str, std.json.Value>()
+        rel_m.insert("tag_name", std.json.Value.Str { value: "v0.1.0" })
+        rel_m.insert("assets", std.json.Value.List { items: assets.items })
+        std.sys.write_text(std.path.join(rel_dir, "release.json"), jc_py_json_dumps_utf8(jc_obj_from_map(rel_m))) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write release.json" },
+        }
+
+        let _ = w.desk.env.remove("BLOOD_DRIVE_VISION")
+        w.desk.env.insert("BLOOD_DRIVE_RELEASES", "$place/release.json")
+        w.end_app(0i32, true)?
+        w.fresh()?
+        let empty_obj = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+        let _ = w.hand("list_windows", empty_obj)?
+        let app = w.app_pid()?
+
+        let offer = w.vision([])?
+        if jc_reach(offer, "installed").as_bool() != Option<bool>.Some(false)
+            || jc_reach(offer, "destination").as_str() != Option<str>.Some(w.place.clone())
+        {
+            fail HarnessFault { code: "offer", message: jc_py_json_dumps_utf8(offer) }
+        }
+
+        let broken_bytes = archive_bytes.clone()
+        if !broken_bytes.is_empty() {
+            broken_bytes[broken_bytes.len() - 1u64] = 120u8 // 'x'
+        }
+        std.sys.Fs.write(std.path.join(rel_dir, archive_name), broken_bytes) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not corrupt archive" },
+        }
+        let broken = w.vision(["install"])?
+        if jc_reach(broken, "code").as_str() != Option<str>.Some("artifact_invalid")
+            || (std.sys.Fs.exists(w.place) ?? false)
+        {
+            fail HarnessFault { code: "broken_accepted", message: jc_py_json_dumps_utf8(broken) }
+        }
+
+        std.sys.Fs.write(std.path.join(rel_dir, archive_name), archive_bytes) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not restore archive" },
+        }
+        let got = w.vision(["install"])?
+        if jc_reach(got, "installed").as_bool() != Option<bool>.Some(true)
+            || !(std.sys.Fs.exists(std.path.join(w.place, "blood-drive-vision")) ?? false)
+        {
+            fail HarnessFault { code: "good_failed", message: jc_py_json_dumps_utf8(got) }
+        }
+        app
+    }
+    srv_child.abort()
+    let app = before_stop?
+    lh_sleep_ms(100u64)
+    let empty_obj = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    let gone = w.hand("check_for_update", empty_obj)?
+    if jc_reach(gone, "code").as_str() != Option<str>.Some("network_unavailable") || w.app_pid()? != app {
+        fail HarnessFault { code: "network_check", message: jc_py_json_dumps_utf8(gone) }
+    }
+}
+
+priv fn addon_play_one(home: str, base_env: Map<str, str>, self_exe: str, card: str, part: str) -> str needs { HarnessSys } {
+    let began = lh_now_secs()
+    let program = std.path.join(home, "out/blood-drive")
+    let desk = Session.start_with_env(SessionConfig { manager: "xfwm4" }, base_env, home, self_exe) catch {
+        HarnessFault { code, message } => return "FAIL  $part: $code: $message",
+    }
+    let install_r = try rc_install_desktop_files(home, mut desk)
+    if install_r is .Err(HarnessFault { code, message }) {
+        desk.close()
+        return "FAIL  $part: $code: $message"
+    }
+    let work = AddonWork.new(home, program, card, self_exe, move desk) catch {
+        HarnessFault { code, message } => return "FAIL  $part: $code: $message",
+    }
+    let run_r = try {
+        match part {
+            "real" => addon_part_real(mut work)?
+            "alone" => addon_part_alone(mut work)?
+            "again" => addon_part_again(mut work)?
+            "together" => addon_part_together(mut work)?
+            "released" => addon_part_released(mut work)?
+            _ => fail HarnessFault { code: "unknown_part", message: "unknown addon part $part" }
+        }
+    }
+    work.close()
+    let secs = std.f64.round_ties_even(lh_now_secs() - began).to_i64()
+    match run_r {
+        .Ok(_) => "pass  $part in $secs s"
+        .Err(HarnessFault { code, message }) => {
+            let preview = if message.len() > 1500u64 { message[0..1500u64].clone() } else { message }
+            "FAIL  $part: $code: $preview"
+        }
+    }
+}
+
+/// CLI entrypoint for `linux-harness addon [--fake PLACE | --serve FOLDER | PART...]`
+/// (port of `tests/linux/guest/addon.py`).
+pub fn cmd_addon(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let mode = match addon_parse_args(args) {
+        .Ok(m) => m
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    match mode {
+        .Fake { place } => return addon_run_fake(place)
+        .Serve { folder } => return addon_run_serve(folder)
+        .Run { parts } => {
+            let home = lh_drive_home()
+            let base_env = lh_env_map()
+            let self_exe = lh_self_exe()
+            let .Some(card) = addon_find_card(home) else {
+                lh_eprintln("there is no add-on in dist/vision: run ./drive linux vision first")
+                return 1u8
+            }
+            let _ = rc_build_blood_drive(home, base_env, self_exe) catch {
+                HarnessFault { message, .. } => {
+                    lh_eprintln("build failed: $message")
+                    return 1u8
+                }
+            }
+            let results = std.tasks.for_n_bounded(parts.len(), 4u64, { idx =>
+                addon_play_one(home, base_env, self_exe, card, parts[idx])
+            })
+            let all_ok = true
+            for line in results {
+                lh_println(line)
+                if !line.starts_with("pass") { all_ok = false }
+            }
+            if all_ok { 0u8 } else { 1u8 }
+        }
+    }
+}

@@ -1,0 +1,322 @@
+namespace drive
+
+// How an action finds its target. The rules, and the codes that agents know, follow Cua Driver 0.85 (MIT, Copyright (c)
+// 2026 Cua AI, Inc.; cua-driver-core/src/action_target.rs and platform-macos/src/window_target.rs).
+
+/// A checked target: a control, a point of a window, or a point of the desktop. Close it with `Aim.close`.
+pub struct Aim {
+    pub desktop: bool = false
+    /// 0 for the desktop.
+    pub pid: i32 = 0
+    pub id: u32 = 0
+    /// Nothing for the desktop.
+    pub window: Option<Window> = .None
+    /// The control behind an element_token, with its element kept.
+    pub row: Option<Row> = .None
+    /// The point on the screen: the middle of a control, or the given pixel. `placed` is false for a control without a place.
+    pub at: Point = Point { x: 0.0, y: 0.0 }
+    pub placed: bool = true
+    /// The size of the picture that x and y come from. A drawing on that picture needs it.
+    pub sight: Option<Sight> = .None
+    /// The name of the picture that the action uses up. `Desk.deliver` does that right before it sends something.
+    pub capture: str = ""
+    /// The number of the tree that the action was planned on, when the agent gave it. An action with more than one
+    /// `Desk.deliver` clears it after the first one: see `Aim.under_way`.
+    pub revision: Option<i64> = .None
+    /// True for the menu bar, which works also while a sheet blocks the window.
+    pub menus: bool = false
+    /// The connection of the agent, so that one agent does not get the changes of another one as its own.
+    pub caller: str = ""
+    /// The call that wants the action. An agent can cancel it while the action waits for its turn.
+    pub call: Caller = Caller {}
+    /// The session whose cursor shows the action, and what the cursor says about it.
+    pub session: str = ""
+    pub marks: Vec<Mark> = []
+    /// True for an action with the person's own keyboard. A password prompt anywhere on the screen would get its keys.
+    pub keys: bool = false
+    /// True for keys that change the app in front, such as Command and Tab.
+    pub switches: bool = false
+    /// True when the agent allows keys on a locked screen (`locked_input`), where nobody can see what they do.
+    pub locked: bool = false
+    /// Whether the person's pointer stays where the action leaves it.
+    pub stays: bool = false
+}
+
+pub fn Aim.close(t: Aim) needs { System } { if t.row is .Some(r) { System.let_go(r.el) } }
+
+/// The window of the target, for an action that needs one.
+pub fn Aim.here(t: Aim) -> Window needs { System } fails { Refused } {
+    match t.window { .Some(w) => w.clone(), .None => fail Refused { reply: gone(t.id, t.pid.to_i64()) } }
+}
+
+/// The point, measured from the top left corner of the window.
+pub fn Aim.inside(t: Aim) -> Point {
+    match t.window { .Some(w) => Point { x: t.at.x - w.frame.x, y: t.at.y - w.frame.y }, .None => t.at }
+}
+
+/// The words for the target in a reply.
+pub fn Aim.who(t: Aim) -> str {
+    if t.row is .Some(r) { return "${r.role} \"${r.name}\"" }
+    let p = t.inside()
+    match t.window { .Some(w) => "${w.app} at (${in_words(p)}) of window ${w.id}", .None => "the desktop at (${in_words(p)})" }
+}
+
+/// Turns the common inputs of an action into its target, or into the right refusal. It sends nothing. It reads `target`,
+/// `scope`, `pid`, `window_id`, `element_token`, `x`, `y`, `coordinate_space`, `capture_id`,
+/// `ui_tree_revision` and the session.
+pub fn aim(a: Args, d: Desk, c: Caller) -> Aim needs { Ground } fails { Refused } { aim_point(a, d, c, ("x", "y"))? }
+
+/// The same with the names of the two inputs that hold the point. A drag has two such pairs.
+pub fn aim_point(a: Args, d: Desk, c: Caller, names: (str, str)) -> Aim needs { Ground } fails { Refused } {
+    let t = target_of(a, d, c, names)?
+    t.asked_by(a, c)
+    t
+}
+
+/// Notes which call wants the action, whose cursor shows it, and the tree that it was planned on.
+pub fn Aim.asked_by(mut t: Aim, a: Args, c: Caller) {
+    t.caller = c.session.clone()
+    t.call = c.clone()
+    t.session = c.session_of(a)
+    t.marks = a.marks()
+    t.revision = a.int("ui_tree_revision")
+}
+
+priv fn target_of(a: Args, d: Desk, c: Caller, names: (str, str)) -> Aim needs { Ground } fails { Refused } {
+    if !d.trusted() { fail Refused { reply: no_control() } }
+    let goal = Goal.of(a)?
+    let session = c.session_of(a)
+    if a.has("element_token") {
+        let t = on_token(a, d, c, goal)?
+        check_revision(a, d, t.id) catch { Refused { reply } => { t.close(); fail Refused { reply } } }
+        return t
+    }
+    if !a.has(names.0) || !a.has(names.1) { fail Refused { reply: refuse("missing_target", "This needs an element_token, or window_id with x and y.", "Read the window with get_window_state.") } }
+    if goal.desktop {
+        return on_desktop(a, d, session, names)?
+    }
+    let w = goal_window(d, goal)?
+    // The picture can be old, so the window comes first: a wrong pixel of a closed window says nothing.
+    if (Aim { pid: w.pid, id: w.id, window: .Some(w.clone()) }).unreachable() is .Some(no) { fail Refused { reply: no } }
+    check_revision(a, d, w.id)?
+    on_window(a, d, session, w, names)?
+}
+
+/// Which target the inputs name, before the system is asked.
+@derive(Copy)
+pub struct Goal { pub desktop: bool = false, pub pid: Option<i64> = .None, pub window: Option<u32> = .None }
+
+pub fn Goal.of(a: Args) -> Goal fails { Refused } {
+    let wrong = ""
+    let t = a.part("target")
+    let g = Goal {}
+    if a.has("target") {
+        if a.has("scope") || a.has("pid") || a.has("window_id") { wrong = "target cannot stand together with scope, pid or window_id" } else if t.text("kind") == "desktop" {
+            if t.has("pid") || t.has("window_id") || a.has("element_token") { wrong = "a desktop target has no pid, no window_id and no element_token" } else if t.has("display_id") && !is_display_name(t.text("display_id")) { wrong = "a desktop target names the display with display_id \"primary\", or with the number of another display" }
+            g.desktop = true
+        } else {
+            if t.has("display_id") { wrong = "a window target has no display_id" } else if (t.int("pid") ?? 0) <= 0 || t.window() == 0 { wrong = "a window target needs a pid and a window_id" }
+            g.pid = t.int("pid")
+            g.window = .Some(t.window())
+        }
+    } else if a.text("scope") == "desktop" {
+        if a.has("pid") || a.has("window_id") || a.has("element_token") { wrong = "scope \"desktop\" stands alone, without pid, window_id and element_token" }
+        g.desktop = true
+    } else {
+        if a.has("pid") { g.pid = a.int("pid") }
+        if a.has("window_id") { g.window = .Some(a.window()) }
+    }
+    if !wrong.is_empty() { fail Refused { reply: refuse("invalid_action_target", "$wrong.", "Send target {\"kind\":\"window\",\"pid\":…,\"window_id\":…} or target {\"kind\":\"desktop\",\"display_id\":\"primary\"}.") } }
+    // The desktop has no input of its own: a pointer or a key there is the person's. The rule follows Cua Driver 0.90 (MIT,
+    // Copyright (c) 2026 Cua AI, Inc.; cua-driver-core/src/action_target.rs), which has it for click, hover and scroll.
+    if g.desktop && a.text("delivery_mode") == "background" { fail Refused { reply: desktop_refusal() } }
+    if a.has("element_token") {
+        if a.has("x") || a.has("y") { wrong = "element_token and x, y name two targets" }
+        for key in ["capture_id", "coordinate_space"] { if a.has(key) { wrong = "$key belongs to x and y, not to an element_token" } }
+    } else {
+        if g.desktop && a.has("ui_tree_revision") { wrong = "ui_tree_revision needs a window" }
+        if !g.desktop && g.pid.is_none() && g.window.is_none() && (a.has("x") || a.has("from_x")) {
+            fail Refused { reply: refuse("desktop_scope_disabled", "The pixels alone do not say whether they belong to a window or to the desktop.", "Add window_id for pixels of a window, or target {\"kind\":\"desktop\",\"display_id\":\"primary\"} for pixels of get_desktop_state.") }
+        }
+    }
+    if !wrong.is_empty() { fail Refused { reply: refuse("invalid_arguments", "$wrong.", "Leave out one of them.") } }
+    g
+}
+
+/// The refusal of the background for the desktop. An agent that asks for the background must never get the person's pointer or keyboard.
+priv fn desktop_refusal() -> Reply {
+    refuse("background_unavailable", "The desktop has no background: an action there uses the person's own pointer or keyboard. Nothing was sent.", "Name the window with pid and window_id to stay in the background. Use delivery_mode \"foreground\" only when the person agreed to give the pointer and the keyboard away.")
+}
+
+/// The window that a call names: by its number, or as the only window of its app.
+pub fn goal_window(d: Desk, g: Goal) -> Window needs { System } fails { Refused } {
+    let w = match g.window {
+        .Some(id) => match System.window(id) { .Some(w) => w, .None => fail Refused { reply: gone(id, g.pid ?? 0) } }
+        .None => only_window(g.pid ?? 0)?
+    }
+    if g.pid is .Some(p) { if p != w.pid.to_i64() { fail Refused { reply: wrong_owner(w) } } }
+    if d.shut_out(w.pid) is .Some(no) { fail Refused { reply: no } }
+    w
+}
+
+/// The only window of an app. With more than one, the agent has to choose.
+pub fn only_window(pid: i64) -> Window needs { System } fails { Refused } {
+    let all = System.windows()?
+    let some = all.filter({ w => w.pid.to_i64() == pid && w.is_normal() && w.alpha > 0.0 && w.frame.width > 1.0 && w.frame.height > 30.0 && (w.visible || !w.title.is_empty()) })
+    let mine: Vec<Window> = [one.window.clone() for one in System.listed(some, all) if one.kind.is_empty()]
+    let shown = mine.filter({ w => w.visible })
+    if shown.len() == 1 { return shown[0].clone() }
+    if mine.len() == 1 { return mine[0].clone() }
+    let o = Out.new()
+    o.list("")
+    for w in mine {
+        o.object("")
+        o.int("window_id", w.id.to_i64())
+        o.put("app_name", w.app)
+        o.put("title", w.title)
+        o.flag("is_on_screen", w.visible)
+        o.end_object()
+    }
+    o.end_list()
+    let no = if mine.is_empty() { refuse("window_not_found", "pid $pid has no window.", "Call list_windows for the current windows.").because("pid_has_no_window") } else {
+        let list = std.text.join(["${w.id} \"${w.title}\"" for w in mine], ", ")
+        refuse("ambiguous_window_target", "pid $pid has ${mine.len()} windows: $list.", "Call again with the window_id that you mean.")
+    }
+    fail Refused { reply: no.with("candidates", o.done()) }
+}
+
+priv fn on_token(a: Args, d: Desk, c: Caller, goal: Goal) -> Aim needs { Ground } fails { Refused } {
+    let token = a.text("element_token")
+    let found = match d.find(token, c.session_of(a), c.wire) { .Some(f) => f, .None => fail Refused { reply: refuse("stale_element_token", "This session knows nothing under $token.", "Read the window again and use a new token. Send the same `session` with the read and the action.") } }
+    let wrong: Option<Reply> = if goal.pid.is_some() && goal.pid != .Some(found.pid.to_i64()) { .Some(refuse("element_token_pid_mismatch", "$token belongs to pid ${found.pid}.", "Leave pid out: the token carries it.")) }
+        else if goal.window.is_some() && goal.window != .Some(found.window) { .Some(refuse("element_token_window_mismatch", "$token belongs to window ${found.window}.", "Leave window_id out: the token carries it.")) } else { .None }
+    if wrong is .Some(no) { System.let_go(found.row.el); fail Refused { reply: no.clone() } }
+    let t = Aim { pid: found.pid, id: found.window, window: System.window(found.window), row: .Some(found.row.clone()) }
+    if t.unreachable() is .Some(no) { t.close(); fail Refused { reply: no } }
+    // A list can have moved the control since the read.
+    let f = System.place(found.row.el)
+    t.at = Point { x: f.x + f.width / 2.0, y: f.y + f.height / 2.0 }
+    t.placed = f.width >= 1.0 && f.height >= 1.0
+    t
+}
+
+/// Refuses an action that was planned on an older tree than the last one.
+pub fn check_revision(a: Args, d: Desk, id: u32) fails { Refused } {
+    planned_on(d, id, a.int("ui_tree_revision") ?? return)?
+}
+
+priv fn planned_on(d: Desk, id: u32, wanted: i64) fails { Refused } {
+    let now = d.with { mut st => st.reads.revision(id) }
+    if now is .Some(n) { if n.to_i64() == wanted { return } }
+    let why = match now { .Some(n) => "The tree of window $id changed: it is at revision $n now, not at $wanted.", .None => "Nobody has read the tree of window $id yet, so no revision is known." }
+    let no = refuse("stale_revision", why, "Read the window with get_window_state, and plan the action from that read.").with("expected", "$wanted")
+    fail Refused { reply: match now { .Some(n) => no.with("current", "$n"), .None => no } }
+}
+
+/// The size of the image that the agent read x and y from, or nothing when it is the picture itself.
+pub fn space_of(a: Args) -> Option<Point> fails { Refused } {
+    if !a.has("coordinate_space") { return .None }
+    let part = a.part("coordinate_space")
+    let size = Point { x: part.real("width") ?? 0.0, y: part.real("height") ?? 0.0 }
+    if !(size.x > 0.0 && size.y > 0.0 && size.x < 1000000.0 && size.y < 1000000.0) { fail Refused { reply: refuse("invalid_arguments", "coordinate_space needs a width and a height above 0.", "Give the size of the image that you read x and y from.") } }
+    .Some(size)
+}
+
+/// x and y, checked against the picture that they come from, as points from the top left corner of the window or the display.
+priv fn point_in(a: Args, s: Sight, what: str, names: (str, str)) -> Point fails { Refused } {
+    let space = space_of(a)?
+    let (x, y) = (a.real(names.0) ?? -1.0, a.real(names.1) ?? -1.0)
+    if !s.shows(x, y, space) {
+        let size = space ?? Point { x: s.width, y: s.height }
+        fail Refused { reply: refuse("invalid_arguments", "(${number(x)}, ${number(y)}) lies outside $what, which has ${size.x.to_i64()} by ${size.y.to_i64()} pixels.", "Take ${names.0} and ${names.1} from the last picture.").because("point_outside_window") }
+    }
+    s.point_of(x, y, space)
+}
+
+/// The refusal for a capture_id that names no picture of the session. A name that cannot be a capture_id has its own
+/// code, the one of Cua Driver 0.90 (`CAPTURE_ID_INVALID_CODE` in cua-driver-core/src/capture_registry.rs).
+priv fn no_picture(name: str, again: str) -> Reply {
+    if !name.starts_with("capture_") { return refuse("capture_id_invalid", "${if name.is_empty() { "An empty text" } else { name }} does not have the form of a capture_id.", again) }
+    refuse("capture_not_found", "This session has no picture under $name.", again)
+}
+
+/// The picture that a capture_id names. `size` is the size that the window or the screen has now. The picture stays: only
+/// `Aim.spend` uses it up.
+pub fn captured(a: Args, d: Desk, session: str, id: u32, size: Point) -> Sight needs { std.sys.Clock } fails { Refused } {
+    let name = a.text("capture_id")
+    let now = std.sys.Clock.now()
+    let again = "Take a new picture and use its capture_id. A capture_id works once, in the session that took the picture."
+    let sight = match d.with({ mut st => st.pictures.redeem(name, session, id, now) }) {
+        .Good(s) => s
+        .Missing => fail Refused { reply: no_picture(name, again) }
+        .Expired => fail Refused { reply: refuse("capture_expired", "The picture is older than one minute.", again) }
+        .OtherTarget => fail Refused { reply: refuse("capture_target_mismatch", "The picture shows another window or the desktop.", again) }
+    }
+    if sight.window != size { fail Refused { reply: refuse("capture_frame_mismatch", "The size changed after the picture.", again) } }
+    sight
+}
+
+/// The same target after the first step of an action went out. That step can change the tree, and the next one must follow.
+/// It also used the picture of the capture_id up, and the next step belongs to the same action, so it asks for no picture.
+pub fn Aim.under_way(t: Aim) -> Aim { Aim { revision: .None, capture: "", ..t.clone() } }
+
+/// Uses the picture of a capture_id up. `Desk.deliver` calls this after every other check, right before it sends something.
+/// While the action waited for its turn, another agent can have read a new tree, and the picture can have become too old.
+pub fn Aim.spend(t: Aim, d: Desk) needs { std.sys.Clock } fails { Refused } {
+    if t.revision is .Some(wanted) { planned_on(d, t.id, wanted)? }
+    if t.capture.is_empty() { return }
+    let (name, now) = (t.capture.clone(), std.sys.Clock.now())
+    if d.with({ mut st => st.pictures.redeem(name, t.session, t.id, now) }) == .Expired { fail Refused { reply: refuse("capture_expired", "The picture became older than one minute while the action waited. Nothing was sent.", "Take a new picture and use its capture_id.") } }
+    if !d.with({ mut st => st.pictures.spend(name) }) { fail Refused { reply: refuse("capture_not_found", "Another action used this picture up. Nothing was sent.", "Take a new picture and use its capture_id.") } }
+}
+
+/// The place of the main display.
+priv fn main_display() -> Rect needs { System } fails { Refused } {
+    let all = System.screens()?
+    if all.is_empty() { fail Refused { reply: refuse("no_display", "${system_name()} names no display.", "Ask the person whether a screen is connected.") } }
+    all[0].frame
+}
+
+priv fn on_desktop(a: Args, d: Desk, session: str, names: (str, str)) -> Aim needs { Ground } fails { Refused } {
+    if (Aim { desktop: true }).unreachable() is .Some(no) { fail Refused { reply: no } }
+    let (shown, screen) = display_named(a.part("target").text("display_id"))?
+    let size = Point { x: screen.width, y: screen.height }
+    let sight = if a.has("capture_id") { captured(a, d, session, DESKTOP, size)? } else {
+        match d.with({ mut st => st.pictures.desktop_of(session) }) { .Some(s) => s, .None => fail Refused { reply: refuse("screenshot_context_missing", "x and y are pixels of a picture, and this session has no picture of the desktop.", "Call get_desktop_state first, in the same session.") } }
+    }
+    if sight.display != shown { fail Refused { reply: refuse("screenshot_context_missing", "The picture shows another display than the target names.", "Call get_desktop_state with the display_id of the target first, or name the display of the picture in the target.") } }
+    if sight.window != size { fail Refused { reply: refuse("screenshot_context_missing", "The screen has another size than in the last picture.", "Call get_desktop_state again.") } }
+    let p = point_in(a, sight, "the picture of the desktop", names)?
+    Aim { desktop: true, at: Point { x: screen.x + p.x, y: screen.y + p.y }, sight: .Some(sight), capture: a.text("capture_id") }
+}
+
+/// Refuses a pixel in a window whose place the desktop keeps to itself. No picture of it exists either.
+fn Window.has_place(w: Window) needs { System } fails { Refused } {
+    match System.standing(w, false) {
+        .Locked => fail Refused { reply: locked_refusal() }
+        .Barred => fail Refused { reply: barred_refusal("${w.app} (pid ${w.pid})", "window ${w.id}") }
+        _ => ()
+    }
+    if w.placed { return }
+    let (why, next) = land_dark(w.id) ?? ("Nobody tells where window ${w.id} lies.", "Use an element_token.")
+    fail Refused { reply: refuse("window_place_unknown", why, next) }
+}
+
+/// The last picture of a window, when the window still has the same size.
+pub fn last_sight(d: Desk, session: str, w: Window) -> Sight needs { System } fails { Refused } {
+    w.has_place()?
+    let size = Point { x: w.frame.width, y: w.frame.height }
+    let sight = match d.sight(session, w.id) { .Some(s) => s, .None => fail Refused { reply: refuse("screenshot_context_missing", "x and y are pixels of a picture, and this session has no picture of window ${w.id}.", "Read the window with get_window_state first, in the same session.") } }
+    if sight.window != size { fail Refused { reply: refuse("screenshot_context_missing", "Window ${w.id} has another size than in the last picture.", "Read the window again and take x and y from the new picture.") } }
+    sight
+}
+
+priv fn on_window(a: Args, d: Desk, session: str, w: Window, names: (str, str)) -> Aim needs { Ground } fails { Refused } {
+    w.has_place()?
+    let size = Point { x: w.frame.width, y: w.frame.height }
+    let sight = if a.has("capture_id") { captured(a, d, session, w.id, size)? } else { last_sight(d, session, w)? }
+    // A picture of a part of the window has its corner inside the window, and `point_in` counts from the corner of the window.
+    let at = point_in(a, sight, "the picture of window ${w.id}", names)?
+    if !(at.x < size.x && at.y < size.y) { fail Refused { reply: refuse("invalid_arguments", "(${number(at.x)}, ${number(at.y)}) lies outside window ${w.id}.", "Take x and y from the last picture.").because("point_outside_window") } }
+    Aim { capture: a.text("capture_id"), pid: w.pid, id: w.id, at: Point { x: w.frame.x + at.x, y: w.frame.y + at.y }, window: .Some(w.clone()), sight: .Some(sight) }
+}

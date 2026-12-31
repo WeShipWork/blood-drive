@@ -1,0 +1,547 @@
+/// Port of tests/vm/three_tools.py: proves that an agent with only the combined tools
+/// (`apps`, `computer`) can do a whole task, and measures call/character cost against Cua Driver.
+namespace vm_harness
+
+pub const TT_OWN_LOG: str = "/tmp/blood-drive-donor.log"
+
+pub struct TtRunRow {
+    pub round: u64,
+    pub driver: str,
+    pub task: str,
+    pub calls: i64,
+    pub characters: i64,
+    pub pictures: i64,
+    pub chosen_again: i64,
+    pub done: bool,
+    pub last_words: str,
+}
+
+pub struct TtTaskSpec {
+    pub name: str,
+    pub app: std.json.Value,
+    pub steps: Vec<str>,
+    pub result_substr: str,
+    pub wanted_controls: Vec<str>,
+}
+
+pub fn tt_cover_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Cover")),
+        ("app", json_str("cover")),
+        ("at", json_list([json_i64(180), json_i64(130)])),
+    ])
+}
+
+pub fn tt_donor_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Donor")),
+        ("app", json_str("donor")),
+        ("at", json_list([json_i64(200), json_i64(150)])),
+    ])
+}
+
+pub fn tt_page_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Page")),
+        ("app", json_str("chromium")),
+        ("at", json_list([json_i64(100), json_i64(80)])),
+    ])
+}
+
+pub fn tt_tasks() -> Vec<TtTaskSpec> {
+    [
+        TtTaskSpec {
+            name: "donor",
+            app: tt_donor_app(),
+            steps: ["Donate", "Pin"],
+            result_substr: "press pin true",
+            wanted_controls: ["donate", "pin"],
+        },
+        TtTaskSpec {
+            name: "web page",
+            app: tt_page_app(),
+            steps: ["Donate", "Plain button"],
+            result_substr: "press role-button",
+            wanted_controls: ["donate", "role-button"],
+        },
+    ]
+}
+
+pub fn tt_parse_rounds(args: Vec<str>) -> Result<u64, str> {
+    if args.is_empty() { return .Ok(1) }
+    let n = std.num.parse_u64(args[0]) catch {
+        std.Malformed => return .Err("invalid rounds: ${args[0]}"),
+        std.Overflow => return .Err("invalid rounds: ${args[0]}"),
+    }
+    if n == 0 { return .Err("rounds must be at least 1") }
+    .Ok(n)
+}
+
+pub fn tt_char_len(s: str) -> i64 {
+    let n: i64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn tt_leaked_tool_names(tool_doc: std.json.Value, contract_names: Set<str>) -> Vec<str> {
+    let desc = val_str(tool_doc, "description")
+    let schema_s = match tool_doc.get_view("inputSchema") {
+        .Some(v) => json_dumps(v.to_owned()),
+        .None => "{}",
+    }
+    let hay = "$desc$schema_s"
+    let leaked: Vec<str> = []
+    for name in contract_names.items_view() {
+        if !name.contains("_") { continue }
+        if regex_search("\\b$name\\b", hay) {
+            leaked.push(name.clone())
+        }
+    }
+    leaked.sort()
+    leaked
+}
+
+pub fn tt_find_checkbox_row(text: str, label: str) -> Option<i64> {
+    let pat = "\\[(\\d+)\\] CheckBox \"$label\""
+    let re = regex.Matcher.compile(pat, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .None,
+    }
+    let .Some(cap) = re.captures(text) else { return .None }
+    let .Some(num_s) = cap.text(text, 1) else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(num_s)
+    parsed
+}
+
+pub fn tt_parse_donor_actions(raw: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line_s in splitlines(raw) {
+        if line_s.trim().is_empty() { continue }
+        let .Ok(line) = parse_json_strict(line_s) else { continue }
+        let kind = val_str(line, "kind")
+        let ev = val_str(line, "event")
+        if (kind == "control" && ev == "press") || (kind == "menu" && ev == "pick") {
+            let detail = match line.get_view("control") {
+                .Some(cv) if is_truthy(cv.to_owned()) => cv.to_owned(),
+                _ => match line.get_view("path") {
+                    .Some(pv) => pv.to_owned(),
+                    .None => std.json.Value.Null,
+                },
+            }
+            out.push(json_list([json_str(ev), detail]))
+        }
+    }
+    out
+}
+
+pub fn tt_parse_loadavg(raw: str) -> f64 {
+    let trimmed = raw.trim()
+    let inner = if trimmed.starts_with("{") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+    let parts = inner.split(" ")
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        if (try std.num.parse_f64(t)) is .Ok(v) { return v }
+    }
+    0.0
+}
+
+pub fn tt_csv_escape(s: str) -> str {
+    if !s.contains(",") && !s.contains("\"") && !s.contains("\n") && !s.contains("\r") {
+        return s.clone()
+    }
+    let escaped = s.replace("\"", "\"\"")
+    "\"$escaped\""
+}
+
+pub fn tt_format_csv(rows: Vec<TtRunRow>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("round,driver,task,calls,characters,pictures,chosen_again,done,last_words\r\n")
+    for r in rows {
+        let done_s = if r.done { "True" } else { "False" }
+        out.push_str("${r.round},${tt_csv_escape(r.driver)},${tt_csv_escape(r.task)},${r.calls},${r.characters},${r.pictures},${r.chosen_again},$done_s,${tt_csv_escape(r.last_words)}\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn tt_compare_runs(ours: Vec<TtRunRow>, theirs: Vec<TtRunRow>) -> (bool, bool, bool, u64) {
+    let ours_all_done = !ours.is_empty()
+    let max_our_calls: i64 = 0
+    let max_our_chars: i64 = 0
+    for r in ours {
+        if !r.done { ours_all_done = false }
+        if r.calls > max_our_calls { max_our_calls = r.calls }
+        if r.characters > max_our_chars { max_our_chars = r.characters }
+    }
+    let whole_count: u64 = 0
+    let no_more_calls = true
+    let fewer_chars = true
+    for r in theirs {
+        if !r.done { continue }
+        whole_count += 1
+        if !(max_our_calls <= r.calls) { no_more_calls = false }
+        if !(max_our_chars < r.characters) { fewer_chars = false }
+    }
+    (ours_all_done, no_more_calls, fewer_chars, whole_count)
+}
+
+priv fn tt_row_json(r: TtRunRow) -> std.json.Value {
+    json_obj([
+        ("round", json_i64(r.round.to_i64())),
+        ("driver", json_str(r.driver)),
+        ("task", json_str(r.task)),
+        ("calls", json_i64(r.calls)),
+        ("characters", json_i64(r.characters)),
+        ("pictures", json_i64(r.pictures)),
+        ("chosen_again", json_i64(r.chosen_again)),
+        ("done", json_bool(r.done)),
+        ("last_words", json_str(r.last_words)),
+    ])
+}
+
+/// An agent connected without `--full`. Counts its calls, characters, and images.
+priv linear struct TtThree {
+    agent: Agent,
+    calls: i64,
+    characters: i64,
+    pictures: i64,
+    view: Option<i64>,
+    text: str,
+    failed: bool,
+    pid: Option<i64>,
+    lost: i64,
+}
+
+priv fn TtThree.open(d: Driver) -> Result<TtThree, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let a = connect_case_agent(d, false)?
+    .Ok(TtThree {
+        agent: move a,
+        calls: 0,
+        characters: 0,
+        pictures: 0,
+        view: .None,
+        text: "",
+        failed: false,
+        pid: .None,
+        lost: 0,
+    })
+}
+
+priv fn TtThree.call(mut t: TtThree, tool: str, args: std.json.Value) -> Result<str, str> needs { std.sys.Clock } {
+    let reply = t.agent.call_reply(tool, args)?
+    let seen = told(reply)
+    t.text = reply_text(reply)
+    t.calls += 1
+    t.characters += tt_char_len(t.text)
+    if reply.get_view("content") is .Some(cv) {
+        for c in list_items(cv.to_owned()) {
+            if val_str(c, "type") == "image" { t.pictures += 1 }
+        }
+    }
+    if seen.get_view("view") is .Some(vv) {
+        if val_i64_opt(vv.to_owned()) is .Some(vn) {
+            if vn != 0 { t.view = .Some(vn) }
+        }
+    }
+    t.failed = val_bool(reply, "isError", false)
+    .Ok(t.text.clone())
+}
+
+priv fn TtThree.select(mut t: TtThree, pid: i64) -> Result<str, str> needs { std.sys.Clock } {
+    t.pid = .Some(pid)
+    t.call("apps", json_obj([("select", json_i64(pid))]))
+}
+
+priv fn TtThree.act(mut t: TtThree, actions: Vec<std.json.Value>) -> Result<str, str> needs { std.sys.Clock } {
+    let v_val = match t.view {
+        .Some(v) => json_i64(v),
+        .None => std.json.Value.Null,
+    }
+    t.call("computer", json_obj([("view", v_val), ("actions", json_list(actions))]))
+}
+
+priv fn TtThree.look(mut t: TtThree) -> Result<bool, str> needs { std.sys.Clock } {
+    let until = now_secs() + 10.0
+    while now_secs() < until {
+        if t.view.is_some() { return .Ok(true) }
+        let _ = t.call("computer", json_empty_obj())?
+        if t.text.contains("No app selected") {
+            t.lost += 1
+            if t.pid is .Some(p) { let _ = t.select(p)? }
+        }
+        if t.view.is_none() { sleep_ms(500) }
+    }
+    .Ok(t.view.is_some())
+}
+
+priv fn TtThree.close(move t: TtThree) -> Result<(), str> needs { std.sys.Process } {
+    let TtThree { agent, .. } = move t
+    agent.close()
+}
+
+priv fn tt_whole_task_body(mut log: CheckLog, mut a: TtThree, contract_names: Set<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let list_val = a.agent.ask("tools/list", json_empty_obj())?
+    let tools = match list_val.get_view("tools") {
+        .Some(tv) => list_items(tv.to_owned()),
+        .None => [],
+    }
+    let tool_names: Vec<str> = []
+    for t in tools { tool_names.push(val_str(t, "name")) }
+    let exact = tool_names.len() == 2 && tool_names[0] == "apps" && tool_names[1] == "computer"
+    log.holds("without --full an agent sees exactly these tools", exact, "[${std.text.join(tool_names, ", ")}]")
+    for t in tools {
+        let tname = val_str(t, "name")
+        let leaked = tt_leaked_tool_names(t, contract_names)
+        log.holds("$tname talks about no tool that such an agent lacks", leaked.is_empty(), "[${std.text.join(leaked, ", ")}]")
+    }
+    let front = val_str(witness_state()?, "front")
+    let _ = a.call("apps", json_obj([("launch", json_str(std.path.join(test_apps_dir(), "Donor.app")))]))?
+    log.holds("the start returns the first view", a.view == Option<i64>.Some(1) && a.text.contains("\"Donate\""), a.text)
+    let .Some(row) = tt_find_checkbox_row(a.text, "Pin") else {
+        return .Err("no CheckBox \"Pin\" row in: ${str_prefix(a.text, 500)}")
+    }
+    let _ = a.act([
+        json_obj([("click", json_obj([("row", json_i64(row))]))]),
+        json_obj([("menu", json_list([json_str("Blood"), json_str("Keep Cold")]))]),
+        json_obj([("click", json_obj([("name", json_str("Donate"))]))]),
+        json_obj([("expect", json_str("press donate"))]),
+    ])?
+    log.holds("one call does the four steps", !a.failed && a.text.contains("4. expect"), a.text)
+    log.holds("and shows only what changed", a.text.contains("= on") && !a.text.contains("\"Hang\""), a.text)
+    log.holds("the whole task took two calls", a.calls == 2, "${a.calls}")
+    let own_raw = read_text_or(TT_OWN_LOG, "")
+    let got = json_list(tt_parse_donor_actions(own_raw))
+    let wanted = json_list([
+        json_list([json_str("press"), json_str("pin")]),
+        json_list([json_str("pick"), json_list([json_str("Blood"), json_str("Keep Cold")])]),
+        json_list([json_str("press"), json_str("donate")]),
+    ])
+    log.holds("the app got exactly these", json_eq(got, wanted), json_dumps(got))
+    let front_now = val_str(witness_state()?, "front")
+    log.holds("the front app and its window stayed", front_now == front, front_now)
+    .Ok(())
+}
+
+priv fn tt_whole_task(mut log: CheckLog, contract_names: Set<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let _ = try std.sys.Fs.remove(TT_OWN_LOG)
+    let scene = Scene.open(json_obj([("apps", json_list([tt_cover_app()]))]), Map.new<str, std.json.Value>(), .None)?
+    defer { scene.close() }
+    let a = TtThree.open(blood_driver())?
+    defer { let _ = a.close() }
+    tt_whole_task_body(mut log, mut a, contract_names)
+}
+
+priv fn tt_count_body(d: Driver, spec: TtTaskSpec, round: u64, scene: Scene, mut a: TtThree) -> Result<TtRunRow, str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = a.call("apps", json_empty_obj())?
+    let app_name = val_str(spec.app, "name")
+    let pid = match scene.names.get_view("$app_name.pid") {
+        .Some(v) => val_i64_opt(v.to_owned()) ?? 0,
+        .None => 0,
+    }
+    let _ = a.select(pid)?
+    if a.look()? {
+        for step_name in spec.steps {
+            for _ in 0..5 {
+                let _ = a.act([json_obj([("click", json_obj([("name", json_str(step_name))]))])])?
+                let nothing = a.text.contains("No actions sent") || a.text.contains("Nothing was sent")
+                if !(a.failed && nothing) { break }
+            }
+        }
+    }
+    for _ in 0..3 {
+        if a.text.contains(spec.result_substr) || a.view.is_none() { break }
+        let _ = a.call("computer", json_empty_obj())?
+    }
+    let all_lines = scene.lines()
+    let got: Vec<str> = []
+    if scene.mark < all_lines.len() {
+        for i in scene.mark..all_lines.len() {
+            let l = all_lines[i]
+            if val_str(l, "kind") == "control" && val_str(l, "event") == "press" {
+                got.push(val_str(l, "control"))
+            }
+        }
+    }
+    let controls_ok = got.len() == spec.wanted_controls.len()
+    if controls_ok {
+        for i in 0..got.len() {
+            if got[i] != spec.wanted_controls[i] { controls_ok = false; break }
+        }
+    }
+    let has_result = a.text.contains(spec.result_substr)
+    let last_words = if has_result { "" } else { str_prefix(a.text, 200) }
+    .Ok(TtRunRow {
+        round: round,
+        driver: d.name.clone(),
+        task: spec.name.clone(),
+        calls: a.calls,
+        characters: a.characters,
+        pictures: a.pictures,
+        chosen_again: a.lost,
+        done: has_result && controls_ok,
+        last_words: last_words,
+    })
+}
+
+priv fn tt_count(d: Driver, spec: TtTaskSpec, round: u64) -> Result<TtRunRow, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let scene = Scene.open(json_obj([("apps", json_list([spec.app.clone(), tt_cover_app()]))]), Map.new<str, std.json.Value>(), .None)?
+    defer { scene.close() }
+    let a = TtThree.open(d)?
+    defer { let _ = a.close() }
+    tt_count_body(d, spec, round, scene, mut a)
+}
+
+priv fn tt_list_size(d: Driver) -> Result<i64, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let a = connect_case_agent(d, false)?
+    let res = a.ask("tools/list", json_empty_obj())
+    let _ = a.close()
+    let val = res?
+    let tools = match val.get_view("tools") {
+        .Some(v) => v.to_owned(),
+        .None => json_list([]),
+    }
+    .Ok(tt_char_len(json_dumps_compact(tools)))
+}
+
+priv fn tt_loadavg_1m() -> f64 needs { std.sys.Process } {
+    match run_capture("sysctl", ["-n", "vm.loadavg"], "", .None) {
+        .Ok(o) => tt_parse_loadavg(o.stdout),
+        .Err(_) => 0.0,
+    }
+}
+
+priv fn tt_plist_short_version(plist_path: str) -> str needs { std.sys.Process } {
+    match run_capture("plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", plist_path.clone()], "", .None) {
+        .Ok(o) => o.stdout.trim(),
+        .Err(_) => "",
+    }
+}
+
+priv fn tt_said_cmd(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    match run_capture(program, args, "", .None) {
+        .Ok(o) => o.stdout.trim(),
+        .Err(_) => "",
+    }
+}
+
+pub fn cmd_three_tools(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let rounds = match tt_parse_rounds(args) {
+        .Ok(n) => n,
+        .Err(e) => { err_println(e); return 2 }
+    }
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    if world_all_granted() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    blood_driver().stop()
+    cua_driver().stop()
+
+    let contract_dir = std.path.join(drive_home(), "contract")
+    let contract_names = Set.new<str>()
+    let tools_dir = std.path.join(contract_dir, "tools")
+    for e in (std.sys.Fs.list(tools_dir) ?? []) {
+        if !(e.kind is .Dir) {
+            if strip_suffix(e.name, ".json") is .Some(stem) {
+                let _ = contract_names.insert(stem)
+            }
+        }
+    }
+    for t in vm_tools(contract_dir, "mac") { let _ = contract_names.insert(t.clone()) }
+
+    let log = CheckLog.new()
+    if tt_whole_task(mut log, contract_names) is .Err(e) {
+        err_println("whole_task failed: $e")
+        return 1
+    }
+
+    let load_first = tt_loadavg_1m()
+    let rows: Vec<TtRunRow> = []
+    let rng = std.rand.seeded(now_ns())
+    let tasks = tt_tasks()
+    for turn in 1..=rounds {
+        for spec in tasks {
+            let pair: Vec<Driver> = if rng.below(2) == 1 {
+                [cua_driver(), blood_driver()]
+            } else {
+                [blood_driver(), cua_driver()]
+            }
+            for drv in pair {
+                let row = match tt_count(drv, spec, turn) {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        err_println("${drv.name} / ${spec.name} failed: $e")
+                        return 1
+                    }
+                }
+                out_println("  ${json_dumps_utf8(tt_row_json(row))}")
+                rows.push(row)
+                drv.stop()
+            }
+        }
+    }
+
+    for spec in tasks {
+        let ours: Vec<TtRunRow> = []
+        let theirs: Vec<TtRunRow> = []
+        for r in rows {
+            if r.task != spec.name { continue }
+            if r.driver == "Blood Drive" { ours.push(r.clone()) }
+            if r.driver == "Cua Driver" { theirs.push(r.clone()) }
+        }
+        let (ours_ok, no_more_calls, fewer_chars, whole_n) = tt_compare_runs(ours, theirs)
+        let ours_j: Vec<std.json.Value> = []
+        for r in ours { ours_j.push(tt_row_json(r)) }
+        let whole_j: Vec<std.json.Value> = []
+        for r in theirs { if r.done { whole_j.push(tt_row_json(r)) } }
+        log.holds("${spec.name}: Blood Drive did the work each time", ours_ok, json_dumps(json_list(ours_j)))
+        out_println("      ${spec.name}: Cua Driver did the work in $whole_n of ${theirs.len()} runs")
+        let detail = json_dumps(json_list([json_list(ours_j), json_list(whole_j)]))
+        log.holds("${spec.name}: it needs no more calls than each finished run of Cua Driver", no_more_calls, detail)
+        log.holds("${spec.name}: it needs fewer characters than each finished run of Cua Driver", fewer_chars, detail)
+    }
+
+    let out_dir = std.path.join(drive_home(), "out")
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let _ = write_text_file(std.path.join(out_dir, "three_tools.csv"), tt_format_csv(rows))
+
+    let chrome_ver = match chrome_binary_path() {
+        .Some(cpath) => {
+            if (try std.path.parent(cpath)) is .Ok(p1) {
+                if (try std.path.parent(p1)) is .Ok(p2) {
+                    tt_plist_short_version(std.path.join(p2, "Info.plist"))
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        }
+        .None => "",
+    }
+    let b_size = match tt_list_size(blood_driver()) { .Ok(n) => n, .Err(_) => 0 }
+    let c_size = match tt_list_size(cua_driver()) { .Ok(n) => n, .Err(_) => 0 }
+    let load_last = tt_loadavg_1m()
+    let setup = json_obj([
+        ("machine", json_str(tt_said_cmd("sysctl", ["-n", "hw.model"]))),
+        ("macos", json_str(tt_said_cmd("sw_vers", ["-productVersion"]))),
+        ("load_first_and_last", json_list([json_f64(load_first), json_f64(load_last)])),
+        ("versions", json_obj([
+            ("Blood Drive", json_str(blood_driver().version_str())),
+            ("Cua Driver", json_str(cua_driver().version_str())),
+        ])),
+        ("chromium", json_str(chrome_ver)),
+        ("tool_list_characters", json_obj([
+            ("Blood Drive", json_i64(b_size)),
+            ("Cua Driver", json_i64(c_size)),
+        ])),
+        ("command", json_str("./drive vm run 'drive-vm-harness three-tools $rounds'")),
+    ])
+    let pretty_opts = std.json.PrettyOptions { indent: 1, max_output: 0, escape_non_ascii: false }
+    let setup_raw = json_dumps_utf8(setup)
+    let setup_pretty = std.json.format_pretty_with(setup_raw, pretty_opts) catch { std.json.Bad { .. } => setup_raw }
+    let _ = write_text_file(std.path.join(out_dir, "three_tools.json"), "$setup_pretty\n")
+    log.finish()
+}

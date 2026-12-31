@@ -1,0 +1,1769 @@
+/// Host-side macOS VM orchestrator, comparison runner, and shared host-machine helpers.
+/// Replaces tests/vm/machine.py, tests/vm/compare.py, and tests/vm/machine_tests.py.
+namespace tools
+
+pub const VM_FIRST: str = "blood-drive-1"
+pub const VM_SECOND: str = "blood-drive-2"
+pub const VM_CUA_VERSION: str = "0.90.0"
+pub const VM_CUA_SHA256: str = "7a0dd77245bbd91dbb56c457ba71da69db2883a511de182ccb3f0946f02e60e2"
+pub const VM_CUA_FILE: str = "cua-driver-rs-0.90.0-darwin-arm64.tar.gz"
+pub const VM_CUA_URL: str = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.90.0/cua-driver-rs-0.90.0-darwin-arm64.tar.gz"
+
+pub const VM_HELP: str = """
+./drive vm list                 the machines, and who uses them
+./drive vm run SCRIPT [ARGS]    copy the app, the test apps and tests/vm into a free machine and run a local script there
+./drive vm run 'COMMAND'        the same with a shell command; it starts in ~/drive
+./drive vm run './drive-vm-harness run-cases click/sheet 5'
+                                one case or more with Blood Drive alone, five times
+./drive vm setup                give each machine its permissions and Cua Driver again
+./drive vm test                 prove that a run ends cleanly, also when its holder is killed
+./drive vm start | stop         all machines
+./drive vm new                  make the second machine from the first
+
+--on NAME picks one machine. Files that the work leaves in ~/drive/out come back to dist/vm/. When a file there has the
+name "restart", the machine restarts before the next one can use it.
+"""
+
+pub const VM_TEST_LEAVES: str = r#"set -eu
+apps="$HOME/drive/test-apps"
+if [ "$1" = "loud" ]; then
+  ./drive-tools web-serve --port 8765 --log /tmp/left.log --dir "$HOME/drive/web" &
+  "$apps/Donor.app/Contents/MacOS/Donor" --log /tmp/left.log &
+  swiftc "$HOME/drive/vm/guest/copier.swift" -o /tmp/left-copier
+  /tmp/left-copier late 600 &
+else
+  ./drive-tools web-serve --port 8765 --log /tmp/left.log --dir "$HOME/drive/web" >/dev/null &
+  "$apps/Donor.app/Contents/MacOS/Donor" --log /tmp/left.log >/dev/null &
+  swiftc "$HOME/drive/vm/guest/copier.swift" -o /tmp/left-copier
+  /tmp/left-copier late 600 >/dev/null &
+fi
+bash -c "(trap '' HUP TERM; exec sleep 600) & disown"
+open -g -a Calculator
+sleep 2
+echo "started"
+if [ "$1" = "loud" ]; then
+  echo "script_boom: a mistake in a script" >&2
+  exit 1
+fi
+sleep 600
+"#
+
+pub const VM_TEST_LOOK: str = "pgrep -fl 'drive-tools web-serve|left-copier|Donor|Calculator.app|sleep 600|drive-tools hold|job.sh' | grep -v pgrep"
+
+// ============================================================================
+// Shared host-machine helpers (used by vm, linux, and windows orchestrators)
+// ============================================================================
+
+/// Resolves the repository root directory from the current working directory.
+pub fn mh_repo_root() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("contract/tools") ?? false) {
+        return std.sys.Fs.resolve(".") ?? "."
+    }
+    if (std.sys.Fs.exists("../contract/tools") ?? false) {
+        return std.sys.Fs.resolve("..") ?? ".."
+    }
+    std.sys.Fs.resolve(".") ?? "."
+}
+
+/// Returns `<git-common-dir>/drive-vm`, matching Python's `SHARED`.
+pub fn mh_shared_dir(root: str) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-C", root.clone(), "rev-parse", "--path-format=absolute", "--git-common-dir"]
+    let out = mh_run_capture("git", args, "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("git rev-parse --git-common-dir failed: ${out.stderr.trim()}")
+    }
+    .Ok(std.path.join(out.stdout.trim(), "drive-vm"))
+}
+
+/// POSIX shell-quoting matching Python's `shlex.quote`.
+pub fn mh_shell_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let bs = std.bytes.of_str(s)
+    let safe = for b in bs {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '@' || b == '%' || b == '+'
+            || b == '=' || b == ':' || b == ',' || b == '.'
+            || b == '/' || b == '-'
+        if !ok {
+            break false
+        }
+    } else {
+        true
+    }
+    if safe {
+        return s.clone()
+    }
+    let quoted = "'"
+    quoted.push(s.replace("'", "'\"'\"'"))
+    quoted.push("'")
+    quoted
+}
+
+/// Joins command words with POSIX shell quoting (`shlex.join`).
+pub fn mh_shell_join(words: [str]) -> str {
+    let parts: Vec<str> = []
+    for w in words {
+        parts.push(mh_shell_quote(w))
+    }
+    std.text.join(parts, " ")
+}
+
+/// Converts a `std.sys.Exit` to a shell exit code.
+pub fn mh_exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+/// Current local date in ISO format (`YYYY-MM-DD`), falling back to UTC.
+pub fn mh_today_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.local(ts) catch {
+        std.sys.IoError { .. } => std.time.utc(ts),
+    }
+    std.time.format_date(dt.date)
+}
+
+/// Builds a child environment list overriding or adding keys from `extra`.
+pub fn mh_env_with(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let skip = Set.new<str>()
+    for pair in extra {
+        let _ = skip.insert(pair.0.clone())
+    }
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if !skip.contains(pair.0) {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    for pair in extra {
+        out.push("${pair.0}=${pair.1}")
+    }
+    out
+}
+
+/// Runs a command capturing stdout and stderr without failing on non-zero exit.
+pub fn mh_run_capture(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => return .Err("failed running $program ($path): ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+/// Runs a command capturing stdout and stderr with a timeout in nanoseconds.
+pub fn mh_run_capture_timeout(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_ns: u64,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_ns
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => return .Err("failed running $program ($path): ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+/// Spawns a command with chosen stdio streams and waits for it (keeping stdin pipe open if `.Pipe`).
+pub fn mh_run_stream(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    stdin_mode: std.sys.StdinMode,
+    stdout: std.sys.Stream,
+    stderr: std.sys.Stream,
+) -> Result<u8, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: stdin_mode,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("failed starting $program ($path): ${kind.message()}"),
+    }
+    let exit = child.wait() catch {
+        std.sys.IoError { kind, path } => return .Err("failed waiting for $program ($path): ${kind.message()}"),
+    }
+    .Ok(mh_exit_code(exit))
+}
+
+/// Runs a command piping raw bytes into stdin and inheriting stdout/stderr.
+pub fn mh_run_with_stdin(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    input: [u8],
+) -> Result<u8, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("failed starting $program ($path): ${kind.message()}"),
+    }
+    let write_res = try { child.write_all(input)? }
+    let exit = child.close_exit() catch {
+        std.sys.IoError { kind, path } => return .Err("failed closing $program ($path): ${kind.message()}"),
+    }
+    if write_res is .Err(e) {
+        return .Err("failed writing stdin to $program: ${e.kind.message()}")
+    }
+    .Ok(mh_exit_code(exit))
+}
+
+/// Formats a `std.json.Value` with 1-space indent and trailing newline (matching `json.dumps(..., indent=1) + "\n"`).
+pub fn mh_json_pretty(v: std.json.Value) -> str {
+    let raw = cs_py_json_dumps_utf8(v)
+    let opts = std.json.PrettyOptions {
+        indent: 1,
+        max_output: 0,
+        escape_non_ascii: false,
+    }
+    let formatted = std.json.format_pretty_with(raw, opts) catch {
+        std.json.Bad { .. } => raw,
+    }
+    "$formatted\n"
+}
+
+/// Python-compatible truthiness for decoded JSON values.
+pub fn mh_json_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let f = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+            f != 0.0
+        }
+        .Str { value } => !value.is_empty(),
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+/// Splits a string on ASCII whitespace (matching Python's `str.split()`).
+pub fn mh_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bs[i] == 32 || bs[i] == 9 || bs[i] == 10 || bs[i] == 13 || bs[i] == 11 || bs[i] == 12) {
+            i += 1
+        }
+        let start = i
+        while i < n && bs[i] != 32 && bs[i] != 9 && bs[i] != 10 && bs[i] != 13 && bs[i] != 11 && bs[i] != 12 {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Computes SHA-256 hex digest over sorted regular files directly inside `dir`.
+pub fn mh_sha256_dir_files(dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => return .Err("could not list $path: ${kind.message()}"),
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .File {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let hasher = std.crypto.Sha256.new()
+    for name in names {
+        let p = std.path.join(dir, name)
+        let bytes = std.sys.Fs.read(p) catch {
+            std.sys.IoError { kind, path } => return .Err("could not read $path: ${kind.message()}"),
+        }
+        hasher.update(bytes.view_of())
+    }
+    .Ok(std.enc.hex_32(hasher.finish()))
+}
+
+/// Truncates a string to at most `max_bytes` on a valid UTF-8 boundary.
+pub fn mh_truncate_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    s[0..end].clone()
+}
+
+/// Extracts the extension of a path (including the leading `.`), matching `Path.suffix`.
+pub fn mh_path_suffix(p: str) -> str {
+    let base = p.clone()
+    let bs = std.bytes.of_str(p)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' || bs[i] == '\\' {
+            base = p[i + 1..p.len()].clone()
+            break
+        }
+    }
+    let bbs = std.bytes.of_str(base)
+    let j = bbs.len()
+    while j > 0 {
+        j -= 1
+        if bbs[j] == '.' {
+            if j == 0 {
+                return ""
+            }
+            return base[j..base.len()].clone()
+        }
+    }
+    ""
+}
+
+/// Returns the filename component of a path, matching `Path.name`.
+pub fn mh_path_name(p: str) -> str {
+    let bs = std.bytes.of_str(p)
+    let end = bs.len()
+    while end > 0 && (bs[end - 1] == '/' || bs[end - 1] == '\\') {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' || bs[i] == '\\' {
+            return p[i + 1..end].clone()
+        }
+    }
+    p[0..end].clone()
+}
+
+// --- Cooperative file locking via std.sys.Fs.try_lock_path ---
+
+/// Linear guard holding a machine lock file (via `std.sys.Fs.Lock`).
+pub linear struct MhLock {
+    pub lock: std.sys.Fs.Lock,
+    pub path: str,
+}
+
+pub fn MhLock.release(move l: MhLock) needs { std.sys.Fs } {
+    let MhLock { lock, .. } = move l
+    lock.release()
+}
+
+/// Attempts to acquire an exclusive lock for `lock_path` and records `holder_text` inside it.
+pub fn mh_try_acquire_lock(lock_path: str, holder_text: str) -> Option<MhLock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(lock_path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let maybe = std.sys.Fs.try_lock_path(lock_path, .Exclusive)?
+    let .Some(guard) = maybe else {
+        return .None
+    }
+    let wrote = try { std.sys.write_text(lock_path, holder_text)? }
+    if wrote is .Err(e) {
+        guard.release()
+        fail e
+    }
+    .Some(MhLock { lock: guard, path: lock_path.clone() })
+}
+
+/// Returns the holder description if `lock_path` is currently locked, or `""` if free.
+pub fn mh_lock_holder(lock_path: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(lock_path) ?? false) {
+        return ""
+    }
+    let maybe = std.sys.Fs.try_lock_path(lock_path, .Shared) catch {
+        std.sys.IoError { .. } => return std.sys.Fs.read_text(lock_path) ?? "",
+    }
+    match maybe {
+        .Some(guard) => {
+            guard.release()
+            ""
+        }
+        .None => std.sys.Fs.read_text(lock_path) ?? "",
+    }
+}
+
+/// Builds the holder string `<pid> <root> <args[:80]>`.
+pub fn mh_holder_line(root: str, args: [str]) -> str needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let joined = std.text.join(args.to_vec(), " ")
+    let trimmed = mh_truncate_str(joined, 80)
+    "$pid $root $trimmed"
+}
+
+// --- Pure-Blood PAX/USTAR tar archive builder (zero external dependencies) ---
+
+priv fn mh_tar_write_octal(mut header: [u8], offset: u64, width: u64, val: u64) {
+    // Writes width-1 octal digits followed by NUL.
+    let digits = width - 1
+    let v = val
+    let i = digits
+    while i > 0 {
+        i -= 1
+        header[offset + i] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    header[offset + digits] = 0u8
+}
+
+priv fn mh_tar_write_str(mut header: [u8], offset: u64, width: u64, s: str) {
+    let bs = std.bytes.of_str(s)
+    let n = if bs.len() < width { bs.len() } else { width }
+    for i in 0..n {
+        header[offset + i] = bs[i]
+    }
+}
+
+priv fn mh_tar_pax_record(key: str, val: str) -> str {
+    let body = " $key=$val\n"
+    let len = body.len() + 1
+    let out = ""
+    loop (guess: u64 = len) {
+        let s = "$guess$body"
+        if s.len() == guess {
+            out = s
+            break
+        }
+        continue(s.len())
+    }
+    out
+}
+
+priv fn mh_tar_push_header(
+    mut out: std.bytes.Bytes,
+    name: str,
+    mode: u64,
+    size: u64,
+    typeflag: u8,
+    linkname: str,
+) {
+    let header = Vec.filled<u8>(512, 0u8)
+    let h = header.items.slice_mut(0, 512)
+    mh_tar_write_str(mut h, 0, 100, name)
+    mh_tar_write_octal(mut h, 100, 8, mode & 0o7777u64)
+    mh_tar_write_octal(mut h, 108, 8, 0)
+    mh_tar_write_octal(mut h, 116, 8, 0)
+    mh_tar_write_octal(mut h, 124, 12, size)
+    mh_tar_write_octal(mut h, 136, 12, 0)
+    // Checksum field filled with spaces before summing.
+    for i in 148..156 {
+        h[i] = 32u8
+    }
+    h[156] = typeflag
+    mh_tar_write_str(mut h, 157, 100, linkname)
+    mh_tar_write_str(mut h, 257, 6, "ustar")
+    h[262] = 0u8
+    h[263] = '0'
+    h[264] = '0'
+    let sum: u64 = 0
+    for i in 0..512 {
+        sum += h[i].to_u64()
+    }
+    // Checksum: 6 octal digits, NUL, space.
+    let v = sum
+    let j: u64 = 6
+    while j > 0 {
+        j -= 1
+        h[148 + j] = (48u64 + (v & 7u64)).to_u8()
+        v = v >> 3u64
+    }
+    h[154] = 0u8
+    h[155] = 32u8
+    out.push_bytes(header.view_of())
+}
+
+priv fn mh_tar_pad(mut out: std.bytes.Bytes, size: u64) {
+    let rem = size % 512
+    if rem != 0 {
+        let pad = 512 - rem
+        for _ in 0..pad {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+priv fn mh_tar_push_entry(
+    mut out: std.bytes.Bytes,
+    arc_path: str,
+    mode: u64,
+    typeflag: u8,
+    linkname: str,
+    data: [u8],
+) {
+    let needs_pax = arc_path.len() > 100 || linkname.len() > 100 || data.len() > 8589934591u64
+    if needs_pax {
+        let pax = ""
+        if arc_path.len() > 100 {
+            pax.push(mh_tar_pax_record("path", arc_path))
+        }
+        if linkname.len() > 100 {
+            pax.push(mh_tar_pax_record("linkpath", linkname))
+        }
+        if data.len() > 8589934591u64 {
+            pax.push(mh_tar_pax_record("size", "${data.len()}"))
+        }
+        let pax_bytes = std.bytes.of_str(pax)
+        let pax_name = mh_truncate_str("PaxHeaders/$arc_path", 100)
+        mh_tar_push_header(mut out, pax_name, 0o644u64, pax_bytes.len(), 'x', "")
+        out.push_bytes(pax_bytes.view_of())
+        mh_tar_pad(mut out, pax_bytes.len())
+    }
+    let short_name = mh_truncate_str(arc_path, 100)
+    let short_link = mh_truncate_str(linkname, 100)
+    let hdr_size = if data.len() > 8589934591u64 { 0u64 } else { data.len() }
+    mh_tar_push_header(mut out, short_name, mode, hdr_size, typeflag, short_link)
+    if !data.is_empty() {
+        out.push_bytes(data)
+        mh_tar_pad(mut out, data.len())
+    }
+}
+
+priv fn mh_tar_skip_name(name: str) -> bool {
+    name == ".blood" || name == "__pycache__" || name == ".DS_Store"
+}
+
+priv fn mh_tar_add_path(mut out: std.bytes.Bytes, host_path: str, arc_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let base = mh_path_name(arc_path)
+    if mh_tar_skip_name(base) {
+        return .Ok(())
+    }
+    let st = std.sys.Fs.stat(host_path) catch {
+        std.sys.IoError { kind, path } => return .Err("tar stat $path: ${kind.message()}"),
+    }
+    let raw_mode = (st.mode.to_u64()) & 0o7777u64
+    match st.kind {
+        .Dir => {
+            let dir_mode = if raw_mode != 0 { raw_mode } else { 0o755u64 }
+            let dir_arc = if arc_path.ends_with("/") { arc_path.clone() } else { "$arc_path/" }
+            let empty: Vec<u8> = []
+            mh_tar_push_entry(mut out, dir_arc, dir_mode, '5', "", empty.view_of())
+            let entries = std.sys.Fs.list(host_path) catch {
+                std.sys.IoError { kind, path } => return .Err("tar list $path: ${kind.message()}"),
+            }
+            let names: Vec<str> = []
+            for e in entries {
+                if !mh_tar_skip_name(e.name) {
+                    names.push(e.name.clone())
+                }
+            }
+            names.sort()
+            for name in names {
+                let child_host = std.path.join(host_path, name)
+                let child_arc = "$arc_path/$name"
+                mh_tar_add_path(mut out, child_host, child_arc)?
+            }
+            .Ok(())
+        }
+        .Symlink => {
+            let target = std.sys.Fs.read_link(host_path) catch {
+                std.sys.IoError { kind, path } => return .Err("tar read_link $path: ${kind.message()}"),
+            }
+            let empty: Vec<u8> = []
+            mh_tar_push_entry(mut out, arc_path, 0o777u64, '2', target, empty.view_of())
+            .Ok(())
+        }
+        .File => {
+            let file_mode = if raw_mode != 0 { raw_mode } else { 0o644u64 }
+            let bytes = std.sys.Fs.read(host_path) catch {
+                std.sys.IoError { kind, path } => return .Err("tar read $path: ${kind.message()}"),
+            }
+            mh_tar_push_entry(mut out, arc_path, file_mode, '0', "", bytes.view_of())
+            .Ok(())
+        }
+        .Other => .Ok(()),
+    }
+}
+
+/// Packs `(archive_path, host_path)` pairs into a PAX/USTAR tar archive in memory, skipping `.blood`, `__pycache__`, and `.DS_Store`.
+pub fn mh_tar_pack(entries: Vec<(str, str)>) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    for pair in entries {
+        let (arc_path, host_path) = pair
+        mh_tar_add_path(mut out, host_path, arc_path)?
+    }
+    // End-of-archive: two 512-byte zero blocks.
+    let trailer = Vec.filled<u8>(1024, 0u8)
+    out.push_bytes(trailer.view_of())
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+// --- Shared cases.before_run / cases.keep ports (used by Linux and Windows) ---
+
+/// Captures git commit and per-tool marks before a Linux or Windows case run.
+pub fn mh_cases_before_run(paths: CsPaths, system: str) -> Result<(str, Map<str, str>), str> needs { std.sys.Fs, std.sys.Process } {
+    let rev_args: Vec<str> = ["-C", paths.root.clone(), "rev-parse", "--short=7", "HEAD"]
+    let rev_out = mh_run_capture("git", rev_args, "", .None)?
+    if !(rev_out.status is .Code { code: 0 }) {
+        return .Err("git rev-parse failed: ${rev_out.stderr.trim()}")
+    }
+    let st_args: Vec<str> = ["-C", paths.root.clone(), "status", "--porcelain", "driver", "contract", "tests"]
+    let st_out = mh_run_capture("git", st_args, "", .None)?
+    let dirty = !st_out.stdout.trim().is_empty()
+    let commit = rev_out.stdout.trim()
+    if dirty {
+        commit.push("+changes")
+    }
+    let marks = Map.new<str, str>()
+    for tool in cs_tools_on(paths, system).items_view() {
+        marks.insert(tool.clone(), cs_mark_on(paths, system, tool))
+    }
+    .Ok((commit, marks))
+}
+
+/// Updates `tests/<system>/result.json` with completed tool results from `cases.json`.
+pub fn mh_cases_keep(
+    paths: CsPaths,
+    system: str,
+    done: std.json.Value,
+    commit: str,
+    marks: Map<str, str>,
+    day: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let known = Map.new<str, std.json.Value>()
+    let prev = cs_last_on(paths, system)
+    for tool in prev.keys_view() {
+        if marks.contains(tool) {
+            if prev.get_view(tool) is .Some(v) {
+                known.insert(tool.clone(), v.to_owned())
+            }
+        }
+    }
+    let whole_set = Set.new<str>()
+    if done.get_view("whole") is .Some(wv) {
+        for item in cs_list_items(wv.to_owned()) {
+            if item.as_str() is .Some(t) {
+                let _ = whole_set.insert(t)
+            }
+        }
+    }
+    let results_map = match done.get_view("results") {
+        .Some(rv) => cs_obj_map(rv.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let waits_list: Vec<str> = []
+    if done.get_view("waits") is .Some(wv) {
+        for item in cs_list_items(wv.to_owned()) {
+            if item.as_str() is .Some(w) {
+                waits_list.push(w)
+            }
+        }
+    }
+    for tool in whole_set.items_view() {
+        let .Some(tool_mark) = marks.lookup(tool) else { continue }
+        let prefix = "$tool/"
+        let ran_count: u64 = 0
+        let failed_names: Vec<str> = []
+        for name in results_map.keys_view() {
+            if !name.starts_with(prefix) { continue }
+            let .Some(one) = results_map.get_view(name) else { continue }
+            if one.get_view("Blood Drive") is .Some(bd) {
+                ran_count += 1
+                if mh_json_truthy(bd.to_owned()) {
+                    failed_names.push(name.clone())
+                }
+            }
+        }
+        if ran_count > 0 {
+            failed_names.sort()
+            let failed_vals: Vec<std.json.Value> = []
+            for f in failed_names {
+                failed_vals.push(std.json.Value.Str { value: f.clone() })
+            }
+            let tool_waits: Vec<std.json.Value> = []
+            for w in waits_list {
+                if w.starts_with(prefix) {
+                    tool_waits.push(std.json.Value.Str { value: w.clone() })
+                }
+            }
+            let rec = Map.new<str, std.json.Value>()
+            rec.insert("date", std.json.Value.Str { value: day.clone() })
+            rec.insert("commit", std.json.Value.Str { value: commit.clone() })
+            rec.insert("mark", std.json.Value.Str { value: tool_mark })
+            rec.insert("cases", std.json.Value.Number { value: std.json.Number { text: "$ran_count" } })
+            rec.insert("failed", std.json.Value.List { items: failed_vals.items })
+            rec.insert("waits", std.json.Value.List { items: tool_waits.items })
+            known.insert(tool.clone(), cs_obj_from_map(rec))
+        }
+    }
+    let out_dir = std.path.join(paths.tests, system)
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let out_path = std.path.join(out_dir, "result.json")
+    let text = mh_json_pretty(cs_obj_from_map(known))
+    std.sys.write_text(out_path, text) catch {
+        std.sys.IoError { kind, path } => return .Err("write $path: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// macOS VM Orchestrator (replaces tests/vm/machine.py)
+// ============================================================================
+
+/// Parsed CLI options for `./drive vm`.
+pub struct VmCli {
+    pub verb: str,
+    pub names: Vec<str>,
+    pub rest: Vec<str>,
+}
+
+/// Parses CLI arguments for `./drive vm`, extracting the verb and optional `--on NAME`.
+pub fn vm_parse_args(args: [str]) -> Result<VmCli, str> {
+    if args.is_empty() {
+        let def: Vec<str> = [VM_FIRST, VM_SECOND]
+        return .Ok(VmCli { verb: "help", names: def, rest: [] })
+    }
+    let verb = args[0].clone()
+    let names: Vec<str> = [VM_FIRST, VM_SECOND]
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--on" {
+            if i + 1 >= args.len() {
+                return .Err("--on needs the name of a machine")
+            }
+            names = [args[i + 1].clone()]
+            i += 2
+            continue
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    .Ok(VmCli { verb: verb, names: names, rest: rest })
+}
+
+/// Builds the SSH argument vector matching `tests/vm/machine.py`'s `SSH`.
+pub fn vm_ssh_args(key: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "-i", key.clone(),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=15",
+    ]
+    out
+}
+
+/// Builds the full `ssh` command words (including `"ssh"`) for `rsync -e`.
+pub fn vm_ssh_command_words(key: str) -> Vec<str> {
+    let out: Vec<str> = ["ssh"]
+    for a in vm_ssh_args(key) {
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Parses `lume get <name> --format json` stdout, skipping any leading log lines before `[\n`.
+pub fn vm_parse_lume_facts(stdout: str) -> Option<std.json.Value> {
+    let json_text = match try stdout.find("[\n") {
+        .Ok(pos) => stdout[pos..stdout.len()].clone(),
+        .Err(_) => {
+            let trimmed = stdout.trim()
+            if trimmed.starts_with("[") { trimmed } else { return .None }
+        }
+    }
+    let parsed = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .None }
+    let items = cs_list_items(parsed)
+    if items.is_empty() {
+        return .None
+    }
+    .Some(items[0].clone())
+}
+
+/// Queries `lume get <name> --format json`.
+pub fn vm_facts(name: str) -> Option<std.json.Value> needs { std.sys.Process } {
+    let args: Vec<str> = ["get", name.clone(), "--format", "json"]
+    let out = match mh_run_capture("lume", args, "", .None) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .None
+    }
+    vm_parse_lume_facts(out.stdout)
+}
+
+priv fn vm_facts_str(facts: std.json.Value, field: str) -> str {
+    match facts.get_view(field) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// Builds the guest `hold` shell command string. Uses `hold_override` (e.g. `DRIVE_GUEST_HOLD`) if non-empty.
+pub fn vm_hold_command(words: [str], hold_override: Option<str>) -> str {
+    let prefix = match hold_override {
+        .Some(ov) if !ov.trim().is_empty() => ov.trim(),
+        _ => "drive/drive-tools hold",
+    }
+    if words.is_empty() {
+        return prefix
+    }
+    "$prefix ${mh_shell_join(words)}"
+}
+
+/// Holds a single locked macOS VM instance.
+pub linear struct VmMachine {
+    pub name: str,
+    pub host: str,
+    pub root: str,
+    pub shared: str,
+    pub key: str,
+    pub lock: MhLock,
+}
+
+pub fn VmMachine.release(move m: VmMachine) needs { std.sys.Fs } {
+    let VmMachine { lock, .. } = move m
+    lock.release()
+}
+
+priv fn vm_let_in(shared: str, host: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let ask = std.path.join(shared, "ask.sh")
+    let fd = std.sys.Fs.open(ask, .ReadWriteCreateTrunc) catch {
+        std.sys.IoError { .. } => return,
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\necho lume\n").view_of())?
+        std.sys.set_file_mode(fd, 0o700u32)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(_) { return }
+    let pub_key = (std.sys.Fs.read_text(std.path.join(shared, "key.pub")) ?? "").trim()
+    let line = mh_shell_quote(pub_key)
+    let args: Vec<str> = [
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "PubkeyAuthentication=no",
+        host.clone(),
+        "mkdir -p .ssh && chmod 700 .ssh && echo $line >> .ssh/authorized_keys && chmod 600 .ssh/authorized_keys",
+    ]
+    let extra: Vec<(str, str)> = [("SSH_ASKPASS", ask), ("SSH_ASKPASS_REQUIRE", "force")]
+    let env = mh_env_with(extra)
+    let _ = mh_run_stream("ssh", args, "", .Some(env), .Null, .Inherit, .Inherit)
+}
+
+priv fn vm_ready(shared: str, key: str, host: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args = vm_ssh_args(key)
+    args.push(host.clone())
+    args.push("pgrep -x Dock && pgrep -x Finder")
+    let out = match mh_run_capture("ssh", args, "", .None) {
+        .Ok(o) => o,
+        .Err(_) => return false,
+    }
+    if (out.status is .Code { code: 255 }) && out.stderr.contains("Permission denied") {
+        vm_let_in(shared, host)
+    }
+    out.status is .Code { code: 0 }
+}
+
+priv fn vm_start_machine(mut m: VmMachine) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let now_opt = vm_facts(m.name)
+    let running = match now_opt {
+        .Some(f) => vm_facts_str(f, "status") == "running",
+        .None => false,
+    }
+    let log_path = std.path.join(m.shared, "${m.name}.log")
+    if !running {
+        std.sys.Stdio.eprintln("starting ${m.name}")
+        let cmd = std.sys.command("lume")
+        cmd.args = ["run", m.name.clone(), "--no-display", "--vnc", "disabled", "--audio-device", "null-output"]
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .File { path: log_path.clone(), append: false },
+            stderr: .File { path: log_path.clone(), append: false },
+            own_group: true,
+            reset_sigpipe: false,
+            detached: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { kind, .. } => return .Err("failed starting lume run ${m.name}: ${kind.message()}"),
+        }
+        let detached = child.detach()
+        match move detached {
+            .Ok(_) => {}
+            .Err(de) => {
+                let std.sys.IoDetachError { child: c, .. } = move de
+                c.abort()
+                return .Err("failed detaching lume run ${m.name}")
+            }
+        }
+    }
+    let deadline = std.sys.Clock.now() + 240_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if vm_facts(m.name) is .Some(f) {
+            let ip = vm_facts_str(f, "ipAddress")
+            m.host = "lume@$ip"
+            if !ip.is_empty() && vm_ready(m.shared, m.key, m.host) {
+                return .Ok(())
+            }
+        }
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+    .Err("${m.name} did not start. Its log is $log_path")
+}
+
+priv fn vm_copy(m: VmMachine, source: str, target: str, options: [str]) -> Result<(), str> needs { std.sys.Process } {
+    let shell = mh_shell_join(vm_ssh_command_words(m.key).view_of())
+    let args: Vec<str> = ["-a"]
+    for opt in options {
+        args.push(opt.clone())
+    }
+    args.push("-e")
+    args.push(shell)
+    args.push(source.clone())
+    args.push(target.clone())
+    let code = mh_run_stream("rsync", args, "", .None, .Null, .Inherit, .Inherit)?
+    if code != 0 {
+        return .Err("could not copy $source")
+    }
+    .Ok(())
+}
+
+priv fn vm_send(m: VmMachine) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let del_vm: Vec<str> = ["--delete", "--exclude", ".blood", "--exclude", "__pycache__"]
+    let del_only: Vec<str> = ["--delete"]
+    let no_opts: Vec<str> = []
+    vm_copy(m, "${std.path.join(m.root, "tests/vm")}/", "${m.host}:drive/vm/", del_vm.view_of())?
+    vm_copy(m, "${std.path.join(m.root, "contract")}/", "${m.host}:drive/contract/", del_vm.view_of())?
+    vm_copy(m, "${std.path.join(m.root, "driver/app")}/", "${m.host}:drive/pack/", del_only.view_of())?
+    vm_copy(m, std.path.join(m.root, "docs/releasing.md"), "${m.host}:drive/releasing.md", no_opts.view_of())?
+    let tools_bin = std.path.join(m.root, "dist/drive-tools")
+    if !(std.sys.Fs.exists(tools_bin) ?? false) {
+        return .Err("There is no drive-tools yet: run ./drive vm via ./drive.")
+    }
+    vm_copy(m, tools_bin, "${m.host}:drive/drive-tools", no_opts.view_of())?
+    let harness_bin = std.path.join(m.root, "dist/drive-vm-harness")
+    if !(std.sys.Fs.exists(harness_bin) ?? false) {
+        return .Err("There is no drive-vm-harness yet: run ./drive vm via ./drive.")
+    }
+    vm_copy(m, harness_bin, "${m.host}:drive/drive-vm-harness", no_opts.view_of())?
+    let web = std.path.join(m.root, "tests/apps/web")
+    if (std.sys.Fs.exists(web) ?? false) {
+        vm_copy(m, "$web/", "${m.host}:drive/web/", del_only.view_of())?
+    }
+    let app = std.path.join(m.root, "dist/Blood Drive.app")
+    if !(std.sys.Fs.exists(app) ?? false) {
+        return .Err("There is no app yet: run ./drive app first.")
+    }
+    vm_copy(m, "$app/", "${m.host}:drive/app/", del_only.view_of())?
+    let apps = std.path.join(m.root, "dist/test-apps")
+    if (std.sys.Fs.exists(apps) ?? false) {
+        let app_opts: Vec<str> = ["--delete", "--exclude", "downloads"]
+        vm_copy(m, "$apps/", "${m.host}:drive/test-apps/", app_opts.view_of())?
+    }
+    let vision = std.path.join(m.root, "dist/vision")
+    if (std.sys.Fs.exists(vision) ?? false) {
+        let vis_opts: Vec<str> = ["--delete", "--delete-excluded", "--exclude", "*-linux-*"]
+        vm_copy(m, "$vision/", "${m.host}:drive/vision/", vis_opts.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn vm_ssh_stdout(key: str, host: str, remote_cmd: str) -> str needs { std.sys.Process } {
+    let args = vm_ssh_args(key)
+    args.push(host.clone())
+    args.push(remote_cmd.clone())
+    match mh_run_capture("ssh", args, "", .None) {
+        .Ok(o) => o.stdout,
+        .Err(_) => "",
+    }
+}
+
+priv fn vm_restart(mut m: VmMachine) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("restarting ${m.name}")
+    let before = vm_ssh_stdout(m.key, m.host, "sysctl -n kern.bootsessionuuid")
+    let deadline = std.sys.Clock.now() + 120_000_000_000u64
+    let _ = vm_ssh_stdout(m.key, m.host, "sh drive/vm/guest/restart.sh")
+    while vm_ssh_stdout(m.key, m.host, "sysctl -n kern.bootsessionuuid") == before {
+        if std.sys.Clock.now() > deadline {
+            return .Err("${m.name} did not restart")
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+    vm_start_machine(mut m)?
+    std.sys.Clock.sleep(std.time.seconds(5))
+    let ioreg = vm_ssh_stdout(m.key, m.host, "ioreg -n Root -d1 -a")
+    if ioreg.contains("CGSSessionScreenIsLocked") {
+        return .Err("${m.name} came back with a locked screen. Run tests/vm/guest/restart.sh in it.")
+    }
+    .Ok(())
+}
+
+priv fn vm_run_words(mut m: VmMachine, words: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let hold_override = std.sys.Env.var("DRIVE_GUEST_HOLD")
+    let hold_cmd = vm_hold_command(words, hold_override)
+    let args = vm_ssh_args(m.key)
+    args.push(m.host.clone())
+    args.push(hold_cmd)
+    let code = mh_run_stream("ssh", args, "", .None, .Pipe, .Inherit, .Inherit)?
+    let out = std.path.join(m.root, "dist/vm")
+    std.sys.Fs.make_dir_all(out) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let del_only: Vec<str> = ["--delete"]
+    vm_copy(m, "${m.host}:drive/out/", "$out/", del_only.view_of())?
+    if (std.sys.Fs.exists(std.path.join(out, "restart")) ?? false) {
+        vm_restart(mut m)?
+    }
+    .Ok(code)
+}
+
+priv fn vm_take(
+    root: str,
+    shared: str,
+    names: Vec<str>,
+    cli_args: [str],
+) -> Result<VmMachine, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(shared) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let key = std.path.join(shared, "key")
+    if !(std.sys.Fs.exists(key) ?? false) {
+        let kg_args: Vec<str> = ["-q", "-t", "ed25519", "-N", "", "-C", "blood-drive-tests", "-f", key.clone()]
+        let out = mh_run_capture("ssh-keygen", kg_args, "", .None)?
+        if !(out.status is .Code { code: 0 }) {
+            return .Err("ssh-keygen failed: ${out.stderr.trim()}")
+        }
+    }
+    let there: Vec<str> = []
+    for n in names {
+        if vm_facts(n).is_some() {
+            there.push(n.clone())
+        }
+    }
+    if there.is_empty() {
+        return .Err("There is no machine ${std.text.join(names, " or ")}. ./drive vm list shows the machines, and ./drive vm new makes the second one.")
+    }
+    let holder_text = mh_holder_line(root, cli_args)
+    let told = false
+    loop {
+        for name in there {
+            let lock_path = std.path.join(shared, "$name.lock")
+            let acquired = mh_try_acquire_lock(lock_path, holder_text) catch {
+                std.sys.IoError { kind, path } => return .Err("lock $path: ${kind.message()}"),
+            }
+            match move acquired {
+                .Some(lock) => {
+                    std.sys.Stdio.eprintln("using $name")
+                    let m = VmMachine {
+                        name: name.clone(),
+                        host: "",
+                        root: root.clone(),
+                        shared: shared.clone(),
+                        key: key.clone(),
+                        lock: move lock,
+                    }
+                    match vm_start_machine(mut m) {
+                        .Ok(_) => return .Ok(move m),
+                        .Err(msg) => {
+                            m.release()
+                            return .Err(msg)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        if !told {
+            let busy: Vec<str> = []
+            for n in there {
+                let h = mh_lock_holder(std.path.join(shared, "$n.lock"))
+                busy.push("$n is used by $h")
+            }
+            std.sys.Stdio.eprintln("waiting: ${std.text.join(busy, "; ")}")
+            told = true
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn vm_find_cua_app(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let candidate = std.path.join(std.path.join(folder, name), "CuaDriver.app")
+        if (std.sys.Fs.exists(candidate) ?? false) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn vm_cua_app(shared: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let folder = std.path.join(std.path.join(shared, "cua"), VM_CUA_VERSION)
+    if vm_find_cua_app(folder) is .Some(found) {
+        return .Ok(found)
+    }
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let archive = std.path.join(folder, VM_CUA_FILE)
+    let curl_args: Vec<str> = ["-fsSL", "-o", archive.clone(), VM_CUA_URL]
+    let curl_code = mh_run_stream("curl", curl_args, "", .None, .Null, .Inherit, .Inherit)?
+    if curl_code != 0 {
+        return .Err("could not download $VM_CUA_URL")
+    }
+    let bytes = std.sys.Fs.read(archive) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}"),
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if digest != VM_CUA_SHA256 {
+        return .Err("$archive is not the file that CUA_SHA256 names.")
+    }
+    let tar_args: Vec<str> = ["-xzf", archive, "-C", folder.clone()]
+    let tar_code = mh_run_stream("tar", tar_args, "", .None, .Null, .Inherit, .Inherit)?
+    if tar_code != 0 {
+        return .Err("could not unpack Cua Driver archive")
+    }
+    match vm_find_cua_app(folder) {
+        .Some(found) => .Ok(found),
+        .None => .Err("CuaDriver.app not found inside $folder"),
+    }
+}
+
+priv fn vm_setup_one(mut m: VmMachine) -> Result<u8, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    vm_send(m)?
+    let cua = vm_cua_app(m.shared)?
+    let del_only: Vec<str> = ["--delete"]
+    vm_copy(m, "$cua/", "${m.host}:drive/cua/", del_only.view_of())?
+    let words: Vec<str> = ["sh", "vm/guest/setup.sh"]
+    vm_run_words(mut m, words.view_of())
+}
+
+// --- Self-test on real macOS VMs (replaces tests/vm/machine_tests.py) ---
+
+priv fn vm_test_check(mut bad: u64, what: str, good: bool, more: str) needs { std.sys.Stdio } {
+    if !good {
+        bad += 1
+    }
+    let prefix = if good { "pass" } else { "FAIL" }
+    let tail = if good { "" } else { ": $more" }
+    println_out("$prefix  $what$tail")
+}
+
+priv fn vm_test_left_in(key: str, name: str) -> str needs { std.sys.Process } {
+    let .Some(f) = vm_facts(name) else { return "" }
+    let ip = vm_facts_str(f, "ipAddress")
+    if ip.is_empty() { return "" }
+    vm_ssh_stdout(key, "lume@$ip", VM_TEST_LOOK).trim()
+}
+
+priv fn vm_count_newlines(s: str) -> u64 {
+    let count: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b == 10u8 { count += 1 }
+    }
+    count
+}
+
+priv fn vm_run_self_test(
+    root: str,
+    shared: str,
+    names: Vec<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let drive_bin = std.path.join(root, "drive")
+    let key = std.path.join(shared, "key")
+    let bad: u64 = 0
+
+    let began = std.sys.Clock.now()
+    let gone_args: Vec<str> = ["vm", "run", "--on", "blood-drive-none", "true"]
+    let gone = mh_run_capture_timeout(drive_bin, gone_args, "", .None, 30_000_000_000u64)
+    let elapsed_ns = std.sys.Clock.now() - began
+    match gone {
+        .Ok(out) => {
+            let ok = !(out.status is .Code { code: 0 }) && out.stderr.contains("no machine") && elapsed_ns < 20_000_000_000u64
+            vm_test_check(mut bad, "a machine that does not exist is refused at once", ok, out.stderr)
+        }
+        .Err(msg) => vm_test_check(mut bad, "a machine that does not exist is refused at once", false, msg),
+    }
+
+    let test_cli: Vec<str> = ["test"]
+    let held = match vm_take(root, shared, names, test_cli.view_of()) {
+        .Ok(h) => move h,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    let name = held.name.clone()
+
+    let wait_cmd = std.sys.command(drive_bin)
+    wait_cmd.args = ["vm", "run", "--on", name.clone(), "true"]
+    let wait_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let waiting_res = try { std.sys.spawn_io(wait_cmd, wait_opts)? }
+    match waiting_res {
+        .Ok(wchild) => {
+            let buf = std.bytes.Bytes.new()
+            let deadline = std.sys.Clock.now() + 15_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                let n = wchild.read_stderr_within(mut buf, 500_000_000u64) catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                let txt = buf.to_str() ?? ""
+                if txt.contains("\n") || n == 0 {
+                    if !txt.is_empty() { break }
+                }
+            }
+            let said = buf.to_str() ?? ""
+            wchild.abort()
+            let pid_str = "${std.sys.Process.pid()}"
+            vm_test_check(mut bad, "the one who waits is told who holds the machine", said.contains(pid_str), said)
+        }
+        .Err(e) => vm_test_check(mut bad, "the one who waits is told who holds the machine", false, e.kind.message()),
+    }
+    held.release()
+
+    let tmp = std.r#test.TempDir.with_prefix("vm-test-") catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot create temp dir: ${kind.message()}")
+            return 1
+        }
+    }
+    defer { tmp.close_quiet() }
+    let script = std.path.join(tmp.path(), "leaves.sh")
+    std.sys.write_text(script, VM_TEST_LEAVES) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot write leaves.sh: ${kind.message()}")
+            return 1
+        }
+    }
+
+    let loud_args: Vec<str> = ["vm", "run", "--on", name.clone(), script.clone(), "loud"]
+    match mh_run_capture_timeout(drive_bin, loud_args, "", .None, 120_000_000_000u64) {
+        .Ok(ended) => {
+            let ok = (ended.status is .Code { code: 1 }) && ended.stderr.contains("script_boom") && !ended.timed_out
+            let info = if ended.timed_out { "it runs after 120 seconds" } else { ended.stderr }
+            vm_test_check(mut bad, "a script that breaks and leaves programs behind still ends", ok, info)
+        }
+        .Err(msg) => vm_test_check(mut bad, "a script that breaks and leaves programs behind still ends", false, msg),
+    }
+    let after_loud = vm_test_left_in(key, name)
+    vm_test_check(mut bad, "its programs are gone", after_loud.is_empty(), after_loud)
+
+    let quiet_cmd = std.sys.command(drive_bin)
+    quiet_cmd.args = ["vm", "run", "--on", name.clone(), script, "quiet"]
+    let quiet_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let q_res = try { std.sys.spawn_io(quiet_cmd, quiet_opts)? }
+    match q_res {
+        .Ok(qchild) => {
+            let out_buf = std.bytes.Bytes.new()
+            let deadline = std.sys.Clock.now() + 90_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                let _ = qchild.read_stdout_within(mut out_buf, 500_000_000u64) catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                if (out_buf.to_str() ?? "").contains("started") {
+                    break
+                }
+            }
+            let running_left = vm_test_left_in(key, name)
+            vm_test_check(mut bad, "the programs run", vm_count_newlines(running_left) >= 3, running_left)
+            qchild.abort()
+            let kill_end = std.sys.Clock.now() + 15_000_000_000u64
+            while !vm_test_left_in(key, name).is_empty() && std.sys.Clock.now() < kill_end {
+                std.sys.Clock.sleep(std.time.millis(500))
+            }
+            let final_left = vm_test_left_in(key, name)
+            vm_test_check(mut bad, "they are gone after somebody kills the holder", final_left.is_empty(), final_left)
+            let h = mh_lock_holder(std.path.join(shared, "$name.lock"))
+            vm_test_check(mut bad, "the machine is free again", h.is_empty(), h)
+        }
+        .Err(e) => vm_test_check(mut bad, "the programs run", false, e.kind.message()),
+    }
+    if bad > 0 { 1 } else { 0 }
+}
+
+// ============================================================================
+// Comparison runner (replaces tests/vm/compare.py)
+// ============================================================================
+
+/// Processes decoded `compare.json`, prints verdicts via `jg_judge`, and writes `tests/vm/<tool>/result.json`.
+pub fn vm_compare_process_results(
+    paths: CsPaths,
+    tools: Vec<str>,
+    marks: Map<str, str>,
+    commit: str,
+    day: str,
+    ran: std.json.Value,
+    better: Vec<std.json.Value>,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let cases_map = match ran.get_view("cases") {
+        .Some(v) => cs_obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let storms_map = match ran.get_view("storms") {
+        .Some(v) => cs_obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let macos_val = match ran.get_view("macos") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let versions_val = match ran.get_view("versions") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items },
+    }
+    let all_case_names: Vec<str> = []
+    for k in cases_map.keys_view() {
+        all_case_names.push(k.clone())
+    }
+    all_case_names.sort()
+
+    let good = true
+    for tool in tools {
+        let prefix = "$tool/"
+        let problems: Vec<str> = []
+        let note_cases = Map.new<str, std.json.Value>()
+        for name in all_case_names {
+            if !name.starts_with(prefix) { continue }
+            let .Some(one_view) = cases_map.get_view(name) else { continue }
+            let one = one_view.to_owned()
+            let short_name = name[prefix.len()..name.len()].clone()
+            let bad = jg_judge(name, one, better)
+            if !bad.is_empty() {
+                problems.push("$short_name (${std.text.join(bad, ", ")})")
+            }
+            let one_map = cs_obj_map(one)
+            let driver_rec = Map.new<str, std.json.Value>()
+            for driver_name in one_map.keys_view() {
+                let .Some(r_view) = one_map.get_view(driver_name) else { continue }
+                let r = r_view.to_owned()
+                let ms_val = match r.get_view("ms") {
+                    .Some(mv) => mv.to_owned(),
+                    .None => std.json.Value.Number { value: std.json.Number { text: "0" } },
+                }
+                let failed_keys: Vec<str> = []
+                if r.get_view("failed") is .Some(fv) {
+                    for fk in cs_obj_map(fv.to_owned()).keys_view() {
+                        failed_keys.push(fk.clone())
+                    }
+                }
+                failed_keys.sort()
+                let failed_vals: Vec<std.json.Value> = []
+                for fk in failed_keys {
+                    failed_vals.push(std.json.Value.Str { value: fk.clone() })
+                }
+                let entry = Map.new<str, std.json.Value>()
+                entry.insert("ms", ms_val)
+                entry.insert("failed", std.json.Value.List { items: failed_vals.items })
+                driver_rec.insert(driver_name.clone(), cs_obj_from_map(entry))
+            }
+            note_cases.insert(short_name, cs_obj_from_map(driver_rec))
+        }
+        if storms_map.get_view(tool) is .Some(sv) {
+            let broke = sv.to_owned()
+            let broke_bad = mh_json_truthy(broke)
+            let st_word = if broke_bad { "FAIL" } else { "pass" }
+            let detail = if broke_bad {
+                let s = broke.as_str() ?? cs_py_json_dumps_utf8(broke)
+                "\n      $s"
+            } else {
+                ""
+            }
+            println_out("$st_word  $tool with impossible values$detail")
+            if broke_bad {
+                problems.push("impossible values (storm)")
+            }
+        }
+        let passed = problems.is_empty()
+        if !passed {
+            good = false
+        }
+        let prob_vals: Vec<std.json.Value> = []
+        for p in problems {
+            prob_vals.push(std.json.Value.Str { value: p.clone() })
+        }
+        let note = Map.new<str, std.json.Value>()
+        note.insert("passed", std.json.Value.Bool { value: passed })
+        note.insert("problems", std.json.Value.List { items: prob_vals.items })
+        note.insert("mark", std.json.Value.Str { value: marks.lookup(tool) ?? "" })
+        note.insert("commit", std.json.Value.Str { value: commit.clone() })
+        note.insert("date", std.json.Value.Str { value: day.clone() })
+        note.insert("macos", macos_val.clone())
+        note.insert("versions", versions_val.clone())
+        note.insert("cases", cs_obj_from_map(note_cases))
+        let tool_dir = std.path.join(paths.vm, tool)
+        std.sys.Fs.make_dir_all(tool_dir) catch {
+            std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+        }
+        let result_path = std.path.join(tool_dir, "result.json")
+        std.sys.write_text(result_path, mh_json_pretty(cs_obj_from_map(note))) catch {
+            std.sys.IoError { kind, path } => return .Err("write $path: ${kind.message()}"),
+        }
+    }
+    println_out(if good { "passed" } else { "failed" })
+    .Ok(good)
+}
+
+priv fn vm_compare_run_with(
+    root: str,
+    shared: str,
+    names: Vec<str>,
+    tool_args: Vec<str>,
+    cli_args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let paths = cs_paths_from_root(root)
+    let wrong = cs_faults(paths)
+    if !wrong.is_empty() {
+        std.sys.Stdio.eprintln(std.text.join(wrong, "\n"))
+        return 1
+    }
+    let tools: Vec<str> = []
+    if tool_args.is_empty() {
+        for t in cs_tools(paths, "mac") {
+            if !cs_of(paths.vm, t).is_empty() {
+                tools.push(t.clone())
+            }
+        }
+    } else {
+        for t in tool_args {
+            tools.push(t.clone())
+        }
+    }
+    for tool in tools {
+        if cs_of(paths.vm, tool).is_empty() {
+            std.sys.Stdio.eprintln("$tool has no case in tests/vm/$tool/. docs/agents/tools.md has the format.")
+            return 1
+        }
+    }
+    let result_path = std.path.join(root, "dist/vm/compare.json")
+    let log_args: Vec<str> = [
+        "-C", root.clone(), "log", "-1", "--no-merges", "--format=%h",
+        "--", "driver", "contract", "tests/apps", "tests/vm", ":!tests/vm/*/result.json",
+    ]
+    let log_out = match mh_run_capture("git", log_args, "", .None) {
+        .Ok(o) => o,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    let status_args: Vec<str> = [
+        "-C", root.clone(), "status", "--porcelain",
+        "--", "driver", "contract", "tests/apps", "tests/vm", ":!tests/vm/*/result.json",
+    ]
+    let status_out = match mh_run_capture("git", status_args, "", .None) {
+        .Ok(o) => o,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    let commit = log_out.stdout.trim()
+    if !status_out.stdout.trim().is_empty() {
+        commit.push("+changes")
+    }
+    let marks = Map.new<str, str>()
+    for tool in tools {
+        marks.insert(tool.clone(), cs_mark(paths, tool))
+    }
+    let m = match vm_take(root, shared, names, cli_args) {
+        .Ok(v) => move v,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    let send_res = vm_send(m)
+    if send_res is .Err(msg) {
+        m.release()
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+    let guest_words: Vec<str> = ["./drive-vm-harness", "run-cases"]
+    for t in tools {
+        guest_words.push(t.clone())
+    }
+    let run_res = vm_run_words(mut m, guest_words.view_of())
+    m.release()
+    match run_res {
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+        .Ok(code) => {
+            if code != 0 || !(std.sys.Fs.exists(result_path) ?? false) {
+                std.sys.Stdio.eprintln("The run in the machine stopped.")
+                return 1
+            }
+        }
+    }
+    let raw = std.sys.Fs.read_text(result_path) catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("read compare.json: ${kind.message()}"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 in compare.json"); return 1 }
+    }
+    let ran = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON in compare.json"); return 1 }
+    }
+    let better = cs_better(paths)
+    match vm_compare_process_results(paths, tools, marks, commit, mh_today_iso(), ran, better) {
+        .Ok(good) => if good { 0 } else { 1 },
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+    }
+}
+
+/// Entry point for `./drive compare [TOOL..]`.
+pub fn run_compare(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let root = mh_repo_root()
+    let shared = match mh_shared_dir(root) {
+        .Ok(s) => s,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    let names: Vec<str> = [VM_FIRST, VM_SECOND]
+    let tool_args: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--on" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("--on needs the name of a machine")
+                return 1
+            }
+            names = [args[i + 1].clone()]
+            i += 2
+            continue
+        }
+        tool_args.push(args[i].clone())
+        i += 1
+    }
+    let cli_args: Vec<str> = ["compare"]
+    for a in args {
+        cli_args.push(a.clone())
+    }
+    vm_compare_run_with(root, shared, names, tool_args, cli_args.view_of())
+}
+
+/// Entry point for `./drive vm ...`.
+pub fn run_vm(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let cli = match vm_parse_args(args.view_of()) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 1
+        }
+    }
+    if cli.verb == "help" {
+        println_out(VM_HELP)
+        return 0
+    }
+    let root = mh_repo_root()
+    let shared = match mh_shared_dir(root) {
+        .Ok(s) => s,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    match cli.verb {
+        "list" => {
+            let machines: Vec<str> = [VM_FIRST, VM_SECOND]
+            for name in machines {
+                let (status, ip) = match vm_facts(name) {
+                    .Some(f) => {
+                        let s = vm_facts_str(f, "status")
+                        let a = vm_facts_str(f, "ipAddress")
+                        (if s.is_empty() { "not made" } else { s }, if a.is_empty() { "-" } else { a })
+                    }
+                    .None => ("not made", "-"),
+                }
+                let h = mh_lock_holder(std.path.join(shared, "$name.lock"))
+                let who = if h.is_empty() { "free" } else { h }
+                println_out("$name  $status  $ip  $who")
+            }
+            0
+        }
+        "run" => {
+            if cli.rest.is_empty() {
+                println_out(VM_HELP)
+                return 2
+            }
+            let m = match vm_take(root, shared, cli.names, args.view_of()) {
+                .Ok(v) => move v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if vm_send(m) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let run_words: Vec<str> = []
+            let first = cli.rest[0].clone()
+            let first_st = std.sys.Fs.stat(first) catch {
+                std.sys.IoError { .. } => std.sys.Stat {
+                    kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 },
+                    inode: 0, inode_hi: 0, mode: 0, dev: 0,
+                    changed: std.time.Timestamp { ns: 0 }, nlink: 0,
+                }
+            }
+            if first_st.kind == .File {
+                let suffix = mh_path_suffix(first)
+                let no_opts: Vec<str> = []
+                if vm_copy(m, first, "${m.host}:drive/job$suffix", no_opts.view_of()) is .Err(msg) {
+                    m.release()
+                    std.sys.Stdio.eprintln(msg)
+                    return 1
+                }
+                run_words.push("bash")
+                run_words.push("job$suffix")
+                for i in 1..cli.rest.len() {
+                    run_words.push(cli.rest[i].clone())
+                }
+            } else if cli.rest.len() == 1 {
+                run_words.push("bash")
+                run_words.push("-c")
+                run_words.push(first)
+            } else {
+                for w in cli.rest {
+                    run_words.push(w.clone())
+                }
+            }
+            let res = vm_run_words(mut m, run_words.view_of())
+            m.release()
+            match res {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "setup" => {
+            let max_code: u8 = 0
+            let found_any = false
+            for name in cli.names {
+                if vm_facts(name).is_none() { continue }
+                found_any = true
+                let one: Vec<str> = [name.clone()]
+                let m = match vm_take(root, shared, one, args.view_of()) {
+                    .Ok(v) => move v,
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+                let res = vm_setup_one(mut m)
+                m.release()
+                match res {
+                    .Ok(c) => { if c > max_code { max_code = c } }
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+            }
+            if !found_any {
+                std.sys.Stdio.eprintln("There is no machine ${std.text.join(cli.names, " or ")}.")
+                return 1
+            }
+            max_code
+        }
+        "start" => {
+            for name in cli.names {
+                let one: Vec<str> = [name.clone()]
+                let m = match vm_take(root, shared, one, args.view_of()) {
+                    .Ok(v) => move v,
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+                m.release()
+            }
+            0
+        }
+        "stop" => {
+            for name in cli.names {
+                let running = match vm_facts(name) {
+                    .Some(f) => vm_facts_str(f, "status") == "running",
+                    .None => false,
+                }
+                if !running { continue }
+                let one: Vec<str> = [name.clone()]
+                let m = match vm_take(root, shared, one, args.view_of()) {
+                    .Ok(v) => move v,
+                    .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+                }
+                let _ = vm_ssh_stdout(m.key, m.host, "echo lume | sudo -S -p '' shutdown -h now")
+                loop {
+                    let still = match vm_facts(name) {
+                        .Some(f) => vm_facts_str(f, "status") == "running",
+                        .None => false,
+                    }
+                    if !still { break }
+                    std.sys.Clock.sleep(std.time.seconds(1))
+                }
+                m.release()
+            }
+            0
+        }
+        "new" => {
+            if vm_facts(VM_SECOND).is_some() {
+                std.sys.Stdio.eprintln("$VM_SECOND is there already.")
+                return 1
+            }
+            let stop_args: Vec<str> = ["stop", "--on", VM_FIRST]
+            let s_code = run_vm(stop_args)
+            if s_code != 0 { return s_code }
+            let clone_args: Vec<str> = ["clone", VM_FIRST, VM_SECOND]
+            let c_code = match mh_run_stream("lume", clone_args, "", .None, .Null, .Inherit, .Inherit) {
+                .Ok(c) => c,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if c_code != 0 { return c_code }
+            let start_args: Vec<str> = ["start"]
+            let st_code = run_vm(start_args)
+            if st_code != 0 { return st_code }
+            let welcome_args: Vec<str> = ["run", "--on", VM_SECOND, "./drive-vm-harness welcome"]
+            run_vm(welcome_args)
+        }
+        "test" => vm_run_self_test(root, shared, cli.names),
+        "compare" => vm_compare_run_with(root, shared, cli.names, cli.rest, args.view_of()),
+        _ => {
+            println_out(VM_HELP)
+            2
+        }
+    }
+}

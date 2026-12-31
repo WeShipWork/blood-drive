@@ -1,0 +1,254 @@
+/// Unit tests for the pure-Blood Linux guest harness (run cleanly on macOS and Linux).
+namespace linux_harness
+
+// --- CLI dispatch tests ---
+
+test "parse subcommand core routes" {
+    assert(parse_subcommand([]) == .Help)
+    assert(parse_subcommand(["--help"]) == .Help)
+    assert(parse_subcommand(["build", "x86_64", "aarch64"]) == .Build { args: ["x86_64", "aarch64"] })
+    assert(parse_subcommand(["unit"]) == .Unit { args: [] })
+    assert(parse_subcommand(["clipboard", "set", "/tmp/c.json"]) == .Clipboard { args: ["set", "/tmp/c.json"] })
+    assert(parse_subcommand(["witness", "state", "pointer"]) == .Witness { args: ["state", "pointer"] })
+    assert(parse_subcommand(["session", "--wm", "sway", "--", "true"]) == .Session { args: ["--wm", "sway", "--", "true"] })
+    assert(parse_subcommand(["run-cases", "--wm", "kde", "--native", "click"]) == .RunCases { args: ["--wm", "kde", "--native", "click"] })
+    assert(parse_subcommand(["run_cases", "--ours"]) == .RunCases { args: ["--ours"] })
+    assert(parse_subcommand(["land", "plug-in"]) == .Land { args: ["plug-in"] })
+    assert(parse_subcommand(["bogus"]) == .Unknown { name: "bogus" })
+}
+
+// --- FNV-1a window ID hashing (matching kde.number / OnPlain) ---
+
+test "fnv1a window id matches python reference" {
+    // Python: n = 0x811C9DC5; for b in b"": n = (n ^ b) * 0x01000193 & 0xFFFFFFFF; n | (1 << 31)
+    assert(fnv1a_window_id("") == 0x811C_9DC5u64)
+    // Bit 31 is always set for Wayland synthetic window IDs.
+    let a = fnv1a_window_id("{12345678-abcd-ef00-1122-334455667788}")
+    let b = fnv1a_window_id("{12345678-abcd-ef00-1122-334455667789}")
+    assert((a >> 31u64) == 1u64)
+    assert((b >> 31u64) == 1u64)
+    assert(a != b)
+    // Exact FNV-1a check for "abc":
+    // 0x811c9dc5 -> 'a'(0x61): 0xe40c292c -> 'b'(0x62): 0x4d2505ca -> 'c'(0x63): 0x1a47e90b; | 0x80000000 = 0x9a47e90b
+    assert(fnv1a_window_id("abc") == 0x9A47_E90Bu64)
+}
+
+// --- Wayland wire encoding/decoding ---
+
+test "wayland wire encode decode roundtrip" {
+    let raw = wl_encode_msg(7u32, 2u16, [
+        .U32 { v: 42u32 },
+        .I32 { v: -12i32 },
+        .Str { s: "wl_seat" },
+        .U32 { v: 9u32 },
+    ])
+    let .Some((obj, op, size)) = wl_decode_header(raw.view_of(), 0u64) else { assert(false); return }
+    assert(obj == 7u32)
+    assert(op == 2u16)
+    assert(size.to_u64() == raw.len())
+    // Header (8) + u32 (4) + i32 (4) + len (4) + "wl_seat\0" (8) + u32 (4) = 32 bytes
+    assert(size == 32u16)
+    let body = raw.slice(8u64, size.to_u64())
+    assert(wl_body_u32(body.view_of(), 0u64) == 42u32)
+    assert(wl_body_i32(body.view_of(), 4u64) == -12i32)
+    assert(wl_body_str(body.view_of(), 8u64) == "wl_seat")
+    assert(wl_body_u32_after_str(body.view_of(), 8u64) == 9u32)
+}
+
+test "wayland fixed point conversion" {
+    assert(wl_fixed_from_f64(10.0) == 2560u32)
+    assert(wl_fixed_from_f64(-2.5) == 4294966656u32)
+    assert(wl_fixed_to_round_i64(2560i32) == 10)
+    assert(wl_fixed_to_round_i64(2688i32) == 10 || wl_fixed_to_round_i64(2688i32) == 11)
+    assert(wl_fixed_to_round_i64(2700i32) == 11)
+}
+
+// --- D-Bus wire encoding/decoding ---
+
+test "dbus call encode and parse reply" {
+    let raw = bus_encode_call(
+        3u32,
+        BusSpot { name: "org.kde.KWin", path: "/Scripting" },
+        "org.kde.kwin.Scripting",
+        "loadScript",
+        [.Text { s: "/tmp/s.js" }],
+    )
+    assert(raw.len() >= 16u64)
+    assert(raw.byte(0u64) == 108u8) // 'l' little-endian
+    assert(raw.byte(1u64) == 1u8)   // METHOD_CALL
+    assert(raw.byte(3u64) == 1u8)   // protocol version 1
+    let at: u64 = 8u64
+    let serial_v = bus_read(raw.view_of(), mut at, "u", 0u64, false, 0u64) catch {
+        HarnessFault { .. } => .Num { n: -1 },
+    }
+    assert(serial_v is .Num { n: 3 })
+    assert(at == 12u64)
+    assert(bus_next("a(sv)u", 0u64) == 5u64)
+}
+
+// --- Case filtering & Linux/Wayland/GNOME/COSMIC overrides ---
+
+test "rc linux case overrides and keycodes" {
+    let raw = std.json.Value.parse("""
+    {
+      "apps": [{"name": "Donor", "app": "donor"}],
+      "calls": [
+        {
+          "tool": "click",
+          "args": {"path": "$$apps/Donor.app", "web": "$$apps/web"},
+          "until": {"event": "move"},
+          "expect": {"summary": "~as drag and drop"},
+          "linux": {"pause": 0.2}
+        }
+      ],
+      "log": [
+        {"event": "open", "window": "Dialog"},
+        {"event": "resize", "window": "Dialog"},
+        {"event": "move", "window": "Donor"},
+        {"event": "key", "key_code": 0},
+        {"event": "key", "key_code": 36}
+      ],
+      "wayland": {"any": true, "bar": false},
+      "gnome": {"custom_gnome": true},
+      "cosmic": {"custom_cosmic": "x11"},
+      "cosmic_native": "gnome"
+    }
+    """) catch { std.json.Bad { .. } => std.json.Value.Null }
+
+    // On X11 (xfwm4, native=false): linux overlay applies; key_code 0->38, 36->36; resize on opened "Dialog" dropped; returns=true.
+    let x11_c = rc_linux_case(raw, "xfwm4", false)
+    assert(jc_reach(x11_c, "returns").as_bool() == Option<bool>.Some(true))
+    let c0 = jc_list_items(jc_reach(x11_c, "calls"))[0]
+    assert(jc_reach(c0, "args.path").as_str() == Option<str>.Some("dev.blooddrive.donor"))
+    assert(jc_reach(c0, "args.web").as_str() == Option<str>.Some("$$web"))
+    assert(c0.get_view("pause").is_some())
+    let x11_log = jc_list_items(jc_reach(x11_c, "log"))
+    assert(x11_log.len() == 4u64) // open, move, key(38), key(36)
+    assert(lh_json_i64(jc_reach(x11_log[2], "key_code")) == 38)
+    assert(lh_json_i64(jc_reach(x11_log[3], "key_code")) == 36)
+
+    // On COSMIC native: wayland + cosmic_native (-> gnome) apply; move log & move until & dnd summary stripped.
+    let cn_c = rc_linux_case(raw, "cosmic", true)
+    assert(jc_reach(cn_c, "bar").as_bool() == Option<bool>.Some(false))
+    assert(jc_reach(cn_c, "custom_gnome").as_bool() == Option<bool>.Some(true))
+    let cn_c0 = jc_list_items(jc_reach(cn_c, "calls"))[0]
+    assert(cn_c0.get_view("until").is_none())
+    assert(jc_reach(cn_c0, "expect.summary").is_null())
+    let cn_log = jc_list_items(jc_reach(cn_c, "log"))
+    assert(cn_log.len() == 3u64) // move stripped
+}
+
+test "rc left out filters" {
+    let mac_case = std.json.Value.parse("""
+    {"display": 2, "apps": [{"name": "Donor", "app": "donor"}], "calls": []}
+    """) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(rc_left_out(mac_case, "xfwm4", false) == "display")
+
+    let mod_case = std.json.Value.parse("""
+    {"apps": [], "calls": [{"tool": "type_text", "modifiers": {"stays": 2, "waits": 0}}]}
+    """) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(rc_left_out(mod_case, "xfwm4", false) == "")
+    assert(rc_left_out(mod_case, "sway", false) == "a keyboard of X11")
+    assert(rc_left_out(mod_case, "xfwm4", true) == "a keyboard of X11")
+
+    let mgr_case = std.json.Value.parse("""
+    {"managers": ["kde", "gnome"], "apps": [], "calls": []}
+    """) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(rc_left_out(mgr_case, "kde", true) == "")
+    assert(rc_left_out(mgr_case, "xfwm4", false) == "kde/gnome or something")
+}
+
+// --- Role mapping, view patterns, and row lookup ---
+
+test "role and view mapping and row" {
+    assert(rc_here_str("AXButton (Save)") == "button \"Save\"")
+    assert(rc_here_str("AXStaticText") == "label")
+    assert(rc_here_str("(Name)") == "\"Name\"")
+    assert(rc_view("Button \"Go\" and CheckBox \"On\"") == "button \"Go\" and (?:check box|toggle button) \"On\"")
+    assert(rc_view("TextArea =hello") == "text =hello")
+
+    let reply = std.json.Value.parse("{\"structuredContent\": {\"snapshot_id\": \"s12345678\", \"tree_markdown\": \"[1] frame \\\"Donor\\\"\\n  [2] button \\\"Save\\\"\\n  [3] entry \\\"Full name\\\"\"}}") catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+    let r1 = rc_row(reply, "AXButton (Save)") catch { HarnessFault { .. } => std.json.Value.Null }
+    assert(r1.as_str() == Option<str>.Some("s12345678:2"))
+    let r2 = rc_row(reply, "AXTextField (Full name)") catch { HarnessFault { .. } => std.json.Value.Null }
+    assert(r2.as_str() == Option<str>.Some("s12345678:3"))
+    let r3 = rc_row(reply, "(Full name)") catch { HarnessFault { .. } => std.json.Value.Null }
+    assert(r3.as_str() == Option<str>.Some("s12345678:3"))
+}
+
+// --- JSONL log matching, placeholder fill, and watch timing ---
+
+test "jsonl log matching and fill" {
+    let names = Map.new<str, std.json.Value>()
+    names.insert("Donor.save.x", std.json.Value.from_i64(120))
+    names.insert("Donor.save.y", std.json.Value.from_i64(45))
+    let tmpl = std.json.Value.parse("""
+    {"x": "$$Donor.save.x+5", "y": "$$Donor.save.y-3", "note": "at $$Donor.save.x"}
+    """) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let filled = jc_fill(tmpl, names)
+    assert(lh_json_i64(jc_reach(filled, "x")) == 125)
+    assert(lh_json_i64(jc_reach(filled, "y")) == 42)
+    assert(jc_reach(filled, "note").as_str() == Option<str>.Some("at 120"))
+
+    let line1 = std.json.Value.parse("{\"kind\":\"control\",\"event\":\"click\",\"name\":\"save\",\"x\":126,\"y\":42}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    let want1 = std.json.Value.parse("{\"event\":\"click\",\"name\":\"~^sa\",\"x\":125,\"y\":42}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert(jc_fits(line1, want1))
+
+    let (extra, miss) = jc_compared([line1], [want1])
+    assert(extra.is_empty())
+    assert(miss.is_empty())
+}
+
+test "watch timing helpers" {
+    let first = "Cover pid=100 active=42 focus=43 1000,740"
+    assert(rc_active_of(first) == "42")
+    assert(rc_place_of(first) == "1000,740")
+    assert(rc_hands(first) == "active=42 1000,740")
+    assert(rc_inner(first, "Cover pid=100 active=42 focus=42 1000,740") == first)
+
+    // X server timestamp wraparound & active_away duration
+    let dur = rc_active_away(first, [("1000", "1035", "42"), ("2000", "2020", "99"), ("2020", "2040", "42")])
+    assert(dur > 0.039 && dur < 0.041)
+
+    let (away_s, lines) = jc_away("A", [(1.0, "A"), (1.1, "B"), (1.15, "A")])
+    assert(away_s > 0.049 && away_s < 0.051)
+    assert(lines.len() == 1u64)
+}
+
+// --- Clipboard & unit/build helpers ---
+
+test "clipboard uri and unit parsing" {
+    assert(cb_percent_encode("/tmp/Bericht für Zoë.txt") == "/tmp/Bericht%20f%C3%BCr%20Zo%C3%AB.txt")
+    assert(cb_percent_decode("/tmp/Bericht%20f%C3%BCr%20Zo%C3%AB.txt") == "/tmp/Bericht für Zoë.txt")
+    assert(cb_parse_uri_file_path("file:///tmp/a%20b.txt\r\n") == .Some("/tmp/a b.txt"))
+    assert(cb_parse_uri_file_path("https://example.com/x") == .None)
+
+    let (passed, picked) = unit_parse_counts("listed=14 picked=14 passed=14 failed=0")
+    assert(passed == .Some(14u64) && picked == .Some(14u64))
+    assert(build_entry_for("blood-drive") == .Some(("driver", "drive.main")))
+    assert(build_entry_for("blood-drive-vision") == .Some(("vision", "vision.main")))
+    assert(build_entry_for("linux-proof") == .Some(("driver", "drive.linux.main")))
+    assert(build_entry_for("unknown") == .None)
+}
+
+test "resolve app cmd env override and fallback" {
+    provide { std.sys.Host } {
+        let env = Map.new<str, str>()
+        let gtk4 = rc_resolve_app_cmd("/nonexistent-drive-root", "donor_gtk4", env)
+        assert(gtk4 == ["/nonexistent-drive-root/bin/gtk4-apps", "donor-gtk4"])
+
+        let webkit = rc_resolve_app_cmd("/nonexistent-drive-root", "webkit", env)
+        assert(webkit == ["/nonexistent-drive-root/bin/gtk3-apps", "webkit"])
+
+        let qt = rc_resolve_app_cmd("/nonexistent-drive-root", "donor_qt", env)
+        assert(qt == ["/nonexistent-drive-root/bin/qt-apps", "donor-qt"])
+
+        let sub = rc_self_subcmd("/nonexistent-drive-root", "/opt/linux-harness", "releases")
+        assert(sub == ["/opt/linux-harness", "releases"])
+
+        let ws = pf_resolve_web_serve("/nonexistent-drive-root", env)
+        assert(ws == ["/nonexistent-drive-root/bin/drive-tools", "web-serve"])
+    }
+}

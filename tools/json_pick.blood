@@ -1,0 +1,1349 @@
+/// Evaluates Python-style field selection expressions over JSON from stdin.
+/// Replaces inline `/usr/bin/python3 -c "import json,sys; d=json.load(sys.stdin); print(...)"` in shell tests.
+namespace tools
+
+/// Runtime value produced by `json-pick`.
+pub enum JpVal {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    Float { value: f64, text: str }
+    Str { value: str }
+    List { items: Vec<JpVal> }
+    Tuple { items: Vec<JpVal> }
+    Dict { entries: Vec<(str, JpVal)> }
+}
+
+priv enum JpTokKind {
+    Ident { name: str }
+    Int { value: i64 }
+    Float { value: f64, text: str }
+    Str { value: str }
+    LBracket
+    RBracket
+    LParen
+    RParen
+    LBrace
+    RBrace
+    Comma
+    Colon
+    Dot
+    Plus
+    Minus
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Eof
+}
+
+priv struct JpTok {
+    kind: JpTokKind
+    pos: u64
+}
+
+@derive(Copy, std.Eq)
+priv enum JpCmpOp {
+    Eq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    In
+    NotIn
+    Is
+    IsNot
+}
+
+priv enum JpNode {
+    LitNull
+    LitBool { value: bool }
+    LitInt { value: i64 }
+    LitFloat { value: f64, text: str }
+    LitStr { value: str }
+    Var { name: str }
+    ListLit { items: Vec<u64> }
+    DictLit { entries: Vec<(u64, u64)> }
+    ListComp { elem: u64, var_name: str, iter: u64, cond: Option<u64> }
+    Index { obj: u64, idx: u64 }
+    MethodCall { obj: u64, name: str, args: Vec<u64> }
+    FuncCall { name: str, args: Vec<u64> }
+    GenCall { name: str, elem: u64, var_name: str, iter: u64, cond: Option<u64> }
+    UnaryNeg { expr: u64 }
+    UnaryNot { expr: u64 }
+    Add { left: u64, right: u64 }
+    Sub { left: u64, right: u64 }
+    And { left: u64, right: u64 }
+    Or { left: u64, right: u64 }
+    Compare { first: u64, ops: Vec<JpCmpOp>, rhs: Vec<u64> }
+}
+
+priv struct JpParser {
+    tokens: Vec<JpTok>
+    pos: u64
+    nodes: Vec<JpNode>
+}
+
+// ============================================================================
+// Conversion from std.json.Value & Python-compatible formatting
+// ============================================================================
+
+/// Converts a `std.json.Value` to `JpVal`, preserving exact integers.
+pub fn jp_from_json(v: std.json.Value) -> JpVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { value }
+        .Number { value } => {
+            let t = value.text.clone()
+            let is_int_lit = !t.contains(".") && !t.contains("e") && !t.contains("E")
+            if is_int_lit {
+                let parsed_int: Option<i64> = try std.num.parse_i64(t)
+                if parsed_int is .Some(iv) {
+                    return .Int { value: iv }
+                }
+            }
+            let fv = std.num.parse_f64(t) catch { std.Malformed => 0.0 }
+            .Float { value: fv, text: t }
+        }
+        .Str { value } => .Str { value: value.clone() }
+        .List { items } => {
+            let out: Vec<JpVal> = []
+            for i in 0..items.len() {
+                out.push(jp_from_json(items[i].clone()))
+            }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out: Vec<(str, JpVal)> = []
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), jp_from_json(values[i].clone())))
+            }
+            .Dict { entries: out }
+        }
+    }
+}
+
+priv fn jp_repr_str(s: str) -> str {
+    let has_single = s.contains("'")
+    let has_double = s.contains("\"")
+    let quote: u8 = if has_single && !has_double { '"' } else { '\'' }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(quote)
+    let bs = std.bytes.of_str(s)
+    for b in bs {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == quote {
+            out.push_byte('\\')
+            out.push_byte(quote)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(quote)
+    out.to_str() ?? "''"
+}
+
+/// Formats a `JpVal` using Python's `repr()`.
+pub fn jp_repr(v: JpVal) -> str {
+    match v {
+        .Null => "None"
+        .Bool { value } => if value { "True" } else { "False" }
+        .Int { value } => "$value"
+        .Float { text, .. } => text.clone()
+        .Str { value } => jp_repr_str(value)
+        .List { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(jp_repr(it.clone()))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Tuple { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(jp_repr(it.clone()))
+            }
+            if parts.len() == 1 {
+                "(${parts[0]},)"
+            } else {
+                "(${std.text.join(parts, ", ")})"
+            }
+        }
+        .Dict { entries } => {
+            let parts: Vec<str> = []
+            for pair in entries {
+                parts.push("${jp_repr_str(pair.0)}: ${jp_repr(pair.1.clone())}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+/// Formats a `JpVal` the way Python's `print(v)` does (top-level strings unquoted).
+pub fn jp_format_print(v: JpVal) -> str {
+    match v {
+        .Str { value } => value.clone()
+        _ => jp_repr(v)
+    }
+}
+
+/// Encodes a `JpVal` as JSON using Python's default `json.dumps()` formatting (`", "` and `": "`).
+pub fn jp_to_json(v: JpVal) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => if value { "true" } else { "false" }
+        .Int { value } => "$value"
+        .Float { text, .. } => text.clone()
+        .Str { value } => std.json.encode(std.json.Value.Str { value: value.clone() })
+        .List { items } | .Tuple { items } => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(jp_to_json(it.clone()))
+            }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        .Dict { entries } => {
+            let parts: Vec<str> = []
+            for pair in entries {
+                let k = std.json.encode(std.json.Value.Str { value: pair.0.clone() })
+                parts.push("$k: ${jp_to_json(pair.1.clone())}")
+            }
+            "{${std.text.join(parts, ", ")}}"
+        }
+    }
+}
+
+// ============================================================================
+// Lexer
+// ============================================================================
+
+priv fn jp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn jp_is_ident_cont(b: u8) -> bool {
+    jp_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn jp_lex(src: str) -> Result<Vec<JpTok>, str> {
+    let bs = std.bytes.of_str(src)
+    let n = bs.len()
+    let i: u64 = 0
+    let out: Vec<JpTok> = []
+    while i < n {
+        let b = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+            continue
+        }
+        let start = i
+        if jp_is_ident_start(b) {
+            while i < n && jp_is_ident_cont(bs[i]) { i += 1 }
+            out.push(JpTok { kind: .Ident { name: src[start..i].clone() }, pos: start })
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let is_float = false
+            while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1 }
+            if i < n && bs[i] == '.' && i + 1 < n && bs[i + 1] >= '0' && bs[i + 1] <= '9' {
+                is_float = true
+                i += 1
+                while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1 }
+            }
+            if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+                is_float = true
+                i += 1
+                if i < n && (bs[i] == '+' || bs[i] == '-') { i += 1 }
+                while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1 }
+            }
+            let text = src[start..i].clone()
+            if is_float {
+                let fv = std.num.parse_f64(text) catch {
+                    std.Malformed => return .Err("bad float literal '$text' at $start")
+                }
+                out.push(JpTok { kind: .Float { value: fv, text }, pos: start })
+            } else {
+                let iv = std.num.parse_i64(text) catch {
+                    std.Malformed => return .Err("bad int literal '$text' at $start")
+                    std.Overflow => return .Err("int overflow '$text' at $start")
+                }
+                out.push(JpTok { kind: .Int { value: iv }, pos: start })
+            }
+            continue
+        }
+        if b == '\'' || b == '"' {
+            let quote = b
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let ch = bs[i]
+                if ch == quote {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if ch == '\\' {
+                    if i + 1 >= n {
+                        return .Err("unterminated escape in string at $start")
+                    }
+                    let nxt = bs[i + 1]
+                    match nxt {
+                        'n' => buf.push_byte('\n')
+                        'r' => buf.push_byte('\r')
+                        't' => buf.push_byte('\t')
+                        '\\' => buf.push_byte('\\')
+                        '\'' => buf.push_byte('\'')
+                        '"' => buf.push_byte('"')
+                        _ => {
+                            buf.push_byte('\\')
+                            buf.push_byte(nxt)
+                        }
+                    }
+                    i += 2
+                    continue
+                }
+                buf.push_byte(ch)
+                i += 1
+            }
+            if !closed {
+                return .Err("unterminated string literal at $start")
+            }
+            let val = buf.to_str() catch {
+                std.Malformed { .. } => return .Err("invalid UTF-8 in string literal at $start")
+            }
+            out.push(JpTok { kind: .Str { value: val }, pos: start })
+            continue
+        }
+        if b == '=' && i + 1 < n && bs[i + 1] == '=' {
+            out.push(JpTok { kind: .EqEq, pos: start })
+            i += 2
+            continue
+        }
+        if b == '!' && i + 1 < n && bs[i + 1] == '=' {
+            out.push(JpTok { kind: .NotEq, pos: start })
+            i += 2
+            continue
+        }
+        if b == '<' && i + 1 < n && bs[i + 1] == '=' {
+            out.push(JpTok { kind: .LtEq, pos: start })
+            i += 2
+            continue
+        }
+        if b == '>' && i + 1 < n && bs[i + 1] == '=' {
+            out.push(JpTok { kind: .GtEq, pos: start })
+            i += 2
+            continue
+        }
+        let single_ok = true
+        match b {
+            '[' => out.push(JpTok { kind: .LBracket, pos: start })
+            ']' => out.push(JpTok { kind: .RBracket, pos: start })
+            '(' => out.push(JpTok { kind: .LParen, pos: start })
+            ')' => out.push(JpTok { kind: .RParen, pos: start })
+            '{' => out.push(JpTok { kind: .LBrace, pos: start })
+            '}' => out.push(JpTok { kind: .RBrace, pos: start })
+            ',' => out.push(JpTok { kind: .Comma, pos: start })
+            ':' => out.push(JpTok { kind: .Colon, pos: start })
+            '.' => out.push(JpTok { kind: .Dot, pos: start })
+            '+' => out.push(JpTok { kind: .Plus, pos: start })
+            '-' => out.push(JpTok { kind: .Minus, pos: start })
+            '<' => out.push(JpTok { kind: .Lt, pos: start })
+            '>' => out.push(JpTok { kind: .Gt, pos: start })
+            _ => single_ok = false
+        }
+        if !single_ok {
+            return .Err("unexpected character at position $start")
+        }
+        i += 1
+    }
+    out.push(JpTok { kind: .Eof, pos: n })
+    .Ok(out)
+}
+
+// ============================================================================
+// Recursive-descent parser (arena-backed AST)
+// ============================================================================
+
+priv fn JpParser.peek(p: JpParser) -> JpTok {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { JpTok { kind: .Eof, pos: 0 } }
+}
+
+priv fn JpParser.peek_at(p: JpParser, offset: u64) -> JpTok {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].clone() } else { JpTok { kind: .Eof, pos: 0 } }
+}
+
+priv fn JpParser.advance(mut p: JpParser) -> JpTok {
+    let tok = p.peek()
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    tok
+}
+
+priv fn JpParser.push_node(mut p: JpParser, move node: JpNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn JpParser.is_kw(p: JpParser, kw: str) -> bool {
+    match p.peek().kind {
+        .Ident { name } => name == kw
+        _ => false
+    }
+}
+
+priv fn JpParser.expect_kw(mut p: JpParser, kw: str) -> Result<(), str> {
+    if p.is_kw(kw) {
+        let _ = p.advance()
+        return .Ok(())
+    }
+    .Err("expected keyword '$kw' at position ${p.peek().pos}")
+}
+
+priv fn JpParser.parse_expr(mut p: JpParser) -> Result<u64, str> {
+    p.parse_or()
+}
+
+priv fn JpParser.parse_or(mut p: JpParser) -> Result<u64, str> {
+    let left = p.parse_and()?
+    while p.is_kw("or") {
+        let _ = p.advance()
+        let right = p.parse_and()?
+        left = p.push_node(.Or { left, right })
+    }
+    .Ok(left)
+}
+
+priv fn JpParser.parse_and(mut p: JpParser) -> Result<u64, str> {
+    let left = p.parse_not()?
+    while p.is_kw("and") {
+        let _ = p.advance()
+        let right = p.parse_not()?
+        left = p.push_node(.And { left, right })
+    }
+    .Ok(left)
+}
+
+priv fn JpParser.parse_not(mut p: JpParser) -> Result<u64, str> {
+    if p.is_kw("not") {
+        let _ = p.advance()
+        let expr = p.parse_not()?
+        return .Ok(p.push_node(.UnaryNot { expr }))
+    }
+    p.parse_comparison()
+}
+
+priv fn JpParser.try_cmp_op(mut p: JpParser) -> Option<JpCmpOp> {
+    match p.peek().kind {
+        .EqEq => { let _ = p.advance(); .Some(.Eq) }
+        .NotEq => { let _ = p.advance(); .Some(.NotEq) }
+        .Lt => { let _ = p.advance(); .Some(.Lt) }
+        .LtEq => { let _ = p.advance(); .Some(.LtEq) }
+        .Gt => { let _ = p.advance(); .Some(.Gt) }
+        .GtEq => { let _ = p.advance(); .Some(.GtEq) }
+        .Ident { name } => {
+            if name == "in" {
+                let _ = p.advance()
+                return .Some(.In)
+            }
+            if name == "not" {
+                if p.peek_at(1).kind is .Ident { name: nxt } {
+                    if nxt == "in" {
+                        let _ = p.advance()
+                        let _ = p.advance()
+                        return .Some(.NotIn)
+                    }
+                }
+                return .None
+            }
+            if name == "is" {
+                let _ = p.advance()
+                if p.is_kw("not") {
+                    let _ = p.advance()
+                    return .Some(.IsNot)
+                }
+                return .Some(.Is)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn JpParser.parse_comparison(mut p: JpParser) -> Result<u64, str> {
+    let first = p.parse_add()?
+    let ops: Vec<JpCmpOp> = []
+    let rhs: Vec<u64> = []
+    while p.try_cmp_op() is .Some(op) {
+        let r = p.parse_add()?
+        ops.push(op)
+        rhs.push(r)
+    }
+    if ops.is_empty() {
+        return .Ok(first)
+    }
+    .Ok(p.push_node(.Compare { first, ops, rhs }))
+}
+
+priv fn JpParser.parse_add(mut p: JpParser) -> Result<u64, str> {
+    let left = p.parse_unary()?
+    loop {
+        match p.peek().kind {
+            .Plus => {
+                let _ = p.advance()
+                let right = p.parse_unary()?
+                left = p.push_node(.Add { left, right })
+            }
+            .Minus => {
+                let _ = p.advance()
+                let right = p.parse_unary()?
+                left = p.push_node(.Sub { left, right })
+            }
+            _ => break
+        }
+    }
+    .Ok(left)
+}
+
+priv fn JpParser.parse_unary(mut p: JpParser) -> Result<u64, str> {
+    if p.peek().kind is .Minus {
+        let _ = p.advance()
+        let expr = p.parse_unary()?
+        return .Ok(p.push_node(.UnaryNeg { expr }))
+    }
+    p.parse_postfix()
+}
+
+priv fn JpParser.parse_postfix(mut p: JpParser) -> Result<u64, str> {
+    let cur = p.parse_primary()?
+    loop {
+        match p.peek().kind {
+            .LBracket => {
+                let _ = p.advance()
+                let idx = p.parse_expr()?
+                if !(p.peek().kind is .RBracket) {
+                    return .Err("expected ']' at position ${p.peek().pos}")
+                }
+                let _ = p.advance()
+                cur = p.push_node(.Index { obj: cur, idx })
+            }
+            .Dot => {
+                let _ = p.advance()
+                let tok = p.advance()
+                let .Ident { name } = tok.kind else {
+                    return .Err("expected attribute name after '.' at position ${tok.pos}")
+                }
+                if !(p.peek().kind is .LParen) {
+                    return .Err("expected '(' after '.$name' at position ${p.peek().pos}")
+                }
+                let _ = p.advance()
+                let args: Vec<u64> = []
+                if !(p.peek().kind is .RParen) {
+                    loop {
+                        args.push(p.parse_expr()?)
+                        if p.peek().kind is .Comma {
+                            let _ = p.advance()
+                            if p.peek().kind is .RParen { break }
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if !(p.peek().kind is .RParen) {
+                    return .Err("expected ')' at position ${p.peek().pos}")
+                }
+                let _ = p.advance()
+                cur = p.push_node(.MethodCall { obj: cur, name, args })
+            }
+            _ => break
+        }
+    }
+    .Ok(cur)
+}
+
+priv fn JpParser.parse_primary(mut p: JpParser) -> Result<u64, str> {
+    let tok = p.peek()
+    match tok.kind {
+        .Int { value } => {
+            let _ = p.advance()
+            .Ok(p.push_node(.LitInt { value }))
+        }
+        .Float { value, text } => {
+            let _ = p.advance()
+            .Ok(p.push_node(.LitFloat { value, text }))
+        }
+        .Str { value } => {
+            let _ = p.advance()
+            .Ok(p.push_node(.LitStr { value }))
+        }
+        .Ident { name } => {
+            let _ = p.advance()
+            if name == "None" {
+                return .Ok(p.push_node(.LitNull))
+            }
+            if name == "True" {
+                return .Ok(p.push_node(.LitBool { value: true }))
+            }
+            if name == "False" {
+                return .Ok(p.push_node(.LitBool { value: false }))
+            }
+            if p.peek().kind is .LParen {
+                let _ = p.advance()
+                if p.peek().kind is .RParen {
+                    let _ = p.advance()
+                    return .Ok(p.push_node(.FuncCall { name, args: [] }))
+                }
+                let first = p.parse_expr()?
+                if p.is_kw("for") {
+                    let _ = p.advance()
+                    let vtok = p.advance()
+                    let .Ident { name: var_name } = vtok.kind else {
+                        return .Err("expected loop variable name at position ${vtok.pos}")
+                    }
+                    p.expect_kw("in")?
+                    let iter = p.parse_or()?
+                    let cond: Option<u64> = if p.is_kw("if") {
+                        let _ = p.advance()
+                        .Some(p.parse_expr()?)
+                    } else {
+                        .None
+                    }
+                    if !(p.peek().kind is .RParen) {
+                        return .Err("expected ')' after generator expression at position ${p.peek().pos}")
+                    }
+                    let _ = p.advance()
+                    return .Ok(p.push_node(.GenCall { name, elem: first, var_name, iter, cond }))
+                }
+                let args: Vec<u64> = [first]
+                while p.peek().kind is .Comma {
+                    let _ = p.advance()
+                    if p.peek().kind is .RParen { break }
+                    args.push(p.parse_expr()?)
+                }
+                if !(p.peek().kind is .RParen) {
+                    return .Err("expected ')' at position ${p.peek().pos}")
+                }
+                let _ = p.advance()
+                return .Ok(p.push_node(.FuncCall { name, args }))
+            }
+            .Ok(p.push_node(.Var { name }))
+        }
+        .LParen => {
+            let _ = p.advance()
+            let inner = p.parse_expr()?
+            if !(p.peek().kind is .RParen) {
+                return .Err("expected ')' at position ${p.peek().pos}")
+            }
+            let _ = p.advance()
+            .Ok(inner)
+        }
+        .LBracket => {
+            let _ = p.advance()
+            if p.peek().kind is .RBracket {
+                let _ = p.advance()
+                return .Ok(p.push_node(.ListLit { items: [] }))
+            }
+            let first = p.parse_expr()?
+            if p.is_kw("for") {
+                let _ = p.advance()
+                let vtok = p.advance()
+                let .Ident { name: var_name } = vtok.kind else {
+                    return .Err("expected loop variable name at position ${vtok.pos}")
+                }
+                p.expect_kw("in")?
+                let iter = p.parse_or()?
+                let cond: Option<u64> = if p.is_kw("if") {
+                    let _ = p.advance()
+                    .Some(p.parse_expr()?)
+                } else {
+                    .None
+                }
+                if !(p.peek().kind is .RBracket) {
+                    return .Err("expected ']' after list comprehension at position ${p.peek().pos}")
+                }
+                let _ = p.advance()
+                return .Ok(p.push_node(.ListComp { elem: first, var_name, iter, cond }))
+            }
+            let items: Vec<u64> = [first]
+            while p.peek().kind is .Comma {
+                let _ = p.advance()
+                if p.peek().kind is .RBracket { break }
+                items.push(p.parse_expr()?)
+            }
+            if !(p.peek().kind is .RBracket) {
+                return .Err("expected ']' at position ${p.peek().pos}")
+            }
+            let _ = p.advance()
+            .Ok(p.push_node(.ListLit { items }))
+        }
+        .LBrace => {
+            let _ = p.advance()
+            let entries: Vec<(u64, u64)> = []
+            if !(p.peek().kind is .RBrace) {
+                loop {
+                    let k = p.parse_expr()?
+                    if !(p.peek().kind is .Colon) {
+                        return .Err("expected ':' in dict literal at position ${p.peek().pos}")
+                    }
+                    let _ = p.advance()
+                    let v = p.parse_expr()?
+                    entries.push((k, v))
+                    if p.peek().kind is .Comma {
+                        let _ = p.advance()
+                        if p.peek().kind is .RBrace { break }
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !(p.peek().kind is .RBrace) {
+                return .Err("expected '}' at position ${p.peek().pos}")
+            }
+            let _ = p.advance()
+            .Ok(p.push_node(.DictLit { entries }))
+        }
+        _ => .Err("unexpected token at position ${tok.pos}")
+    }
+}
+
+// ============================================================================
+// Evaluator
+// ============================================================================
+
+priv fn jp_truthy(v: JpVal) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Int { value } => value != 0
+        .Float { value, .. } => value != 0.0
+        .Str { value } => !value.is_empty()
+        .List { items } => !items.is_empty()
+        .Tuple { items } => !items.is_empty()
+        .Dict { entries } => !entries.is_empty()
+    }
+}
+
+priv fn jp_as_f64(v: JpVal) -> Option<f64> {
+    match v {
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 })
+        .Int { value } => .Some(value.to_f64())
+        .Float { value, .. } => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn jp_eq(a: JpVal, b: JpVal) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => match b {
+            .Bool { value: bv } => av == bv
+            .Int { value: bv } => (if av { 1i64 } else { 0i64 }) == bv
+            .Float { value: bv, .. } => (if av { 1.0f64 } else { 0.0f64 }) == bv
+            _ => false
+        }
+        .Int { value: av } => match b {
+            .Int { value: bv } => av == bv
+            .Bool { value: bv } => av == (if bv { 1i64 } else { 0i64 })
+            .Float { value: bv, .. } => av.to_f64() == bv
+            _ => false
+        }
+        .Float { value: av, .. } => match b {
+            .Float { value: bv, .. } => av == bv
+            .Int { value: bv } => av == bv.to_f64()
+            .Bool { value: bv } => av == (if bv { 1.0f64 } else { 0.0f64 })
+            _ => false
+        }
+        .Str { value: av } => match b {
+            .Str { value: bv } => av == bv
+            _ => false
+        }
+        .List { items: ai } => match b {
+            .List { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !jp_eq(ai[i].clone(), bi[i].clone()) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Tuple { items: ai } => match b {
+            .Tuple { items: bi } => {
+                if ai.len() != bi.len() { return false }
+                for i in 0..ai.len() {
+                    if !jp_eq(ai[i].clone(), bi[i].clone()) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        .Dict { entries: ae } => match b {
+            .Dict { entries: be } => {
+                if ae.len() != be.len() { return false }
+                for pair in ae {
+                    let found: Option<JpVal> = for bpair in be {
+                        if bpair.0 == pair.0 { break .Some(bpair.1.clone()) }
+                    } else {
+                        .None
+                    }
+                    match found {
+                        .Some(bv) => if !jp_eq(pair.1.clone(), bv) { return false }
+                        .None => return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+    }
+}
+
+priv fn jp_cmp_str(a: str, b: str) -> Ordering {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] < bb[i] { return .Less }
+        if ab[i] > bb[i] { return .Greater }
+    }
+    if ab.len() < bb.len() { .Less } else if ab.len() > bb.len() { .Greater } else { .Equal }
+}
+
+priv fn jp_cmp_val(a: JpVal, b: JpVal) -> Result<Ordering, str> {
+    if a is .Int { value: ai } {
+        if b is .Int { value: bi } {
+            return .Ok(if ai < bi { .Less } else if ai > bi { .Greater } else { .Equal })
+        }
+    }
+    if jp_as_f64(a) is .Some(af) {
+        if jp_as_f64(b) is .Some(bf) {
+            return .Ok(if af < bf { .Less } else if af > bf { .Greater } else { .Equal })
+        }
+    }
+    if a is .Str { value: as_ } {
+        if b is .Str { value: bs_ } {
+            return .Ok(jp_cmp_str(as_, bs_))
+        }
+    }
+    if a is .Tuple { items: ai } {
+        if b is .Tuple { items: bi } {
+            let n = if ai.len() < bi.len() { ai.len() } else { bi.len() }
+            for i in 0..n {
+                let ord = jp_cmp_val(ai[i].clone(), bi[i].clone())?
+                if !(ord is .Equal) { return .Ok(ord) }
+            }
+            return .Ok(if ai.len() < bi.len() { .Less } else if ai.len() > bi.len() { .Greater } else { .Equal })
+        }
+    }
+    if a is .List { items: ai } {
+        if b is .List { items: bi } {
+            let n = if ai.len() < bi.len() { ai.len() } else { bi.len() }
+            for i in 0..n {
+                let ord = jp_cmp_val(ai[i].clone(), bi[i].clone())?
+                if !(ord is .Equal) { return .Ok(ord) }
+            }
+            return .Ok(if ai.len() < bi.len() { .Less } else if ai.len() > bi.len() { .Greater } else { .Equal })
+        }
+    }
+    .Err("cannot order incompatible types")
+}
+
+priv fn jp_in(needle: JpVal, hay: JpVal) -> Result<bool, str> {
+    match hay {
+        .Str { value: hs } => {
+            let .Str { value: ns } = needle else {
+                return .Err("'in <string>' requires string as left operand")
+            }
+            .Ok(hs.contains(ns))
+        }
+        .List { items } | .Tuple { items } => {
+            for it in items {
+                if jp_eq(needle.clone(), it.clone()) { return .Ok(true) }
+            }
+            .Ok(false)
+        }
+        .Dict { entries } => {
+            let .Str { value: ns } = needle else { return .Ok(false) }
+            for pair in entries {
+                if pair.0 == ns { return .Ok(true) }
+            }
+            .Ok(false)
+        }
+        _ => .Err("right operand of 'in' is not iterable")
+    }
+}
+
+priv fn jp_apply_cmp(op: JpCmpOp, a: JpVal, b: JpVal) -> Result<bool, str> {
+    match op {
+        .Eq => .Ok(jp_eq(a, b))
+        .NotEq => .Ok(!jp_eq(a, b))
+        .Lt => .Ok(jp_cmp_val(a, b)? is .Less)
+        .LtEq => {
+            let ord = jp_cmp_val(a, b)?
+            .Ok(ord is .Less || ord is .Equal)
+        }
+        .Gt => .Ok(jp_cmp_val(a, b)? is .Greater)
+        .GtEq => {
+            let ord = jp_cmp_val(a, b)?
+            .Ok(ord is .Greater || ord is .Equal)
+        }
+        .In => jp_in(a, b)
+        .NotIn => .Ok(!jp_in(a, b)?)
+        .Is => match a {
+            .Null => .Ok(b is .Null)
+            .Bool { value: av } => match b {
+                .Bool { value: bv } => .Ok(av == bv)
+                _ => .Ok(false)
+            }
+            _ => .Ok(jp_eq(a, b))
+        }
+        .IsNot => match a {
+            .Null => .Ok(!(b is .Null))
+            .Bool { value: av } => match b {
+                .Bool { value: bv } => .Ok(av != bv)
+                _ => .Ok(true)
+            }
+            _ => .Ok(!jp_eq(a, b))
+        }
+    }
+}
+
+priv fn jp_dict_lookup(entries: Vec<(str, JpVal)>, key: str) -> Option<JpVal> {
+    // Last matching entry wins (matching Python dict behavior).
+    let found: Option<JpVal> = .None
+    for pair in entries {
+        if pair.0 == key {
+            found = .Some(pair.1.clone())
+        }
+    }
+    found
+}
+
+priv fn jp_iter_items(v: JpVal) -> Result<Vec<JpVal>, str> {
+    match v {
+        .List { items } | .Tuple { items } => .Ok(items.clone())
+        .Dict { entries } => {
+            let out: Vec<JpVal> = []
+            for pair in entries {
+                out.push(.Str { value: pair.0.clone() })
+            }
+            .Ok(out)
+        }
+        _ => .Err("value is not iterable")
+    }
+}
+
+priv fn jp_env_with(env: Map<str, JpVal>, name: str, val: JpVal) -> Map<str, JpVal> {
+    let next = env.clone()
+    next.insert(name.clone(), val.clone())
+    next
+}
+
+priv fn jp_eval_node(nodes: [JpNode], id: u64, env: Map<str, JpVal>) -> Result<JpVal, str> {
+    match nodes[id].clone() {
+        .LitNull => .Ok(.Null)
+        .LitBool { value } => .Ok(.Bool { value })
+        .LitInt { value } => .Ok(.Int { value })
+        .LitFloat { value, text } => .Ok(.Float { value, text })
+        .LitStr { value } => .Ok(.Str { value })
+        .Var { name } => match env.get_view(name) {
+            .Some(v) => .Ok(v.to_owned())
+            .None => .Err("unknown variable '$name'")
+        }
+        .ListLit { items } => {
+            let out: Vec<JpVal> = []
+            for child in items {
+                out.push(jp_eval_node(nodes, child, env)?)
+            }
+            .Ok(.List { items: out })
+        }
+        .DictLit { entries } => {
+            let out: Vec<(str, JpVal)> = []
+            for pair in entries {
+                let kv = jp_eval_node(nodes, pair.0, env)?
+                let .Str { value: ks } = kv else {
+                    return .Err("dict literal keys must be strings")
+                }
+                let vv = jp_eval_node(nodes, pair.1, env)?
+                out.push((ks, vv))
+            }
+            .Ok(.Dict { entries: out })
+        }
+        .ListComp { elem, var_name, iter, cond } => {
+            let seq = jp_iter_items(jp_eval_node(nodes, iter, env)?)?
+            let out: Vec<JpVal> = []
+            for item in seq {
+                let sub = jp_env_with(env, var_name.clone(), item.clone())
+                let keep = match cond {
+                    .Some(cid) => jp_truthy(jp_eval_node(nodes, cid, sub)?)
+                    .None => true
+                }
+                if keep {
+                    out.push(jp_eval_node(nodes, elem, sub)?)
+                }
+            }
+            .Ok(.List { items: out })
+        }
+        .Index { obj, idx } => {
+            let ov = jp_eval_node(nodes, obj, env)?
+            let iv = jp_eval_node(nodes, idx, env)?
+            match ov {
+                .Dict { entries } => {
+                    let .Str { value: key } = iv else {
+                        return .Err("dict index must be a string")
+                    }
+                    match jp_dict_lookup(entries, key) {
+                        .Some(v) => .Ok(v)
+                        .None => .Err("KeyError: '$key'")
+                    }
+                }
+                .List { items } | .Tuple { items } => {
+                    let .Int { value: raw } = iv else {
+                        return .Err("list index must be an integer")
+                    }
+                    let len = items.len().to_i64()
+                    let actual = if raw < 0 { len + raw } else { raw }
+                    if actual < 0 || actual >= len {
+                        return .Err("IndexError: index $raw out of range")
+                    }
+                    .Ok(items[actual.to_u64()].clone())
+                }
+                _ => .Err("object is not subscriptable")
+            }
+        }
+        .MethodCall { obj, name, args } => {
+            // Special namespace call: json.dumps(val)
+            if nodes[obj] is .Var { name: vname } {
+                if vname == "json" && name == "dumps" {
+                    if args.len() != 1 {
+                        return .Err("json.dumps expects 1 argument")
+                    }
+                    let val = jp_eval_node(nodes, args[0], env)?
+                    return .Ok(.Str { value: jp_to_json(val) })
+                }
+            }
+            let ov = jp_eval_node(nodes, obj, env)?
+            let eval_args: Vec<JpVal> = []
+            for a in args {
+                eval_args.push(jp_eval_node(nodes, a, env)?)
+            }
+            match ov {
+                .Dict { entries } => match name {
+                    "get" => {
+                        if eval_args.is_empty() || eval_args.len() > 2 {
+                            return .Err("dict.get expects 1 or 2 arguments")
+                        }
+                        let .Str { value: key } = eval_args[0].clone() else {
+                            return .Err("dict.get key must be a string")
+                        }
+                        let def: JpVal = if eval_args.len() == 2 { eval_args[1].clone() } else { .Null }
+                        .Ok(jp_dict_lookup(entries, key) ?? def)
+                    }
+                    "items" => {
+                        if !eval_args.is_empty() { return .Err("dict.items takes no arguments") }
+                        let out: Vec<JpVal> = []
+                        for pair in entries {
+                            let tup: Vec<JpVal> = [.Str { value: pair.0.clone() }, pair.1.clone()]
+                            out.push(.Tuple { items: tup })
+                        }
+                        .Ok(.List { items: out })
+                    }
+                    "keys" => {
+                        if !eval_args.is_empty() { return .Err("dict.keys takes no arguments") }
+                        let out: Vec<JpVal> = []
+                        for pair in entries {
+                            out.push(.Str { value: pair.0.clone() })
+                        }
+                        .Ok(.List { items: out })
+                    }
+                    "values" => {
+                        if !eval_args.is_empty() { return .Err("dict.values takes no arguments") }
+                        let out: Vec<JpVal> = []
+                        for pair in entries {
+                            out.push(pair.1.clone())
+                        }
+                        .Ok(.List { items: out })
+                    }
+                    _ => .Err("dict has no method '$name'")
+                }
+                .Str { value: s } => match name {
+                    "startswith" => {
+                        if eval_args.len() != 1 { return .Err("str.startswith expects 1 argument") }
+                        let .Str { value: pref } = eval_args[0].clone() else {
+                            return .Err("str.startswith expects a string")
+                        }
+                        .Ok(.Bool { value: s.starts_with(pref) })
+                    }
+                    "endswith" => {
+                        if eval_args.len() != 1 { return .Err("str.endswith expects 1 argument") }
+                        let .Str { value: suf } = eval_args[0].clone() else {
+                            return .Err("str.endswith expects a string")
+                        }
+                        .Ok(.Bool { value: s.ends_with(suf) })
+                    }
+                    "strip" => .Ok(.Str { value: s.trim() })
+                    "lower" => .Ok(.Str { value: std.text.lower(s) })
+                    _ => .Err("str has no method '$name'")
+                }
+                _ => .Err("unsupported method '.$name'")
+            }
+        }
+        .FuncCall { name, args } => {
+            let eval_args: Vec<JpVal> = []
+            for a in args {
+                eval_args.push(jp_eval_node(nodes, a, env)?)
+            }
+            match name {
+                "bool" => {
+                    if eval_args.len() != 1 { return .Err("bool() expects 1 argument") }
+                    .Ok(.Bool { value: jp_truthy(eval_args[0].clone()) })
+                }
+                "len" => {
+                    if eval_args.len() != 1 { return .Err("len() expects 1 argument") }
+                    match eval_args[0].clone() {
+                        .Str { value } => .Ok(.Int { value: std.text.char_count(value).to_i64() })
+                        .List { items } | .Tuple { items } => .Ok(.Int { value: items.len().to_i64() })
+                        .Dict { entries } => .Ok(.Int { value: entries.len().to_i64() })
+                        _ => .Err("len() unsupported type")
+                    }
+                }
+                "sorted" => {
+                    if eval_args.len() != 1 { return .Err("sorted() expects 1 argument") }
+                    let items = jp_iter_items(eval_args[0].clone())?
+                    // Insertion sort (stable, handles fallible comparison cleanly).
+                    let sorted: Vec<JpVal> = []
+                    for item in items {
+                        sorted.push(item.clone())
+                        let j = sorted.len() - 1
+                        while j > 0 {
+                            let ord = jp_cmp_val(sorted[j - 1].clone(), sorted[j].clone())?
+                            if ord is .Greater {
+                                let tmp = sorted[j - 1].clone()
+                                sorted[j - 1] = sorted[j].clone()
+                                sorted[j] = tmp
+                                j -= 1
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    .Ok(.List { items: sorted })
+                }
+                "any" => {
+                    if eval_args.len() != 1 { return .Err("any() expects 1 argument") }
+                    let items = jp_iter_items(eval_args[0].clone())?
+                    for it in items {
+                        if jp_truthy(it.clone()) { return .Ok(.Bool { value: true }) }
+                    }
+                    .Ok(.Bool { value: false })
+                }
+                "all" => {
+                    if eval_args.len() != 1 { return .Err("all() expects 1 argument") }
+                    let items = jp_iter_items(eval_args[0].clone())?
+                    for it in items {
+                        if !jp_truthy(it.clone()) { return .Ok(.Bool { value: false }) }
+                    }
+                    .Ok(.Bool { value: true })
+                }
+                _ => .Err("unknown function '$name'")
+            }
+        }
+        .GenCall { name, elem, var_name, iter, cond } => {
+            let seq = jp_iter_items(jp_eval_node(nodes, iter, env)?)?
+            match name {
+                "next" => {
+                    for item in seq {
+                        let sub = jp_env_with(env, var_name.clone(), item.clone())
+                        let keep = match cond {
+                            .Some(cid) => jp_truthy(jp_eval_node(nodes, cid, sub)?)
+                            .None => true
+                        }
+                        if keep {
+                            return jp_eval_node(nodes, elem, sub)
+                        }
+                    }
+                    .Err("StopIteration")
+                }
+                "any" => {
+                    for item in seq {
+                        let sub = jp_env_with(env, var_name.clone(), item.clone())
+                        let keep = match cond {
+                            .Some(cid) => jp_truthy(jp_eval_node(nodes, cid, sub)?)
+                            .None => true
+                        }
+                        if keep {
+                            if jp_truthy(jp_eval_node(nodes, elem, sub)?) {
+                                return .Ok(.Bool { value: true })
+                            }
+                        }
+                    }
+                    .Ok(.Bool { value: false })
+                }
+                "all" => {
+                    for item in seq {
+                        let sub = jp_env_with(env, var_name.clone(), item.clone())
+                        let keep = match cond {
+                            .Some(cid) => jp_truthy(jp_eval_node(nodes, cid, sub)?)
+                            .None => true
+                        }
+                        if keep {
+                            if !jp_truthy(jp_eval_node(nodes, elem, sub)?) {
+                                return .Ok(.Bool { value: false })
+                            }
+                        }
+                    }
+                    .Ok(.Bool { value: true })
+                }
+                _ => .Err("generator expression unsupported for '$name'")
+            }
+        }
+        .UnaryNeg { expr } => {
+            match jp_eval_node(nodes, expr, env)? {
+                .Int { value } => .Ok(.Int { value: -value })
+                .Float { value, text } => .Ok(.Float { value: -value, text: "-$text" })
+                _ => .Err("unary '-' requires a number")
+            }
+        }
+        .UnaryNot { expr } => {
+            let v = jp_eval_node(nodes, expr, env)?
+            .Ok(.Bool { value: !jp_truthy(v) })
+        }
+        .Add { left, right } => {
+            let lv = jp_eval_node(nodes, left, env)?
+            let rv = jp_eval_node(nodes, right, env)?
+            match lv {
+                .List { items: li } => {
+                    let .List { items: ri } = rv else {
+                        return .Err("can only concatenate list to list")
+                    }
+                    let out = li.clone()
+                    for x in ri { out.push(x.clone()) }
+                    .Ok(.List { items: out })
+                }
+                .Str { value: ls } => {
+                    let .Str { value: rs } = rv else {
+                        return .Err("can only concatenate str to str")
+                    }
+                    .Ok(.Str { value: "$ls$rs" })
+                }
+                .Int { value: li } => match rv {
+                    .Int { value: ri } => .Ok(.Int { value: li + ri })
+                    .Float { value: rf, .. } => {
+                        let s = li.to_f64() + rf
+                        .Ok(.Float { value: s, text: "$s" })
+                    }
+                    _ => .Err("unsupported operands for '+'")
+                }
+                .Float { value: lf, .. } => match jp_as_f64(rv) {
+                    .Some(rf) => {
+                        let s = lf + rf
+                        .Ok(.Float { value: s, text: "$s" })
+                    }
+                    .None => .Err("unsupported operands for '+'")
+                }
+                _ => .Err("unsupported operands for '+'")
+            }
+        }
+        .Sub { left, right } => {
+            let lv = jp_eval_node(nodes, left, env)?
+            let rv = jp_eval_node(nodes, right, env)?
+            if lv is .Int { value: li } {
+                if rv is .Int { value: ri } {
+                    return .Ok(.Int { value: li - ri })
+                }
+            }
+            if jp_as_f64(lv) is .Some(lf) {
+                if jp_as_f64(rv) is .Some(rf) {
+                    let d = lf - rf
+                    return .Ok(.Float { value: d, text: "$d" })
+                }
+            }
+            .Err("unsupported operands for '-'")
+        }
+        .And { left, right } => {
+            let lv = jp_eval_node(nodes, left, env)?
+            if !jp_truthy(lv.clone()) {
+                return .Ok(lv)
+            }
+            jp_eval_node(nodes, right, env)
+        }
+        .Or { left, right } => {
+            let lv = jp_eval_node(nodes, left, env)?
+            if jp_truthy(lv.clone()) {
+                return .Ok(lv)
+            }
+            jp_eval_node(nodes, right, env)
+        }
+        .Compare { first, ops, rhs } => {
+            let prev = jp_eval_node(nodes, first, env)?
+            for i in 0..ops.len() {
+                let cur = jp_eval_node(nodes, rhs[i], env)?
+                let ok = jp_apply_cmp(ops[i], prev, cur.clone())?
+                if !ok {
+                    return .Ok(.Bool { value: false })
+                }
+                prev = cur
+            }
+            .Ok(.Bool { value: true })
+        }
+    }
+}
+
+/// Evaluates `expr` with `d` bound to the parsed `json_text`, returning the printed output string.
+pub fn jp_pick(json_text: str, expr: str) -> Result<str, str> {
+    let parsed = std.json.Value.parse(json_text) catch {
+        err => return .Err("invalid JSON: ${err.format()}")
+    }
+    let root = jp_from_json(parsed)
+    let tokens = jp_lex(expr)?
+    let p = JpParser { tokens, pos: 0, nodes: [] }
+    let root_id = p.parse_expr()?
+    if !(p.peek().kind is .Eof) {
+        return .Err("unexpected trailing token at position ${p.peek().pos}")
+    }
+    let env = Map.new<str, JpVal>()
+    env.insert("d", root)
+    let res = jp_eval_node(p.nodes.view_of(), root_id, env)?
+    .Ok(jp_format_print(res))
+}
+
+/// CLI entrypoint for `drive-tools json-pick <expr>`.
+pub fn run_json_pick(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: drive-tools json-pick EXPR")
+        return 2
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch {
+        err => {
+            std.sys.Stdio.eprintln("json-pick: read stdin failed: ${err.kind.message()}")
+            return 1
+        }
+    }
+    let text = bytes.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("json-pick: stdin is not valid UTF-8")
+            return 1
+        }
+    }
+    match jp_pick(text, args[0]) {
+        .Ok(out) => {
+            println_out(out)
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("json-pick: $msg")
+            1
+        }
+    }
+}

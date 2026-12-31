@@ -1,0 +1,454 @@
+namespace drive
+
+// Writes a text and presses keys on Windows. An app behind others gets messages for its control with the keyboard: `WM_CHAR` for each sign,
+// and `WM_KEYDOWN` with `WM_KEYUP` for a key. Toolkits that hear only the person's own keyboard get a text through UI Automation. In front,
+// `SendInput` types as the person does. That a sign goes as `WM_CHAR` follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-windows/src/input/keyboard.rs).
+
+/// The work of writing one text or of pressing one key, and what came of it.
+pub struct WinWriter {
+    t: Aim
+    way: Way
+    /// The window that gets the text. On the desktop, the one in front at the start.
+    window: u64
+    /// Milliseconds between two characters.
+    gap: u64
+    pub field: WinField
+    /// The objects that end with this work.
+    own: Vec<u64> = []
+    /// True when a Tab inside the text left the field.
+    left: bool = false
+    /// True when the app did not answer in time, so it can take a text later.
+    late: bool = false
+    pub out: Typed = Typed {}
+}
+
+/// How long the steps of a slow text hold the input of all agents, in milliseconds.
+const WIN_SLICE: u64 = 300
+/// How many characters go out before the field has to show some of them. A queue of Windows holds 10,000 messages.
+const WIN_PART: u64 = 400
+/// From how many characters on a field of Windows itself gets the text as one piece, as a paste does. An app that looks at its whole text
+/// after each sign needs half a minute for some thousands of them.
+const WIN_LONG: u64 = 1000
+/// How long a field may show nothing new, in nanoseconds.
+const WIN_FIELD_WAIT: u64 = 8_000_000_000
+
+pub fn type_on_windows(a: Args, d: Desk, c: Caller, text: str, delay: i64) -> Reply needs { World } {
+    let k = key_aim(a, d, c) catch { Refused { reply } => return reply }
+    defer { k.t.close() }
+    let seen = d.watch(a, c, k.t.pid)
+    let ms = std.f64.min(300.0 + std.text.char_count(text).to_f64() * 8.0, 4000.0)
+    let job = windows_writer(d, mut k, .Text, ms, delay.to_u64()) catch { Refused { reply } => return k.told(reply) }
+    defer { job.close() }
+    if job.field.el != 0 && !job.field.takes_text() { return k.told(no_text_there(job.field)) }
+    if job.field.el == 0 && !job.field.is_terminal() && !job.is_open() { return k.told(no_text_there(job.field)) }
+    if job.is_quiet() && !job.field.node.able.contains("set_value") { return k.told(refuse("background_unavailable", "${job.field.kit} drew ${job.field.who()}, and it takes a text only from the person's own keyboard. Nothing was typed.", "When the person agrees that the window comes to the front, send the call again with delivery_mode \"foreground\".")) }
+    if job.is_quiet() && (text.contains("\t") || (text.contains("\n") && !job.field.is_multi())) { return k.told(refuse("background_unavailable", "${job.field.kit} drew this window, and it hears only the person's own keyboard. The text goes in without a keyboard, but its Tab or Return does not. Nothing was typed.", "Send the text without them, or send the call again with delivery_mode \"foreground\" if the person agrees that the window comes to the front.")) }
+    job.run(d, c, text)
+    let done = typed_done(job.out, text) catch { Refused { reply } => return k.told(reply) }
+    done.aimed(k.t, a)
+    done.foreground = k.way == .InFront
+    if job.left { return d.report(seen, move done) }
+    if done.effect == .SuspectedNoop || (done.effect == .Partial && job.out.sent < std.text.char_count(text)) { if k.way == .Behind { done.stronger = "foreground"; done.because = if done.effect == .Partial { "delivery_failed" } else { "suspected_noop" } } }
+    d.report(seen, move done)
+}
+
+priv fn no_text_there(f: WinField) -> Reply {
+    refuse("background_unavailable", "${if f.el == 0 { "No control of this window has the keyboard" } else { "${f.who()} takes no text" }}, so typed letters would select items or run commands. Nothing was typed.", "Send the element_token of a text field, or x and y of its place.").because("no_focused_text_input")
+}
+
+/// Whether the app names no control at all, so that nobody knows where its keyboard is.
+priv fn WinWriter.is_open(w: WinWriter) -> bool needs { Panes, System } {
+    let k = System.kit()
+    let top = k.of_window(w.window)
+    if top == 0 { return true }
+    defer { com_drop(top) }
+    let some = k.below(top) ?? return true
+    let bare = !some.any({ one => !win_node(one, 1).kind.contains("TitleBar") })
+    for one in some { com_drop(one) }
+    bare
+}
+
+/// Whether the text goes in without the keyboard.
+priv fn WinWriter.is_quiet(w: WinWriter) -> bool { w.way == .Behind && !w.field.kit.is_empty() && !w.field.is_terminal() }
+
+/// Gives the target the keyboard, and finds the control that has it then. Every action with keys begins so.
+pub fn windows_writer(d: Desk, mut k: KeyAim, act: Act, ms: f64, gap: u64) -> WinWriter needs { Ground, Panes } fails { Refused } {
+    let kit = System.kit()
+    let w = WinWriter { t: k.t.clone(), way: k.way, window: k.t.id.to_u64(), gap, field: WinField {} }
+    if k.t.desktop { w.window = Win.front() }
+    if k.t.row is .Some(row) {
+        let f = kit.field_at(row.el, w.window)
+        if f.el == 0 { fail Refused { reply: refuse("stale_element_token", "${k.t.who()} is gone. Nothing was sent.", "Read the window again and use a new token.") } }
+        if !f.node.enabled { fail Refused { reply: refuse("element_disabled", "${k.t.who()} is disabled, so nothing was sent.", "Do first what the app needs to enable it, then read the window again.") } }
+        // Before the keyboard moves: a control that takes no text keeps what it shows.
+        if act == .Text && !f.takes_text() { fail Refused { reply: no_text_there(f) } }
+        d.lead(k.t, act, ms, 0.0)
+        com_keep(f.el)
+        w.own.push(f.el)
+        w.field = f
+        if w.is_quiet() && act == .Text {
+            // A cursor at the start is one that nobody placed: the text follows the old one, as for a person who clicks behind it.
+            let new = w.field.range is .Some(r) && r.at == 0 && !has_keys(w.window, w.field.el, 0, 0)
+            if new { w.field.range = .Some(TextRange { at: units_in(w.field.value ?? ""), len: 0 }) }
+            return w
+        }
+        let sent = d.act_on_windows(k.t, k.way, false) { .Ok(w.field.take_keys(k.t)) } catch { Refused { reply } => { w.close(); fail Refused { reply: reply } } }
+        if !sent.answer { let who = w.field.who(); w.close(); fail Refused { reply: refuse("target_focus_unconfirmed", "$who did not take the keyboard. Nothing was sent.", "Click its position with x and y, then send the call again without a target control.") } }
+        k.t = k.t.under_way()
+        w.t = k.t.clone()
+        return w
+    }
+    if k.spot {
+        d.lead(k.t, .Click, RING_MS, 0.0)
+        let p = Press { button: .Left, count: 1 }
+        let went = try d.act_on_windows(k.t, k.way, true) { try {
+            d.apart(k.t.id, k.t.at, 1)
+            if k.way == .Behind { let _ = p.post(k.t)? } else { click_as_person(k.t.at, p) }
+            d.with { mut st => st.clicked = .Some((k.t.id, k.t.at, 1, std.sys.Clock.now())) }
+            true
+        } }
+        if went is .Err(no) { w.close(); fail Refused { reply: no.reply } }
+        k.clicked = true
+        k.t = k.t.under_way()
+        w.t = k.t.clone()
+        std.sys.Clock.sleep(std.time.millis(80))
+    }
+    w.find()
+    if !k.spot { d.lead(k.t, act, ms, 0.0) }
+    w
+}
+
+/// Lets all controls go that this work looked at.
+pub fn WinWriter.close(w: WinWriter) needs { WinCore, WinCall } { for one in w.own.clone() { com_drop(one) } }
+
+/// Looks which control of the window has the keyboard now.
+priv fn WinWriter.find(mut w: WinWriter) needs { Panes, System } {
+    if w.t.desktop { w.window = Win.front() }
+    w.field = System.kit().keyed_in(w.window)
+    if w.field.el != 0 { w.own.push(w.field.el) }
+}
+
+/// A key on its way: its number, and the modifier keys around it.
+@derive(Copy)
+pub struct WinKey { pub code: u64, pub flags: u64 = 0 }
+
+/// Presses a key in a window behind others.
+pub fn post_key(pane: u64, key: WinKey) -> bool needs { Win, WinCore } {
+    let alt = key.flags & KEY_OPTION != 0 && key.flags & KEY_CTRL == 0
+    let (down, up): (u32, u32) = if alt || key.code == 0x12 { (0x104, 0x105) } else { (0x100, 0x101) }
+    let more: u64 = 1 | ((Win.scan(key.code.to_u32(), 0, layout_of(pane)).to_u64() & 0xFF) << 16) | (if is_far_key(key.code) { 0x100_0000u64 } else { 0 }) | (if alt { 0x2000_0000u64 } else { 0 })
+    with_keys(pane, key.flags, 4) { Win.post(pane, down, key.code, more) != 0 && Win.post(pane, up, key.code, more | 0xC000_0000) != 0 }
+}
+
+/// Presses a key with the person's own keyboard.
+priv fn key_as_person(key: WinKey) needs { Win } {
+    let all: Vec<u64> = []
+    let around = held_keys(key.flags).filter({ one => one < 0xA0 })
+    for one in around { for x in key_input(one, false) { all.push(x) } }
+    for x in key_input(key.code, false) { all.push(x) }
+    for x in key_input(key.code, true) { all.push(x) }
+    for i in 0..around.len() { for x in key_input(around[around.len() - 1 - i], true) { all.push(x) } }
+    send_input(all)
+}
+
+/// How the way of a text ended: all of it went out, the app lost the front, or it stopped to take its messages.
+@derive(Copy, Eq)
+pub enum SignsEnd { Through, Elsewhere, Silent }
+
+/// One step of the way of a unit: it goes out as the start of a sign or as the second half of one, and then the app works it off.
+@derive(Copy, Eq)
+pub enum SignStep { Start, Second, Rest }
+
+/// Sends a text unit by unit, and says how many signs went out. `step` does one step. It is false for `Start` when the app is not in front
+/// any more, and for `Rest` when the app did not take the unit in time.
+pub fn one_by_one(units: Vec<u16>, step: (u16, SignStep) -> bool) -> (u64, SignsEnd) {
+    let signs: u64 = 0
+    for u in units {
+        let second = u >= 0xDC00 && u < 0xE000
+        if !step(u, if second { .Second } else { .Start }) { return (signs, .Elsewhere) }
+        if !second { signs += 1 }
+        if !step(u, .Rest) { return (signs, .Silent) }
+    }
+    (signs, .Through)
+}
+
+/// How long an app may take for one sign, in milliseconds.
+const SIGN_WAIT_MS: u64 = 3000
+/// How often an app has to ask for a message until it has worked off a sign: for the key down, the character that it makes of it, the key
+/// up, and once more.
+const SIGN_TURNS: u64 = 4
+/// The rest between two of these questions, in nanoseconds. One look of the app for a message can answer two that come right after each other.
+const SIGN_REST_NS: u64 = 250_000
+/// How long the next sign waits for an app that answers but does not paint, in nanoseconds.
+const PAINT_WAIT_NS: u64 = 300_000_000
+
+/// Types signs with the person's own keyboard. A sign needs no key of its own: Windows gives it to the app as it is, in a key with the name
+/// VK_PACKET. Windows keeps only the sign of the last such key that an app has read. An app that reads several of them before it turns the
+/// first one into a character writes the last sign again and again. So the next sign goes out only when the app is through with this one.
+/// That several of these keys in the queue do so was found by Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; pull request 9525).
+priv fn signs_as_person(units: Vec<u16>, window: u64, gap: u64) -> (u64, SignsEnd) needs { Win, WinCore, std.sys.Clock } {
+    one_by_one(units) { u, step =>
+        if step != .Rest {
+            // The two halves of one sign stay together.
+            if step == .Start && Win.front() != window { return false }
+            for up in [false, true] { send_input(if u == 10 { key_input(13, up) } else { [1u64, (u.to_u64() << 16) | ((if up { 6u64 } else { 4 }) << 32), 0, 0, 0] }) }
+            return true
+        }
+        let pane = keyed_pane(window)
+        let asked = if pane == 0 { window } else { pane }
+        // Windows lets an app paint only when no key and no character waits. So one stained pixel that is clean again proves that the sign is in.
+        let corner: Vec<i32> = [0, 0, 1, 1]
+        let stained = Win.stain(asked, corner, 0) != 0
+        let turns: u64 = 0
+        let late = std.sys.Clock.now() + PAINT_WAIT_NS
+        while turns < SIGN_TURNS || (stained && Win.unpainted(asked, mut corner, 0) != 0 && std.sys.Clock.now() < late) {
+            turns += 1
+            if !pane_answers(asked, SIGN_WAIT_MS) { return false }
+            // `nap` rests for 15 ms, and a text has many signs.
+            let until = std.sys.Clock.now() + SIGN_REST_NS
+            while std.sys.Clock.now() < until {}
+        }
+        if gap > 0 { WinCore.nap(gap.to_u32()) }
+        true
+    }
+}
+
+/// Sends signs, or one key, to the control with the keyboard. False when the keyboard is elsewhere now.
+priv fn WinWriter.send(mut w: WinWriter, d: Desk, text: str, key: Option<WinKey>) -> bool needs { Ground, Panes } {
+    let (window, gap, behind) = (w.window, w.gap, w.way == .Behind)
+    let f = w.field.clone()
+    let own = if f.pane == window { 0u64 } else { f.pane }
+    let units: Vec<u16> = Vec.new()
+    std.utf16.utf8_to_utf16_into(text, mut units)
+    let went: (u64, SignsEnd) = (0, .Through)
+    let sent = d.act_on_windows(w.t, w.way, false) { try {
+        // Between two parts the person or another agent can put the keyboard into another control, and the rest would land there.
+        if f.el != 0 && !has_keys(window, f.el, own, 300) { return .Ok(false) }
+        if !behind && Win.front() != window { return .Ok(false) }
+        if key is .Some(one) {
+            if !behind { key_as_person(one); WinCore.nap(15); return .Ok(true) }
+            if !post_key(f.pane, one) && Win.lives(f.pane) != 0 { if Win.post(f.pane, 0, 0, 0) == 0 { fail walled_refusal(w.t) } }
+            return .Ok(true)
+        }
+        if !behind { went = signs_as_person(units, window, gap); return .Ok(went.1 == .Through) }
+        for u in units {
+            // Chromium hears a line break only as the key.
+            if !(if u == 10 { post_key(f.pane, WinKey { code: 13 }) } else { Win.post(f.pane, 0x102, u.to_u64(), 1) != 0 }) { if Win.lives(f.pane) == 0 { return .Ok(false) }; fail walled_refusal(w.t) }
+            if gap > 0 && !(u >= 0xD800 && u < 0xDC00) { WinCore.nap(gap.to_u32()) }
+        }
+        let _ = drained(f.pane, 4)
+        true
+    } } catch { Refused { reply } => { w.out.fault = .Some(reply); return false } }
+    w.t = w.t.under_way()
+    if !sent.answer { w.out.sent += went.0; w.out.hangs = went.1 == .Silent }
+    sent.answer
+}
+
+/// Whether a field of Windows itself takes this text as one piece. The message for it passes by the greatest length of the field.
+priv fn has_room(f: WinField, part: str) -> bool needs { Win } {
+    if !is_old_field(pane_class(f.pane)) { return false }
+    // EM_GETLIMITTEXT
+    let most = ask_old(f.pane, 0xD5, 0, 0) ?? return false
+    units_in(f.value ?? "") + units_in(part) + std.text.split(part, "\n").len().to_i64() <= most
+}
+
+/// Puts a long text at the caret of a field of Windows itself, in the place of what is selected.
+priv fn WinWriter.paste(mut w: WinWriter, d: Desk, text: str) -> bool needs { Ground, Panes } {
+    let (window, f) = (w.window, w.field.clone())
+    let units = wide(text.replace("\n", "\r\n"))
+    let (t, late) = (w.t.clone(), false)
+    let sent = d.act_on_windows(t, w.way, false) {
+        if !has_keys(window, f.el, if f.pane == window { 0u64 } else { f.pane }, 300) { return .Ok(false) }
+        // EM_REPLACESEL, and the person can take it back.
+        let answer: u64 = 0
+        if Win.ask_text(f.pane, 0xC2, 1, mut units, 2, 5000, mut answer) != 0 { return .Ok(true) }
+        if Win.lives(f.pane) == 0 { return .Ok(false) }
+        if Win.post(f.pane, 0, 0, 0) == 0 { return .Err(walled_refusal(t)) }
+        late = true
+        .Ok(true)
+    } catch { Refused { reply } => { w.out.fault = .Some(reply); return false } }
+    w.t = w.t.under_way()
+    w.late = late
+    sent.answer
+}
+
+/// Presses one key.
+pub fn WinWriter.press(mut w: WinWriter, d: Desk, key: WinKey) -> bool needs { Ground, Panes } { w.send(d, "", .Some(key)) }
+
+/// Whether the keyboard goes to another control within this time.
+priv fn WinWriter.leaves(mut w: WinWriter, ms: u64) -> bool needs { Ground, Panes } {
+    let k = System.kit()
+    let old = w.field.clone()
+    let text = old.held()
+    comes_true(ms * 1_000_000, 20) { w.find(); (w.field.el != 0 && !k.is_same(old.el, w.field.el)) || old.held() != text } && !k.is_same(old.el, w.field.el)
+}
+
+/// What the last key changed, in words, or nothing. The control says it itself. The window has to say when the keyboard went elsewhere.
+pub fn WinWriter.change(mut w: WinWriter, ms: u64) -> str needs { Ground, Panes } {
+    let k = System.kit()
+    let old = w.field.clone()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        if old.el != 0 {
+            let said = old.change(k)
+            if !said.is_empty() { return said }
+        }
+        if Win.lives(w.window) == 0 { return "" }
+        w.find()
+        if w.field.el != 0 && !k.is_same(old.el, w.field.el) { return if old.el == 0 { "" } else { "$KEYS_MOVED${w.field.who()} now" } }
+        if std.sys.Clock.now() > until { return "" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// How a control differs from what it was, in words.
+priv fn WinField.change(f: WinField, k: WinKit) -> str needs { Panes } {
+    let n = k.node_now(f.el) ?? return ""
+    let now = f.held()
+    if now != f.value && now.is_some() {
+        if f.is_secret() { return "the hidden text changed" }
+        let (was, holds) = (f.value.clone() ?? "", now.clone() ?? "")
+        if f.takes_text() { return "$TEXT_CHANGED${std.text.char_count(holds)} characters now, and had ${std.text.char_count(was)}" }
+        return "the value of ${f.who()} is $holds now, and was $was"
+    }
+    if n.value != f.node.value && !f.is_secret() && !n.value.is_empty() { return "the value of ${f.who()} is ${short_text(n.value)} now, and was ${short_text(f.node.value)}" }
+    if n.checked != f.node.checked { return if n.checked == "true" { "it is on now, and was off" } else { "it is off now, and was on" } }
+    if n.chosen != f.node.chosen { return if n.chosen == "true" { "it is selected" } else { "it is not selected any more" } }
+    if n.opened != f.node.opened { return if n.opened == "true" { "it is open" } else { "it is closed" } }
+    if f.range is .Some(was) { if picked_range(f.el, now) is .Some(r) { if r != was { return if r.len > 0 { "${r.len} characters are selected now" } else { "the text cursor moved" } } } }
+    ""
+}
+
+/// Writes the text into the field, and goes on where a Tab or a Return leads.
+priv fn WinWriter.run(mut w: WinWriter, d: Desk, c: Caller, text: str) needs { Ground, Panes } {
+    let rest = text.replace("\r\n", "\n").replace("\r", "\n")
+    while !rest.is_empty() && w.out.fault.is_none() {
+        let f = w.field.clone()
+        w.out.who = f.who()
+        w.out.secret = f.is_secret()
+        let multi = f.is_multi() || f.is_terminal()
+        let (part, tail, key) = split_run(rest, multi, multi && !f.is_web())
+        if !part.is_empty() && !w.put(d, c, part) { break }
+        w.out.draft = f.draft_hint()
+        if key == 0 { return }
+        if w.field.el != 0 { w.field = System.kit().field_at(w.field.el, w.window) }
+        if !w.press(d, WinKey { code: if key == KEY_TAB { 9 } else { 13 } }) { w.out.stop("the keyboard was in another place before ${key_word(key)}"); return }
+        w.out.sent += 1
+        let draft = !w.out.draft.is_empty()
+        w.out.draft = ""
+        rest = tail
+        let change = w.change(if rest.is_empty() { 200 } else { 100 })
+        // A page tells its new selection first, and only after a while where the keyboard went.
+        if f.is_web() && multi && key == KEY_TAB && !rest.is_empty() && !change.starts_with(KEYS_MOVED) && w.leaves(500) { change = "$KEYS_MOVED${w.field.who()} now" }
+        w.out.commit = if !draft { w.out.commit.clone() } else if change.starts_with(KEYS_MOVED) { "committed" } else { "unproven" }
+        if rest.is_empty() {
+            if change.is_empty() { w.out.lower(.Unverifiable); w.out.hint = "Read the window to see what ${key_word(key)} did." } else { w.out.add(change) }
+            return
+        }
+        // An editor in a page writes a tab for the key Tab, and a plain area leaves the field.
+        if f.is_web() && multi && key == KEY_TAB && change.starts_with(KEYS_MOVED) {
+            w.left = true
+            w.out.stop("this page uses the key Tab to leave the field, and ${w.field.who()} has the keyboard now")
+            w.out.hint = "${w.out.hint} A text with tabs gets into such a field over the clipboard: clipboard_write, a click into the field, then ctrl+v."
+            return
+        }
+        if w.field.el != 0 && !w.field.takes_text() { w.out.stop("after ${key_word(key)} the keyboard is in no text field"); return }
+    }
+}
+
+/// Writes one part into the field, and looks whether it came. False when the rest must not follow.
+priv fn WinWriter.put(mut w: WinWriter, d: Desk, c: Caller, part: str) -> bool needs { Ground, Panes } {
+    let count = std.text.char_count(part)
+    if w.out.is_too_long(part, count * w.gap) { w.out.stop("the text is too long for one call"); return false }
+    let before = w.field.clone()
+    let quiet = w.is_quiet()
+    w.out.route = if quiet { .Accessibility } else if w.way == .Behind { .Events } else { .Global }
+    let sent = w.out.sent
+    let tells = before.value.is_some()
+    let whole = w.way == .Behind && !quiet && w.gap == 0 && count >= WIN_LONG && has_room(before, part)
+    // Nobody can read what a hidden text holds, so a second part would take the place of the first one.
+    let each = std.num.min(if w.gap == 0 || (quiet && w.out.secret) { count } else { std.num.max(WIN_SLICE / w.gap, 1) }, if quiet || whole { count } else { WIN_PART })
+    let shown = before.value.clone()
+    let rest = part.clone()
+    while !rest.is_empty() {
+        let (some, more) = first_signs(rest, each)
+        if d.over(c) { w.out.stop("the call was cancelled"); return false }
+        let went = if quiet { w.insert(d, some) } else if whole { w.paste(d, some) } else { w.send(d, some, .None) }
+        if !went { w.out.stop(if w.out.hangs { "the app stopped to answer" } else { "the keyboard left ${before.who()}" }); return false }
+        w.out.sent += std.text.char_count(some)
+        rest = more
+        if tells && !quiet && !rest.is_empty() {
+            let now = shown.clone()
+            let _ = comes_true(WIN_FIELD_WAIT, 20) { now = before.held(); now != shown }
+            if now == shown { break }
+            shown = now
+        }
+        if quiet && w.gap > 0 && !rest.is_empty() { std.sys.Clock.sleep(std.time.millis((w.gap * each).to_i64())) }
+    }
+    let (how, now) = before.settle(part)
+    if w.late && how != .Whole {
+        w.out.sent = sent + count
+        w.out.lower(.Unverifiable)
+        w.out.hint = "The app did not answer in time, so it can take the text later. Read the window before you send it again."
+        return false
+    }
+    if !rest.is_empty() {
+        w.out.stop("${before.who()} stopped taking text")
+        w.out.add(if w.out.secret { "" } else { text_words(now) })
+        return false
+    }
+    w.out.sent = sent
+    let good = w.out.judge(part, how, now, before.is_terminal())
+    if quiet && w.out.secret { w.out.hint = "The field hides its text, and without the keyboard a text takes the place of all that it held. Send the whole password with one call. Then look at what the app says about it." }
+    good
+}
+
+/// Puts signs into the field through UI Automation, which knows only its whole text.
+priv fn WinWriter.insert(mut w: WinWriter, d: Desk, some: str) -> bool needs { Ground, Panes } {
+    let f = w.field.clone()
+    let whole = f.held() ?? ""
+    let place = f.range ?? TextRange { at: units_in(whole), len: 0 }
+    let next = put_text(whole, place, some) ?? "$whole$some"
+    let (t, late) = (w.t.clone(), false)
+    let did = d.act_on_windows(t, w.way, false) {
+        let way = element_way(f.el, .Value)
+        if way == 0 { return .Ok(false) }
+        defer { com_drop(way) }
+        let units = wide(next)
+        let text = WinCom.new_text(units, (units.len() - 1).to_u32())
+        defer { WinCom.free_text(text) }
+        let why = WinCall.put_long(slot(way, 3), way, text)
+        late = is_late(why)
+        .Ok(why >= 0 || late)
+    } catch { Refused { reply } => { w.out.fault = .Some(reply); return false } }
+    w.t = w.t.under_way()
+    w.late = late
+    let at = place.at + units_in(some)
+    w.field.range = .Some(TextRange { at, len: 0 })
+    // Such a field forgets its text cursor when it gets a new text, and the next text would go before this one.
+    if did.answer && !f.is_secret() { put_cursor(f.el, next, at) }
+    did.answer
+}
+
+/// Waits until the field shows what came of a text. An app that works through a long text gets time as long as something moves.
+priv fn WinField.settle(before: WinField, part: str) -> (Landing, Option<str>) needs { Panes, std.sys.Clock } {
+    if before.value.is_none() { return (.Unknown, .None) }
+    let quiet: u64 = if std.text.char_count(part) > 50 { WIN_FIELD_WAIT } else if before.is_web() { 3_000_000_000 } else { 500_000_000 }
+    let began = std.sys.Clock.now()
+    let moved = began
+    let last = before.value.clone()
+    loop {
+        let now = before.held()
+        let how = if before.is_secret() { hidden_landing(before.value, now, part) } else { landing(before.value, now, part, before.range) }
+        if how == .Whole || (before.is_secret() && how == .Unknown) {
+            // An app can take a text back right after it came.
+            std.sys.Clock.sleep(std.time.millis(60))
+            if before.held() == now { return (how, now) }
+            continue
+        }
+        if now != last { last = now.clone(); moved = std.sys.Clock.now() }
+        if std.sys.Clock.now() - moved > quiet || std.sys.Clock.now() - began > quiet + 10_000_000_000 { return (how, now) }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}

@@ -1,0 +1,872 @@
+namespace qt_apps
+
+@derive(Copy)
+priv enum WatchKind {
+    ButtonChecked
+    LineEditText
+    PlainText
+    ComboText
+    SliderValue
+    SpinValue
+    ListItems
+}
+
+@derive(std.Eq)
+priv enum WatchVal {
+    Bool(bool)
+    Str(str)
+    Int(i64)
+    Strs(Vec<str>)
+}
+
+priv struct WatchEntry {
+    id: str
+    widget: u64
+    kind: WatchKind
+    last: WatchVal
+}
+
+/// Deduplication key matching `donor_qt.py`: `(type, timestamp, nativeScanCode | globalPosition)`.
+@derive(Copy, std.Eq)
+priv struct SeenEvent {
+    event_type: i32
+    timestamp: u64
+    scan_code: u32
+    gx_bits: u64
+    gy_bits: u64
+}
+
+/// Fields captured from the active input event in `eventFilter` and attached to resulting control events.
+priv struct EventCause {
+    present: bool = false
+    has_pos: bool = false
+    x: f64 = 0.0
+    y: f64 = 0.0
+    screen_x: f64 = 0.0
+    screen_y: f64 = 0.0
+    button: Option<i64> = .None
+    clicks: Option<i64> = .None
+    modifiers: Vec<str> = []
+}
+
+/// Mutable state of `donor-qt`, owned in a `std.hot` box and driven by Qt 6 callbacks.
+priv struct DonorState {
+    page: str
+    log: AppLog
+    window: u64
+    status: u64
+    watches: Vec<WatchEntry> = []
+    seen: Option<SeenEvent> = .None
+    cause: EventCause = EventCause {}
+    clicks: i64 = 0i64
+    held: Vec<i64> = []
+}
+
+priv struct ChildCollector {
+    boxes: Vec<ControlBox> = []
+}
+
+priv fn DonorState.write_note(mut st: DonorState, active: bool, kind: str, event: str, fields: Vec<LogField>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Qt6 } {
+    st.log.note(active, kind, event, fields) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("cannot write the log ${st.log.path}")
+            Qt6.exit_now(3i32)
+        }
+    }
+}
+
+priv fn push_place_fields(mut fields: Vec<LogField>, window: u64) needs { Qt6, std.Unsafe } {
+    let title = take_qt_str(Qt6.widget_window_title(window))
+    let wid = Qt6.widget_win_id(window)
+    fields.push(f_str("window", title))
+    fields.push(f_uint("window_id", wid))
+}
+
+priv fn push_cause_fields(mut fields: Vec<LogField>, cause: EventCause) {
+    if !cause.present { return }
+    if cause.has_pos {
+        fields.push(f_real("x", cause.x))
+        fields.push(f_real("y", cause.y))
+        fields.push(f_real("screen_x", cause.screen_x))
+        fields.push(f_real("screen_y", cause.screen_y))
+    }
+    if cause.button is .Some(b) { fields.push(f_int("button", b)) }
+    if cause.clicks is .Some(c) { fields.push(f_int("clicks", c)) }
+    fields.push(f_strs("modifiers", cause.modifiers.clone()))
+}
+
+priv fn widget_id(start: u64) -> Option<str> needs { Qt6, std.Unsafe } {
+    let w = start
+    while w != 0u64 {
+        let name = take_qt_str(Qt6.widget_object_name(w))
+        if !name.is_empty() && !name.starts_with("qt_") {
+            return .Some(name)
+        }
+        w = Qt6.widget_parent_widget(w)
+    }
+    .None
+}
+
+priv fn name_widget(widget: u64, id: str, label: Option<str>) -> u64 needs { Qt6 } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(id)) is .Ok(c_id) {
+            Qt6.widget_set_object_name(widget, c_id)
+            Qt6.widget_set_accessible_identifier(widget, c_id)
+        }
+        if label is .Some(lbl) {
+            if !lbl.is_empty() {
+                if (try std.ffi.CStr.from_str(lbl)) is .Ok(c_lbl) {
+                    Qt6.widget_set_accessible_name(widget, c_lbl)
+                }
+            }
+        }
+    }
+    widget
+}
+
+priv fn read_list_items(lw: u64) -> Vec<str> needs { Qt6, std.Unsafe } {
+    let n = Qt6.list_widget_count(lw)
+    let out: Vec<str> = []
+    let i: i32 = 0i32
+    while i < n {
+        out.push(take_qt_str(Qt6.list_widget_item_text(lw, i)))
+        i += 1i32
+    }
+    out
+}
+
+priv fn read_watch(widget: u64, kind: WatchKind) -> WatchVal needs { Qt6, std.Unsafe } {
+    match kind {
+        .ButtonChecked => .Bool(Qt6.button_is_checked(widget) != 0i32)
+        .LineEditText => .Str(take_qt_str(Qt6.line_edit_text(widget)))
+        .PlainText => .Str(take_qt_str(Qt6.plain_text_edit_to_plain_text(widget)))
+        .ComboText => .Str(take_qt_str(Qt6.combo_box_current_text(widget)))
+        .SliderValue => .Int(Qt6.slider_value(widget).to_i64())
+        .SpinValue => .Int(Qt6.spin_box_value(widget).to_i64())
+        .ListItems => .Strs(read_list_items(widget))
+    }
+}
+
+priv fn watch_val_to_log(val: WatchVal) -> LogVal {
+    match val {
+        .Bool(b) => .Bool(b)
+        .Str(s) => .Str(s.clone())
+        .Int(n) => .Int(n)
+        .Strs(xs) => .Strs(xs.clone())
+    }
+}
+
+priv fn DonorState.watch(mut st: DonorState, id: str, widget: u64, kind: WatchKind) needs { Qt6, std.Unsafe } {
+    let initial = read_watch(widget, kind)
+    st.watches.push(WatchEntry { id: id.clone(), widget, kind, last: initial })
+}
+
+priv fn DonorState.control(mut st: DonorState, event: str, id: str, value: Option<LogVal>, more: Vec<LogField>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Qt6, std.Unsafe } {
+    let active = Qt6.widget_is_active_window(st.window) != 0i32
+    let fields: Vec<LogField> = [f_str("control", id)]
+    push_place_fields(mut fields, st.window)
+    let status_suffix = ""
+    if value is .Some(v) {
+        status_suffix = " ${format_status_val(v)}"
+        fields.push(LogField { key: "value", val: clone_log_val(v) })
+    }
+    push_cause_fields(mut fields, st.cause)
+    for f in more {
+        fields.push(LogField { key: f.key.clone(), val: clone_log_val(f.val) })
+    }
+    st.write_note(active, "control", event, fields)
+    let status_text = "$event $id$status_suffix"
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(status_text)) is .Ok(c_text) {
+            Qt6.label_set_text(st.status, c_text)
+        }
+    }
+}
+
+priv fn clone_log_val(v: LogVal) -> LogVal {
+    match v {
+        .Str(s) => .Str(s.clone())
+        .Int(n) => .Int(n)
+        .UInt(n) => .UInt(n)
+        .Real(r) => .Real(r)
+        .Bool(b) => .Bool(b)
+        .Strs(xs) => .Strs(xs.clone())
+        .Ints(xs) => .Ints(xs.clone())
+        .Controls(bs) => {
+            let out: Vec<ControlBox> = []
+            for b in bs {
+                out.push(ControlBox { id: b.id.clone(), x: b.x, y: b.y, w: b.w, h: b.h })
+            }
+            .Controls(move out)
+        }
+    }
+}
+
+priv fn DonorState.look(mut st: DonorState) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Qt6, std.Unsafe } {
+    let i: u64 = 0u64
+    while i < st.watches.len() {
+        let now = read_watch(st.watches[i].widget, st.watches[i].kind)
+        if now != st.watches[i].last {
+            let id = st.watches[i].id.clone()
+            let log_v = watch_val_to_log(now)
+            st.watches[i].last = move now
+            st.control("change", id, .Some(move log_v), [])
+        }
+        i += 1u64
+    }
+}
+
+priv fn DonorState.action(mut st: DonorState, id: str, value: LogVal) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, Qt6, std.Unsafe } {
+    st.look()
+    st.control("action", id, .Some(clone_log_val(value)), [])
+}
+
+priv fn add_text_label(parent: u64, words: str, x: i32, y: i32) needs { Qt6 } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(words)) is .Ok(c_words) {
+            let lbl = Qt6.label_new(c_words, parent)
+            Qt6.widget_move(lbl, x, y)
+        }
+    }
+}
+
+priv fn add_button(parent: u64, handle: u64, title: str, id: str, x: i32, y: i32, w: i32, h: i32, label: Option<str>) -> u64 needs { Qt6 } {
+    let btn: u64 = 0u64
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(title)) is .Ok(c_title) {
+            btn = Qt6.push_button_new(c_title, parent)
+        }
+    }
+    let _ = name_widget(btn, id, label)
+    Qt6.widget_set_geometry(btn, x, y, w, h)
+    Qt6.button_connect_clicked(btn, Qt6.cb_button_clicked().raw(), handle)
+    btn
+}
+
+priv fn build_buttons(mut st: DonorState, p: u64, handle: u64) needs { Qt6, std.Unsafe } {
+    let _ = add_button(p, handle, "Donate", "donate", 20i32, 16i32, 120i32, 32i32, .None)
+    let dis = add_button(p, handle, "Disabled", "disabled", 150i32, 16i32, 120i32, 32i32, .None)
+    Qt6.widget_set_enabled(dis, 0i32)
+    let _ = add_button(p, handle, "Confirm", "confirm", 280i32, 16i32, 120i32, 32i32, .None)
+    let pin = add_button(p, handle, "Pin", "pin", 410i32, 16i32, 100i32, 32i32, .None)
+    Qt6.button_set_checkable(pin, 1i32)
+    st.watch("pin", pin, .ButtonChecked)
+    let _ = add_button(p, handle, "Save", "save-1", 20i32, 56i32, 120i32, 32i32, .None)
+    let _ = add_button(p, handle, "Save", "save-2", 150i32, 56i32, 120i32, 32i32, .None)
+    let _ = add_button(p, handle, "", "icon", 280i32, 56i32, 44i32, 32i32, .Some("Blood drop"))
+}
+
+priv fn add_text_field(mut st: DonorState, p: u64, handle: u64, id: str, label: str, y: i32, words: str) -> u64 needs { Qt6, std.Unsafe } {
+    add_text_label(p, label, 20i32, y + 6i32)
+    let f: u64 = 0u64
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(words)) is .Ok(c_words) {
+            f = Qt6.line_edit_new(c_words, p)
+        }
+    }
+    let _ = name_widget(f, id, .Some(label.clone()))
+    Qt6.widget_set_geometry(f, 140i32, y, 260i32, 28i32)
+    st.watch(id, f, .LineEditText)
+    Qt6.line_edit_connect_text_edited(f, Qt6.cb_text_edited().raw(), handle)
+    Qt6.line_edit_connect_editing_finished(f, Qt6.cb_editing_finished().raw(), handle)
+    f
+}
+
+priv fn build_text(mut st: DonorState, p: u64, handle: u64) needs { Qt6, std.Unsafe } {
+    let _ = add_text_field(mut st, p, handle, "full-name", "Full name", 12i32, "")
+    let pass = add_text_field(mut st, p, handle, "passcode", "Passcode", 46i32, "")
+    Qt6.line_edit_set_password_mode(pass)
+    let age = add_text_field(mut st, p, handle, "age", "Age", 80i32, "")
+    Qt6.line_edit_set_int_validator(age, 0i32, 120i32)
+    let _ = add_text_field(mut st, p, handle, "amount", "Amount", 114i32, "450")
+    let bday = add_text_field(mut st, p, handle, "birthday", "Birthday", 148i32, "")
+    Qt6.line_edit_set_input_mask(bday, c"99/99/9999;_")
+    let ro = add_text_field(mut st, p, handle, "read-only", "Read only", 182i32, "Cannot change")
+    Qt6.line_edit_set_read_only(ro, 1i32)
+    let dis = add_text_field(mut st, p, handle, "disabled-field", "Disabled field", 216i32, "Turned off")
+    Qt6.widget_set_enabled(dis, 0i32)
+    add_text_label(p, "Notes", 20i32, 256i32)
+    let notes = name_widget(Qt6.plain_text_edit_new(p), "notes", .Some("Notes"))
+    Qt6.widget_set_geometry(notes, 140i32, 256i32, 370i32, 140i32)
+    st.watch("notes", notes, .PlainText)
+}
+
+priv fn build_choices(mut st: DonorState, p: u64, handle: u64) needs { Qt6, std.Unsafe } {
+    let cold = name_widget(Qt6.check_box_new(c"Refrigerated", p), "refrigerated", .None)
+    Qt6.widget_set_geometry(cold, 20i32, 16i32, 160i32, 22i32)
+    st.watch("refrigerated", cold, .ButtonChecked)
+    Qt6.check_box_connect_toggled(cold, Qt6.cb_checkbox_toggled().raw(), handle)
+
+    let group = Qt6.button_group_new(p)
+    let kinds: Vec<(str, str, i32)> = [
+        ("Type A", "type-a", 0i32),
+        ("Type B", "type-b", 1i32),
+        ("Type O", "type-o", 2i32),
+    ]
+    for item in kinds {
+        let r: u64 = 0u64
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(item.0)) is .Ok(c_lbl) {
+                r = Qt6.radio_button_new(c_lbl, p)
+            }
+        }
+        let _ = name_widget(r, item.1, .None)
+        Qt6.widget_set_geometry(r, 20i32, 76i32 + item.2 * 28i32, 140i32, 22i32)
+        Qt6.button_set_checked(r, if item.2 == 0i32 { 1i32 } else { 0i32 })
+        Qt6.button_group_add_button(group, r)
+    }
+    Qt6.button_group_connect_clicked(group, Qt6.cb_radio_clicked().raw(), handle)
+
+    let rh = name_widget(Qt6.combo_box_new(p), "rh-factor", .Some("Rh factor"))
+    Qt6.combo_box_add_item(rh, c"Positive")
+    Qt6.combo_box_add_item(rh, c"Negative")
+    Qt6.combo_box_add_item(rh, c"Weak D")
+    Qt6.widget_set_geometry(rh, 290i32, 10i32, 160i32, 30i32)
+    st.watch("rh-factor", rh, .ComboText)
+    Qt6.combo_box_connect_text_changed(rh, Qt6.cb_combo_changed().raw(), handle)
+
+    let volume = name_widget(Qt6.slider_new_horizontal(p), "volume", .Some("Volume"))
+    Qt6.slider_set_range(volume, 0i32, 500i32)
+    Qt6.slider_set_value(volume, 250i32)
+    Qt6.widget_set_geometry(volume, 290i32, 118i32, 200i32, 24i32)
+    st.watch("volume", volume, .SliderValue)
+    Qt6.slider_connect_value_changed(volume, Qt6.cb_slider_changed().raw(), handle)
+
+    let bags = name_widget(Qt6.spin_box_new(p), "bags", .Some("Bags"))
+    Qt6.spin_box_set_range(bags, 0i32, 10i32)
+    Qt6.spin_box_set_value(bags, 2i32)
+    Qt6.widget_set_geometry(bags, 84i32, 178i32, 100i32, 30i32)
+    st.watch("bags", bags, .SpinValue)
+}
+
+priv fn build_scroll(p: u64, handle: u64) needs { Qt6 } {
+    let area = Qt6.scroll_area_new(p)
+    let inside = Qt6.widget_new(0u64)
+    Qt6.widget_set_fixed_size(inside, 180i32, 2400i32)
+    for i in 0..100i32 {
+        add_text_label(inside, "Line ${i + 1i32}", 8i32, i * 24i32 + 3i32)
+    }
+    Qt6.scroll_area_set_widget(area, inside)
+
+    let rows = Qt6.list_widget_new(p)
+    for i in 0..100i32 {
+        let text = "Row ${i + 1i32}"
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(text)) is .Ok(c_text) {
+                Qt6.list_widget_add_item(rows, c_text)
+            }
+        }
+    }
+    Qt6.list_widget_set_scroll_per_item(rows)
+
+    let _ = name_widget(area, "tall", .Some("Tall list"))
+    Qt6.widget_set_geometry(area, 20i32, 16i32, 220i32, 200i32)
+    Qt6.scroll_area_connect_vscroll(area, Qt6.cb_vscroll_changed().raw(), handle)
+
+    let _ = name_widget(rows, "rows", .Some("Rows"))
+    Qt6.widget_set_geometry(rows, 260i32, 16i32, 220i32, 200i32)
+    Qt6.scroll_area_connect_vscroll(rows, Qt6.cb_vscroll_changed().raw(), handle)
+}
+
+priv fn add_shelf(mut st: DonorState, p: u64, handle: u64, id: str, label: str, items: Vec<str>, x: i32) needs { Qt6, std.Unsafe } {
+    let rows = Qt6.shelf_new(
+        p,
+        Qt6.cb_shelf_drag_start().raw(),
+        Qt6.cb_shelf_drag_end().raw(),
+        Qt6.cb_shelf_drop().raw(),
+        handle,
+    )
+    let _ = name_widget(rows, id, .Some(label.clone()))
+    for item in items {
+        provide { std.mem.Arena } {
+            if (try std.ffi.CStr.from_str(item)) is .Ok(c_item) {
+                Qt6.list_widget_add_item(rows, c_item)
+            }
+        }
+    }
+    Qt6.widget_set_geometry(rows, x, 16i32, 220i32, 200i32)
+    st.watch(id, rows, .ListItems)
+}
+
+priv fn build_drag(mut st: DonorState, p: u64, handle: u64) needs { Qt6, std.Unsafe } {
+    add_shelf(mut st, p, handle, "shelf", "Shelf", ["Bag A", "Bag B", "Bag C", "Bag D", "Bag E"], 20i32)
+    add_shelf(mut st, p, handle, "fridge", "Fridge", ["Bag Z"], 270i32)
+}
+
+priv fn build_canvas(p: u64, handle: u64) needs { Qt6 } {
+    let c = Qt6.canvas_new(p, Qt6.cb_canvas_event().raw(), handle)
+    let _ = name_widget(c, "canvas", .Some("Canvas"))
+    Qt6.widget_set_geometry(c, 20i32, 16i32, 480i32, 240i32)
+}
+
+@c_fn("qt6_cb_focus_changed")
+fn cb_focus_changed(ctx: u64, now_widget: u64) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let ctrl_id = widget_id(now_widget) ?? "none"
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    let active = Qt6.widget_is_active_window(st.window) != 0i32
+                    let fields: Vec<LogField> = [f_str("control", ctrl_id)]
+                    push_place_fields(mut fields, st.window)
+                    st.write_note(active, "control", "focus", fields)
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_win_active")
+fn cb_win_active(ctx: u64, on: i32) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let active_on = on != 0i32
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    let active = Qt6.widget_is_active_window(st.window) != 0i32
+                    let win_fields: Vec<LogField> = []
+                    push_place_fields(mut win_fields, st.window)
+                    st.write_note(active, "window", if active_on { "key" } else { "resign_key" }, win_fields)
+                    st.write_note(active, "app", if active_on { "active" } else { "inactive" }, [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_input_event")
+fn cb_input_event(ctx: u64, ev: Qt6InputEvent) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let kind = match ev.event_type {
+                    QT_EV_DOWN | QT_EV_DBLCLICK => "mouse_down"
+                    QT_EV_UP => "mouse_up"
+                    QT_EV_MOVE => "mouse_move"
+                    QT_EV_SCROLL => "scroll"
+                    QT_EV_KEY_DOWN => "key_down"
+                    QT_EV_KEY_UP => "key_up"
+                    _ => return
+                }
+                let is_key = kind == "key_down" || kind == "key_up"
+                let seen_key = SeenEvent {
+                    event_type: ev.event_type
+                    timestamp: ev.timestamp
+                    scan_code: if is_key { ev.scan_code } else { 0u32 }
+                    gx_bits: if is_key { 0u64 } else { ev.screen_x.to_bits() }
+                    gy_bits: if is_key { 0u64 } else { ev.screen_y.to_bits() }
+                }
+                let key_text = if ev.key_text != 0u64 { read_cstr_lossy(ev.key_text) } else { "" }
+                let dev_name: Option<str> = if ev.device_name != 0u64 { .Some(read_cstr_lossy(ev.device_name)) } else { .None }
+                let ctrl_id = widget_id(ev.target)
+                let mods = modifiers_from_mask(ev.modifiers)
+
+                let schedule_done = std.hot.try_with_box_mut<DonorState, bool>(ctx, { mut st =>
+                    let duplicate = match st.seen {
+                        .Some(prev) => prev == seen_key
+                        .None => false
+                    }
+                    if duplicate { return false }
+
+                    let cause = EventCause { present: true, modifiers: mods.clone() }
+                    if ev.has_pos != 0i32 {
+                        cause.has_pos = true
+                        cause.x = round2(ev.x)
+                        cause.y = round2(ev.y)
+                        cause.screen_x = round2(ev.screen_x)
+                        cause.screen_y = round2(ev.screen_y)
+                        if ev.button >= 0i32 && ev.event_type != QT_EV_MOVE {
+                            cause.button = .Some(ev.button.to_i64())
+                            if ev.event_type != QT_EV_UP {
+                                st.clicks = if ev.event_type == QT_EV_DBLCLICK { 2i64 } else { 1i64 }
+                            }
+                            cause.clicks = .Some(st.clicks)
+                        }
+                    }
+
+                    // Update held buttons list (only left/right/middle: 0, 1, 2).
+                    let mapped_btn: Option<i64> = if ev.button >= 0i32 && ev.button <= 2i32 {
+                        .Some(ev.button.to_i64())
+                    } else {
+                        .None
+                    }
+                    let next_held: Vec<i64> = []
+                    for hb in st.held {
+                        let same = match mapped_btn {
+                            .Some(b) => hb == b
+                            .None => false
+                        }
+                        if !same { next_held.push(hb) }
+                    }
+                    if kind == "mouse_down" {
+                        if mapped_btn is .Some(b) { next_held.push(b) }
+                    }
+                    st.held = move next_held
+
+                    st.seen = .Some(seen_key)
+                    st.cause = EventCause {
+                        present: cause.present
+                        has_pos: cause.has_pos
+                        x: cause.x
+                        y: cause.y
+                        screen_x: cause.screen_x
+                        screen_y: cause.screen_y
+                        button: cause.button
+                        clicks: cause.clicks
+                        modifiers: cause.modifiers.clone()
+                    }
+
+                    let out_kind = if kind == "mouse_move" && !st.held.is_empty() { "mouse_drag" } else { kind }
+                    let active = Qt6.widget_is_active_window(st.window) != 0i32
+                    let fields: Vec<LogField> = []
+                    if ctrl_id is .Some(cid) { fields.push(f_str("control", cid)) }
+                    push_place_fields(mut fields, st.window)
+                    push_cause_fields(mut fields, cause)
+                    if is_key {
+                        fields.push(f_str("key", key_text))
+                        fields.push(f_uint("key_code", ev.scan_code.to_u64()))
+                    } else if kind == "scroll" {
+                        fields.push(f_real("dx", ev.angle_dx.to_f64() / 120.0))
+                        fields.push(f_real("dy", ev.angle_dy.to_f64() / 120.0))
+                    } else {
+                        fields.push(f_ints("buttons", st.held.clone()))
+                    }
+                    if dev_name is .Some(dn) { fields.push(f_str("device", dn)) }
+                    st.write_note(active, "input", out_kind, fields)
+                    true
+                }) ?? false
+
+                if schedule_done {
+                    Qt6.timer_single_shot(0i32, Qt6.cb_done().raw(), ctx)
+                }
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_done")
+fn cb_done(ctx: u64) {
+    if std.os.target() is .Linux {
+        let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+            st.seen = .None
+            st.cause = EventCause {}
+        })
+    }
+}
+
+@c_fn("qt6_cb_look")
+fn cb_look(ctx: u64) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st => st.look() })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_child_box")
+fn cb_child_box(ctx: u64, name: Option<std.ffi.CStr>, x: i32, y: i32, w: i32, h: i32) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe } {
+            let id = cstr_opt_to_str(name) ?? ""
+            if id.is_empty() { return }
+            let _ = std.hot.try_with_box_mut<ChildCollector, ()>(ctx, { mut col =>
+                col.boxes.push(ControlBox { id: id.clone(), x: x.to_i64(), y: y.to_i64(), w: w.to_i64(), h: h.to_i64() })
+            })
+        }
+    }
+}
+
+@c_fn("qt6_cb_ready")
+fn cb_ready(ctx: u64) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let win = std.hot.try_with_box<DonorState, u64>(ctx, { st => st.window }) ?? 0u64
+                if win == 0u64 { return }
+
+                // Collect visible named children in a separate box before borrowing DonorState.
+                let boxes: Vec<ControlBox> = []
+                if std.hot.try_box_new<ChildCollector>(ChildCollector {}) is .Ok(col_h) {
+                    Qt6.window_each_named_child(win, Qt6.cb_child_box().raw(), col_h)
+                    if std.hot.try_box_into_inner<ChildCollector>(col_h) is .Some(col) {
+                        boxes = move col.boxes
+                    }
+                }
+
+                let gx: i32 = 0i32
+                let gy: i32 = 0i32
+                let gw: i32 = 0i32
+                let gh: i32 = 0i32
+                Qt6.widget_geometry(win, mut gx, mut gy, mut gw, mut gh)
+
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    let active = Qt6.widget_is_active_window(st.window) != 0i32
+                    let ready_fields: Vec<LogField> = [f_str("page", st.page)]
+                    push_place_fields(mut ready_fields, st.window)
+                    ready_fields.push(f_ints("frame", [gx.to_i64(), gy.to_i64(), gw.to_i64(), gh.to_i64()]))
+                    st.write_note(active, "app", "ready", ready_fields)
+
+                    let place_fields: Vec<LogField> = []
+                    push_place_fields(mut place_fields, st.window)
+                    place_fields.push(f_controls("controls", move boxes))
+                    st.write_note(active, "app", "places", place_fields)
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_button_clicked")
+fn cb_button_clicked(ctx: u64, btn: u64) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = widget_id(btn) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.look()
+                    st.control("press", id, .None, [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_text_edited")
+fn cb_text_edited(ctx: u64, le: u64, now: Option<std.ffi.CStr>) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = widget_id(le) ?? ""
+                let text = cstr_opt_to_str(now) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.control("edit", id, .Some(.Str(text.clone())), [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_editing_finished")
+fn cb_editing_finished(ctx: u64, le: u64) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = widget_id(le) ?? ""
+                let text = take_qt_str(Qt6.line_edit_text(le))
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.look()
+                    st.control("commit", id, .Some(.Str(text.clone())), [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_checkbox_toggled")
+fn cb_checkbox_toggled(ctx: u64, _box_w: u64, on: i32) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.action("refrigerated", .Bool(on != 0i32))
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_radio_clicked")
+fn cb_radio_clicked(ctx: u64, text: Option<std.ffi.CStr>) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let label = cstr_opt_to_str(text) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.control("action", "blood-type", .Some(.Str(label.clone())), [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_combo_changed")
+fn cb_combo_changed(ctx: u64, text: Option<std.ffi.CStr>) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let val = cstr_opt_to_str(text) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.action("rh-factor", .Str(val.clone()))
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_slider_changed")
+fn cb_slider_changed(ctx: u64, value: i32) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.action("volume", .Int(value.to_i64()))
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_vscroll_changed")
+fn cb_vscroll_changed(ctx: u64, widget: u64, value: i32) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = widget_id(widget) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.control("scroll", id, .Some(.Ints([0i64, value.to_i64()])), [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_canvas_event")
+fn cb_canvas_event(ctx: u64, kind_c: Option<std.ffi.CStr>, has_pos: i32, lx: f64, ly: f64) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let kind = cstr_opt_to_str(kind_c) ?? ""
+                if kind.is_empty() { return }
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    let more: Vec<LogField> = []
+                    if has_pos != 0i32 {
+                        more.push(f_real("local_x", round2(lx)))
+                        more.push(f_real("local_y", round2(ly)))
+                    }
+                    st.control(kind, "canvas", .None, more)
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_shelf_drag_start")
+fn cb_shelf_drag_start(ctx: u64, id_c: Option<std.ffi.CStr>, item_c: Option<std.ffi.CStr>) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = cstr_opt_to_str(id_c) ?? ""
+                let item = cstr_opt_to_str(item_c) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.control("drag_start", id, .Some(.Strs([item.clone()])), [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_shelf_drag_end")
+fn cb_shelf_drag_end(ctx: u64, id_c: Option<std.ffi.CStr>) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = cstr_opt_to_str(id_c) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    st.control("drag_end", id, .None, [])
+                })
+            }
+        }
+    }
+}
+
+@c_fn("qt6_cb_shelf_drop")
+fn cb_shelf_drop(ctx: u64, id_c: Option<std.ffi.CStr>, name_c: Option<std.ffi.CStr>, home_c: Option<std.ffi.CStr>) {
+    if std.os.target() is .Linux {
+        provide { std.sys.Host, std.Unsafe } {
+            provide { Qt6 } {
+                let id = cstr_opt_to_str(id_c) ?? ""
+                let name = cstr_opt_to_str(name_c) ?? ""
+                let home = cstr_opt_to_str(home_c) ?? ""
+                let _ = std.hot.try_with_box_mut<DonorState, ()>(ctx, { mut st =>
+                    let more: Vec<LogField> = []
+                    if !home.is_empty() && home != id {
+                        more.push(f_str("from", home))
+                    }
+                    st.control("drop", id, .Some(.Str(name.clone())), more)
+                })
+            }
+        }
+    }
+}
+
+/// Runs the Qt 6 Donor app with the parsed CLI arguments.
+pub fn run_donor_qt(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.Unsafe, Qt6 } {
+    let flags = parse_donor_flags(args) catch {
+        FlagError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 2u8
+        }
+    }
+    if !is_valid_qt_page(flags.page) {
+        std.sys.Stdio.eprintln("--page must be one of buttons, text, choices, scroll, canvas, drag")
+        return 2u8
+    }
+    if !(std.os.target() is .Linux) {
+        std.sys.Stdio.eprintln("donor-qt runs only on Linux")
+        return 1u8
+    }
+
+    let app = Qt6.app_new()
+    let win = Qt6.widget_new(0u64)
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(flags.title)) is .Ok(c_title) {
+            Qt6.widget_set_window_title(win, c_title)
+        }
+    }
+    Qt6.widget_set_geometry(win, flags.at_x.to_i32(), flags.at_y.to_i32(), flags.size_w.to_i32(), flags.size_h.to_i32())
+    Qt6.widget_set_minimum_size(win, 480i32, 360i32)
+    Qt6.widget_set_maximum_size(win, 1100i32, 760i32)
+    Qt6.widget_set_show_without_activating(win, if flags.activate { 0i32 } else { 1i32 })
+
+    let status = name_widget(Qt6.label_new(c"Ready", win), "status", .None)
+    Qt6.widget_set_geometry(status, 12i32, flags.size_h.to_i32() - 26i32, 700i32, 26i32)
+
+    let state = DonorState {
+        page: flags.page.clone()
+        log: AppLog.new(flags.log, flags.title)
+        window: win
+        status
+    }
+    let handle = match std.hot.try_box_new<DonorState>(move state) {
+        .Ok(h) => h
+        .Err(_) => {
+            std.sys.Stdio.eprintln("cannot allocate state box")
+            return 1u8
+        }
+    }
+
+    Qt6.app_install_event_filter(app, win, Qt6.cb_win_active().raw(), Qt6.cb_input_event().raw(), handle)
+    Qt6.app_connect_focus_changed(app, win, Qt6.cb_focus_changed().raw(), handle)
+
+    let _ = std.hot.try_with_box_mut<DonorState, ()>(handle, { mut st =>
+        match st.page {
+            "buttons" => build_buttons(mut st, win, handle)
+            "text" => build_text(mut st, win, handle)
+            "choices" => build_choices(mut st, win, handle)
+            "scroll" => build_scroll(win, handle)
+            "drag" => build_drag(mut st, win, handle)
+            "canvas" => build_canvas(win, handle)
+            _ => ()
+        }
+    })
+
+    Qt6.widget_show(win)
+    Qt6.timer_start_repeating(win, 50i32, Qt6.cb_look().raw(), handle)
+    Qt6.timer_single_shot(100i32, Qt6.cb_ready().raw(), handle)
+
+    let rc = Qt6.app_exec(app)
+    Qt6.exit_now(rc)
+    0u8
+}

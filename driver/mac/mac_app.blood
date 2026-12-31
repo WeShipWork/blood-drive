@@ -1,0 +1,107 @@
+namespace drive
+
+// What the program does on macOS alone: its hidden commands, its start through the bundle, and the main thread.
+
+/// Runs a command that only macOS has.
+pub fn obey_on_mac(verb: str, args: Vec<str>) -> u8 needs { Whole } {
+    match verb {
+        "permissions" => help_with_permissions()
+        // Not for people: the installer changes the app with it, in one step.
+        "put-in-place" => { if args.len() == 3 && put_in_place(args[1], args[2]) { 0 } else { 1 } }
+        // Not for people: the app starts these, because a short program sees the permissions as they are now, and can be
+        // stopped. See `run_self`.
+        "grants" => { say(grants_here().line()); 0 }
+        "ask" => { (if args.contains("screen_recording") { Permission.Screen } else { Permission.Control }).ask_here(); 0 }
+        "clipboard" => { clip_tell(args.contains("text")); 0 }
+        "picture" => { if args.len() > 1 { say(clip_picture(args[1])) }; 0 }
+        "key-layout" => { if layout_here() is .Some(layout) { say(layout.line()) }; 0 }
+        // Lets go of the keys and the button of a click when the app ends while it holds them.
+        "key-guard" => { keep_guard(args); 0 }
+        // launch_app runs this in a process of its own: a started app gets the environment of the process that asks.
+        "start-app" => { say(start_app(if args.len() > 1 { args[1].clone() } else { "{}" })); 0 }
+        // Lets the button of a drag go when the app is killed in the middle.
+        "drag-guard" => { keep_drag_guard(args); 0 }
+        // Lets a button go that a session keeps down between two calls, when the app is killed meanwhile.
+        "hold-guard" => { keep_button_guard(args); 0 }
+        // Closes the inspector of an Electron app when the app opens it late or Blood Drive is gone.
+        "door-guard" => { keep_door_guard(args); 0 }
+        // The app starts the vision add-on through this one, so that it has no permission and does not outlive the app.
+        "keep-addon" => { if args.len() == 3 { keep_addon(args[1], args[2]) } else { 2 } }
+        _ => { std.sys.Stdio.eprintln(HELP); 2 }
+    }
+}
+
+/// Opens the bundle that holds this program. False when there is none, or macOS did not open it.
+pub fn open_on_mac() -> bool needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let bundle = own_bundle()
+    if bundle.is_empty() || is_replaced(bundle) { return false }
+    let open = std.sys.command("/usr/bin/open")
+    let words: Vec<str> = ["-g", "-j"]
+    // `open` does not pass our environment on. The app must listen where this command looks, and a test names its own release server.
+    for name in ["BLOOD_DRIVE_HOME", "BLOOD_DRIVE_FAST_PATH", "BLOOD_DRIVE_RELEASES", "BLOOD_DRIVE_VISION"] { if std.sys.Env.var(name) is .Some(value) { words.push("--env"); words.push("$name=$value") } }
+    words.push(bundle.clone())
+    open.args = move words
+    let _ = std.sys.Process.run(open) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("macOS did not open $bundle."); return false } }
+    true
+}
+
+/// Serves agents until the app ends. The main thread belongs to macOS, which draws the cursors there.
+pub fn stand_on_mac(raw: i32, move desk: Desk) needs { Whole } {
+    let Desk { state, locks } = move desk
+    // A blocked app may hold one accessibility request for two seconds, not for the usual six.
+    let everything = Mac.ax_system()
+    let _ = Mac.ax_timeout(everything, 2.0)
+    Mac.release(everything)
+    let mode = cf("kCFRunLoopDefaultMode")
+    // The bell hangs before AppKit loads. In the other order macOS does not wake the run loop for it (docs/agents/macos.md).
+    let bell = hang_bell(mode)
+    watch_displays()
+    let d = Desk { state: state.share(), locks: locks.share() }
+    d.show_badges()
+    d.with { mut st => st.bell = bell }
+    let stage = Stage.new()
+    scope {
+        let eye = fork { keep_eye(state.share(), locks.share()) }
+        let server = fork { serve(raw, state.share(), locks.share()) }
+        let keeper = fork { keep_tapes(state.share(), locks.share()) }
+        let watcher = fork { watch_clips(state.share(), locks.share()) }
+        let signals = fork { keep_signals(state.share(), locks.share()) }
+        let sessions = fork { keep_sessions(state.share(), locks.share()) }
+        // `Desk.stop` ends the process, so nothing after this loop runs. The compiler asks for the joins.
+        while true {
+            // The main thread draws the cursors. It sleeps until one of them changes, the bell rings or macOS has news,
+            // and it looks again after five seconds.
+            let nap = std.f64.min(stage.step(d), 5.0)
+            // The run loop returns at once when it has no source, so the clock keeps the pace.
+            // It looks more often while an app that an agent started must stay behind the person's window.
+            nap = std.f64.min(nap, keep_front(state).to_f64() / 1000.0)
+            if Mac.spin(mode, nap, 1) == 1 { std.sys.Clock.sleep(std.time.millis(20)) }
+        }
+        eye.join_ok()
+        server.join_ok()
+        keeper.join_ok()
+        watcher.join_ok()
+        signals.join_ok()
+        sessions.join_ok()
+    }
+    d.close()
+    Shared.release_mutex(move state)
+    Shared.release(move locks)
+}
+
+/// Lets the person switch on both permissions, one after the other, and then takes a test picture.
+pub fn help_with_permissions() -> u8 needs { World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let end = guide_permissions({ json => ask_app("check_permissions", json) }, { text => say(text) }) { std.sys.Clock.sleep(std.time.seconds(1)) }
+    match end {
+        .Lost => { std.sys.Stdio.eprintln("Blood Drive does not answer. Run blood-drive permissions again."); return 1 }
+        .Late => { std.sys.Stdio.eprintln("The switch is still off. Run blood-drive permissions again when you have time."); return 1 }
+        // The running app does not get a permission that came after its start. The next question opens it again.
+        .Reopen => { if stop_app() != 0 { return 1 } }
+        .Ready => {}
+    }
+    let r = ask_app("check_permissions", "{\"prompt\":true}") ?? return 1
+    let now = r.part("structuredContent")
+    if now.text("direct_capture_status") == "ready" { say("Both permissions are on, and a test picture worked. An update keeps them."); return 0 }
+    std.sys.Stdio.eprintln("Both permissions are on, but the test picture did not work. ${now.part("direct_capture_error").text("message")}")
+    1
+}

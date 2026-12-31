@@ -1,0 +1,259 @@
+namespace vision
+
+// The add-on where the system has no reader of text and no runner for models. The text models are PP-OCRv5 of PaddlePaddle (Apache-2.0):
+// one finds the lines of a picture, and each of the others reads a line in one group of scripts. `train/words.py` brings them into the
+// form of the runner. How a line goes into them and how its signs come out follows their own `inference.yml`.
+
+pub struct Nets { pub icons: Option<Net>, pub side: u64, pub find: Net, pub read: Vec<Net>, pub text: Card }
+
+/// A picture up to this size goes in at twice its size, because the letters of an interface are small.
+const NET_SMALL: u64 = 2000
+/// The rows that the finder of lines sees at once, and how far it looks over each end.
+const STRIP: u64 = 1024
+const OVER: u64 = 128
+const LINE_HIGH: u64 = 48
+/// Below this, a line goes to the models for other scripts too.
+const CLEAR: f64 = 0.9
+/// Below this, what looked like a line is a picture.
+const DOUBT: f64 = 0.5
+
+pub fn Nets.find_marks(n: Nets, p: Picture, least: f64) -> Vec<Mark> needs { std.tasks.Tasks } fails { Problem } {
+    let out: Vec<Mark> = []
+    let net = match n.icons { .Some(net) => net, .None => return out }
+    for t in tiles(p.width, p.height, n.side) {
+        let g = tile_grid(p, t, n.side)?
+        let (wide, high) = (g.wide, g.high)
+        let ends = net.run(move g)
+        if ends.len() != 9 { fail bad_net("it has another kind of result") }
+        t.place(marks_of(icon_rows(ends), wide, high, least), p.width, p.height, mut out)
+    }
+    best_marks(out)
+}
+
+/// One tile on a gray ground. A small picture makes a small one, because the time of the model grows with the places. The model learned with the order blue, green, red and with numbers up to 255.
+priv fn tile_grid(p: Picture, t: Tile, side: u64) -> Grid fails { Problem } {
+    let small = Option<image.Image>.None
+    if t.scale != 1.0 { small = .Some(resized(p.pixels.clone(), p.width, p.height, std.f64.round(p.width.to_f64() * t.scale).to_u64(), std.f64.round(p.height.to_f64() * t.scale).to_u64(), .Bicubic)?) }
+    match small { .Some(s) => tile_of(s.pixels, s.w.to_u64(), s.h.to_u64(), t, side), .None => tile_of(p.pixels, p.width, p.height, t, side) }
+}
+
+priv fn tile_of(pixels: [u8], wide: u64, high: u64, t: Tile, side: u64) -> Grid {
+    let (left, top) = ((t.x * t.scale).to_u64(), (t.y * t.scale).to_u64())
+    // Some gray stays at the right and below, as in the pictures that the model learned from. The model works in steps of 32 pixels.
+    let g = Grid.new(1, std.num.min((high + 63) / 32 * 32, side), std.num.min((wide + 63) / 32 * 32, side))
+    let across = g.wide
+    for y in 0..g.high { for x in 0..across { for c in 0..3u64 {
+        let inside = y + top < high && x + left < wide
+        g.all[(y * across + x) * 8 + c] = if inside { pixels[((y + top) * wide + x + left) * 4 + 2 - c].to_f32() } else { 114.0 }
+    } } }
+    g
+}
+
+priv fn resized(move pixels: Vec<u8>, w: u64, h: u64, wide: u64, high: u64, filter: image.Filter) -> image.Image fails { Problem } {
+    image.resample(image.Image { w: w.to_u32(), h: h.to_u32(), pixels }, std.num.max(wide, 1).to_u32(), std.num.max(high, 1).to_u32(), filter) catch { _ => fail Problem { code: "resource_limit", message: "The picture cannot get another size.", hint: "Take the screenshot with a smaller max_image_dimension." } }
+}
+
+/// The three results of each size in the rows that `marks_of` reads: the box, and for each kind its score times the one for "something".
+priv fn icon_rows(ends: Vec<Grid>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for size in 0..3u64 {
+        let (box, any, kinds) = (size * 3, size * 3 + 1, size * 3 + 2)
+        for y in 0..ends[box].high { for x in 0..ends[box].wide {
+            for c in 0..4u64 { out.push(ends[box].at(c, y, x)) }
+            let sure = share_of(ends[any].at(0, y, x))
+            for c in 0..WIDTH - 4 { out.push(sure * share_of(ends[kinds].at(c, y, x))) }
+        } }
+    }
+    out
+}
+
+priv fn share_of(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+pub fn Nets.read_lines(n: Nets, p: Picture) -> Vec<Line> needs { std.tasks.Tasks } fails { Problem } {
+    if std.num.min(p.width, p.height) < 3 { return [] }
+    let times: u64 = if std.num.max(p.width, p.height) <= NET_SMALL { 2 } else { 1 }
+    let big = if times == 2 { resized(p.pixels.clone(), p.width, p.height, p.width * 2, p.height * 2, .Bicubic)? } else { image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: p.pixels.clone() } }
+    let boxes = n.find_boxes(big)
+    let read = std.tasks.par_map_dynamic(boxes, 1, { b => n.read_line(big, b, times.to_f64()) })
+    let out: Vec<Line> = []
+    for one in read { if one is .Some(line) { out.push(Line { ..line.clone() }) } }
+    plain_latin(mut out)
+    out
+}
+
+/// Where the lines of text are. The picture goes through the model in strips, so that a large one needs no more memory than a small one.
+priv fn Nets.find_boxes(n: Nets, p: image.Image) -> Vec<Box> needs { std.tasks.Tasks } {
+    let (wide, high) = (p.w.to_u64(), p.h.to_u64())
+    let out: Vec<Box> = []
+    let top: u64 = 0
+    while top < high {
+        let from = if top > OVER { top - OVER } else { 0 }
+        let to = std.num.min(top + STRIP + OVER, high)
+        let ends = n.find.run(strip_grid(p, from, to))
+        for b in line_boxes(ends[0], wide, to - from) {
+            let middle = b.y + b.h / 2.0 + from.to_f64()
+            if middle >= top.to_f64() && middle < (top + STRIP).to_f64() { out.push(Box { x: b.x, y: b.y + from.to_f64(), w: b.w, h: b.h }) }
+        }
+        top += STRIP
+    }
+    out
+}
+
+/// Some rows of a picture as the finder wants them. The sides are multiples of 32, and the last pixels go on until there.
+priv fn strip_grid(p: image.Image, from: u64, to: u64) -> Grid needs { std.tasks.Tasks } {
+    let wide = p.w.to_u64()
+    let g = Grid.new(1, (to - from + 31) / 32 * 32, (wide + 31) / 32 * 32)
+    let across = g.wide
+    let middle: [f32; 3] = [0.406, 0.456, 0.485]
+    let spread: [f32; 3] = [0.225, 0.224, 0.229]
+    std.tasks.par_for_chunks_mut(mut g.all, across * 8) { y, mut row =>
+        let line = std.num.min(from + y, to - 1) * wide
+        for x in 0..across { for c in 0..3u64 { row[x * 8 + c] = (p.pixels[(line + std.num.min(x, wide - 1)) * 4 + 2 - c].to_f32() / 255.0 - middle[c]) / spread[c] } }
+    }
+    g
+}
+
+/// The boxes around the places that belong to text. The model marks only the core of a line, so each box grows by half as much again.
+pub fn line_boxes(g: Grid, wide: u64, high: u64) -> Vec<Box> {
+    let out: Vec<Box> = []
+    let seen: Vec<bool> = Vec.filled(g.high * g.wide, false)
+    let left: Vec<u64> = []
+    for start in 0..g.high * g.wide {
+        if seen[start] || g.all[start * 8] <= 0.3 { continue }
+        seen[start] = true
+        left.push(start)
+        let (x0, y0, x1, y1) = (g.wide, g.high, 0u64, 0u64)
+        let sum: f64 = 0.0
+        let count: u64 = 0
+        while !left.is_empty() {
+            let at = left.pop() ?? 0
+            let (x, y) = (at % g.wide, at / g.wide)
+            sum += g.all[at * 8].to_f64()
+            count += 1
+            x0 = std.num.min(x0, x); y0 = std.num.min(y0, y); x1 = std.num.max(x1, x + 1); y1 = std.num.max(y1, y + 1)
+            if x > 0 { line_step(g, at - 1, mut seen, mut left) }
+            if x + 1 < g.wide { line_step(g, at + 1, mut seen, mut left) }
+            if y > 0 { line_step(g, at - g.wide, mut seen, mut left) }
+            if y + 1 < g.high { line_step(g, at + g.wide, mut seen, mut left) }
+        }
+        let (w, h) = ((x1 - x0).to_f64(), (y1 - y0).to_f64())
+        if count < 9 || sum / count.to_f64() < 0.6 { continue }
+        let grow = w * h * 1.5 / (2.0 * (w + h))
+        let x = std.num.max(x0.to_f64() - grow, 0.0)
+        let y = std.num.max(y0.to_f64() - grow, 0.0)
+        let b = Box { x, y, w: std.num.min(x1.to_f64() + grow, wide.to_f64()) - x, h: std.num.min(y1.to_f64() + grow, high.to_f64()) - y }
+        if b.w >= 3.0 && b.h >= 3.0 { out.push(b) }
+    }
+    out
+}
+
+priv fn line_step(g: Grid, at: u64, mut seen: Vec<bool>, mut left: Vec<u64>) { if !seen[at] && g.all[at * 8] > 0.3 { seen[at] = true; left.push(at) } }
+
+/// Reads one line, or nothing when it holds no text. The first model reads most interfaces, and it knows when it is sure. Where it is
+/// not, each of the others has a look, and the surest one counts.
+priv fn Nets.read_line(n: Nets, p: image.Image, b: Box, times: f64) -> Option<Line> needs { std.tasks.Tasks } {
+    let g = line_grid(p, b) ?? return .None
+    let at = Box { x: b.x / times, y: b.y / times, w: b.w / times, h: b.h / times }
+    let best: Option<Line> = .None
+    for net in n.read {
+        if line_of(net.run(g.clone_grid())[0], net.signs, at) is .Some(one) {
+            let (first, better) = match best { .Some(old) => (false, one.score > old.score), .None => (true, one.score >= DOUBT) }
+            if better { best = .Some(Line { ..one.clone() }) }
+            if first && one.score >= CLEAR { break }
+        }
+    }
+    best
+}
+
+/// The part of the picture with the line, 48 pixels high.
+priv fn line_grid(p: image.Image, b: Box) -> Option<Grid> {
+    let wide = p.w.to_u64()
+    let (x0, y0) = (std.f64.floor(b.x).to_u64(), std.f64.floor(b.y).to_u64())
+    let (x1, y1) = (std.num.min(std.f64.ceil(b.right()).to_u64(), wide), std.num.min(std.f64.ceil(b.bottom()).to_u64(), p.h.to_u64()))
+    if x1 <= x0 || y1 <= y0 { return .None }
+    let (w, h) = (x1 - x0, y1 - y0)
+    let cut: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in y0..y1 { for i in (y * wide + x0) * 4..(y * wide + x1) * 4 { cut.push(p.pixels[i]) } }
+    let long = std.num.min(std.num.max((LINE_HIGH * w + h - 1) / h, 16), 4000)
+    let small = resized(move cut, w, h, long, LINE_HIGH, .Bilinear) catch { Problem { .. } => return .None }
+    let g = Grid.new(1, LINE_HIGH, long)
+    for i in 0..LINE_HIGH * long { for c in 0..3u64 { g.all[i * 8 + c] = small.pixels[i * 4 + 2 - c].to_f32() / 127.5 - 1.0 } }
+    .Some(g)
+}
+
+/// Turns the result into text. The model says at each place of the line which sign it sees. A sign that lasts for some places counts once,
+/// and "no sign" stands between two equal ones.
+pub fn line_of(g: Grid, signs: Vec<str>, at: Box) -> Option<Line> {
+    let text = ""
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    let before: u64 = 0
+    let first: Option<f64> = .None
+    let last: Option<f64> = .None
+    for i in 0..g.wide {
+        let best: u64 = 0
+        for c in 1..signs.len() { if g.at(c, 0, i) > g.at(best, 0, i) { best = c } }
+        if best != 0 && best != before {
+            let top = g.at(best, 0, i)
+            let all: f64 = 0.0
+            for c in 0..signs.len() { all += std.f32.exp(g.at(c, 0, i) - top).to_f64() }
+            sum += 1.0 / all
+            count += 1
+            if signs[best].trim().is_empty() {
+                let x = at.x + (i.to_f64() + 0.5) / g.wide.to_f64() * at.w
+                if first.is_none() && !text.trim().is_empty() { first = .Some(x) }
+                last = .Some(x)
+            }
+            text.push(signs[best])
+        }
+        before = best
+    }
+    let clean = text.trim()
+    if clean.is_empty() { return .None }
+    let line = Line { text: clean.clone(), box: at, score: sum / count.to_f64() }
+    if goes_left(clean) { line.text = turned(clean) } else if clean.contains(" ") {
+        if first is .Some(x) { line.first = .Some(Box { x: at.x, y: at.y, w: x - at.x, h: at.h }) }
+        // A space at the end of the line is no border of a word.
+        if last is .Some(x) { if !text.ends_with(" ") { line.last = .Some(Box { x, y: at.y, w: at.right() - x, h: at.h }) } else { line.first = .None } }
+    }
+    .Some(line)
+}
+
+/// True for a letter of Hebrew or Arabic.
+priv fn from_right(c: u32) -> bool { (c >= 0x590 && c <= 0x8FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF) }
+
+priv fn goes_left(s: str) -> bool {
+    for c in s.chars() { if from_right(c) { return true } }
+    false
+}
+
+/// The model reads from left to right, as the letters stand in the picture. A text from right to left turns around, and the Latin words
+/// and the numbers in it keep their order.
+pub fn turned(s: str) -> str {
+    let parts: Vec<str> = []
+    let kept = ""
+    for c in s.chars() {
+        // Letters, numbers and the signs inside numbers and addresses, as PaddleOCR takes them.
+        let stays = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == ':' || (c >= '*' && c <= '/' && c != ',') || c == '%'
+        if stays { std.text.push_scalar(mut kept, c); continue }
+        keep_run(mut parts, kept)
+        kept = ""
+        let one = ""
+        std.text.push_scalar(mut one, c)
+        parts.push(one)
+    }
+    keep_run(mut parts, kept)
+    let out = ""
+    let i = parts.len()
+    while i > 0 { i -= 1; out.push(parts[i]) }
+    out.trim()
+}
+
+/// Adds words that keep their order, with the spaces around them as parts of their own.
+priv fn keep_run(mut parts: Vec<str>, run: str) {
+    if run.is_empty() { return }
+    if run.starts_with(" ") { parts.push(" ") }
+    if run.trim().is_empty() { return }
+    parts.push(run.trim())
+    if run.ends_with(" ") { parts.push(" ") }
+}

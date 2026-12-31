@@ -1,0 +1,218 @@
+/// Tests for vision add-on bundling (ported from vision/bundle_tests.py) and zip-pack.
+namespace tools
+
+priv const VBT_VERSION: str = "0.1.0"
+
+priv fn vbt_for_windows(machine: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MZ")
+    for _ in 0..0x3au64 { b.push_byte(0u8) }
+    b.push_u32_le(0x80u32)
+    for _ in 0..0x40u64 { b.push_byte(0u8) }
+    b.push_str("PE")
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_le(machine)
+    b.push_str("rest")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn vbt_setup_models(work_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let icon_files: Vec<str> = ["icons.net", "icons.mlmodelc/weights", "model.json", "LICENSES.txt", "notes.txt"]
+    for part in icon_files {
+        let p = std.path.join(std.path.join(work_path, "icons"), part)
+        let parent = std.path.parent_view(p)
+        if parent is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        let text = if part == "model.json" {
+            "{\"id\": \"icons\", \"version\": \"1\", \"source_revision\": \"2\"}"
+        } else {
+            "icons $part"
+        }
+        std.sys.Fs.write(p, std.bytes.of_str(text))?
+    }
+    let text_files: Vec<str> = ["find.net", "read.net", "model.json", "LICENSES.txt", "notes.txt"]
+    for part in text_files {
+        let p = std.path.join(std.path.join(work_path, "text"), part)
+        let parent = std.path.parent_view(p)
+        if parent is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        let text = if part == "model.json" {
+            "{\"id\": \"text\", \"version\": \"1\", \"source_revision\": \"2\"}"
+        } else {
+            "text $part"
+        }
+        std.sys.Fs.write(p, std.bytes.of_str(text))?
+    }
+}
+
+priv fn vbt_list_out(out_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(out_dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    names
+}
+
+priv fn vbt_run_bundle(work_path: str, content: [u8], not_run: bool) -> (u8, str, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let prog = std.path.join(work_path, "program")
+    std.sys.Fs.write(prog, content.to_vec())?
+    let out_dir = std.path.join(work_path, "out")
+    let args: Vec<str> = []
+    if not_run { args.push("--not-run") }
+    args.push(prog)
+    args.push(out_dir.clone())
+    args.push(std.path.join(work_path, "icons"))
+    args.push(std.path.join(work_path, "text"))
+    let (rc, msg) = match vb_run_bundle_inner(args.view_of()) {
+        .Ok(s) => (0u8, s),
+        .Err((c, why)) => (c, why),
+    }
+    (rc, msg, vbt_list_out(out_dir))
+}
+
+test "vbt: windows add-on has exe and our models" {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("vbt-")?
+        defer { work.close_quiet() }
+        let wp = work.path()
+        vbt_setup_models(wp)?
+
+        let targets: Vec<(str, u16)> = [("windows-x86_64", 0x8664u16), ("windows-arm64", 0xaa64u16)]
+        for pair in targets {
+            let (target, machine) = pair
+            let program = vbt_for_windows(machine)
+            let (rc, _msg, made) = vbt_run_bundle(wp, program.view_of(), true)?
+            assert rc == 0u8
+            let card_name = "blood-drive-vision-$VBT_VERSION-$target.json"
+            let archive_name = "blood-drive-vision-$VBT_VERSION-$target.zip"
+            assert made.contains(card_name)
+            assert made.contains(archive_name)
+
+            let out_dir = std.path.join(wp, "out")
+            let card_text = std.sys.Fs.read_text(std.path.join(out_dir, card_name))?
+            let archive_path = std.path.join(out_dir, archive_name)
+            let archive_bytes = std.sys.Fs.read(archive_path)?
+            let told = std.json.Value.parse(card_text)?
+
+            assert told.get("target")?.as_str() == .Some(target.clone())
+            assert told.get("version")?.as_str() == .Some(VBT_VERSION)
+            assert told.get("protocol")?.as_u64() == .Some(1u64)
+
+            let arch = told.get("archive")?
+            assert arch.get("name")?.as_str() == .Some(archive_name.clone())
+            assert arch.get("size")?.as_u64() == .Some(archive_bytes.len())
+            assert arch.get("sha256")?.as_str() == .Some(std.enc.hex_32(std.crypto.sha256(archive_bytes.view_of())))
+
+            let notices = told.get("license_notices")?.as_str() ?? ""
+            assert notices.contains("text/LICENSES.txt")
+
+            let packed = zip.Archive.from_bytes(archive_bytes.view_of())?
+            let opts = zip.Options.default()
+            let names: Vec<str> = []
+            let file_map: Map<str, Vec<u8>> = Map.new()
+            for e in packed.entries() {
+                names.push(e.path.clone())
+                let content = packed.bytes(e.path, opts)?
+                file_map.insert(e.path.clone(), content)
+            }
+            names.sort()
+            let expected: Vec<str> = [
+                "LICENSE",
+                "blood-drive-vision.exe",
+                "icons/LICENSES.txt",
+                "icons/icons.net",
+                "icons/model.json",
+                "text/LICENSES.txt",
+                "text/find.net",
+                "text/model.json",
+                "text/read.net",
+            ]
+            assert names == expected
+            let exe_bytes = file_map.get("blood-drive-vision.exe")?
+            assert exe_bytes == program
+
+            let card_files = told.get("files")?
+            assert card_files.len() == expected.len()
+            for i in 0..card_files.len() {
+                let item = card_files.at(i)?
+                let p = item.get("path")?.as_str() ?? ""
+                let sz = item.get("size")?.as_u64() ?? 0u64
+                let h = item.get("sha256")?.as_str() ?? ""
+                let actual = file_map.get(p)?
+                assert sz == actual.len()
+                assert h == std.enc.hex_32(std.crypto.sha256(actual.view_of()))
+            }
+        }
+    }
+}
+
+test "vbt: windows program is not tried on another system" {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("vbt-")?
+        defer { work.close_quiet() }
+        let wp = work.path()
+        vbt_setup_models(wp)?
+        let (rc, err, made) = vbt_run_bundle(wp, vbt_for_windows(0x8664u16).view_of(), false)?
+        assert rc == 1u8
+        assert err.contains("--not-run")
+        assert made.is_empty()
+    }
+}
+
+test "vbt: broken program makes no archive" {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("vbt-")?
+        defer { work.close_quiet() }
+        let wp = work.path()
+        vbt_setup_models(wp)?
+
+        let mz100 = std.bytes.Bytes.new()
+        mz100.push_str("MZ")
+        for _ in 0..100u64 { mz100.push_byte(0u8) }
+        let mz_only = std.bytes.of_str("MZ")
+        let full = vbt_for_windows(0x8664u16)
+        let trunc = full.slice(0, 0x80)
+
+        let cases: Vec<Vec<u8>> = [std.bytes.Bytes.into_vec(move mz100), mz_only, trunc]
+        for broken in cases {
+            let (rc, err, made) = vbt_run_bundle(wp, broken.view_of(), true)?
+            assert rc == 1u8
+            assert err.contains("no whole program for Windows")
+            assert made.is_empty()
+        }
+    }
+}
+
+test "vbt: no archive without a model" {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("vbt-")?
+        defer { work.close_quiet() }
+        let wp = work.path()
+        vbt_setup_models(wp)?
+        std.sys.Fs.remove(std.path.join(wp, "text/model.json"))?
+        let (rc, err, made) = vbt_run_bundle(wp, vbt_for_windows(0x8664u16).view_of(), true)?
+        assert rc == 1u8
+        assert err.contains("does not hold the text models")
+        assert made.is_empty()
+    }
+}
+
+test "vbt: zip-pack creates valid archive" {
+    provide { std.sys.Host } {
+        let work = std.r#test.TempDir.with_prefix("vbt-zip-")?
+        defer { work.close_quiet() }
+        let wp = work.path()
+        let f1 = std.path.join(wp, "hello.txt")
+        let f2 = std.path.join(wp, "data.bin")
+        std.sys.Fs.write(f1, std.bytes.of_str("hello blood"))?
+        std.sys.Fs.write(f2, [1u8, 2u8, 3u8, 4u8])?
+        let out_zip = std.path.join(wp, "out.zip")
+        let args: Vec<str> = [out_zip.clone(), f1, f2]
+        assert vb_zip_pack_inner(args.view_of()).is_ok()
+        let raw = std.sys.Fs.read(out_zip)?
+        let arch = zip.Archive.from_bytes(raw.view_of())?
+        assert arch.entries().len() == 2u64
+        let opts = zip.Options.default()
+        let e0 = arch.entries()[0].path.clone()
+        assert arch.bytes(e0, opts)? == std.bytes.of_str("hello blood")
+    }
+}

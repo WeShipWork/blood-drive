@@ -1,0 +1,133 @@
+namespace drive
+
+// Processes on Windows: which program each one runs, when it started, and how a person calls it.
+
+/// The right to ask a process for its program and its times. A program without rights of an administrator gets it for others too.
+const ASK_PROCESS: u32 = 0x1000
+
+/// The file of the program that a process runs, or nothing.
+pub fn windows_program(pid: i32) -> str needs { WinCore } {
+    if pid <= 0 { return "" }
+    let h = WinCore.process(ASK_PROCESS, 0, pid.to_u32())
+    if h == 0 { return "" }
+    defer { let _ = WinCore.close(h) }
+    let out: Vec<u16> = Vec.filled(32_768, 0u16)
+    let n: u32 = 32_768
+    if WinCore.image(h, 0, mut out, mut n) == 0 { "" } else { narrow(out, n.to_i64()) }
+}
+
+/// When a process started, in tenths of a microsecond. 0 when it does not run any more. Windows keeps a process that ended for as long as
+/// somebody holds it.
+pub fn windows_born(pid: i32) -> u64 needs { WinCore } {
+    if pid <= 0 { return 0 }
+    let h = WinCore.process(ASK_PROCESS, 0, pid.to_u32())
+    if h == 0 { return 0 }
+    defer { let _ = WinCore.close(h) }
+    let (born, ended, system, own): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([0u64], [0u64], [0u64], [0u64])
+    if WinCore.times(h, mut born, mut ended, mut system, mut own) == 0 || ended[0] != 0 { 0 } else { born[0] }
+}
+
+/// How many seconds ago a process started.
+pub fn windows_age(pid: i32) -> u64 needs { WinCore } {
+    let now: u64 = 0
+    WinCore.time(mut now)
+    let born = windows_born(pid)
+    if born == 0 || born > now { 0 } else { (now - born) / 10_000_000 }
+}
+
+/// Whether an app that does not answer is still at its start: all of the window waits for its first picture, which comes with the first
+/// turn of the app. An app that hangs later has drawn it.
+pub fn windows_starts(w: u64) -> bool needs { Win } {
+    let (due, whole): (Vec<i32>, Vec<i32>) = ([0i32, 0, 0, 0], [0i32, 0, 0, 0])
+    Win.unpainted(w, mut due, 0) != 0 && Win.insides(w, mut whole) != 0 && whole[2] > 0 && due[2] - due[0] >= whole[2] && due[3] - due[1] >= whole[3]
+}
+
+/// Ends a process without asking it. False when Windows does not allow it.
+pub fn windows_end(pid: i32) -> bool needs { WinCore } {
+    let h = WinCore.process(1, 0, pid.to_u32())
+    if h == 0 { return false }
+    defer { let _ = WinCore.close(h) }
+    WinCore.end(h, 1) != 0
+}
+
+/// One process of the list: its number, the one that started it, and the name of its file.
+pub struct WinProcess { pub pid: i32, pub parent: i32, pub file: str }
+
+/// The processes of this session of the person.
+pub fn windows_processes() -> Vec<WinProcess> needs { WinCore } {
+    let list = WinCore.processes(2, 0)
+    if list == std.u64.MAX || list == 0 { return [] }
+    defer { let _ = WinCore.close(list) }
+    let mine: u32 = 0
+    let _ = WinCore.session(WinCore.me(), mut mine)
+    // The struct PROCESSENTRY32W, which begins with its own size.
+    let one: Vec<u8> = Vec.filled(568, 0u8)
+    one[0] = 56
+    one[1] = 2
+    let out: Vec<WinProcess> = []
+    let more = WinCore.first(list, mut one) != 0
+    while more {
+        let pid = small_at(one, 8)
+        let session: u32 = 0
+        if pid != 0 && WinCore.session(pid.to_u32(), mut session) != 0 && session == mine {
+            let units = [one[44 + 2 * i].to_u16() | (one[45 + 2 * i].to_u16() << 8) for i in 0..260u64]
+            out.push(WinProcess { pid, parent: small_at(one, 32), file: narrow_to_end(units) })
+        }
+        more = WinCore.next(list, mut one) != 0
+    }
+    out
+}
+
+/// The number of four bytes at a place, the small end first.
+pub fn small_at(all: [u8], at: u64) -> i32 { small_number(all[at].to_u64() | (all[at + 1].to_u64() << 8) | (all[at + 2].to_u64() << 16) | (all[at + 3].to_u64() << 24)).to_i32() }
+
+/// The name of a file without its folder and without `.exe`.
+pub fn file_stem(path: str) -> str {
+    let parts = path.replace("/", "\\").split("\\")
+    let last = parts[parts.len() - 1].clone()
+    if std.text.lower(last).ends_with(".exe") { last[0..last.len() - 4].clone() } else { last }
+}
+
+/// What a program says that it is called, such as `Notepad` for notepad.exe, or the name of its file.
+pub fn windows_name(program: str) -> str needs { WinCore } {
+    let told = file_fact(program, "FileDescription")
+    if told.trim().is_empty() { file_stem(program) } else { told.trim() }
+}
+
+/// One fact out of the version part of a program, or nothing.
+pub fn file_fact(program: str, what: str) -> str needs { WinCore } {
+    if program.is_empty() { return "" }
+    let path = wide(program)
+    let zero: u32 = 0
+    let n = WinCore.facts_size(path, mut zero)
+    if n == 0 { return "" }
+    let all: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if WinCore.facts(path, 0, n, mut all) == 0 { return "" }
+    let (at, len): (u64, u32) = (0, 0)
+    // The languages that the program describes itself in. The first one counts, and American English when it names none.
+    let tongue = "040904B0"
+    if WinCore.fact(all, wide("\\VarFileInfo\\Translation"), mut at, mut len) != 0 && len >= 4 {
+        let two: Vec<u16> = [0u16, 0]
+        let _ = WinCore.units(mut two, at, 4)
+        tongue = "${hex_four(two[0])}${hex_four(two[1])}"
+    }
+    if WinCore.fact(all, wide("\\StringFileInfo\\$tongue\\$what"), mut at, mut len) == 0 || len < 2 { return "" }
+    let units: Vec<u16> = Vec.filled(len.to_u64(), 0u16)
+    let _ = WinCore.units(mut units, at, len.to_u64() * 2)
+    narrow_to_end(units)
+}
+
+/// A number as four signs to the base 16.
+pub fn hex_four(n: u16) -> str {
+    let signs = "0123456789ABCDEF"
+    let out = ""
+    for step in [12u16, 8, 4, 0] { let i = ((n >> step) & 15).to_u64(); out.push(signs[i..i + 1]) }
+    out
+}
+
+/// A program that belongs to Windows. Its full path keeps out a program of the same name in the folder of an app.
+pub fn windows_own_program(file: str) -> str needs { WinCore } {
+    let out: Vec<u16> = Vec.filled(1024, 0u16)
+    let n = WinCore.system_folder(mut out, 1024)
+    if n == 0 || n >= 1024 { "" } else { "${narrow(out, n.to_i64())}\\$file" }
+}

@@ -1,0 +1,188 @@
+namespace drive
+
+/// Private calls that deliver input to one window and leave the front app alone, found when the program runs.
+/// The order of the calls comes from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.), which credits yabai
+/// for the focus record.
+shareable extern service Sky {
+    @indirect fn connection(fp: u64) -> u32
+    @indirect fn owner(fp: u64, cid: u32, wid: u32, mut out: u32) -> i32
+    @indirect fn psn(fp: u64, cid: u32, @ptr mut out: [u8]) -> i32
+    @indirect fn record(fp: u64, @ptr psn: [u8], @ptr bytes: [u8]) -> i32
+    @indirect fn field(fp: u64, event: u64, field: u32, value: i64)
+    @indirect fn place(fp: u64, event: u64, x: f64, y: f64)
+    @indirect fn post(fp: u64, pid: i32, event: u64)
+
+    fn source(state: i32) -> u64 = "CGEventSourceCreate"
+    fn suppress(source: u64, seconds: f64) = "CGEventSourceSetLocalEventsSuppressionInterval"
+    fn mouse(source: u64, kind: u32, x: f64, y: f64, button: u32) -> u64 = "CGEventCreateMouseEvent"
+    fn flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn retype(event: u64, kind: u32) = "CGEventSetType"
+    fn uptime(clock: i32) -> u64 = "clock_gettime_nsec_np"
+}
+
+@derive(Copy)
+pub struct Calls { post: u64, field: u64, place: u64, record: u64, connection: u64, owner: u64, psn: u64 }
+
+pub fn Calls.find() -> Option<Calls> needs { Mac } {
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    let cg = Mac.dlopen(c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 1)
+    if sky == 0 || cg == 0 { return .None }
+    let c = Calls {
+        post: Mac.dlsym(sky, c"SLEventPostToPid")
+        field: Mac.dlsym(sky, c"SLEventSetIntegerValueField")
+        place: Mac.dlsym(cg, c"CGEventSetWindowLocation")
+        record: Mac.dlsym(sky, c"SLPSPostEventRecordTo")
+        connection: Mac.dlsym(sky, c"CGSMainConnectionID")
+        owner: Mac.dlsym(sky, c"SLSGetWindowOwner")
+        psn: Mac.dlsym(sky, c"SLSGetConnectionPSN")
+    }
+    if c.post == 0 || c.field == 0 || c.place == 0 || c.record == 0 || c.connection == 0 || c.owner == 0 || c.psn == 0 { return .None }
+    .Some(c)
+}
+
+/// The same for an action that has no other way. `hint` is the next step without it.
+pub fn Calls.need(hint: str) -> Calls needs { Mac } fails { Refused } {
+    match Calls.find() { .Some(c) => c, .None => fail Refused { reply: refuse("route_unavailable", "This macOS has no background input route.", hint) } }
+}
+
+/// Event kinds: move, down, up, dragged, and the pointer comes into the window.
+@derive(Copy, Eq)
+pub enum Stroke { Move, Down, Up, Drag, Enter }
+
+pub fn kind_of(s: Stroke, b: Button) -> u32 {
+    match s {
+        .Move | .Enter => 5
+        .Down => match b { .Left => 1, .Right => 3, .Middle => 25 }
+        .Up => match b { .Left => 2, .Right => 4, .Middle => 26 }
+        .Drag => match b { .Left => 6, .Right => 7, .Middle => 27 }
+    }
+}
+
+/// The process number of the app that owns a window.
+pub fn Calls.psn_of(c: Calls, wid: u32) -> Option<Vec<u8>> needs { Sky } {
+    let cid: u32 = 0
+    if Sky.owner(c.owner, Sky.connection(c.connection), wid, mut cid) != 0 || cid == 0 { return .None }
+    let psn: Vec<u8> = std.Vec.filled(8, 0u8)
+    if Sky.psn(c.psn, cid, mut psn) != 0 { .None } else { .Some(psn) }
+}
+
+/// Puts one record into the event queue of an app.
+pub fn Calls.tell(c: Calls, psn: Vec<u8>, record: Vec<u8>) needs { Sky } { let _ = Sky.record(c.record, psn, record) }
+
+/// Tells the app that this window is active, while the front app stays in front.
+pub fn wake(c: Calls, wid: u32) -> bool needs { Sky, std.sys.Clock } {
+    let psn = c.psn_of(wid) ?? return false
+    let ok = Sky.record(c.record, psn, focus_record(wid, true)) == 0
+    std.sys.Clock.sleep(std.time.millis(50))
+    ok
+}
+
+/// One pointer event for window `w`. `at` is measured from the window's top left corner.
+@derive(Copy)
+pub struct Touch {
+    pub stroke: Stroke
+    pub button: Button = .Left
+    pub at: Point
+    pub phase: i32
+    pub clicks: i32 = 1
+    pub flags: u64 = 0
+    pub wait_ms: i32 = 1
+    pub outside: bool = false
+    /// 3 is a touch and 0 a plain mouse, which a drag needs.
+    pub subtype: i32 = 3
+    /// Whether the event says when it happened. Without that all events have the same time, and GTK takes a click in a menu for the end of the
+    /// press that opened the menu ("a very fast press-release" in gtkmenushell.c).
+    pub timed: bool = false
+    /// How far the pointer came since the event before.
+    pub by: Point = Point { x: 0.0, y: 0.0 }
+}
+
+/// CLOCK_UPTIME_RAW of time.h, the clock of the events.
+const UPTIME_RAW: i32 = 8
+
+/// Where the first click of `first_click` goes on the screen. `Touch.places` keeps it away from the window too.
+const OFF_SCREEN: Point = Point { x: -1.0, y: -1.0 }
+
+/// The place of an event on the screen, and the same place seen from the window. macOS 27 reads the second one from the corner of
+/// the window. There -1,-1 is the edge that changes the size, and the app gets a second press half a second later. So an
+/// event outside the window says a place that no edge reaches. Cua Driver found this:
+/// https://github.com/trycua/cua/pull/9358
+pub fn Touch.places(t: Touch, frame: Rect) -> (Point, Point) {
+    if t.outside { (t.at, Point { x: -10_000.0, y: -10_000.0 }) } else { (Point { x: frame.x + t.at.x, y: frame.y + t.at.y }, t.at) }
+}
+
+pub fn touch(c: Calls, source: u64, w: Window, t: Touch) needs { Mac, Sky, std.sys.Clock } {
+    let (screen, inside) = t.places(w.frame)
+    let number: u32 = match t.button { .Left => 0, .Right => 1, .Middle => 2 }
+    let e = Sky.mouse(source, kind_of(t.stroke, t.button), screen.x, screen.y, number)
+    if e == 0 { return }
+    if t.stroke == .Enter { Sky.retype(e, 8) }
+    let id = w.id.to_i64()
+    Sky.field(c.field, e, 0, t.phase.to_i64())
+    Sky.field(c.field, e, 1, t.clicks.to_i64())
+    Sky.field(c.field, e, 3, number.to_i64())
+    Sky.field(c.field, e, 7, t.subtype.to_i64())
+    if t.by.x != 0.0 || t.by.y != 0.0 {
+        Sky.field(c.field, e, 4, t.by.x.round().to_i64())
+        Sky.field(c.field, e, 5, t.by.y.round().to_i64())
+    }
+    Sky.field(c.field, e, 40, w.pid.to_i64())
+    Sky.field(c.field, e, 51, id)
+    Sky.field(c.field, e, 91, id)
+    Sky.field(c.field, e, 92, id)
+    // The time of the event, in nanoseconds since the start of the Mac.
+    Sky.field(c.field, e, 58, if t.timed { Sky.uptime(UPTIME_RAW).to_i64() } else { 424242 })
+    Sky.place(c.place, e, inside.x, inside.y)
+    Sky.flags(e, t.flags)
+    Sky.post(c.post, w.pid, e)
+    Mac.release(e)
+    std.sys.Clock.sleep(std.time.millis(t.wait_ms.to_i64()))
+}
+
+/// Brings the pointer of the agent to a point of the window.
+pub fn arrive(c: Calls, source: u64, w: Window, at: Point, kit: Toolkit) needs { Mac, Sky, std.sys.Clock } {
+    if kit == .Gtk { touch(c, source, w, Touch { stroke: .Enter, at, phase: 0, clicks: 0, timed: true, wait_ms: 15 }) }
+    touch(c, source, w, Touch { stroke: .Move, at, phase: 2, clicks: 0, wait_ms: 15 })
+}
+
+/// The same before a press.
+pub fn get_ready(c: Calls, source: u64, w: Window, at: Point, kit: Toolkit) needs { Mac, Sky, std.sys.Clock } {
+    arrive(c, source, w, at, kit)
+    // GTK closes an open menu when a press comes from outside of a window, and it needs no first click.
+    if kit != .Gtk { first_click(c, source, w) }
+}
+
+/// Chromium accepts a click only after an earlier one. This one is outside the window.
+priv fn first_click(c: Calls, source: u64, w: Window) needs { Mac, Sky, std.sys.Clock } {
+    touch(c, source, w, Touch { stroke: .Down, at: OFF_SCREEN, phase: 1, outside: true })
+    touch(c, source, w, Touch { stroke: .Up, at: OFF_SCREEN, phase: 2, outside: true, wait_ms: 100 })
+}
+
+/// How many milliseconds `click_at` prepares the app before it sends the first press.
+pub const CLICK_LEAD: f64 = 165.0
+
+/// Clicks a point of the window `count` times. False means that macOS did not accept the window as active, and no click went out.
+pub fn click_at(c: Calls, w: Window, at: Point, button: Button, count: i64, flags: u64, kit: Toolkit) -> bool needs { Mac, Sky, std.sys.Clock } {
+    if !wake(c, w.id) { return false }
+    let source = Sky.source(1)
+    if source == 0 { return false }
+    defer { Mac.release(source) }
+    Sky.suppress(source, 0.0)
+    get_ready(c, source, w, at, kit)
+    let n: i64 = 1
+    while n <= count {
+        touch(c, source, w, Touch { stroke: .Down, button, at, phase: 3, clicks: n.to_i32(), flags, timed: kit == .Gtk, wait_ms: 28 })
+        touch(c, source, w, Touch { stroke: .Up, button, at, phase: 3, clicks: n.to_i32(), flags, timed: kit == .Gtk, wait_ms: if n < count { 60 } else { 1 } })
+        n += 1
+    }
+    true
+}
+
+/// Tells the app that a pointer moved over its window. The person's pointer stays, and the app does not become active.
+pub fn hover_at(c: Calls, w: Window, at: Point) needs { Mac, Maps, Sky, std.sys.Clock } {
+    let source = Sky.source(1)
+    if source == 0 { return }
+    defer { Mac.release(source) }
+    Sky.suppress(source, 0.0)
+    arrive(c, source, w, at, toolkit(w.pid))
+}

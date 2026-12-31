@@ -1,0 +1,333 @@
+namespace drive
+
+// How a part of a window scrolls on Windows, and how Blood Drive knows that it did. An app behind others gets the message of the wheel, and
+// the pointer of the person stays. Many apps know no wheel for sideways, so a part with a scroll bar of Windows gets the message of that bar.
+// Toolkits that hear only the person's own mouse scroll through UI Automation. So does a page of Chromium under another window: Chromium
+// asks which window lies under the wheel, and drops the message when that is no window of its own.
+
+/// One part that this scroll can move: the control, and its window when the scroll bar belongs to Windows itself. `lone` is true for a
+/// scroll bar that the app draws as a control of its own.
+struct WinRollStep { el: u64, pane: u64 = 0, lone: bool = false, frame: Rect, name: str }
+
+/// How far a part is, from 0 to 1, and in points where the app tells how long the content is.
+@derive(Copy, Eq)
+struct WinRollSpot { part: Option<f64> = .None, points: Option<f64> = .None }
+
+/// The parts around the point, from the inside to the outside, and how far each was before the scroll.
+struct WinTrail { roll: Roll, steps: Vec<WinRollStep> = [], own: Vec<u64> = [], was: Vec<WinRollSpot> = [], web: bool = false, pid: i32 = 0, since: u64 = 0, seen: Option<Rolled> = .None }
+
+/// How long nothing may move before the reply says so, and how long the turn itself waits for the first move.
+const WIN_ROLL_WAIT_NS: u64 = 400_000_000
+const WIN_ROLL_LOOK_NS: u64 = 200_000_000
+/// A smooth scroll goes on for less than this after its turn.
+const WIN_ROLL_REST_NS: u64 = 700_000_000
+/// How far one turn of the wheel goes where nothing tells it, in points.
+const WIN_ROLL_NOTCH: f64 = 100.0
+
+/// Turns the wheel over a part of a window of Windows, and says what moved.
+pub fn roll_on_windows(d: Desk, c: Caller, mut t: Aim, way: Way, r: Roll, bare: bool) -> Done needs { World } fails { Refused } {
+    // On the desktop, the window under the point tells what moved.
+    let host: Option<Window> = if t.desktop { windows_windows().find({ w => w.visible && w.layer >= 0 && w.frame.has(t.at) }) } else { t.window.clone() }
+    let trail = WinTrail { roll: r }
+    defer { trail.close() }
+    let kit = ""
+    let under = false
+    if host is .Some(w) {
+        kit = deaf_kit(pane_class(w.id.to_u64()))
+        let map = trail.read(w)
+        let start: Option<u64> = if t.row is .Some(row) { map.find_index({ n => System.kit().is_same(n.el, row.el) }) } else if bare { .None } else { last_at(map, t.at) }
+        trail.choose(map, w.frame, start, bare)
+        if (bare || t.row.is_some()) && !trail.steps.is_empty() {
+            let shown = trail.steps[0].frame.shared(w.frame)
+            let (top, want) = (w.id.to_u64(), trail.steps[0].pane)
+            if !(t.row.is_some() && t.placed && takes_wheel(top, want, shown, t.at)) { t.at = tries_in(shown).find({ p => takes_wheel(top, want, shown, p) }) ?? Point { x: shown.x + shown.width / 2.0, y: shown.y + shown.height / 2.0 } }
+            t.placed = true
+        }
+    }
+    if bare && trail.steps.is_empty() { fail Refused { reply: refuse("nothing_to_scroll", "Window ${t.id} shows no part that scrolls ${r.word()}.", "Read the window, and scroll at a point with x and y.") } }
+    if t.row is .Some(row) { if !t.placed { fail no_spot(t, "${row.role} \"${row.name}\"") } }
+    if way == .Behind { under = pane_under(t.id.to_u64(), t.at).class.starts_with("Chrome_") && Win.above(Win.window_at(packed_point(t.at)), 2) != t.id.to_u64() }
+    let done = Done { effect: .Unverifiable, route: if way == .Behind { .Events } else { .Global }, foreground: way == .InFront, summary: "" }
+    if !trail.steps.is_empty() && way != .Pointer { if trail.steps[0].is_out(r) { r.stays(mut done, trail.steps[0].name, trail.steps.len() > 1); return done } }
+    let quiet = under || (way == .Behind && !kit.is_empty())
+    if quiet {
+        if trail.steps.is_empty() && under { fail Refused { reply: refuse("background_unavailable", "Another window lies over this point, and a page of Chromium takes no wheel there. No part at this point tells how to scroll it otherwise. Nothing was sent.", "Scroll to a control with its element_token, or send the call again with delivery_mode \"foreground\" if the person agrees that the window comes to the front.") } }
+        if trail.steps.is_empty() { fail Refused { reply: refuse("background_unavailable", "$kit drew this window, and it hears only the person's own wheel. No part at this point tells how to scroll it otherwise. Nothing was sent.", "Scroll to a control with its element_token, or send the call again with delivery_mode \"foreground\" if the person agrees that the window comes to the front.") } }
+        done.route = .Accessibility
+    }
+    d.lead(t, .Scroll, 30.0 * r.amount.to_f64() + 200.0, 15.0)
+    let sent = d.act_on_windows(t, way, !quiet) { try {
+        trail.begin(d.with({ mut st => st.others_on(t.caller, t.pid, std.sys.Clock.now() - std.num.min(std.sys.Clock.now(), WIN_ROLL_REST_NS), std.sys.Clock.now()) }))
+        if quiet { if !(if under { trail.steps[0].place_in_page(r) } else { trail.steps[0].ask_app(r) }) { fail Refused { reply: refuse("background_unavailable", "${trail.steps[0].name} refused the scroll.", "Send the call again with delivery_mode \"foreground\" if the person agrees that the window comes to the front.") } } } else if r.pages { trail.pages(t, way) { d.over(c) }? } else { trail.turn(t, way, r.amount)? }
+        trail.seen = trail.settled(WIN_ROLL_LOOK_NS, 8)
+        true
+    } }?
+    let turned = if quiet { "Scrolled ${trail.steps[0].name} ${r.word()} by ${r.much(r.amount)}" } else { "Turned the wheel ${r.word()} by ${r.much(r.amount)} over ${t.who()}" }
+    let moved = trail.moved(d, t)
+    let look = RollLook { turned, moved, behind: way == .Behind, inside: trail.steps.len() > 1 }
+    let step: Option<u64> = match moved { .Some(m) => .Some(m.step), .None => if trail.steps.is_empty() { .None } else { .Some(0) } }
+    if step is .Some(at) { look.name = trail.steps[at].name.clone(); look.bar = true; look.out = moved.is_none() && trail.steps[at].is_out(r) }
+    r.tell(mut done, look)
+    if t.desktop && host.is_none() { done.hint = "Nobody tells what lies under this point, so Blood Drive cannot say whether it moved. Look at a new picture with get_desktop_state." }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// Whether a point lies over a part, and nothing of its own window covers the part there.
+priv fn takes_wheel(top: u64, want: u64, shown: Rect, p: Point) -> bool needs { Win } { shown.has(p) && (want == 0 || under_pane(pane_under(top, p).id, want)) }
+
+/// Whether a window is `outer` or lies inside of it.
+priv fn under_pane(w: u64, outer: u64) -> bool needs { Win } {
+    let now = w
+    for _ in 0..50u64 { if now == outer { return true }; now = Win.above(now, 1); if now == 0 { return false } }
+    false
+}
+
+/// The control that a tree names last at a point. A browser names its own frame, which lies around the page, after the page. So the controls
+/// of a page at that point come first.
+pub fn last_at(map: Vec<WinNode>, at: Point) -> Option<u64> {
+    let (from, to) = (0u64, map.len())
+    for i in 0..map.len() { if map[i].kind == "Document" && !map[i].hidden && map[i].frame.has(at) { from = i } }
+    if from < map.len() && map[from].kind == "Document" {
+        to = from + 1
+        while to < map.len() && map[to].depth > map[from].depth { to += 1 }
+    }
+    let found: Option<u64> = .None
+    for i in from..to { if !map[i].hidden && map[i].frame.has(at) { found = .Some(i) } }
+    found
+}
+
+/// Reads the controls of the window. The trail lets them go.
+priv fn WinTrail.read(mut t: WinTrail, w: Window) -> Vec<WinNode> needs { Panes, System, std.sys.Clock } {
+    t.pid = w.pid
+    let id = w.id.to_u64()
+    t.web = pane_class(id).starts_with("Chrome_")
+    let k = System.kit()
+    let top = if pane_answers(id, 500) { k.of_window(id) } else { 0u64 }
+    if top == 0 { return [] }
+    let walk = Walk { limit: 8000 }
+    let all = k.nodes_with_page(id, top, 8000, std.sys.Clock.now() + 3_000_000_000, mut walk)
+    for n in all { t.own.push(n.el) }
+    all
+}
+
+priv fn WinTrail.close(t: WinTrail) needs { WinCore, WinCall } { for one in t.own.clone() { com_drop(one) } }
+
+/// Keeps the parts that scroll in this direction: those around `start`, or with `bare` the largest one of the window.
+priv fn WinTrail.choose(mut t: WinTrail, map: Vec<WinNode>, frame: Rect, start: Option<u64>, bare: bool) needs { Panes } {
+    if bare {
+        let best = 0.0f64
+        for i in 0..map.len() {
+            let shown = map[i].frame.shared(frame)
+            if map[i].hidden || shown.width * shown.height <= best { continue }
+            if t.step(map, i) is .Some(s) { best = shown.width * shown.height; t.steps = [s] }
+        }
+        return
+    }
+    let at = start ?? return
+    loop {
+        if t.step(map, at) is .Some(s) { t.steps.push(s) }
+        // The control around it is the last one before it that lies less deep.
+        let above = at
+        while above > 0 && map[above].depth >= map[at].depth { above -= 1 }
+        if above == at || map[above].depth >= map[at].depth { return }
+        at = above
+    }
+}
+
+/// One control as a part that scrolls in this direction, or nothing.
+priv fn WinTrail.step(t: WinTrail, map: Vec<WinNode>, i: u64) -> Option<WinRollStep> needs { Panes } {
+    let n = map[i].clone()
+    let title = n.name.trim()
+    let kind = match n.kind { "Pane" | "Group" | "Custom" | "Unknown" => "scroll area", "Document" => "page", _ => n.kind.clone() }
+    let s = WinRollStep { el: n.el, frame: n.frame, name: if title.is_empty() { "the $kind" } else { "$kind \"${short_text(title)}\"" } }
+    let own = if t.web { 0i64 } else { element_fact(n.el, 30020, false).whole(0) }
+    if own > 0 {
+        s.pane = own.to_u64()
+        // WS_VSCROLL and WS_HSCROLL
+        if Win.long(s.pane, -16) & (if t.roll.upright { 0x20_0000i64 } else { 0x10_0000 }) != 0 && s.spot(t.roll).part.is_some() { return .Some(s) }
+        s.pane = 0
+    }
+    if n.able.contains("scroll") && element_flag(n.el, if t.roll.upright { 30058 } else { 30057 }, true) { return .Some(s) }
+    // A scroll bar right below it that is a control of its own.
+    for j in i + 1..map.len() {
+        if map[j].depth <= n.depth { break }
+        if map[j].depth == n.depth + 1 && map[j].kind == "ScrollBar" && (map[j].frame.height > map[j].frame.width) == t.roll.upright {
+            let bar = WinRollStep { el: map[j].el, lone: true, ..s.clone() }
+            if bar.spot(t.roll).part.is_some() { return .Some(bar) }
+        }
+    }
+    .None
+}
+
+/// How far a part is now.
+priv fn WinRollStep.spot(s: WinRollStep, r: Roll) -> WinRollSpot needs { Panes } {
+    let size = r.size(s.frame)
+    if s.pane != 0 {
+        // The struct SCROLLINFO: its size, what to fill, the least and the greatest number, the page, the place and the place under the mouse.
+        let all: Vec<i32> = [28, 0x17, 0, 0, 0, 0, 0]
+        if Win.bar(s.pane, if r.upright { 1 } else { 0 }, mut all) == 0 { return WinRollSpot {} }
+        let (least, most, page, now) = (all[2].to_f64(), all[3].to_f64(), all[4].to_f64(), all[5].to_f64())
+        let room = most - std.f64.max(page - 1.0, 0.0) - least
+        if room <= 0.0 { return WinRollSpot {} }
+        let part = std.f64.clamp((now - least) / room, 0.0, 1.0)
+        return WinRollSpot { part: .Some(part), points: if page > 0.0 { .Some(part * size * room / page) } else { .None } }
+    }
+    if s.lone {
+        let (now, least, most) = (element_fact(s.el, 30047, true).real(), element_fact(s.el, 30049, true).real() ?? 0.0, element_fact(s.el, 30050, true).real() ?? 0.0)
+        return match now { .Some(x) if most > least => WinRollSpot { part: .Some(std.f64.clamp((x - least) / (most - least), 0.0, 1.0)) }, _ => WinRollSpot {} }
+    }
+    let (now, view) = (element_fact(s.el, if r.upright { 30055 } else { 30053 }, true).real() ?? return WinRollSpot {}, element_fact(s.el, if r.upright { 30056 } else { 30054 }, true).real() ?? 0.0)
+    if now < 0.0 { return WinRollSpot {} }
+    WinRollSpot { part: .Some(now / 100.0), points: if view > 0.0 { .Some(now / 100.0 * (size * 100.0 / view - size)) } else { .None } }
+}
+
+/// Whether a part stands at the end that the direction leads to.
+priv fn WinRollStep.is_out(s: WinRollStep, r: Roll) -> bool needs { Panes } { match s.spot(r).part { .Some(p) => if r.ahead { p >= 0.9995 } else { p <= 0.0005 }, .None => false } }
+
+/// Scrolls a part through UI Automation. A line of an app is about a third of one turn of the wheel.
+priv fn WinRollStep.ask_app(s: WinRollStep, r: Roll) -> bool needs { WinCore, WinCall } {
+    let way = element_way(s.el, .Scroll)
+    if way == 0 { return false }
+    defer { com_drop(way) }
+    // The words of Windows: 0 a page back, 1 a line back, 2 nothing, 3 a page on, 4 a line on.
+    let much: i32 = if r.pages { if r.ahead { 3 } else { 0 } } else if r.ahead { 4 } else { 1 }
+    let good = false
+    for _ in 0..r.amount * (if r.pages { 1 } else { 3 }) { good = WinCall.put_two(slot(way, 3), way, if r.upright { 2 } else { much }, if r.upright { much } else { 2 }) >= 0 || good }
+    good
+}
+
+/// Puts a part of a page at a new place through UI Automation, as far as the wheel or the pages of this call would go.
+priv fn WinRollStep.place_in_page(s: WinRollStep, r: Roll) -> bool needs { Panes } {
+    let spot = s.spot(r)
+    let now = spot.part ?? return false
+    let way = element_way(s.el, .Scroll)
+    if way == 0 { return false }
+    defer { com_drop(way) }
+    let view = element_fact(s.el, if r.upright { 30056 } else { 30054 }, true).real() ?? 100.0
+    let size = r.size(s.frame)
+    // The window shows `view` percent of the content.
+    let room = if view > 0.0 { size * 100.0 / view - size } else { 0.0 }
+    if room < 1.0 { return false }
+    let by = (if r.pages { page_of(size) } else { WIN_ROLL_NOTCH }) * r.amount.to_f64()
+    let goal = std.f64.clamp(now + (if r.ahead { by } else { 0.0 - by }) / room, 0.0, 1.0) * 100.0
+    // -1 leaves the other direction as it is.
+    WinCall.put_reals(slot(way, 4), way, if r.upright { -1.0 } else { goal }, if r.upright { goal } else { -1.0 }) >= 0
+}
+
+/// Turns the wheel so many times.
+priv fn WinTrail.turn(t: WinTrail, aim: Aim, way: Way, count: i64) needs { Win, WinCore } fails { Refused } {
+    let r = t.roll
+    // The wheel counts up as ahead, and sideways it counts right as ahead.
+    let one: i64 = if r.ahead != r.upright { 120 } else { -120 }
+    if way != .Behind {
+        let _ = Win.put_pointer(aim.at.x.round().to_i32(), aim.at.y.round().to_i32())
+        WinCore.nap(15)
+        for _ in 0..count { send_input(mouse_input(if r.upright { 0x800 } else { 0x1000 }, one)); WinCore.nap(4) }
+        WinCore.nap(15)
+        return
+    }
+    let pane = pane_under(aim.id.to_u64(), aim.at)
+    let bar = if !r.upright && !t.steps.is_empty() { t.steps[0].pane } else { 0u64 }
+    let to = if bar != 0 { bar } else { pane.id }
+    // An app that has more work than time takes a turn later than the next one comes. Without an answer after each message, the scroll
+    // ends while turns still wait, and it tells only the way of the turns that the app has taken. Each answer says that the app came
+    // back to its queue, so only the first few messages can wait at the end, and `drained` waits for those. An app that gives no
+    // answer gets the other turns at once.
+    let follows = true
+    for _ in 0..count {
+        let good = true
+        for _ in 0..(if bar != 0 { 3u64 } else { 1u64 }) {
+            good = (if bar != 0 { Win.post(bar, 0x114, if r.ahead { 1 } else { 0 }, 0) } else { Win.post(pane.id, if r.upright { 0x20A } else { 0x20E }, half_word(one) << 16 & 0xFFFF_0000, point_word(aim.at.x.round().to_i64(), aim.at.y.round().to_i64())) }) != 0 && good
+            if follows { follows = follows_queue(to) }
+        }
+        if !good { fail walled_refusal(aim) }
+    }
+    let _ = drained(to, std.num.min(count.to_u64(), 10))
+}
+
+/// Scrolls by whole pages. The scroll bar of Windows knows what a page is. Elsewhere the first turn of the wheel tells how far one goes.
+priv fn WinTrail.pages(t: WinTrail, aim: Aim, way: Way, enough: () -> bool from { enough }) needs { Panes, std.sys.Clock } fails { Refused } {
+    let r = t.roll
+    if way == .Behind && !t.steps.is_empty() { if t.steps[0].pane != 0 {
+        // The app takes each page before the next one comes, as it takes each turn of the wheel.
+        let follows = true
+        for _ in 0..r.amount {
+            if Win.post(t.steps[0].pane, if r.upright { 0x115 } else { 0x114 }, if r.ahead { 3 } else { 2 }, 0) == 0 { fail walled_refusal(aim) }
+            if follows { follows = follows_queue(t.steps[0].pane) }
+        }
+        let _ = drained(t.steps[0].pane, std.num.min(r.amount.to_u64(), 10))
+        return
+    } }
+    let size = if t.steps.is_empty() { match aim.window { .Some(w) => r.size(w.frame), .None => 600.0 } } else { r.size(t.steps[0].frame) }
+    let goal = page_of(size) * r.amount.to_f64()
+    t.turn(aim, way, 1)?
+    let first = t.settled(WIN_ROLL_LOOK_NS, 6)
+    let by = match first { .Some(m) => m.by.abs(), .None => 0.0 }
+    if first is .Some(m) { if m.out { return } } else if !t.steps.is_empty() { return }
+    let notch = if by >= 1.0 { by } else { WIN_ROLL_NOTCH }
+    let left = std.f64.max(((goal - notch) / notch).round(), 0.0).to_i64()
+    while left > 0 && !enough() {
+        let some = std.num.min(left, 20)
+        t.turn(aim, way, some)?
+        left -= some
+        if left > 0 && !t.steps.is_empty() { std.sys.Clock.sleep(std.time.millis(60)); if t.steps[0].is_out(r) { return } }
+    }
+}
+
+priv fn WinTrail.look(t: WinTrail) -> Vec<WinRollSpot> needs { Panes } { [s.spot(t.roll) for s in t.steps] }
+
+/// Reads the state again right before the scroll: another agent can have scrolled here while this call waited for its turn. `busy` says
+/// that one did a moment ago, and then a smooth scroll of it comes to its end first.
+priv fn WinTrail.begin(mut t: WinTrail, busy: bool) needs { Panes, std.sys.Clock } {
+    let now = t.look()
+    t.was = if busy { t.at_rest(now, 10) } else { now }
+    t.since = std.sys.Clock.now()
+}
+
+/// The part that is somewhere else now. One that moved the way of the wheel comes before one that moved against it.
+priv fn WinTrail.change(t: WinTrail, now: Vec<WinRollSpot>) -> Option<Rolled> {
+    let other: Option<Rolled> = .None
+    for i in 0..std.num.min(t.was.len(), now.len()) {
+        let (.Some(from), .Some(to)) = (t.was[i].part, now[i].part) else { continue }
+        if (to - from).abs() < 0.00005 { continue }
+        let by = match (t.was[i].points, now[i].points) { (.Some(a), .Some(b)) => b - a, _ => 0.0 }
+        let m = Rolled { step: i, by, against: (to > from) != t.roll.ahead }
+        if !m.against { return .Some(m) }
+        if other.is_none() { other = .Some(m) }
+    }
+    other
+}
+
+/// Looks for a change until `wait` is over, and then until the part rests.
+priv fn WinTrail.settled(t: WinTrail, wait: u64, looks: u64) -> Option<Rolled> needs { Panes, std.sys.Clock } {
+    if t.steps.is_empty() { return .None }
+    let now = t.look()
+    let _ = comes_true(wait, 25) { now = t.look(); match t.change(now) { .Some(m) => !m.against, .None => false } }
+    if t.change(now).is_none() { return .None }
+    let m = t.change(t.at_rest(now, looks)) ?? return .None
+    .Some(Rolled { out: !m.against && t.steps[m.step].is_out(t.roll), ..m })
+}
+
+/// Looks again until the parts rest. A page tells its places only now and then.
+priv fn WinTrail.at_rest(t: WinTrail, first: Vec<WinRollSpot>, looks: u64) -> Vec<WinRollSpot> needs { Panes, std.sys.Clock } {
+    let last = first.clone()
+    let (still, need) = (0u64, if t.web { 3u64 } else { 1u64 })
+    for _ in 0..looks {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let now = t.look()
+        still = if now == last { still + 1 } else { 0 }
+        last = move now
+        if still >= need { break }
+    }
+    last
+}
+
+/// What this scroll moved. A change that comes only after the turn counts when no other agent had a turn on the app meanwhile.
+priv fn WinTrail.moved(t: WinTrail, d: Desk, aim: Aim) -> Option<Rolled> needs { Panes, std.sys.Clock } {
+    let late = t.settled(WIN_ROLL_WAIT_NS, 20)
+    let now = std.sys.Clock.now()
+    if !d.with({ mut st => st.others_on(aim.caller, t.pid, t.since, now) }) { return late }
+    if t.seen is .Some(m) { return .Some(m) }
+    match late { .Some(m) => .Some(Rolled { shared: true, ..m }), .None => .None }
+}

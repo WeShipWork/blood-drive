@@ -1,0 +1,130 @@
+namespace drive
+
+/// How often the window is looked at while the agent waits.
+const VERIFY_EVERY: u64 = 100_000_000
+/// A look may take this long, also when less time is left.
+const VERIFY_LOOK: u64 = 1_000_000_000
+
+/// Waits until a window shows what the agent expects. It sends nothing and holds nobody back: other agents act meanwhile. The
+/// members of the reply follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/expectation.rs).
+pub fn verify_state(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let wanted = expected_in(a) catch { Refused { reply } => return reply }
+    let (pid, id) = (a.int("pid") ?? 0, a.window())
+    let limit = std.num.clamp(a.int("timeout_ms") ?? 5000, 0, 10_000).to_u64()
+    if pid <= 0 || pid > std.i32.MAX.to_i64() { return refuse("invalid_arguments", "pid must be the number of a process, not ${a.json("pid")}.", "Call list_windows for the pid and the window_id.") }
+    if id == 0 { return refuse("invalid_arguments", "${a.json("window_id")} is not the number of a window.", "Call list_windows for the window_id.") }
+    if limit == 0 && (a.int("stable_samples") ?? 1) > 1 { return refuse("invalid_arguments", "timeout_ms 0 allows one look at the window, and stable_samples asks for more.", "Leave stable_samples out, or give more time.") }
+    let need = if limit == 0 { 1u64 } else { std.num.clamp(a.int("stable_samples") ?? 2, 1, 5).to_u64() }
+    let controls = wanted.any({ p => p.has("element") })
+    if controls { if d.shut_out(pid.to_i32()) is .Some(no) { return no } }
+    if System.window(id) is .Some(w) { if w.pid.to_i64() != pid { return wrong_owner(w) } }
+    // A predicate with a wrong form never turns true, so nobody waits for it.
+    let hopeless = wanted.any({ p => !p.is_predicate() })
+    let began = std.sys.Clock.now()
+    let until = began + limit * 1_000_000
+    let samples: u64 = 0
+    let good: u64 = 0
+    let all: Vec<Verdict> = []
+    while true {
+        let look = look_at(d, pid.to_i32(), id, controls, until)
+        samples += 1
+        all = [look.judge(p) for p in wanted]
+        good = if joined(all) == .Satisfied { good + 1 } else { 0 }
+        if good >= need || hopeless { break }
+        if d.over(c) { return refuse("cancelled", "The call was cancelled after $samples looks at the window.", "") }
+        // Only a window that is closed can come back. One that WindowServer does not know is gone for ever.
+        let over = joined(all) != .Satisfied && System.window(id).is_none()
+        let now = std.sys.Clock.now()
+        if over || now >= until { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, VERIFY_EVERY)))
+    }
+    let stable = good >= need
+    if joined(all) == .Satisfied && !stable { for v in mut all { v.proof = .Unknown; v.reason = "stability_unproven" } }
+    let proof = joined(all)
+    let took = (std.sys.Clock.now() - began) / 1_000_000
+    let o = Out.new()
+    o.object("")
+    o.put("status", proof.word())
+    o.flag("stable", stable)
+    o.int("elapsed_ms", took.to_i64())
+    o.int("samples", samples.to_i64())
+    o.list("predicates")
+    let text = "verify_state: ${proof.word()} after $samples ${if samples == 1 { "look" } else { "looks" }} in $took ms"
+    for i in 0..all.len() {
+        let v = all[i].clone()
+        o.object("")
+        o.int("index", i.to_i64())
+        o.put("status", v.proof.word())
+        if v.reason.is_empty() { o.none("unknown_reason") } else { o.put("unknown_reason", v.reason) }
+        if v.saw.is_empty() { o.none("observed_json") } else { o.put("observed_json", v.saw) }
+        o.end_object()
+        if v.proof != .Satisfied { text.push("\nexpect[$i] is ${v.proof.word()}${if v.reason.is_empty() { "" } else { " (${v.reason})" }}. ${verify_next(v, wanted[i])}") }
+    }
+    o.end_list()
+    let picture: Option<Picture> = .None
+    if a.flag("include_screenshot", false) {
+        let (taken, why) = final_picture(d, c.session_of(a), id)
+        if taken.is_none() { text.push("\nNo picture: $why") }
+        picture = move taken
+    }
+    o.end_object()
+    let r = Reply.of(text, o)
+    r.picture = move picture
+    r
+}
+
+/// What the agent does about an answer that is not satisfied.
+priv fn verify_next(v: Verdict, p: Args) -> str {
+    let saw = if v.saw.is_empty() { "" } else { "Seen: ${v.saw}. " }
+    let next = match v.reason {
+        "invalid_predicate" => "Give it either window with exists or bounds, or element with a selector that has role or label_contains."
+        "unsupported_predicate" => "The control does not tell that. Expect another member, or look at the picture."
+        "untrusted_source" => "A page can show any text, so its controls prove nothing here. Read the window, and judge the picture."
+        "multi_match" => "Name the role, or more of the label, so that one control fits."
+        "target_missing" => "The window is gone. Call list_windows."
+        "observation_unavailable" if v.saw.contains("\"place_known\"") => "This desktop tells no program where a window lies. Expect that the window exists, or a control in it. list_windows has its size."
+        "observation_unavailable" => if v.saw.contains("\"error\"") { "Wait, then try again." } else { "No control fits, but that is no proof of absence. Read the window for the names that it has." }
+        "stability_unproven" => "It was true at the end, and the time ran out before it stayed true. Give more timeout_ms."
+        _ => if p.has("window") { "Call list_windows for the state of now." } else { "Read the window before the next step." }
+    }
+    "$saw$next"
+}
+
+/// One look at the window, without a trace: the tokens and the picture of the session stay as they are.
+priv fn look_at(d: Desk, pid: i32, id: u32, controls: bool, until: u64) -> VerifyLook needs { World } {
+    let w = match System.window(id) { .Some(w) => w, .None => return VerifyLook {} }
+    if w.pid != pid { return VerifyLook {} }
+    let look = VerifyLook { frame: .Some(w.frame), placed: w.placed }
+    if !d.trusted() { return if System.standing(w, false) == .Locked { look.trouble = LOCKED.clone(); look } else { look } }
+    let mute = "${w.app} does not answer: it is busy or it hangs"
+    match System.standing(w, controls) {
+        .Locked => { look.trouble = LOCKED.clone(); return look }
+        .Silent => { look.trouble = mute; return look }
+        .Closed => return VerifyLook {}
+        .Barred => { look.trouble = "${w.app} runs with the rights of an administrator, and Windows shows its controls to no program without them"; if controls { return look } }
+        .Open => if !controls { return look }
+    }
+    // A browser needs up to four seconds for its first tree. Its pages prove nothing here, so a short wait goes without them.
+    let now = std.sys.Clock.now()
+    let wish = Walk { limit: 2000, depth: READ_DEPTH.to_u64(), detail: true, every: true, waits: until > now + 4_500_000_000 }
+    let walk = System.read(d, w, wish, std.num.max(until - std.num.min(until, now), VERIFY_LOOK) / 1_000_000).walk.clone()
+    walk.drop_rows()
+    if walk.stop == "app_unresponsive" && walk.lines.is_empty() { look.trouble = mute; return look }
+    let o = Out.new()
+    o.object("")
+    let _ = walk.list(Listing { snapshot: "look", corner: w.frame.corner() }, walk.shown(), mut o)
+    o.end_object()
+    let whole = Args { value: std.json.Value.parse(o.done()) ?? .Null }
+    for key in ["elements", "observations"] { for one in whole.items(key) { look.controls.push(one.clone()) } }
+    look
+}
+
+/// The picture at the end, and why there is none. It becomes the last picture of the session, so its pixels are good for a click.
+priv fn final_picture(d: Desk, session: str, id: u32) -> (Option<Picture>, str) needs { World } {
+    if !d.allowed().screen { return (.None, "Screen Recording is off for Blood Drive. check_permissions says what the person switches on.") }
+    let w = match System.window(id) { .Some(w) => w, .None => return (.None, "the window is gone.") }
+    let p = match d.photo(w, Shape { limit: d.reading(session).side.to_u64() }) { .Some(p) => p, .None => return (.None, "${system_name()} gave none. Read the window with get_window_state.") }
+    if !photo_fault(w.frame, System.window(id), true).is_empty() { return (.None, "the window changed its size just now. Read it with get_window_state.") }
+    let _ = d.keep(Snapshot { session: session.clone(), pid: w.pid, window: w.id, rows: [], sight: .Some(p.sight(w.frame)) }, false)
+    (.Some(p.picture.clone()), "")
+}

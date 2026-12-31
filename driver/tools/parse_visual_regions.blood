@@ -1,0 +1,78 @@
+namespace drive
+
+/// Finds the text and the controls in a picture that the agent got, with the vision add-on. Reading a picture does not use its capture_id up.
+pub fn parse_visual_regions(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    // `vet` holds the contract: the name has one character or more.
+    let id = a.text("capture_id")
+    let session = c.session_of(a)
+    let now = std.sys.Clock.now()
+    let window = d.with { mut st => st.pictures.window_of(id) }
+    let sight = match d.with({ mut st => st.pictures.redeem(id, session, window ?? DESKTOP, now) }) {
+        .Good(s) => s
+        .Expired => return refuse("capture_expired", "The picture $id is older than a minute, so the window can look different now.", "Take a new picture and use its capture_id.")
+        .Missing | .OtherTarget => return refuse("capture_not_found", "This session has no picture $id. A click that used it takes it away.", "Call get_window_state or get_desktop_state with the same session, and use the capture_id of the answer.")
+    }
+    let .Some(shot) = d.with({ mut st => st.eye.shot_of(id) }) else { return refuse("capture_not_found", "Blood Drive does not have the pixels of $id any more, because larger pictures came after it.", "Take a new picture, with a smaller max_image_dimension when it is very large.") }
+    let options = a.part("options")
+    let request = "eye-${id[id.len() - std.num.min(id.len(), 8)..id.len()]}-$now"
+    let sha = addon_sha(shot.png.view_of())
+    let o = Out.new()
+    o.object("")
+    o.put("id", request)
+    o.put("png", std.enc.base64_str(shot.png.view_of(), .Standard))
+    o.object("capture")
+    o.put("capture_id", id)
+    o.object("source")
+    if shot.window == DESKTOP { o.put("kind", if shot.display == 0 { "primary_desktop" } else { "desktop" }); o.put("display_id", if shot.display == 0 { "primary" } else { "${shot.display}" }) } else { o.put("kind", "window"); o.int("pid", shot.pid.to_i64()); o.int("window_id", shot.window.to_i64()) }
+    o.end_object()
+    o.object("action_coordinate_space")
+    o.put("kind", "screenshot_pixels")
+    o.end_object()
+    o.put("captured_at", shot.at)
+    o.end_object()
+    o.object("options")
+    if options.has("kinds") { o.list("kinds"); for k in options.texts("kinds") { o.put("", k) }; o.end_list() }
+    if options.int("max_regions") is .Some(n) { o.int("max_regions", n) }
+    if options.real("min_confidence") is .Some(n) { o.real("min_confidence", n) }
+    o.end_object()
+    o.end_object()
+    let done = d.ask_eye(c, EyeAsk { line: "${o.done()}\n", request, capture: id.clone(), width: sight.width.to_i64(), height: sight.height.to_i64(), sha })
+    if !done.code.is_empty() { return refuse(done.code, done.why, eye_next(done.code)) }
+    Reply { text: regions_text(done.answer, shot.window == DESKTOP), data: done.answer.clone() }
+}
+
+/// What an agent does after a failure of the add-on.
+pub fn eye_next(code: str) -> str {
+    match code {
+        "not_installed" => "Only the person installs the add-on: ask the person to run blood-drive vision install in a terminal. Until then, look at the picture yourself and click by pixel."
+        "timeout" => if std.os.target() is .MacOs { "Call parse_visual_regions again. The first run after an update of macOS takes up to half a minute." } else { "Call parse_visual_regions again. A smaller picture takes less time: take it with a smaller max_image_dimension." }
+        "invalid_arguments" => "Correct the arguments and call again."
+        "worker_cancelled" => "Nothing to do."
+        "resource_limit_exceeded" => "Take the picture with a smaller max_image_dimension, and call again."
+        "worker_launch_failed" | "incompatible_protocol" | "artifact_invalid" => "Ask the person to run blood-drive vision install in a terminal, which installs the add-on again. Until then, look at the picture yourself and click by pixel."
+        _ => "Take a new picture and call again. When it fails again, look at the picture yourself and click by pixel."
+    }
+}
+
+const REGION_TEXT: u64 = 12_000
+
+/// The regions as lines, for an agent that reads only the text: what it is, and the middle, where a click goes.
+pub fn regions_text(answer: str, desktop: bool) -> str {
+    let a = Args.parse(answer) ?? Args { value: .Null }
+    let regions = a.part("regions").value
+    let n = regions.len()
+    let out = "Found $n ${if n == 1 { "region" } else { "regions" }}. The numbers are the middle of each one, as x and y for a click with this capture_id${if desktop { " and scope desktop" } else { "" }}."
+    let warnings = a.part("warnings").value
+    for i in 0..warnings.len() { if warnings.at_view(i) is .Some(w) { if w.get_view("message") is .Some(m) { out.push("\nNote: ${m.as_str() ?? ""}") } } }
+    for i in 0..n {
+        let r = Args { value: match regions.at_view(i) { .Some(v) => v.to_owned(), .None => .Null } }
+        let b = r.part("bounds")
+        let (x, y) = ((b.int("x") ?? 0) + (b.int("width") ?? 0) / 2, (b.int("y") ?? 0) + (b.int("height") ?? 0) / 2)
+        let what = if r.text("kind") == "text" { std.json.encode(r.text("text")) } else { r.text("label") }
+        let inside = if r.has("parent_id") { " in ${r.text("parent_id")}" } else { "" }
+        let line = "\n${r.text("id")} $what $x,$y$inside"
+        if out.len() + line.len() > REGION_TEXT { out.push("\n${n - i} more in the structured result. Ask with options.max_regions or options.kinds for fewer."); break }
+        out.push(line)
+    }
+    out
+}

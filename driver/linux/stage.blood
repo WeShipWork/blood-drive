@@ -1,0 +1,265 @@
+namespace drive
+
+// Draws the cursors on X11. A thread of its own does it, with a connection of its own, so no action waits for a picture.
+//
+// Each cursor has one window (x11_glass.blood). It covers the whole way of a move, so the drop flies inside of it and nothing but the
+// changed pixels goes to the server. It lies directly above the target window: a window that covers the target covers the cursor too.
+// The thread sleeps until a cursor changes, a window moves or the next picture is due, and it has no connection while no cursor shows.
+
+/// How long the thread sleeps while nothing shows. The bell wakes it before that.
+const STAGE_NAP_NS: u64 = 1_000_000_000
+/// How often it looks whether the pointer of the person is on a drop.
+const STAGE_LOOK_NS: u64 = 200_000_000
+/// How often `keep_look` asks a teller what the desktop shows. Each question is a small program that the desktop runs.
+const STAGE_ASK_NS: u64 = 100_000_000
+/// A desktop with effects shows a change only with its next picture.
+const STAGE_FRAMES_MS: i64 = 40
+/// How often it looks whether the window manager knows a window that waits for it (`map_glass`).
+const STAGE_VEIL_NS: u64 = 2_000_000
+
+priv struct LinuxView { session: str, glass: XGlass, sketch: Sketch, pill_of: str, up: bool = false, covers: Vec<Rect> = [], version: u64 = 0, moves: u64 = 0, due: u64 = 0 }
+
+priv struct LinuxStage { art: Art, faces: Vec<Face>, size: f64, soft: bool, late: bool, crowd: bool = false, views: Vec<LinuxView> = [], desk: str = "" }
+
+/// The thread. The app runs it until it ends.
+pub fn keep_stage(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World } {
+    let d = Desk { state: move state, locks: move locks }
+    let seat = System.seat()
+    let bell = hang_bell_on_linux()
+    let art = try Art.read(DROP)
+    if bell != 0 && art is .Ok(drop) {
+        let faces: Vec<Face> = []
+        if face_for("Agent") is .Some(f) { faces.push(move f) }
+        // From here on a tool waits a moment for its cursor.
+        d.with { mut st => st.bell = bell }
+        while !d.with({ mut st => st.ending }) {
+            if !d.shows_cursor() {
+                let now = std.sys.Clock.now()
+                let rest = d.with { mut st => { st.hushed = st.hush > 0 || st.hush_until > now; if st.hush_until > now { st.hush_until - now } else { STAGE_NAP_NS } } }
+                sleep_on_bell(bell, .None, rest)
+                continue
+            }
+            let x = XWire.open(seat) catch { WireFault { .. } => { std.sys.Clock.sleep(std.time.millis(500)); continue } }
+            let played = try {
+                x.hear_windows()?
+                let s = LinuxStage { art: drop.clone(), faces: faces.clone(), size: x.fineness()?, soft: x.has_effects()?, late: x.pairs_late()? }
+                while !d.with({ mut st => st.ending }) && d.shows_cursor() { sleep_on_bell(bell, .Some(x.socket()), s.step(d, mut x)?); x.hear_all()? }
+                faces = s.faces.clone()
+            }
+            // The windows go with the connection.
+            x.close()
+            d.with { mut st => for c in mut st.cursors { c.overlay = 0 } }
+            // Whoever asked for a screen without cursors waits until that is so.
+            if d.with({ mut st => st.hush > 0 || st.hush_until > 0 }) { std.sys.Clock.sleep(std.time.millis(STAGE_FRAMES_MS)) }
+            if played.is_err() { std.sys.Clock.sleep(std.time.millis(200)) }
+        }
+    }
+    d.close()
+}
+
+/// Asks KDE or GNOME what it shows while a cursor is on the screen, and rings the bell of the stage when that changed. Each question is
+/// a small program that the desktop runs between two of its pictures. KWin that draws in software answers late while somebody films the
+/// screen: a cursor that asked for itself stood still for half a second after `set_agent_cursor` had answered, and 3 of 44 changes of the
+/// halo came 259 to 452 ms after the answer of `set_config` (on 2026-12-31). So the thread that draws asks nothing and reads what this one
+/// kept: the windows for the place and the shape of each cursor, and the pointer of the person.
+pub fn keep_look(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World } {
+    let d = Desk { state: move state, locks: move locks }
+    let seat = System.seat()
+    while seat.is_told() && !d.with({ mut st => st.ending }) {
+        if !d.shows_cursor() { std.sys.Clock.sleep(std.time.millis(100)); continue }
+        let x = XWire.open(seat) catch { WireFault { .. } => { std.sys.Clock.sleep(std.time.millis(500)); continue } }
+        while !d.with({ mut st => st.ending }) && d.shows_cursor() {
+            // The same windows of X11 that `on_screen` wants to find in the answer.
+            let said = try { let own = x.listed_by_manager()?; let said = x.scene_said([w.id for w in own])?; if said.is_empty() { TOLD_NOTHING } else { said } } catch { WireFault { .. } => break }
+            let bell = d.with { mut st => { let rings = if st.told_scene != said { st.bell } else { 0 }; st.told_scene = said.clone(); rings } }
+            if bell != 0 { System.ring(bell) }
+            std.sys.Clock.sleep(std.time.nanos(STAGE_ASK_NS))
+        }
+        x.close()
+        // An old answer is worse than none: without one the stage asks for itself.
+        d.with { mut st => st.told_scene = "" }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    d.close()
+}
+
+/// Whether any cursor has to be on the screen now or later.
+priv fn Desk.shows_cursor(d: Desk) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // Whoever takes a picture asks for this under the same lock, so no cursor comes back in the middle of one.
+    let quiet = d.with { mut st => { let quiet = st.hush > 0 || st.hush_until > now; if !quiet { st.hushed = false; st.hush_until = 0 }; quiet } }
+    !quiet && d.with({ mut st => st.cursors.clone() }).any({ c => !(c.scene(now).look is .Hidden) })
+}
+
+/// The font of the desktop that has all these letters. fontconfig chooses it, as it does for each app.
+priv fn face_for(words: str) -> Option<Face> needs { System, std.sys.Process, std.sys.Fs } {
+    let program = program_of_word(System.seat(), "fc-match")
+    if program.is_empty() { return .None }
+    let signs = ""
+    for c in words.chars() { signs.push(" ${hex8(c)}") }
+    let work = std.sys.command(program)
+    work.args = ["-f", "%{file}\n%{index}\n", "sans:fontformat=TrueType:charset=${signs.trim()}"]
+    work.timeout_ns = 3_000_000_000
+    let got = std.sys.run_bytes(work, 4096) catch { std.sys.IoError { .. } => return .None }
+    let lines = std.text.from_utf8_lossy(got.stdout).split("\n")
+    if lines.len() < 2 { return .None }
+    Face.read(std.sys.Fs.read(lines[0]) ?? return .None, std.num.parse_u64(lines[1]) ?? 0)
+}
+
+/// Shows what changed, and gives the time until the next picture.
+priv fn LinuxStage.step(mut s: LinuxStage, d: Desk, mut x: XWire) -> u64 needs { World } fails { WireFault } {
+    let (cursors, badges, looks, scene) = d.with { mut st => (st.cursors.clone(), st.badges, st.cursor_looks, st.told_scene.clone()) }
+    let stirred = x.takes_stir()
+    // No event tells of the windows of Wayland, so each look compares them with those of the last one.
+    let now = std.sys.Clock.now()
+    // KDE and GNOME answer a question between two of their pictures, so `keep_look` asks them, and this thread reads its last answer.
+    x.scene = scene
+    let desk = if x.has_sway() { x.look_of_sway()? } else if x.seat.is_plain() { x.places_of_cosmic()? } else if x.seat.is_told() { x.look_of_told()? } else { s.desk.clone() }
+    stirred = stirred || desk != s.desk
+    s.desk = desk
+    let at: u64 = 0
+    while at < s.views.len() {
+        let name = s.views[at].session.clone()
+        if cursors.any({ c => c.session == name && !(c.scene(now).look is .Hidden) }) { at += 1 } else {
+            x.break_glass(s.views[at].glass)
+            d.tell_overlay(name, 0)
+            let _ = s.views.remove(at) ?? break
+        }
+    }
+    let pointer: Option<Point> = if badges == .Off || !x.sees_pointer() { .None } else { .Some(x.person_pointer()?) }
+    let due = NEVER
+    for one in cursors {
+        if one.scene(now).look is .Hidden { continue }
+        let c = one.clone()
+        let i = match s.views.find_index({ v => v.session == c.session }) {
+            .Some(i) => i
+            .None => { s.views.push(s.view(mut x, c)?); s.views.len() - 1 }
+        }
+        let changed = c.version != s.views[i].version
+        if (changed || stirred) && !s.views[i].pin(d, mut x, mut c)? { continue }
+        // A target that moved took the cursor along.
+        let fresh = changed || c.version != one.version
+        if fresh { s.dress(i, mut x, c, looks)? }
+        let v = s.views[i].clone()
+        let cut = false
+        if fresh || stirred { let covers = v.covers.clone(); cut = x.clip_glass(mut v.glass, covers)? }
+        let lifted = x.lift_veil(mut v.glass, now)?
+        v.sketch.under = match pointer { .Some(p) => c.is_under(now, p, s.size), .None => false }
+        v.sketch.company = Company { crowd: s.crowd, badges }
+        if fresh || cut || lifted || now >= v.due || v.sketch.under != s.views[i].sketch.under || v.sketch.company.crowd != s.views[i].sketch.company.crowd {
+            x.show_glass(mut v.glass, v.sketch.at(now))?
+            v.version = c.version
+            v.due = v.sketch.next(now)
+        }
+        if v.glass.waits() { v.due = std.num.min(v.due, now + STAGE_VEIL_NS) }
+        due = std.num.min(due, v.due)
+        s.views[i] = move v
+    }
+    // The names of all cursors change when a second one comes on the screen or the last but one leaves it.
+    let crowd = s.views.filter({ v => v.up }).len() > 1
+    if crowd != s.crowd { s.crowd = crowd; due = 0 }
+    // One trip for each picture keeps us from running ahead of the server. A window can close under our eyes.
+    x.settle() catch { WireFault { code, message } => if code != "x_error" { fail WireFault { code, message } } }
+    let then = std.sys.Clock.now()
+    std.num.min(if due > then { due - then } else { 0 }, if s.views.is_empty() { STAGE_NAP_NS } else { STAGE_LOOK_NS })
+}
+
+priv fn LinuxStage.view(mut s: LinuxStage, mut x: XWire, c: Cursor) -> LinuxView needs { World } fails { WireFault } {
+    let sketch = Sketch { art: s.art.clone(), cursor: c.clone(), looks: CursorLooks {}, company: Company { crowd: false, badges: .Off }, size: s.size }
+    LinuxView { session: c.session.clone(), glass: XGlass { late: s.late, ..x.glass(sketch.room(), s.soft)? }, sketch, pill_of: "" }
+}
+
+/// Takes over a changed cursor. A move that leaves the window gets a new one, because a window that grows would flicker.
+priv fn LinuxStage.dress(mut s: LinuxStage, i: u64, mut x: XWire, c: Cursor, looks: CursorLooks) needs { World } fails { WireFault } {
+    let words = tag_text(name_shown(c.session))
+    if s.views[i].pill_of != words {
+        s.views[i].sketch.name = s.pill(words)
+        s.views[i].pill_of = words
+    }
+    let way = s.views[i].sketch.way.next(s.art, c, looks)
+    s.views[i].sketch.way = way
+    s.views[i].sketch.cursor = c.clone()
+    s.views[i].sketch.looks = looks
+    let (room, old) = (s.views[i].sketch.room(), s.views[i].glass.clone())
+    let large = old.room.width * old.room.height > 4.0 * room.width * room.height
+    if old.room.holds(room) && !(large && c.moves != s.views[i].moves) { s.views[i].moves = c.moves; return }
+    s.views[i].moves = c.moves
+    let (new, now) = (XGlass { late: s.late, ..x.glass(Canvas.new(room).around(), s.soft)? }, std.sys.Clock.now())
+    x.raise_glass(new.id, old.id)
+    let _ = x.clip_glass(mut new, s.views[i].covers)?
+    if s.views[i].up { x.map_glass(mut new, now)? }
+    x.show_glass(mut new, s.views[i].sketch.at(now))?
+    x.replace_glass(old, mut new)
+    s.views[i].glass = move new
+}
+
+/// The name of a session as a picture. A name with letters that the usual font lacks gets a font of its own.
+priv fn LinuxStage.pill(mut s: LinuxStage, words: str) -> Option<Canvas> needs { World } {
+    for f in s.faces { if f.pill(words, s.size) is .Some(k) { return .Some(move k) } }
+    let more = face_for(words) ?? return .None
+    let made = more.pill(words, s.size)
+    if made.is_some() { s.faces.push(move more) }
+    made
+}
+
+/// Puts the cursor directly above its target, or takes it off the screen when the person does not see the target. A target that moved
+/// takes the cursor along, here and in the memory. False when the cursor does not show.
+priv fn LinuxView.pin(mut v: LinuxView, d: Desk, mut x: XWire, mut c: Cursor) -> bool needs { World } fails { WireFault } {
+    let over: u32 = 0
+    if c.window != 0 {
+        let found = x.window_at(c.window) catch { WireFault { code, message } => { if code != "x_error" && code != "window_not_found" { fail WireFault { code, message } }; return v.leave(d, mut x) } }
+        if !found.is_visible() || !found.placed { return v.leave(d, mut x) }
+        // A front window without a place can lie over the target or beside it. COSMIC tells the places.
+        if x.seat.is_plain() && !x.is_cosmic() { let front = x.front()?; if is_land(front) { return v.leave(d, mut x) } }
+        let corner = Point { x: found.x.to_f64(), y: found.y.to_f64() }
+        let by = Point { x: corner.x - c.corner.x, y: corner.y - c.corner.y }
+        let screens = x.screens()?
+        if c.follow(corner, screens) {
+            let session = c.session.clone()
+            d.with { mut st => for one in mut st.cursors { if one.session == session && one.window == found.id { let _ = one.follow(corner, screens) } } }
+            if by.x != 0.0 || by.y != 0.0 { x.move_glass(mut v.glass, by) }
+        }
+        // Windows that no manager handles always lie in front under Wayland, so the shape of the cursor leaves out what covers its target.
+        if !x.seat.land.is_empty() { v.covers = x.covers(found)? }
+        else {
+        over = found.top
+        if v.up {
+            let order = x.children(x.root)?
+            let place = order.find_index({ id => id == over }) ?? return v.leave(d, mut x)
+            let mine = d.with { mut st => [one.overlay for one in st.cursors] }
+            let next = place + 1
+            // With effects its shape does the rest, and a window manager that always puts it in front gets no quarrel.
+            if v.glass.soft { let own = order.find_index({ id => id == v.glass.id }) ?? 0; if own > place { next = own } }
+            while next < order.len() && order[next] != v.glass.id && mine.contains(order[next]) { next += 1 }
+            if next >= order.len() || order[next] != v.glass.id { x.raise_glass(v.glass.id, over) }
+        }
+        if v.glass.soft { v.covers = x.covers(found)? }
+        // Without effects the app would have to paint again whatever the drop flew over. The server can keep it instead.
+        if !v.glass.soft && !v.up { let _ = x.keep_drawn(found)? }
+        }
+    }
+    if !v.up {
+        x.raise_glass(v.glass.id, over)
+        x.map_glass(mut v.glass, std.sys.Clock.now())?
+        v.up = true
+        v.due = 0
+        v.version = 0
+    }
+    d.tell_overlay(v.session, v.glass.id)
+    true
+}
+
+priv fn LinuxView.leave(mut v: LinuxView, d: Desk, mut x: XWire) -> bool {
+    if v.up { x.hide_glass(mut v.glass); d.tell_overlay(v.session, 0) }
+    v.up = false
+    false
+}
+
+/// Writes down which window draws a cursor, for whoever takes a picture of the desktop.
+priv fn Desk.tell_overlay(d: Desk, session: str, id: u32) { d.with { mut st => for c in mut st.cursors { if c.session == session { c.overlay = id } } } }
+
+/// Whether a point lies on the drop, for a drop with this many pixels in a point.
+priv fn Cursor.is_under(c: Cursor, now: u64, p: Point, size: f64) -> bool {
+    let tip = c.tip(now) ?? return false
+    on_drop(c, now, Point { x: tip.x + (p.x - tip.x) / size, y: tip.y + (p.y - tip.y) / size })
+}

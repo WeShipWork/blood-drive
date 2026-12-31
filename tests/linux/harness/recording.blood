@@ -1,0 +1,1551 @@
+/// Proves what a recording holds on Linux and what it must not hold.
+/// Port of `tests/linux/guest/recording.py`.
+namespace linux_harness
+
+pub const REC_SECRET: str = "Hammer-Lemon-2486"
+pub const REC_AFTER: i64 = 2
+
+// ============================================================================
+// CLI argument parsing & pure verification helpers
+// ============================================================================
+
+@derive(std.Eq)
+pub struct RecArgs {
+    pub manager: str
+    pub native: bool
+    pub scale: i64
+    pub parts: Vec<str>
+}
+
+pub fn rec_all_parts() -> Vec<str> {
+    [
+        "files",
+        "video_ends",
+        "long_video",
+        "no_encoder",
+        "secrets",
+        "password",
+        "concealed",
+        "together",
+    ]
+}
+
+/// Parses `recording [--wm NAME] [--native] [--dense] [PART...]`.
+pub fn rec_parse_args(args: Vec<str>) -> Result<RecArgs, str> {
+    let manager = "xfwm4"
+    let native = false
+    let scale: i64 = 1
+    let parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--wm" {
+            if i + 1u64 >= args.len() { return .Err("--wm requires a window manager name") }
+            manager = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--native" {
+            native = true
+            i += 1u64
+        } else if a == "--dense" {
+            scale = 2
+            i += 1u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option: $a")
+        } else {
+            parts.push(a)
+            i += 1u64
+        }
+    }
+    let known = rec_all_parts()
+    for p in parts {
+        if !known.contains(p) {
+            return .Err("unknown recording part: $p")
+        }
+    }
+    .Ok(RecArgs { manager, native, scale, parts })
+}
+
+/// Strips everything except ASCII letters and digits, lowercased (for fuzzy OCR matching).
+pub fn rec_letters(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// True if OCR text shows any recognizable piece of `REC_SECRET`.
+pub fn rec_tells(text: str) -> bool {
+    let low = rec_letters(text)
+    low.contains("hammer") || low.contains("emon") || low.contains("2486")
+}
+
+/// True if two RGB triples are within 11 on every channel.
+pub fn rec_near(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    let dr = if a.0 >= b.0 { a.0 - b.0 } else { b.0 - a.0 }
+    let dg = if a.1 >= b.1 { a.1 - b.1 } else { b.1 - a.1 }
+    let db = if a.2 >= b.2 { a.2 - b.2 } else { b.2 - a.2 }
+    dr < 12u8 && dg < 12u8 && db < 12u8
+}
+
+/// Secret substrings that must not appear in any recorded file.
+pub fn rec_secret_needles() -> Vec<str> {
+    let a = REC_SECRET[0..9u64].clone()
+    let b = REC_SECRET[7..REC_SECRET.len()].clone()
+    [
+        std.text.ascii_lower_str(REC_SECRET),
+        std.text.ascii_lower_str(a),
+        std.text.ascii_lower_str(b),
+    ]
+}
+
+/// Case-insensitive ASCII substring search on raw file bytes.
+pub fn rec_bytes_contain_secret_ci(data: [u8]) -> bool {
+    let needles = rec_secret_needles()
+    for needle in needles {
+        let nb = std.bytes.of_str(needle)
+        let nl = nb.len()
+        if nl == 0u64 || nl > data.len() { continue }
+        let limit = data.len() - nl + 1u64
+        for i in 0..limit {
+            let hit = true
+            for j in 0..nl {
+                let b = data[i + j]
+                let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+                if lb != nb[j] {
+                    hit = false
+                    break
+                }
+            }
+            if hit { return true }
+        }
+    }
+    false
+}
+
+/// Reads an RGB pixel from an RGBA8 `image.Image`.
+pub fn rec_pixel_rgb(pic: view image.Image, x: i64, y: i64) -> (u8, u8, u8) {
+    if x < 0 || y < 0 || x.to_u32() >= pic.w || y.to_u32() >= pic.h {
+        return (0u8, 0u8, 0u8)
+    }
+    let idx = (y.to_u64() * pic.w.to_u64() + x.to_u64()) * 4u64
+    if idx + 2u64 >= pic.pixels.len() { return (0u8, 0u8, 0u8) }
+    (pic.pixels[idx], pic.pixels[idx + 1u64], pic.pixels[idx + 2u64])
+}
+
+/// Crops the region of a full-screen screenshot where the Donor window sits (`(60, 60, 840, 700)` on a 1440-pt screen).
+pub fn rec_around_donor(pic: view image.Image) -> image.Image fails { HarnessFault } {
+    let by = pic.w.to_f64() / 1440.0
+    let x1 = std.f64.round_ties_even(60.0 * by).to_i64()
+    let y1 = std.f64.round_ties_even(60.0 * by).to_i64()
+    let x2 = std.f64.round_ties_even(840.0 * by).to_i64()
+    let y2 = std.f64.round_ties_even(700.0 * by).to_i64()
+    let cx1 = std.num.clamp(x1, 0i64, pic.w.to_i64()).to_u32()
+    let cy1 = std.num.clamp(y1, 0i64, pic.h.to_i64()).to_u32()
+    let cx2 = std.num.clamp(x2, cx1.to_i64() + 1i64, pic.w.to_i64()).to_u32()
+    let cy2 = std.num.clamp(y2, cy1.to_i64() + 1i64, pic.h.to_i64()).to_u32()
+    let rect = image.Rect { x: cx1, y: cy1, w: cx2 - cx1, h: cy2 - cy1 }
+    image.crop(pic, rect) catch {
+        _ => fail HarnessFault { code: "crop_failed", message: "could not crop donor region" },
+    }
+}
+
+/// Converts an RGBA8 `image.Image` to grayscale RGBA8 for OCR upscaling.
+pub fn rec_to_grayscale(pic: view image.Image) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity(pic.pixels.len())
+    let i: u64 = 0u64
+    while i + 3u64 < pic.pixels.len() {
+        let r = pic.pixels[i].to_u64()
+        let g = pic.pixels[i + 1u64].to_u64()
+        let b = pic.pixels[i + 2u64].to_u64()
+        let y = ((299u64 * r + 587u64 * g + 114u64 * b + 500u64) / 1000u64).to_u8()
+        out.push(y)
+        out.push(y)
+        out.push(y)
+        out.push(255u8)
+        i += 4u64
+    }
+    image.Image { w: pic.w, h: pic.h, pixels: out }
+}
+
+/// Converts BGRX raw frame bytes into an RGBA8 `image.Image`.
+pub fn rec_bgrx_to_image(raw: [u8], w: u32, h: u32) -> image.Image {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() && out.len() < n {
+        out.push(raw[i + 2u64])
+        out.push(raw[i + 1u64])
+        out.push(raw[i])
+        out.push(255u8)
+        i += 4u64
+    }
+    while out.len() < n { out.push(0u8) }
+    image.Image { w, h, pixels: out }
+}
+
+/// Packet timing summary parsed from `ffprobe -show_entries packet=pts_time,flags -of csv=p=0`.
+@derive(Copy)
+pub struct RecPacketStats {
+    pub pictures: u64
+    pub second: f64
+    pub gap: f64
+    pub part: f64
+}
+
+/// Parses `ffprobe` packet CSV output (`pts_time,flags`) into timing statistics.
+pub fn rec_parse_packet_csv(csv_text: str) -> RecPacketStats {
+    let times: Vec<f64> = []
+    let starts: Vec<f64> = []
+    for raw_line in csv_text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let cols = line.split(",")
+        if cols.len() < 2u64 { continue }
+        let t = std.num.parse_f64(cols[0].trim()) catch { std.Malformed => continue }
+        times.push(t)
+        if cols[1].contains("K") { starts.push(t) }
+    }
+    times.sort_by({ a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    starts.sort_by({ a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let second = if times.len() >= 2u64 { times[1] } else { 0.0 }
+    let gap: f64 = 0.0
+    if times.len() >= 3u64 {
+        for i in 1..times.len() - 1u64 {
+            let d = times[i + 1u64] - times[i]
+            if d > gap { gap = d }
+        }
+    }
+    let part: f64 = 0.0
+    if starts.len() >= 2u64 {
+        for i in 0..starts.len() - 1u64 {
+            let d = starts[i + 1u64] - starts[i]
+            if d > part { part = d }
+        }
+    }
+    RecPacketStats { pictures: times.len(), second, gap, part }
+}
+
+// ============================================================================
+// Filesystem, OCR, and video inspection helpers
+// ============================================================================
+
+priv fn rec_read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { HarnessFault } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read_json", message: "could not read $path" },
+        std.Malformed { .. } => fail HarnessFault { code: "read_json", message: "non-UTF8 JSON at $path" },
+    }
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "invalid JSON at $path" },
+    }
+}
+
+priv fn rec_decode_png_file(path: str) -> image.Image needs { std.sys.Fs } fails { HarnessFault } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read_img", message: "could not read $path" },
+    }
+    image.decode(data.view_of(), image.Caps.default()) catch {
+        _ => fail HarnessFault { code: "decode_img", message: "could not decode image $path" },
+    }
+}
+
+priv fn rec_turns(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (std.sys.Fs.list(folder) ?? []) {
+        if e.name.starts_with("turn-") {
+            out.push(std.path.join(folder, e.name))
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn rec_walk_files_inner(root: str, cur: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in (std.sys.Fs.list(cur) ?? []) {
+        let full = std.path.join(cur, e.name)
+        if e.kind is .Dir {
+            rec_walk_files_inner(root, full, mut out)
+        } else {
+            let rel = if full.starts_with("$root/") { full[root.len() + 1u64..full.len()].clone() } else { e.name.clone() }
+            out.push(rel)
+        }
+    }
+}
+
+priv fn rec_names(folder: str) -> Set<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    rec_walk_files_inner(folder, folder, mut all)
+    let s = Set.new<str>()
+    for p in all { let _ = s.insert(p.clone()) }
+    s
+}
+
+priv fn rec_text_in(pic: view image.Image, tmp_dir: str, base_env: Map<str, str>) -> str needs { HarnessSys } fails { HarnessFault } {
+    let gray = rec_to_grayscale(pic)
+    let large = image.resample(gray, gray.w * 3u32, gray.h * 3u32, .Lanczos) catch {
+        _ => fail HarnessFault { code: "resample", message: "could not upscale image for OCR" },
+    }
+    let png = image.png_encode(large) catch {
+        _ => fail HarnessFault { code: "png_encode", message: "could not encode OCR PNG" },
+    }
+    let shot = std.path.join(tmp_dir, "ocr-${std.sys.Clock.now()}.png")
+    std.sys.Fs.write(shot, png) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_ocr", message: "could not write $shot" },
+    }
+    defer { std.sys.Fs.remove(shot) ?? () }
+    let env = base_env.clone()
+    env.insert("OMP_THREAD_LIMIT", "1")
+    let out = std.sys.Process.run(lh_make_cmd("tesseract", [shot.clone(), "-", "--psm", "11"], env, .None)) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "tesseract", message: "could not run tesseract" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "tesseract", message: "tesseract failed: ${output.stderr}" },
+    }
+    out.stdout
+}
+
+priv fn rec_texts(folder: str, tmp_dir: str, env: Map<str, str>) -> Map<str, str> needs { HarnessSys } fails { HarnessFault } {
+    let files: Vec<str> = []
+    rec_walk_files_inner(folder, folder, mut files)
+    files.sort()
+    let out = Map.new<str, str>()
+    for rel in files {
+        if !rel.ends_with(".png") { continue }
+        let pic = rec_decode_png_file(std.path.join(folder, rel))?
+        let txt = rec_text_in(pic, tmp_dir, env)?
+        out.insert(rel.clone(), txt)
+    }
+    out
+}
+
+priv fn rec_holds_secret(folder: str, seen: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let files: Vec<str> = []
+    rec_walk_files_inner(folder, folder, mut files)
+    files.sort()
+    for rel in files {
+        let bs = std.sys.Fs.read(std.path.join(folder, rel)) ?? []
+        if rec_bytes_contain_secret_ci(bs.view_of()) {
+            found.push(rel.clone())
+        }
+    }
+    for rel in seen.keys_view() {
+        let txt = seen.lookup(rel) ?? ""
+        if rec_tells(txt) { found.push(rel.clone()) }
+    }
+    found
+}
+
+priv struct RecFilm {
+    seconds: f64
+    second: f64
+    width: i64
+    height: i64
+    codec: str
+    sound: i64
+    frames: Vec<(f64, image.Image)>
+    pictures: u64
+    gap: f64
+    part: f64
+}
+
+priv fn rec_film(video: str, each: i64, tmp_dir: str, env: Map<str, str>) -> RecFilm needs { HarnessSys } fails { HarnessFault } {
+    let probe = std.sys.Process.run(lh_make_cmd(
+        "ffprobe",
+        ["-v", "error", "-show_format", "-show_streams", "-of", "json", video.clone()],
+        env,
+        .None,
+    )) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "ffprobe", message: "could not run ffprobe on $video" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "ffprobe", message: "ffprobe failed on $video: ${output.stderr}" },
+    }
+    let facts = std.json.Value.parse(probe.stdout) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "ffprobe_json", message: "invalid ffprobe JSON" },
+    }
+    let fdir = lh_mkdtemp(tmp_dir, "frames-")?
+    defer { lh_remove_tree(fdir) }
+    let _ = std.sys.Process.run(lh_make_cmd(
+        "ffmpeg",
+        ["-v", "error", "-i", video.clone(), "-vf", "fps=$each:start_time=0", std.path.join(fdir, "%04d.png")],
+        env,
+        .None,
+    )) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "ffmpeg", message: "could not run ffmpeg frame extract" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "ffmpeg", message: "ffmpeg extract failed: ${output.stderr}" },
+    }
+    let pngs: Vec<str> = []
+    for e in (std.sys.Fs.list(fdir) ?? []) {
+        if e.name.ends_with(".png") { pngs.push(e.name.clone()) }
+    }
+    pngs.sort()
+    let frames: Vec<(f64, image.Image)> = []
+    for idx in 0..pngs.len() {
+        let img = rec_decode_png_file(std.path.join(fdir, pngs[idx]))?
+        frames.push((idx.to_f64() / each.to_f64(), img))
+    }
+    let streams = match facts.get_view("streams") { .Some(sv) => jc_list_items(sv.to_owned()), .None => [] }
+    let v_width: i64 = 0
+    let v_height: i64 = 0
+    let v_codec = ""
+    for st in streams {
+        let ct = match st.get_view("codec_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ct == "video" {
+            v_width = lh_json_i64(jc_reach(st, "width"))
+            v_height = lh_json_i64(jc_reach(st, "height"))
+            v_codec = jc_reach(st, "codec_name").as_str() ?? ""
+            break
+        }
+    }
+    let dur_s = jc_reach(facts, "format.duration").as_str() ?? "0"
+    let seconds = std.num.parse_f64(dur_s) catch { std.Malformed => 0.0 }
+    let pkt_out = std.sys.Process.run(lh_make_cmd(
+        "ffprobe",
+        ["-v", "error", "-select_streams", "v", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", video.clone()],
+        env,
+        .None,
+    )) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "ffprobe_pkt", message: "ffprobe packets failed" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "ffprobe_pkt", message: "ffprobe packets failed: ${output.stderr}" },
+    }
+    let stats = rec_parse_packet_csv(pkt_out.stdout)
+    RecFilm {
+        seconds,
+        second: stats.second,
+        width: v_width,
+        height: v_height,
+        codec: v_codec,
+        sound: streams.len().to_i64() - 1,
+        frames,
+        pictures: stats.pictures,
+        gap: stats.gap,
+        part: stats.part,
+    }
+}
+
+priv fn rec_no_secret_in(video: str, tmp_dir: str, env: Map<str, str>) needs { HarnessSys } fails { HarnessFault } {
+    let f = rec_film(video, 2, tmp_dir, env)?
+    if f.frames.len() <= 1u64 {
+        fail HarnessFault { code: "few_frames", message: "the video has ${f.frames.len()} frames" }
+    }
+    for pair in f.frames {
+        let crop = rec_around_donor(pair.1)?
+        let read = rec_letters(rec_text_in(crop, tmp_dir, env)?)
+        if !read.contains("cannot") || rec_tells(read) {
+            fail HarnessFault { code: "video_secret", message: "at ${pair.0} the video shows $read" }
+        }
+    }
+}
+
+// ============================================================================
+// Recording Hand & Work fixtures
+// ============================================================================
+
+priv linear struct RecHand {
+    agent: McpAgent
+    donor_pid: i64
+    donor_wid: i64
+}
+
+priv fn RecHand.open(mut desk: Session, home: str, driver: str, donor_pid: i64, donor_wid: i64) -> RecHand needs { HarnessSys } fails { HarnessFault } {
+    let agent = McpAgent.start(mut desk, home, driver, true)?
+    RecHand { agent: move agent, donor_pid, donor_wid }
+}
+
+priv fn RecHand.close(move h: RecHand) needs { HarnessSys } {
+    let RecHand { agent, .. } = move h
+    agent.close()
+}
+
+priv fn RecHand.call_raw(mut h: RecHand, tool: str, args: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("name", std.json.Value.Str { value: tool.clone() })
+    m.insert("arguments", args.clone())
+    h.agent.ask("tools/call", jc_obj_from_map(m))?
+}
+
+priv fn RecHand.call(mut h: RecHand, tool: str, args: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let reply = h.call_raw(tool, args)?
+    match reply.get_view("structuredContent") {
+        .Some(sc) => sc.to_owned()
+        .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+    }
+}
+
+priv fn RecHand.send_async(mut h: RecHand, tool: str, args: std.json.Value) -> i64 needs { HarnessSys } fails { HarnessFault } {
+    h.agent.next_id += 1
+    let rid = h.agent.next_id
+    let pm = Map.new<str, std.json.Value>()
+    pm.insert("name", std.json.Value.Str { value: tool.clone() })
+    pm.insert("arguments", args.clone())
+    let rm = Map.new<str, std.json.Value>()
+    rm.insert("jsonrpc", std.json.Value.Str { value: "2.0" })
+    rm.insert("id", std.json.Value.from_i64(rid))
+    rm.insert("method", std.json.Value.Str { value: "tools/call" })
+    rm.insert("params", jc_obj_from_map(pm))
+    let line = "${jc_py_json_dumps_utf8(jc_obj_from_map(rm))}\n"
+    h.agent.child.write_all(std.bytes.of_str(line).view_of()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "agent_write", message: "could not write async $tool" },
+    }
+    rid
+}
+
+priv fn RecHand.recv_async(mut h: RecHand, want_id: i64) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let deadline = lh_now_ms() + 120_000u64
+    loop {
+        if lh_now_ms() >= deadline {
+            fail HarnessFault { code: "timeout", message: "async recording tool call timed out" }
+        }
+        let line = rc_read_child_line(mut h.agent.child, mut h.agent.buf, 120u64)?
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let msg = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => continue }
+        if msg.get_view("id") is .Some(idv) {
+            if lh_json_i64(idv.to_owned()) == want_id {
+                if msg.get_view("error") is .Some(ev) {
+                    fail HarnessFault { code: "rpc_err", message: jc_py_json_dumps_utf8(ev.to_owned()) }
+                }
+                let res = match msg.get_view("result") { .Some(rv) => rv.to_owned(), .None => std.json.Value.Null }
+                return match res.get_view("structuredContent") {
+                    .Some(sc) => sc.to_owned()
+                    .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+                }
+            }
+        }
+    }
+}
+
+priv fn RecHand.drive(mut h: RecHand, script: str) needs { HarnessSys } fails { HarnessFault } {
+    let full = "const app = await drive.getApp({pid: ${h.donor_pid}, windowId: ${h.donor_wid}});\n$script"
+    let am = Map.new<str, std.json.Value>()
+    am.insert("script", std.json.Value.Str { value: full })
+    let reply = h.call_raw("run_script", jc_obj_from_map(am))?
+    let is_err = match reply.get_view("isError") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if is_err {
+        let txt = jc_reach(reply, "content.0.text").as_str() ?? jc_py_json_dumps_utf8(reply)
+        let lim = if txt.len() > 900u64 { 900u64 } else { txt.len() }
+        fail HarnessFault { code: "drive_err", message: txt[0..txt.floor_char_boundary(lim)].clone() }
+    }
+}
+
+priv fn RecHand.record(mut h: RecHand, folder: str, extra: Map<str, std.json.Value>) -> str needs { HarnessSys } fails { HarnessFault } {
+    let am = extra.clone()
+    am.insert("output_dir", std.json.Value.Str { value: folder.clone() })
+    let got = h.call("start_recording", jc_obj_from_map(am))?
+    let rec = match got.get_view("recording") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if !rec {
+        fail HarnessFault { code: "record_start", message: "start_recording failed: ${jc_py_json_dumps_utf8(got)}" }
+    }
+    folder.clone()
+}
+
+priv struct RecWork {
+    home: str
+    native: bool
+    folder: str
+    scene: Scene
+    donor_pid: i64
+    donor_wid: i64
+    cover_pid: i64
+    cover_wid: i64
+}
+
+priv fn RecWork.start(home: str, mut desk: Session, name: str, page: str, native: bool) -> RecWork needs { HarnessSys } fails { HarnessFault } {
+    let folder = std.path.join(home, "out/recording/$name")
+    lh_remove_tree(folder)
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $folder" },
+    }
+    if native {
+        let warm = RecHand.open(mut desk, home, "Blood Drive", 0, 0)?
+        let r = try warm.call("list_windows", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })
+        warm.close()
+        let _ = r?
+    }
+    let spec_s = "{\"apps\":[{\"name\":\"Donor\",\"app\":\"donor\",\"at\":[60,80],\"page\":\"$page\"},{\"name\":\"Cover\",\"app\":\"cover\",\"at\":[1060,560],\"size\":[300,260]}]}"
+    let spec = std.json.Value.parse(spec_s) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "invalid recording scene spec" },
+    }
+    let scene = Scene.start(home, mut desk, spec, Map.new())?
+    let donor_pid = match scene.names.lookup("Donor.pid") { .Some(v) => lh_json_i64(v), .None => 0 }
+    let donor_wid = match scene.names.lookup("Donor.window") { .Some(v) => lh_json_i64(v), .None => 0 }
+    let cover_pid = match scene.names.lookup("Cover.pid") { .Some(v) => lh_json_i64(v), .None => 0 }
+    let cover_wid = match scene.names.lookup("Cover.window") { .Some(v) => lh_json_i64(v), .None => 0 }
+    if lh_env_has(desk.env, "SWAYSOCK") && !native {
+        for pair in [(donor_wid, 60i64, 80i64), (cover_wid, 1060i64, 560i64)] {
+            let _ = std.sys.Process.run(lh_make_cmd("swaymsg", ["[id=${pair.0}] move absolute position ${pair.1} ${pair.2}"], desk.env, .None)) catch {
+                std.sys.IoError { .. } => fail HarnessFault { code: "swaymsg", message: "could not run swaymsg" },
+                std.sys.Nonzero { output, .. } => fail HarnessFault { code: "swaymsg", message: "swaymsg failed: ${output.stderr}" },
+            }
+        }
+        lh_sleep_ms(300u64)
+    }
+    RecWork {
+        home: home.clone(),
+        native,
+        folder,
+        scene,
+        donor_pid,
+        donor_wid,
+        cover_pid,
+        cover_wid,
+    }
+}
+
+priv fn RecWork.donor_obj(w: RecWork) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("pid", std.json.Value.from_i64(w.donor_pid))
+    m.insert("window_id", std.json.Value.from_i64(w.donor_wid))
+    m
+}
+
+priv fn RecWork.cover_obj(w: RecWork) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("pid", std.json.Value.from_i64(w.cover_pid))
+    m.insert("window_id", std.json.Value.from_i64(w.cover_wid))
+    m
+}
+
+priv fn RecWork.shift(w: RecWork, desk: Session, mut a: RecHand, x: i64, session_opt: Option<str>) needs { HarnessSys } fails { HarnessFault } {
+    if desk.manager != "cosmic" {
+        let m = w.donor_obj()
+        m.insert("x", std.json.Value.from_i64(x))
+        m.insert("y", std.json.Value.from_i64(80))
+        m.insert("width", std.json.Value.from_i64(760))
+        m.insert("height", std.json.Value.from_i64(600))
+        if session_opt is .Some(sn) { m.insert("session", std.json.Value.Str { value: sn.clone() }) }
+        let _ = a.call("set_window_frame", jc_obj_from_map(m))?
+        return
+    }
+    let st = w.scene.state()?
+    let wins = match st.get_view("windows") { .Some(wv) => jc_list_items(wv.to_owned()), .None => [] }
+    let cur_x: i64 = x
+    let cur_y: i64 = 80
+    for win in wins {
+        if lh_json_i64(jc_reach(win, "id")) == w.donor_wid {
+            cur_x = lh_json_i64(jc_reach(win, "x"))
+            cur_y = lh_json_i64(jc_reach(win, "y"))
+            break
+        }
+    }
+    if cur_x != x {
+        let grip = cur_y + (if w.native { 18 } else { -18 })
+        let dm = Map.new<str, std.json.Value>()
+        if session_opt is .Some(sn) { dm.insert("session", std.json.Value.Str { value: sn.clone() }) }
+        let _ = a.call("get_desktop_state", jc_obj_from_map(dm))?
+        dm.insert("scope", std.json.Value.Str { value: "desktop" })
+        dm.insert("from_x", std.json.Value.from_i64(cur_x + 200))
+        dm.insert("from_y", std.json.Value.from_i64(grip))
+        dm.insert("to_x", std.json.Value.from_i64(x + 200))
+        dm.insert("to_y", std.json.Value.from_i64(grip))
+        dm.insert("delivery_mode", std.json.Value.Str { value: "foreground" })
+        let done = a.call("drag", jc_obj_from_map(dm))?
+        let eff = match done.get_view("effect") { .Some(v) => !(v is .Null), .None => false }
+        if !eff {
+            fail HarnessFault { code: "cosmic_drag", message: "COSMIC titlebar drag failed: ${jc_py_json_dumps_utf8(done)}" }
+        }
+    }
+}
+
+priv fn RecWork.copy_text(w: RecWork, mut desk: Session, text: str, secret: bool) needs { HarnessSys } fails { HarnessFault } {
+    let want = std.path.join(w.scene.folder, "copy-${std.sys.Clock.now()}.json")
+    let payload_m = Map.new<str, std.json.Value>()
+    payload_m.insert("text", std.json.Value.Str { value: text.clone() })
+    let types: Vec<std.json.Value> = if secret {
+        [std.json.Value.Str { value: "x-kde-passwordManagerHint" }]
+    } else {
+        []
+    }
+    payload_m.insert("types", std.json.Value.List { items: types.items })
+    std.sys.write_text(want, jc_py_json_dumps_utf8(jc_obj_from_map(payload_m))) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write $want" },
+    }
+    let cb_cmd = rc_self_subcmd(w.home, desk.self_exe, "clipboard")
+    let args: Vec<str> = []
+    for i in 1..cb_cmd.len() { args.push(cb_cmd[i].clone()) }
+    args.push("set")
+    args.push(want)
+    let cmd = lh_make_cmd(cb_cmd[0], args, desk.env, .None)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .File { path: desk.log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let ch = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "cb_spawn", message: "could not spawn clipboard set" },
+    }
+    let pid = ch.pid().to_i32()
+    let buf = std.bytes.Bytes.new()
+    let r = try rc_read_child_line(mut ch, mut buf, 10u64)
+    let det = ch.detach()
+    match move det {
+        .Ok { .. } => {}
+        .Err { error } => {
+            let std.sys.IoDetachError { child: c2, error: _ } = move error
+            c2.abort()
+        }
+    }
+    desk.running_pids.push(pid)
+    let _ = r?
+}
+
+priv fn RecWork.typed(w: RecWork, text: str) needs { std.sys.Fs, std.sys.Clock } fails { HarnessFault } {
+    let deadline = lh_now_ms() + 8000u64
+    while lh_now_ms() < deadline {
+        let vals: Vec<std.json.Value> = []
+        for line in w.scene.lines() {
+            vals.push(jc_reach(line, "value"))
+        }
+        let joined = jc_py_json_dumps_utf8(std.json.Value.List { items: vals.items })
+        if joined.contains(text) { return }
+        lh_sleep_ms(100u64)
+    }
+    fail HarnessFault { code: "timeout", message: "waited 8 s for $text in the app" }
+}
+
+priv fn rec_is_ours(desk_folder: str, pid_name: str, word: str) -> bool needs { std.sys.Fs } {
+    let cmd = lh_read_text_lossy("/proc/$pid_name/cmdline")
+    if !cmd.contains(word) { return false }
+    let env = lh_read_text_lossy("/proc/$pid_name/environ")
+    env.contains("XDG_RUNTIME_DIR=$desk_folder\0")
+}
+
+priv fn rec_is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn rec_app_pid(desk: Session) -> i32 needs { std.sys.Fs } fails { HarnessFault } {
+    for e in (std.sys.Fs.list("/proc") ?? []) {
+        if !rec_is_digits(e.name) { continue }
+        if rec_is_ours(desk.folder, e.name, "blood-drive\0serve") {
+            let n = std.num.parse_i64(e.name) catch { std.Malformed => 0, std.Overflow => 0 }
+            if n > 0 { return n.to_i32() }
+        }
+    }
+    fail HarnessFault { code: "no_app", message: "blood-drive serve process not found for ${desk.folder}" }
+}
+
+priv fn rec_encoders(desk: Session) -> Vec<i32> needs { std.sys.Fs } {
+    let word = if lh_env_has(desk.env, "WAYLAND_DISPLAY") { "rawvideo" } else { "x11grab" }
+    let out: Vec<i32> = []
+    for e in (std.sys.Fs.list("/proc") ?? []) {
+        if !rec_is_digits(e.name) { continue }
+        if rec_is_ours(desk.folder, e.name, word) {
+            let n = std.num.parse_i64(e.name) catch { std.Malformed => 0, std.Overflow => 0 }
+            if n > 0 { out.push(n.to_i32()) }
+        }
+    }
+    out
+}
+
+priv fn rec_wait_no_encoders(desk: Session, timeout_s: u64, what: str) needs { std.sys.Fs, std.sys.Clock } fails { HarnessFault } {
+    let deadline = lh_now_ms() + timeout_s * 1000u64
+    while lh_now_ms() < deadline {
+        if rec_encoders(desk).is_empty() { return }
+        lh_sleep_ms(100u64)
+    }
+    fail HarnessFault { code: "timeout", message: "waited $timeout_s s for $what" }
+}
+
+priv fn rec_can_read_it(w: RecWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let shot = std.path.join(w.scene.folder, "screen.png")
+    let read = ""
+    for _ in 0..5u64 {
+        let img = if lh_env_has(desk.env, "WAYLAND_DISPLAY") {
+            let (raw, wide, high) = land_picture(desk.env, .None)?
+            rec_bgrx_to_image(raw.view_of(), wide.to_u32(), high.to_u32())
+        } else {
+            let _ = std.sys.Process.run(lh_make_cmd(
+                "ffmpeg",
+                ["-v", "error", "-y", "-f", "x11grab", "-i", lh_env_get(desk.env, "DISPLAY"), "-frames:v", "1", shot.clone()],
+                desk.env,
+                .None,
+            )) catch {
+                std.sys.IoError { .. } => fail HarnessFault { code: "ffmpeg", message: "ffmpeg x11grab failed" },
+                std.sys.Nonzero { output, .. } => fail HarnessFault { code: "ffmpeg", message: "ffmpeg x11grab failed: ${output.stderr}" },
+            }
+            rec_decode_png_file(shot)?
+        }
+        let crop = rec_around_donor(img)?
+        read = rec_text_in(crop, w.scene.folder, desk.env)?
+        if rec_tells(read) { return }
+        lh_sleep_ms(400u64)
+    }
+    fail HarnessFault { code: "unreadable_secret", message: "nobody can read the secret on the screen: $read" }
+}
+
+// ============================================================================
+// The 8 recording proof parts
+// ============================================================================
+
+priv fn rec_part_files(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "files", "buttons", native)?
+    let drivers: Vec<str> = if native { ["Blood Drive"] } else { ["Blood Drive", "Cua Driver"] }
+    let got = Map.new<str, str>()
+    for drv in drivers {
+        let a = RecHand.open(mut desk, home, drv, w.donor_pid, w.donor_wid)?
+        let r = try {
+            let first_word = drv.split(" ")[0]
+            let extra = Map.new<str, std.json.Value>()
+            extra.insert("state_timeout_ms", std.json.Value.from_i64(5000))
+            let folder = a.record(std.path.join(w.folder, first_word), extra)?
+            let _ = a.call("get_window_state", jc_obj_from_map(w.donor_obj()))?
+            let cm = w.donor_obj()
+            cm.insert("x", w.scene.fill(std.json.Value.Str { value: "$$Donor.donate.x" }))
+            cm.insert("y", w.scene.fill(std.json.Value.Str { value: "$$Donor.donate.y" }))
+            let _ = a.call("click", jc_obj_from_map(cm))?
+            let tree = a.call("get_window_state", jc_obj_from_map(w.donor_obj()))?
+            let wrapped_m = Map.new<str, std.json.Value>()
+            wrapped_m.insert("structuredContent", tree)
+            let pin_tok = rc_row(jc_obj_from_map(wrapped_m), "\"Pin\"")?
+            let pm = Map.new<str, std.json.Value>()
+            pm.insert("element_token", pin_tok)
+            let _ = a.call("click", jc_obj_from_map(pm))?
+            if desk.manager != "cosmic" {
+                for x in [100i64, 60i64] {
+                    let fm = w.donor_obj()
+                    fm.insert("x", std.json.Value.from_i64(x))
+                    fm.insert("y", std.json.Value.from_i64(80))
+                    fm.insert("width", std.json.Value.from_i64(760))
+                    fm.insert("height", std.json.Value.from_i64(600))
+                    let _ = a.call("set_window_frame", jc_obj_from_map(fm))?
+                }
+            }
+            let bad_m = Map.new<str, std.json.Value>()
+            bad_m.insert("element_token", std.json.Value.Str { value: "s00000000:1" })
+            let _ = a.call("click", jc_obj_from_map(bad_m))?
+            let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+            folder
+        }
+        a.close()
+        let folder = r?
+        got.insert(drv.clone(), folder)
+    }
+    let ours = got.lookup("Blood Drive") ?? ""
+    let theirs = got.lookup("Cua Driver") ?? ours.clone()
+    let our_names = rec_names(ours)
+    let their_names = rec_names(theirs)
+    let only_theirs: Vec<str> = []
+    for n in their_names.items_view() { if !our_names.contains(n) { only_theirs.push(n.clone()) } }
+    only_theirs.sort()
+    let only_ours: Vec<str> = []
+    for n in our_names.items_view() { if !their_names.contains(n) { only_ours.push(n.clone()) } }
+    only_ours.sort()
+    lh_println("      files that only Cua Driver has: [${std.text.join(only_theirs, ", ")}] and only Blood Drive: [${std.text.join(only_ours, ", ")}]")
+    if !only_theirs.is_empty() {
+        fail HarnessFault { code: "missing_files", message: "Blood Drive lacks files: ${std.text.join(only_theirs, ", ")}" }
+    }
+    let shared: Vec<str> = []
+    for n in our_names.items_view() { if their_names.contains(n) { shared.push(n.clone()) } }
+    shared.sort()
+    for name in shared {
+        if !name.ends_with(".json") { continue }
+        let tj = jc_obj_map(rec_read_json(std.path.join(theirs, name))?)
+        let oj = jc_obj_map(rec_read_json(std.path.join(ours, name))?)
+        let missing: Vec<str> = []
+        for k in tj.keys_view() { if !oj.contains(k) { missing.push(k.clone()) } }
+        if !missing.is_empty() {
+            fail HarnessFault { code: "missing_keys", message: "$name lacks ${std.text.join(missing, ", ")}" }
+        }
+    }
+    let all_turns = rec_turns(ours)
+    if all_turns.is_empty() { fail HarnessFault { code: "no_turns", message: "no turn directories recorded" } }
+    let first = all_turns[0].clone()
+    let action = rec_read_json(std.path.join(first, "action.json"))?
+    let tool = jc_reach(action, "tool").as_str() ?? ""
+    let px = jc_num_f64(jc_reach(action, "click_point.x")) ?? -1000.0
+    let py = jc_num_f64(jc_reach(action, "click_point.y")) ?? -1000.0
+    let place_x = jc_num_f64(w.scene.fill(std.json.Value.Str { value: "$$Donor.donate.x" })) ?? 0.0
+    let place_y = jc_num_f64(w.scene.fill(std.json.Value.Str { value: "$$Donor.donate.y" })) ?? 0.0
+    let dx_ok = (px - place_x) >= -2.0 && (px - place_x) <= 2.0
+    let dy_ok = (py - place_y) >= -2.0 && (py - place_y) <= 2.0
+    if tool != "click" || !dx_ok || !dy_ok {
+        fail HarnessFault { code: "click_point", message: "action=$tool point=($px,$py) place=($place_x,$place_y)" }
+    }
+    let before = rec_decode_png_file(std.path.join(first, "before.png"))?
+    let click_img = rec_decode_png_file(std.path.join(first, "click.png"))?
+    let after = rec_decode_png_file(std.path.join(first, "after.png"))?
+    let rx = std.f64.round_ties_even(px).to_i64()
+    let ry = std.f64.round_ties_even(py).to_i64()
+    let diffs: u64 = 0u64
+    for dx in -20..21i64 {
+        for dy in -20..21i64 {
+            if rec_pixel_rgb(before, rx + dx, ry + dy) != rec_pixel_rgb(click_img, rx + dx, ry + dy) {
+                diffs += 1u64
+            }
+        }
+    }
+    if diffs <= 100u64 {
+        fail HarnessFault { code: "no_mark", message: "click.png has no mark ($diffs changed pixels)" }
+    }
+    let own_bar: u32 = if native && (desk.manager == "gnome" || desk.manager == "cosmic") { 37u32 } else { 0u32 }
+    if before.w != 760u32 || before.h != 600u32 + own_bar || after.w != before.w || after.h != before.h || before.pixels == after.pixels {
+        fail HarnessFault { code: "pictures", message: "before/after dimensions (${before.w}x${before.h}, ${after.w}x${after.h}) or pixels unchanged" }
+    }
+    let before_tree = jc_reach(rec_read_json(std.path.join(first, "before_state.json"))?, "tree_markdown").as_str() ?? ""
+    if !before_tree.contains("\"Donate\"") {
+        fail HarnessFault { code: "before_state", message: "before_state.json lacks \"Donate\"" }
+    }
+    let words: Vec<str> = []
+    for t in all_turns {
+        let aj = rec_read_json(std.path.join(t, "action.json"))?
+        words.push(jc_reach(aj, "action_truth.transport").as_str() ?? "None")
+    }
+    lh_println("      the ways of the actions: [${std.text.join(words, ", ")}]")
+    let press = if native && rc_is_teller(desk.manager) { "linux_at_spi_action" } else { "linux_x_test" }
+    let want_words: Vec<str> = [press.clone(), press]
+    if words.len() >= 3u64 {
+        for _ in 0..words.len() - 3u64 { want_words.push("linux_x11_configure_window") }
+    }
+    want_words.push("None")
+    if words != want_words {
+        fail HarnessFault { code: "transports", message: "got [${std.text.join(words, ", ")}], want [${std.text.join(want_words, ", ")}]" }
+    }
+    let refused = all_turns[all_turns.len() - 1u64].clone()
+    let ref_act = rec_read_json(std.path.join(refused, "action.json"))?
+    let ref_err = jc_reach(ref_act, "result_error").as_bool() ?? false
+    let ref_ev = lh_read_text_lossy(std.path.join(refused, "evidence.json"))
+    if !ref_err || !ref_ev.contains("action_refused") {
+        fail HarnessFault { code: "refused_turn", message: "last turn was not recorded as action_refused" }
+    }
+    let sess = rec_read_json(std.path.join(ours, "session.json"))?
+    let sample_count = lh_json_i64(jc_reach(sess, "cursor.sample_count"))
+    let cursor_lines = lh_read_text_lossy(std.path.join(ours, "cursor.jsonl")).lines().len().to_i64()
+    if sample_count != cursor_lines || sample_count <= 10 {
+        fail HarnessFault { code: "cursor_jsonl", message: "sample_count=$sample_count lines=$cursor_lines" }
+    }
+    let st = std.sys.Fs.stat(ours) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "stat", message: "could not stat $ours" },
+    }
+    if (st.mode & 0o777u16) != 0o700u16 {
+        fail HarnessFault { code: "mode", message: "expected mode 0o700, got ${st.mode & 0o777u16}" }
+    }
+}
+
+priv fn rec_moving(
+    w: RecWork,
+    desk: Session,
+    mut a: RecHand,
+    name: str,
+    session_opt: Option<str>,
+    end_kind: str,
+) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    w.shift(desk, mut a, 60, .None)?
+    let extra = Map.new<str, std.json.Value>()
+    extra.insert("record_video", std.json.Value.Bool { value: true })
+    if session_opt is .Some(sn) { extra.insert("session", std.json.Value.Str { value: sn.clone() }) }
+    let folder = a.record(std.path.join(w.folder, name), extra)?
+    let state_args = Map.new<str, std.json.Value>()
+    if session_opt is .Some(sn) { state_args.insert("session", std.json.Value.Str { value: sn.clone() }) }
+    let state = a.call("get_recording_state", jc_obj_from_map(state_args))?
+    if !(jc_reach(state, "video_active").as_bool() ?? false) {
+        fail HarnessFault { code: "video_inactive", message: "video not active: ${jc_py_json_dumps_utf8(state)}" }
+    }
+    lh_sleep_ms(1500u64)
+    w.shift(desk, mut a, 560, session_opt)?
+    lh_sleep_ms((REC_AFTER * 1000).to_u64())
+    match end_kind {
+        "stop" => {
+            let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        }
+        "session" => {
+            let em = Map.new<str, std.json.Value>()
+            if session_opt is .Some(sn) { em.insert("session", std.json.Value.Str { value: sn.clone() }) }
+            let _ = a.call("end_session", jc_obj_from_map(em))?
+        }
+        "lost" => {
+            let pid = a.agent.child.pid().to_i32()
+            lh_kill_proc(pid, 9i32)
+            let dl = lh_now_ms() + 10_000u64
+            let fin = false
+            while lh_now_ms() < dl {
+                let sj = try rec_read_json(std.path.join(folder, "session.json"))
+                if sj is .Ok(v) {
+                    if jc_reach(v, "video.finalized").as_bool() ?? false { fin = true; break }
+                }
+                lh_sleep_ms(100u64)
+            }
+            if !fin { fail HarnessFault { code: "lost_fin", message: "waited 10 s for lost recording video finalized" } }
+        }
+        "killed" => {
+            let apid = rec_app_pid(desk)?
+            lh_kill_proc(apid, 9i32)
+        }
+        _ => {}
+    }
+    rec_wait_no_encoders(desk, 5u64, "end of the encoder")?
+    let said = jc_reach(rec_read_json(std.path.join(folder, "session.json"))?, "video")
+    let seen = rec_film(std.path.join(folder, "recording.mp4"), 5, w.scene.folder, desk.env)?
+    if seen.frames.is_empty() {
+        fail HarnessFault { code: "no_frames", message: "$name video had 0 frames" }
+    }
+    let first_bg = rec_pixel_rgb(seen.frames[0].1, 1300, 400)
+    let last_bg = rec_pixel_rgb(seen.frames[seen.frames.len() - 1u64].1, 80, 400)
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for pair in seen.frames {
+        if !rec_near(rec_pixel_rgb(pair.1, 80, 400), last_bg) { left.push(pair.0) }
+        if !rec_near(rec_pixel_rgb(pair.1, 1300, 400), first_bg) { right.push(pair.0) }
+    }
+    let t0 = rec_turns(folder)[0].clone()
+    let step = rec_read_json(std.path.join(t0, "action.json"))?
+    let began = (jc_num_f64(jc_reach(step, "t_start_ms_from_session_start")) ?? 0.0) / 1000.0
+    let moved = (jc_num_f64(jc_reach(step, "t_ms_from_session_start")) ?? 0.0) / 1000.0
+    let max_left = if left.is_empty() { -1.0 } else { left[left.len() - 1u64] }
+    let min_right = if right.is_empty() { -1.0 } else { right[0] }
+    let dur_ms = jc_num_f64(jc_reach(said, "duration_ms")) ?? 0.0
+    let fin_b = jc_reach(said, "finalized").as_bool() ?? false
+    lh_println("      $name: ${seen.seconds} s of ${seen.codec} in ${seen.pictures} pictures, second=${seen.second} s, gap=${seen.gap} s, part=${seen.part} s, session.json=${dur_ms} ms, finalized=$fin_b, moved=[$began, $moved] s, seen=[$max_left, $min_right] s")
+    let said_w = lh_json_i64(jc_reach(said, "width"))
+    let said_h = lh_json_i64(jc_reach(said, "height"))
+    if seen.width != 1440 || seen.height != 900 || said_w != 1440 || said_h != 900 || seen.sound != 0 {
+        fail HarnessFault { code: "video_dims", message: "unexpected dims/sound: seen=${seen.width}x${seen.height} sound=${seen.sound} said=${said_w}x${said_h}" }
+    }
+    let max_gs = if seen.gap > seen.second { seen.gap } else { seen.second }
+    if seen.part > 1.0 + max_gs + 0.05 {
+        fail HarnessFault { code: "video_part", message: "part ${seen.part} s too long for gap=${seen.gap} second=${seen.second}" }
+    }
+    let lacks = 1.0 + 2.0 * seen.gap + 0.1
+    let diff = seen.seconds - dur_ms / 1000.0
+    let abs_diff = if diff < 0.0 { -diff } else { diff }
+    if abs_diff >= lacks {
+        fail HarnessFault { code: "video_len", message: "length mismatch: video=${seen.seconds}s session=${dur_ms / 1000.0}s lacks=$lacks" }
+    }
+    if left.is_empty() || right.is_empty() || !(max_left < min_right) || max_left < began - 0.3 || min_right > moved + 0.3 || seen.seconds <= moved + REC_AFTER.to_f64() - lacks {
+        fail HarnessFault { code: "video_motion", message: "motion window check failed: max_left=$max_left min_right=$min_right began=$began moved=$moved seconds=${seen.seconds} lacks=$lacks" }
+    }
+    said
+}
+
+priv fn rec_part_video_ends(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "video_ends", "buttons", native)?
+    {
+        let a = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+        let r = try {
+            let v1 = rec_moving(w, desk, mut a, "stop", .None, "stop")?
+            if !(jc_reach(v1, "finalized").as_bool() ?? false) { fail HarnessFault { code: "stop_fin", message: "stop not finalized" } }
+            let v2 = rec_moving(w, desk, mut a, "session", .Some("reel"), "session")?
+            if !(jc_reach(v2, "finalized").as_bool() ?? false) { fail HarnessFault { code: "sess_fin", message: "session not finalized" } }
+        }
+        a.close()
+        r?
+    }
+    {
+        let other = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+        let gone = match try RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid) {
+            .Ok(h) => move h
+            .Err(e) => {
+                other.close()
+                fail e
+            }
+        }
+        let r = try {
+            let _ = rec_moving(w, desk, mut gone, "lost", .None, "lost")?
+            let st = other.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+            if jc_reach(st, "recording").as_bool() ?? true {
+                fail HarnessFault { code: "still_recording", message: "other agent still sees recording=true" }
+            }
+        }
+        gone.close()
+        other.close()
+        r?
+    }
+    {
+        let last = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+        let r = try {
+            let v4 = rec_moving(w, desk, mut last, "killed", .None, "killed")?
+            if jc_reach(v4, "finalized").as_bool() ?? true {
+                fail HarnessFault { code: "killed_fin", message: "killed recording unexpectedly finalized=true" }
+            }
+        }
+        last.close()
+        r?
+    }
+    // App killed while encoder is SIGSTOPped must not leave encoder behind.
+    {
+        let again = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+        let r = try {
+            let extra = Map.new<str, std.json.Value>()
+            extra.insert("record_video", std.json.Value.Bool { value: true })
+            let _ = again.record(std.path.join(w.folder, "held"), extra)?
+            let encs = rec_encoders(desk)
+            if encs.len() != 1u64 { fail HarnessFault { code: "enc_count", message: "expected 1 encoder, got ${encs.len()}" } }
+            let apid = rec_app_pid(desk)?
+            // SIGSTOP = 19, SIGKILL = 9 on Linux
+            lh_kill_proc(encs[0], 19i32)
+            lh_kill_proc(apid, 9i32)
+            rec_wait_no_encoders(desk, 5u64, "end of the held encoder")?
+        }
+        again.close()
+        r?
+    }
+    // No zombie encoders left behind across 3 cycles.
+    {
+        let new_h = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+        let r = try {
+            let extra = Map.new<str, std.json.Value>()
+            extra.insert("record_video", std.json.Value.Bool { value: true })
+            for n in 0..3u64 {
+                let _ = new_h.record(std.path.join(w.folder, "next-$n"), extra)?
+                let _ = new_h.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+            }
+            let apid = rec_app_pid(desk)?
+            let needle = " Z $apid "
+            let zombies: Vec<str> = []
+            for e in (std.sys.Fs.list("/proc") ?? []) {
+                if !rec_is_digits(e.name) { continue }
+                let st = lh_read_text_lossy("/proc/${e.name}/stat")
+                if st.contains(needle) { zombies.push(e.name.clone()) }
+            }
+            if !zombies.is_empty() {
+                fail HarnessFault { code: "zombies", message: "zombie processes left behind: ${std.text.join(zombies, ", ")}" }
+            }
+        }
+        new_h.close()
+        r?
+    }
+}
+
+priv fn rec_part_long_video(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "long_video", "buttons", native)?
+    let a = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+    let r = try {
+        let extra = Map.new<str, std.json.Value>()
+        extra.insert("record_video", std.json.Value.Bool { value: true })
+        let folder = a.record(std.path.join(w.folder, "long"), extra)?
+        lh_sleep_ms(35_000u64)
+        let state = a.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        let active = jc_reach(state, "video_active").as_bool() ?? false
+        let lerr = jc_reach(state, "last_error").as_str() ?? ""
+        if !active || !lerr.is_empty() {
+            fail HarnessFault { code: "long_state", message: "unexpected state after 35s: ${jc_py_json_dumps_utf8(state)}" }
+        }
+        let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        let video_p = std.path.join(folder, "recording.mp4")
+        let seen = rec_film(video_p, 1, w.scene.folder, desk.env)?
+        let sz = (std.sys.Fs.stat(video_p) catch { std.sys.IoError { .. } => fail HarnessFault { code: "stat", message: "missing $video_p" } }).len
+        lh_println("      ${seen.seconds} s in ${sz / 1000u64} KB")
+        if !(seen.seconds > 34.0 && seen.seconds < 38.0) {
+            fail HarnessFault { code: "long_dur", message: "expected 34..38 s, got ${seen.seconds}" }
+        }
+    }
+    a.close()
+    r?
+}
+
+priv fn rec_part_no_encoder(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let empty_dir = std.path.join(desk.folder, "empty")
+    std.sys.Fs.make_dir_all(empty_dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $empty_dir" },
+    }
+    let old_path = lh_env_get(desk.env, "PATH")
+    desk.env.insert("PATH", empty_dir.clone())
+    let first = RecHand.open(mut desk, home, "Blood Drive", 0, 0)?
+    desk.env.insert("PATH", old_path)
+    let r = try {
+        let w = RecWork.start(home, mut desk, "no_encoder", "buttons", native)?
+        first.donor_pid = w.donor_pid
+        first.donor_wid = w.donor_wid
+        let cases: Vec<(u64, str)> = [(0u64, "can install the package ffmpeg"), (1u64, "no encoder")]
+        for pair in cases {
+            let extra = Map.new<str, std.json.Value>()
+            extra.insert("record_video", std.json.Value.Bool { value: true })
+            let tape = first.record(std.path.join(w.folder, "${pair.0}"), extra)?
+            let st = first.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+            let rec_b = jc_reach(st, "recording").as_bool() ?? false
+            let vid_b = jc_reach(st, "video_active").as_bool() ?? true
+            let err_s = jc_reach(st, "last_error").as_str() ?? ""
+            if !rec_b || vid_b || !err_s.contains(pair.1) {
+                fail HarnessFault { code: "no_enc_state", message: "case ${pair.0} unexpected state: ${jc_py_json_dumps_utf8(st)}" }
+            }
+            first.drive("await app.click({name: \"Donate\"});")?
+            let _ = first.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+            if rec_turns(tape).len() != 1u64 || (std.sys.Fs.exists(std.path.join(tape, "recording.mp4")) ?? false) {
+                fail HarnessFault { code: "no_enc_files", message: "expected 1 turn and no recording.mp4 in $tape" }
+            }
+            let fake_ff = std.path.join(empty_dir, "ffmpeg")
+            std.sys.write_text(fake_ff, "#!/bin/sh\necho nothing\n") catch {
+                std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write $fake_ff" },
+            }
+            let _ = inst_chmod_755(fake_ff)
+        }
+    }
+    first.close()
+    r?
+}
+
+priv fn rec_part_secrets(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "secrets", "text", native)?
+    let a = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+    let r = try {
+        let extra = Map.new<str, std.json.Value>()
+        let rv: Vec<std.json.Value> = [std.json.Value.Str { value: REC_SECRET }]
+        extra.insert("redact_values", std.json.Value.List { items: rv.items })
+        extra.insert("record_video", std.json.Value.Bool { value: true })
+        let folder = a.record(std.path.join(w.folder, "tape"), extra)?
+        let st = a.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        if (jc_reach(st, "video_active").as_bool() ?? true) || !(jc_reach(st, "last_error").as_str() ?? "").contains("redact_values") {
+            fail HarnessFault { code: "redact_video", message: "unexpected state: ${jc_py_json_dumps_utf8(st)}" }
+        }
+        let keys = if native && rc_is_teller(desk.manager) { ", undefined, {delivery_mode: \"foreground\"}" } else { "" }
+        let half = REC_SECRET[0..9u64]
+        let js = """
+await app.typeText("Ana $REC_SECRET Lima", {name: "Full name"});
+await app.click({name: "Search donors"});
+for (const letter of "$half") await app.pressKey(letter$keys);
+await drive.call("clipboard_write", {text: "$REC_SECRET"});
+await app.hotkey(["ctrl", "a"]$keys);
+await app.hotkey(["ctrl", "v"]$keys);
+await app.setValue({name: "Amount"}, "7");
+"""
+        a.drive(js)?
+        w.typed("Ana $REC_SECRET Lima")?
+        w.typed("\"$REC_SECRET\"")?
+        rec_can_read_it(w, desk)?
+        let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        let seen = rec_texts(folder, w.scene.folder, desk.env)?
+        let leaked = rec_holds_secret(folder, seen)
+        if !leaked.is_empty() {
+            fail HarnessFault { code: "secret_leaked", message: "secret found in: ${std.text.join(leaked, ", ")}" }
+        }
+        if std.sys.Fs.exists(std.path.join(folder, "recording.mp4")) ?? false {
+            fail HarnessFault { code: "unexpected_mp4", message: "recording.mp4 exists despite redact_values" }
+        }
+        let all_ocr: Vec<str> = []
+        for k in seen.keys_view() { all_ocr.push(seen.lookup(k) ?? "") }
+        if !rec_letters(std.text.join(all_ocr, " ")).contains("cannotchange") {
+            fail HarnessFault { code: "blank_ocr", message: "pictures show nothing expected" }
+        }
+        let turns = rec_turns(folder)
+        let any_redacted = false
+        for t in turns {
+            let aj = rec_read_json(std.path.join(t, "action.json"))?
+            if jc_reach(aj, "redacted").as_bool() ?? false { any_redacted = true }
+        }
+        let t0_after = jc_reach(rec_read_json(std.path.join(turns[0], "after_state.json"))?, "tree_markdown").as_str() ?? ""
+        if !any_redacted || !t0_after.contains("[redacted]") {
+            fail HarnessFault { code: "redaction_marks", message: "any_redacted=$any_redacted after_state has [redacted]=${t0_after.contains("[redacted]")}" }
+        }
+    }
+    a.close()
+    r?
+}
+
+priv fn rec_part_password(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "password", "text", native)?
+    let a = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+    let other = match try RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid) {
+        .Ok(h) => move h
+        .Err(e) => {
+            a.close()
+            fail e
+        }
+    }
+    let r = try {
+        let extra = Map.new<str, std.json.Value>()
+        extra.insert("record_video", std.json.Value.Bool { value: true })
+        let folder = a.record(std.path.join(w.folder, "tape"), extra)?
+        lh_sleep_ms(1000u64)
+        a.drive("await app.click({name: \"Passcode\"});")?
+        other.drive("await app.typeText(\"x\", {name: \"Passcode\"});")?
+        let st = a.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        if !(jc_reach(st, "recording").as_bool() ?? false) || (jc_reach(st, "video_active").as_bool() ?? true) || !(jc_reach(st, "last_error").as_str() ?? "").contains("password") {
+            fail HarnessFault { code: "pwd_state", message: "unexpected state: ${jc_py_json_dumps_utf8(st)}" }
+        }
+        a.drive("await app.typeText(\"$REC_SECRET\", {name: \"Passcode\"}); await app.typeText(\"$REC_SECRET\", {name: \"Full name\"}); await app.click({name: \"Search donors\"});")?
+        w.typed(REC_SECRET)?
+        let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        let seen = rec_texts(folder, w.scene.folder, desk.env)?
+        let leaked = rec_holds_secret(folder, seen)
+        if !leaked.is_empty() {
+            fail HarnessFault { code: "pwd_leaked", message: "secret leaked in: ${std.text.join(leaked, ", ")}" }
+        }
+        let all_ocr: Vec<str> = []
+        for k in seen.keys_view() { all_ocr.push(seen.lookup(k) ?? "") }
+        if !rec_letters(std.text.join(all_ocr, " ")).contains("cannotchange") {
+            fail HarnessFault { code: "pwd_blank", message: "pictures show nothing expected" }
+        }
+        rec_no_secret_in(std.path.join(folder, "recording.mp4"), w.scene.folder, desk.env)?
+        // Short recording with immediate password alarm.
+        let short_dir = a.record(std.path.join(w.folder, "short"), extra)?
+        a.drive("await app.typeText(\"x\", {name: \"Passcode\"});")?
+        let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        let video = jc_reach(rec_read_json(std.path.join(short_dir, "session.json"))?, "video")
+        let present = jc_reach(video, "present").as_bool() ?? false
+        let mp4_exists = std.sys.Fs.exists(std.path.join(short_dir, "recording.mp4")) ?? false
+        let verr = jc_reach(video, "error").as_str() ?? ""
+        if present != mp4_exists || (verr.contains("no picture") == present) {
+            fail HarnessFault { code: "short_video", message: "unexpected short video metadata: ${jc_py_json_dumps_utf8(video)}" }
+        }
+    }
+    other.close()
+    a.close()
+    r?
+}
+
+priv fn rec_part_concealed(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "concealed", "text", native)?
+    let a = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+    let r = try {
+        w.copy_text(mut desk, "a plain text", false)?
+        let _ = a.call("bring_to_front", jc_obj_from_map(w.donor_obj()))?
+        let extra = Map.new<str, std.json.Value>()
+        extra.insert("record_video", std.json.Value.Bool { value: true })
+        let folder = a.record(std.path.join(w.folder, "tape"), extra)?
+        a.drive("await app.click({name: \"Full name\"});")?
+        lh_sleep_ms(1000u64)
+        w.copy_text(mut desk, "another plain text", false)?
+        lh_sleep_ms(1000u64)
+        let st1 = a.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        if !(jc_reach(st1, "video_active").as_bool() ?? false) {
+            fail HarnessFault { code: "plain_copy_ended", message: "a plain copy ended the video" }
+        }
+        // Person clicks into Full name, copies secret with hint, pastes with Ctrl+V.
+        if lh_env_has(desk.env, "WAYLAND_DISPLAY") {
+            land_click(desk.env, 400, 160, 1440, 900)?
+            w.copy_text(mut desk, REC_SECRET, true)?
+            land_with_ctrl(desk.env, 47u32)?
+        } else {
+            let _ = std.sys.Process.run(lh_make_cmd("xdotool", ["mousemove", "400", "160", "click", "1"], desk.env, .None)) catch {
+                std.sys.IoError { .. } => fail HarnessFault { code: "xdotool", message: "xdotool click failed" },
+                std.sys.Nonzero { output, .. } => fail HarnessFault { code: "xdotool", message: "xdotool click: ${output.stderr}" },
+            }
+            w.copy_text(mut desk, REC_SECRET, true)?
+            let _ = std.sys.Process.run(lh_make_cmd("xdotool", ["key", "ctrl+v"], desk.env, .None)) catch {
+                std.sys.IoError { .. } => fail HarnessFault { code: "xdotool", message: "xdotool ctrl+v failed" },
+                std.sys.Nonzero { output, .. } => fail HarnessFault { code: "xdotool", message: "xdotool ctrl+v: ${output.stderr}" },
+            }
+        }
+        w.typed(REC_SECRET)?
+        rec_can_read_it(w, desk)?
+        w.copy_text(mut desk, "a plain text", false)?
+        lh_sleep_ms(500u64)
+        let st2 = a.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        if !(jc_reach(st2, "recording").as_bool() ?? false) || (jc_reach(st2, "video_active").as_bool() ?? true) || !(jc_reach(st2, "last_error").as_str() ?? "").contains("clipboard") {
+            fail HarnessFault { code: "concealed_state", message: "unexpected state: ${jc_py_json_dumps_utf8(st2)}" }
+        }
+        a.drive("await app.click({name: \"Search donors\"});")?
+        let _ = a.call("get_window_state", jc_obj_from_map(w.cover_obj()))?
+        let cm = w.cover_obj()
+        cm.insert("x", std.json.Value.from_i64(100))
+        cm.insert("y", std.json.Value.from_i64(100))
+        let _ = a.call("click", jc_obj_from_map(cm))?
+        let _ = a.call("stop_recording", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        let seen = rec_texts(folder, w.scene.folder, desk.env)?
+        let leaked = rec_holds_secret(folder, seen)
+        if !leaked.is_empty() {
+            fail HarnessFault { code: "concealed_leaked", message: "secret leaked in: ${std.text.join(leaked, ", ")}" }
+        }
+        let turns = rec_turns(folder)
+        if turns.len() != 3u64 {
+            fail HarnessFault { code: "concealed_turns", message: "expected 3 turns, got ${turns.len()}" }
+        }
+        let first_has_after = std.sys.Fs.exists(std.path.join(turns[0], "after.png")) ?? false
+        let middle_pngs: Vec<str> = []
+        for e in (std.sys.Fs.list(turns[1]) ?? []) {
+            if e.name.ends_with(".png") { middle_pngs.push(e.name.clone()) }
+        }
+        let last_has_after = std.sys.Fs.exists(std.path.join(turns[2], "after.png")) ?? false
+        if !first_has_after || !middle_pngs.is_empty() || !last_has_after {
+            fail HarnessFault { code: "concealed_pngs", message: "first_after=$first_has_after middle_pngs=${middle_pngs.len()} last_after=$last_has_after" }
+        }
+        let mid_ev = lh_read_text_lossy(std.path.join(turns[1], "evidence.json"))
+        if !mid_ev.contains("privacy_suppressed") {
+            fail HarnessFault { code: "privacy_suppressed", message: "middle evidence.json missing privacy_suppressed" }
+        }
+        rec_no_secret_in(std.path.join(folder, "recording.mp4"), w.scene.folder, desk.env)?
+        let late = a.record(std.path.join(w.folder, "again"), extra)?
+        let st3 = a.call("get_recording_state", std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items })?
+        if (jc_reach(st3, "video_active").as_bool() ?? true)
+            || !(jc_reach(st3, "last_error").as_str() ?? "").contains("Donor could have got a password")
+            || (std.sys.Fs.exists(std.path.join(late, "recording.mp4")) ?? false)
+        {
+            fail HarnessFault { code: "late_video", message: "unexpected late state: ${jc_py_json_dumps_utf8(st3)}" }
+        }
+    }
+    a.close()
+    r?
+}
+
+priv fn rec_part_together(home: str, mut desk: Session, native: bool) needs { HarnessSys } fails { HarnessFault } {
+    let w = RecWork.start(home, mut desk, "together", "buttons", native)?
+    let a = RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid)?
+    let b = match try RecHand.open(mut desk, home, "Blood Drive", w.donor_pid, w.donor_wid) {
+        .Ok(h) => move h
+        .Err(e) => {
+            a.close()
+            fail e
+        }
+    }
+    let r = try {
+        let extra = Map.new<str, std.json.Value>()
+        extra.insert("record_video", std.json.Value.Bool { value: true })
+        let tape_a = a.record(std.path.join(w.folder, "one"), extra)?
+        let tape_b = b.record(std.path.join(w.folder, "two"), extra)?
+        if rec_encoders(desk).len() != 2u64 {
+            fail HarnessFault { code: "two_encoders", message: "expected 2 encoders, got ${rec_encoders(desk).len()}" }
+        }
+        // Run both agents concurrently by interleaving async JSON-RPC requests on a and b.
+        let id_ga = a.send_async("get_window_state", jc_obj_from_map(w.donor_obj()))?
+        let id_gb = b.send_async("get_window_state", jc_obj_from_map(w.cover_obj()))?
+        let _ = a.recv_async(id_ga)?
+        let _ = b.recv_async(id_gb)?
+        for i in 0..6i64 {
+            let ida: Option<i64> = if i < 4 {
+                let m = w.donor_obj()
+                m.insert("x", std.json.Value.from_i64(100))
+                m.insert("y", std.json.Value.from_i64(100 + i))
+                .Some(a.send_async("click", jc_obj_from_map(m))?)
+            } else {
+                .None
+            }
+            let mb = w.cover_obj()
+            mb.insert("x", std.json.Value.from_i64(100))
+            mb.insert("y", std.json.Value.from_i64(100 + i))
+            let idb = b.send_async("click", jc_obj_from_map(mb))?
+            if ida is .Some(ra) { let _ = a.recv_async(ra)? }
+            let _ = b.recv_async(idb)?
+        }
+        let empty = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+        let _ = b.call("stop_recording", empty)?
+        let sa = a.call("get_recording_state", empty)?
+        let sb = b.call("get_recording_state", empty)?
+        if !(jc_reach(sa, "video_active").as_bool() ?? false) || (jc_reach(sb, "recording").as_bool() ?? true) || rec_encoders(desk).len() != 1u64 {
+            fail HarnessFault { code: "one_left", message: "sa=${jc_py_json_dumps_utf8(sa)} sb=${jc_py_json_dumps_utf8(sb)} encs=${rec_encoders(desk).len()}" }
+        }
+        let _ = a.call("stop_recording", empty)?
+        let check_pairs: Vec<(str, i64, u64)> = [(tape_a, w.donor_wid, 4u64), (tape_b, w.cover_wid, 6u64)]
+        for cp in check_pairs {
+            let turns = rec_turns(cp.0)
+            if turns.len() != cp.2 {
+                fail HarnessFault { code: "turn_count", message: "${cp.0} had ${turns.len()} turns, want ${cp.2}" }
+            }
+            for ti in 0..turns.len() {
+                let args = jc_reach(rec_read_json(std.path.join(turns[ti], "action.json"))?, "arguments")
+                let y = lh_json_i64(jc_reach(args, "y"))
+                let wid = lh_json_i64(jc_reach(args, "window_id"))
+                if y != 100 + ti.to_i64() || wid != cp.1 {
+                    fail HarnessFault { code: "turn_mix", message: "${cp.0} turn $ti had y=$y wid=$wid, want y=${100 + ti.to_i64()} wid=${cp.1}" }
+                }
+            }
+            let f = rec_film(std.path.join(cp.0, "recording.mp4"), 1, w.scene.folder, desk.env)?
+            if f.seconds <= 0.5 {
+                fail HarnessFault { code: "short_mp4", message: "${cp.0}/recording.mp4 too short: ${f.seconds} s" }
+            }
+        }
+        // Hung app check.
+        let _ = a.record(std.path.join(w.folder, "hangs"), Map.new())?
+        lh_kill_proc(w.donor_pid.to_i32(), 19i32) // SIGSTOP
+        let began = lh_now_secs()
+        let click_m = w.donor_obj()
+        click_m.insert("x", std.json.Value.from_i64(100))
+        click_m.insert("y", std.json.Value.from_i64(100))
+        let hang_res = try a.call("click", jc_obj_from_map(click_m))
+        let took = lh_now_secs() - began
+        lh_kill_proc(w.donor_pid.to_i32(), 18i32) // SIGCONT
+        let _ = a.call("stop_recording", empty)?
+        let hang_v = hang_res?
+        let code = jc_reach(hang_v, "code").as_str() ?? ""
+        lh_println("      a recorded click on an app that hangs: $code after $took s")
+        if code != "app_unresponsive" || took >= 6.0 {
+            fail HarnessFault { code: "hang_click", message: "expected app_unresponsive in <6s, got $code in $took s" }
+        }
+    }
+    b.close()
+    a.close()
+    r?
+}
+
+// ============================================================================
+// Runner & CLI entry (`cmd_recording`)
+// ============================================================================
+
+priv fn rec_play(home: str, base_env: Map<str, str>, self_exe: str, part: str, manager: str, native: bool, scale: i64) -> str needs { HarnessSys } {
+    let began = lh_now_secs()
+    let desk_res = try Session.start_with_env(SessionConfig {
+        manager: manager.clone(),
+        scale,
+        run_before_grant: true,
+    }, base_env, home, self_exe)
+    let desk = match desk_res {
+        .Ok(d) => d
+        .Err(HarnessFault { code, message }) => return "FAIL  $part on $manager: $code: $message"
+    }
+    let r = try {
+        if native {
+            desk.env.insert("GDK_BACKEND", "wayland")
+            desk.env.insert("QT_QPA_PLATFORM", "wayland")
+            desk.env.insert("XDG_SESSION_TYPE", "wayland")
+        }
+        rc_install_desktop_files(home, mut desk)?
+        match part {
+            "files" => rec_part_files(home, mut desk, native)?
+            "video_ends" => rec_part_video_ends(home, mut desk, native)?
+            "long_video" => rec_part_long_video(home, mut desk, native)?
+            "no_encoder" => rec_part_no_encoder(home, mut desk, native)?
+            "secrets" => rec_part_secrets(home, mut desk, native)?
+            "password" => rec_part_password(home, mut desk, native)?
+            "concealed" => rec_part_concealed(home, mut desk, native)?
+            "together" => rec_part_together(home, mut desk, native)?
+            _ => fail HarnessFault { code: "unknown_part", message: "unknown recording part $part" }
+        }
+    }
+    let stop_env = desk.env.clone()
+    stop_env.insert("HOME", desk.folder.clone())
+    let _ = std.sys.Process.run(lh_make_cmd(std.path.join(home, "out/blood-drive"), ["stop"], stop_env, .None)) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output, .. } => output,
+    }
+    desk.close()
+    match r {
+        .Ok(_) => {
+            let secs = std.f64.round_ties_even(lh_now_secs() - began).to_i64()
+            "pass  $part on $manager in $secs s"
+        }
+        .Err(HarnessFault { code, message }) => "FAIL  $part on $manager: $code: $message"
+    }
+}
+
+/// CLI entrypoint for `linux-harness recording [--wm NAME] [--native] [--dense] [PART...]`.
+pub fn cmd_recording(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let parsed = match rec_parse_args(args) {
+        .Ok(a) => a
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let _ = rc_build_blood_drive(home, base_env, self_exe) catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("build failed: $message")
+            return 1u8
+        }
+    }
+    let parts = if parsed.parts.is_empty() { rec_all_parts() } else { parsed.parts }
+    let workers: u64 = if parsed.manager == "kde" { 1u64 } else { 3u64 }
+    let lines = std.tasks.for_n_bounded(parts.len(), workers, { idx =>
+        rec_play(home, base_env, self_exe, parts[idx].clone(), parsed.manager, parsed.native, parsed.scale)
+    })
+    let good = true
+    for line in lines {
+        lh_println(line)
+        if !line.starts_with("pass") { good = false }
+    }
+    lh_println(if good { "the recordings are right" } else { "the recordings are not right" })
+    if good { 0u8 } else { 1u8 }
+}

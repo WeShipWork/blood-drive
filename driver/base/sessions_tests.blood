@@ -1,0 +1,369 @@
+namespace drive
+
+priv fn by(owner: str, label: str) -> Claim { Claim { key: if label.is_empty() { owner.clone() } else { "=$label" }, label: label.clone(), owner: owner.clone(), client: .Mcp } }
+priv fn fresh() -> State { State { home: "/", folder: "/" } }
+priv fn code_of(r: Reply) -> str { (Args.parse(r.data) ?? return "broken").text("code") }
+/// How a call goes at one moment: `new`, `again`, or the code of the refusal.
+priv fn enters(mut st: State, w: Claim, now: u64, start: bool) -> str {
+    let again = st.enter(w, now, start) catch { why => return code_of(why.reply(w, start)) }
+    let _ = st.leave(w.key, now)
+    if again { "again" } else { "new" }
+}
+
+/// What the first session says about its rest at one moment: the idle seconds, and those that are left.
+priv fn rest_of(d: Desk, now: u64) -> (i64, i64) {
+    let o = Out.new()
+    d.put_session(mut o, d.with { mut st => st.sessions[0].clone() }, now)
+    let m = Args.parse(o.done()) ?? return (-1, -1)
+    (m.int("idle_seconds") ?? -1, m.int("expires_in_seconds") ?? -1)
+}
+
+test "one connection cannot use or end the session of another one" {
+    let st = fresh()
+    let (mine, theirs) = (by("@1", "run"), by("@2", "run"))
+    assert enters(mut st, mine, 1, false) == "new"
+    assert enters(mut st, theirs, 2, false) == "session_owned_by_other_transport"
+    assert enters(mut st, theirs, 2, true) == "session_owned_by_other_transport"
+    assert st.end("=run", "@2") == .Foreign { client: .Mcp }
+    assert enters(mut st, mine, 3, false) == "new"
+    assert st.sessions_of("@2").is_empty()
+    assert st.sessions_of("@1").len() == 1
+}
+
+test "an ended name stays ended until its owner starts it again" {
+    let st = fresh()
+    let mine = by("@1", "run")
+    let _ = enters(mut st, mine, 1, false)
+    assert st.end("=run", "@1") == .Clear
+    assert enters(mut st, mine, 1, false) == "session_ended"
+    st.ended("=run", .Ended)
+    assert enters(mut st, mine, 2, false) == "session_ended"
+    assert enters(mut st, by("@2", "run"), 2, true) == "session_unavailable"
+    assert enters(mut st, mine, 3, true) == "again"
+    assert enters(mut st, mine, 4, false) == "new"
+}
+
+test "the end of a session waits for its running call" {
+    let st = fresh()
+    let mine = by("@1", "")
+    let _ = st.enter(mine, 1, false) ?? true
+    assert st.end("@1", "@1") == .Later
+    assert enters(mut st, mine, 2, false) == "session_ended"
+    assert st.leave("@1", 3)
+}
+
+test "a session with a running call is not idle, and its five minutes begin when the call is over" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let second: u64 = 1_000_000_000
+        let mine = by("@1", "run")
+        assert !d.with({ mut st => st.enter(mine, second, false)? })?
+        assert rest_of(d, 200 * second) == (0, 300)
+        assert !d.with { mut st => st.leave("=run", 200 * second) }
+        assert rest_of(d, 210 * second) == (10, 290)
+    } }
+}
+
+test "a closed connection frees the names of its live sessions and keeps the ended ones ended" {
+    let st = fresh()
+    for name in ["live", "gone"] { let _ = enters(mut st, by("@1", name), 1, false) }
+    assert st.end("=gone", "@1") == .Clear
+    st.ended("=gone", .Ended)
+    assert st.closed("@1") == .Some(["=live"])
+    assert enters(mut st, by("@2", "gone"), 2, false) == "session_ended"
+    assert enters(mut st, by("@2", "gone"), 2, true) == "again"
+}
+
+test "a hang-up lets go of what the sessions read, and leaves the other agents alone" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let (one, two) = (Caller { session: "@1", client: .Mcp }, Caller { session: "@2", client: .Mcp })
+        for c in [one.clone(), two] {
+            let w = c.claim(Args.parse("{\"session\":\"${c.session[1..2]}\"}")?)
+            let _ = d.enter(w, false) ?? true
+            d.leave(w.key)
+            let _ = d.keep(Snapshot { session: w.key.clone(), pid: 1, window: 1 }, true)
+        }
+        d.hang_up(one)
+        let left = d.with { mut st => [s.session.clone() for s in st.snapshots] }
+        assert left == ["=2"]
+        let names = d.with { mut st => [s.key.clone() for s in st.sessions] }
+        assert names == ["=2"]
+    } }
+}
+
+test "an agent that leaves takes its view of the combined tools with it, also when its session had rested or ended" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        for phase in [Phase.Live, .Resting, .Ended] {
+            let c = Caller { session: "@1", client: .Mcp }
+            let _ = d.enter(c.claim(Args.parse("{}")?), false) ?? true
+            d.leave(c.session)
+            d.with { mut st => { st.keep_combined(Combined { key: "@1" }); st.ended("@1", phase) } }
+            d.hang_up(c)
+            assert d.with { mut st => st.combined.is_empty() && st.sessions.is_empty() }
+        }
+    } }
+}
+
+/// Lets the other threads of a test work.
+priv fn give_time(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Whether the cleaning of a session waits for the call that a recording of it holds.
+priv fn waits_for_turn(d: Desk) -> bool { d.with { mut st => st.sessions.any({ s => s.phase == .Ending }) && st.tapes.live.any({ t => t.shut }) } }
+
+test "a name is free only when the clock that ended its session is done with it" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("blood-drive-name")?
+        defer { dir.close() ?? () }
+        let Desk { state, locks } = Desk.new("/", dir.path())
+        defer { Shared.release_mutex(move state); Shared.release(move locks) }
+        let d = Desk { state: state.share(), locks: locks.share() }
+        defer { d.close() }
+        let (old, new) = (Caller { session: "@1", client: .Mcp }, Caller { session: "@2", client: .Mcp })
+        let a = Args.parse("{\"session\":\"work\"}")?
+        let (first, second) = (old.claim(a), new.claim(a))
+        assert !d.enter(first, false)?
+        d.leave(first.key)
+        // The session rested for longer than a session may, and a call that its recording holds keeps the cleaning busy.
+        let id = d.with { mut st =>
+            st.sessions[0].used = 0
+            let id = st.add_tape(Tape { id: 0, key: "=work", folder: dir.path().clone(), began: 1, born: 1 }, 1)
+            let _ = st.open_turns("=work", "@1")
+            id
+        }
+        scope {
+            let clock = fork { sweep_once(state.share(), locks.share()) }
+            while !waits_for_turn(d) { give_time(1) }
+            let line = fork { hang_up_once(state.share(), locks.share()) }
+            give_time(200)
+            // Nobody else gets the name while the old session still loses its things.
+            assert (try d.enter(second, false)).is_err()
+            d.with { mut st => st.turn_over(id, 1, "") }
+            clock.join_ok()
+            line.join_ok()
+        }
+        assert !d.enter(second, false)?
+        let _ = d.keep(Snapshot { session: second.key.clone(), pid: 1, window: 1 }, true)
+        d.sweep()
+        assert d.with { mut st => st.snapshots.len() == 1 && st.sessions.len() == 1 && st.sessions[0].owner == "@2" && st.sessions[0].phase == .Live && st.sessions[0].busy == 1 }
+        d.leave(second.key)
+    } }
+}
+
+priv fn sweep_once(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    d.sweep()
+    d.close()
+}
+
+priv fn hang_up_once(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    d.hang_up(Caller { session: "@1", client: .Mcp })
+    d.close()
+}
+
+/// The end of a session that takes longer than two seconds, as that of a video can.
+priv fn slow_end(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    give_time(2300)
+    d.with { mut st => st.ended("@1", .Resting) }
+    d.close()
+}
+
+test "the next call of an agent waits until the things of its rested session are gone, and then it works" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let Desk { state, locks } = Desk.new("/", "/")
+        defer { Shared.release_mutex(move state); Shared.release(move locks) }
+        let d = Desk { state: state.share(), locks: locks.share() }
+        defer { d.close() }
+        let w = Caller { session: "@1", client: .Mcp }.claim(Args.parse("{}")?)
+        assert !d.enter(w, false)?
+        d.leave(w.key)
+        d.with { mut st => st.sessions[0].phase = .Ending }
+        scope {
+            let end = fork { slow_end(state.share(), locks.share()) }
+            assert (try d.enter(w, false)) == .Ok(true)
+            end.join_ok()
+        }
+    } }
+}
+
+test "a cancelled call leaves at once when it waits for its ending session" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.sys.Clock.Test, std.tasks.PoolTasks, std.os.Libc } {
+        let d = Desk.new("/", "/nowhere")
+        defer { d.close() }
+        let c = Caller { session: "@1", client: .Mcp, wire: d.plug(), request: "1" }
+        let a = Args.parse("{}")?
+        assert !d.enter(c.claim(a), false)?
+        d.leave("@1")
+        d.with { mut st => st.sessions[0].phase = .Ending }
+        d.hear(c.wire, Args.parse("{\"id\":1}")?)
+        d.hear(c.wire, Args.parse("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")?)
+        let began = std.sys.Clock.now()
+        for tool in ["get_agent_cursor_state", "start_session"] { assert code_of(call(tool, a, d, c)) == "cancelled" }
+        assert (std.sys.Clock.now() - began) / 1_000_000 < 100
+    } }
+}
+
+test "the task that ends resting sessions works until the app ends" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let Desk { state, locks } = Desk.new("/", "/")
+        defer { Shared.release_mutex(move state); Shared.release(move locks) }
+        let d = Desk { state: state.share(), locks: locks.share() }
+        defer { d.close() }
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let w = Caller { session: "@1", client: .Mcp }.claim(Args.parse("{}")?)
+        assert !d.enter(w, false)?
+        d.leave(w.key)
+        scope {
+            let sweeper = fork { keep_sessions(state.share(), locks.share()) }
+            while d.with({ mut st => st.sessions[0].phase != .Resting }) { std.tasks.scope_token().wait_timeout(1_000_000) }
+            assert std.sys.Clock.now() >= SESSION_REST
+            d.with { mut st => st.ending = true }
+            sweeper.join_ok()
+        }
+    } }
+}
+
+test "the commands of a shell share the sessions that they name, and no command sees the reads of another one without a name" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let (one, two) = (Caller { session: "@7" }, Caller { session: "@8" })
+        let hello = Args.parse("{\"hello\":\"cli\",\"full\":true}")?
+        one.greet(hello)
+        two.greet(hello)
+        assert one.full && one.client == .Cli
+        for json in ["{}", "{\"session\":\"work\"}"] {
+            let a = Args.parse(json)?
+            let w = one.claim(a)
+            assert !d.enter(w, false)?
+            d.leave(w.key)
+            let _ = d.keep(Snapshot { session: w.key.clone(), pid: 1, window: 1 }, true)
+        }
+        // The first command has read a window two times. The second one shares the read under the name alone.
+        assert one.claim(Args.parse("{}")?).key != two.claim(Args.parse("{}")?).key
+        d.hang_up(one)
+        let left = d.with { mut st => [s.session.clone() for s in st.snapshots] }
+        assert left == ["=work"]
+        assert !d.enter(two.claim(Args.parse("{\"session\":\"work\"}")?), false)?
+        // An agent with a connection of its own does not get the name.
+        let agent = Caller { session: "@9", client: .Mcp }
+        assert d.end("=work", agent.owner()) == .Foreign { client: .Cli }
+    } }
+}
+
+test "the app ends a session after five minutes of rest, and lets go of what it read" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.sys.Clock.Test, std.tasks.PoolTasks, std.os.Libc } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let c = Caller { session: "@1", client: .Mcp }
+        let w = c.claim(Args.parse("{}")?)
+        assert !d.enter(w, false)?
+        d.leave(w.key)
+        let _ = d.keep(Snapshot { session: w.key.clone(), pid: 1, window: 1 }, true)
+        std.sys.Clock.sleep(std.time.millis(299_999))
+        d.sweep()
+        assert !get_session(Args.parse("{}")?, d, c).failed
+        assert d.with { mut st => st.snapshots.len() } == 1
+        std.sys.Clock.sleep(std.time.millis(1))
+        d.sweep()
+        assert code_of(get_session(Args.parse("{}")?, d, c)) == "session_not_started"
+        assert d.with { mut st => st.snapshots.len() } == 0
+        // The next call of the same agent starts it again.
+        assert d.enter(w, false)?
+        d.leave(w.key)
+        assert !get_session(Args.parse("{}")?, d, c).failed
+    } }
+}
+
+test "a stop of the app lets go of what every session holds" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        for name in ["@1", "@2"] {
+            let w = by(name, "")
+            assert !d.enter(w, false)?
+            let _ = d.keep(Snapshot { session: w.key.clone(), pid: 1, window: 1 }, true)
+        }
+        // An action keeps its turn for ever, as `Desk.stop` does, so the end must not wait for the turn of a display.
+        let _ = d.locks.with { l => l.hands.enter() }
+        d.with { mut st => st.displays.push(AgentDisplay { made: Virtual { handle: 0, id: 7, frame: Rect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 } }, session: "@1", size: Extent { width: 1, height: 1 }, twin: 0 }) }
+        d.end_all()
+        assert d.with { mut st => st.snapshots.len() } == 0
+    } }
+}
+
+test "a stop of the app waits one second, and not ten, for a call that its recording holds" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.with_prefix("drive-stop")?
+        defer { place.close() ?? () }
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        assert !d.enter(by("@1", ""), false)?
+        let _ = d.start_tape(Tape { id: 0, key: "@1", folder: place.path().clone(), began: 1, born: 1 }) catch { Refused { .. } => { assert false; return } }
+        let _ = d.with { mut st => st.open_turns("@1", "@1") }
+        let began = std.sys.Clock.now()
+        d.end_all()
+        let took = (std.sys.Clock.now() - began) / 1_000_000
+        assert took >= 1000 && took < 2000
+        assert d.with { mut st => st.tapes.live.is_empty() }
+    } }
+}
+
+test "a name that an agent chose is never the key of a connection" {
+    let c = Caller { session: "@1" }
+    assert c.session_of(Args.parse("{\"session\":\"@2\"}")?) == "=@2"
+    assert c.session_of(Args.parse("{\"session\":\"default\"}")?) == "@1"
+    assert c.session_of(Args.parse("{}")?) == "@1"
+}
+
+test "the list of sessions does not grow without an end" {
+    let st = fresh()
+    for n in 0..SESSIONS_KEPT + 50 {
+        let w = by("@1", "s$n")
+        let _ = enters(mut st, w, 1, false)
+        let _ = st.end(w.key, "@1")
+        st.ended(w.key, .Ended)
+    }
+    assert st.sessions.len() == SESSIONS_KEPT
+}
+
+test "a new owner of a name does not learn of the recording of the earlier one" {
+    let st = fresh()
+    let (mine, theirs) = (by("@1", "run"), by("@2", "run"))
+    let _ = enters(mut st, mine, 1, false)
+    let id = st.add_tape(Tape { id: 0, key: "=run", owner: "@1", folder: "/r", began: 1, born: 1 }, 1)
+    if st.tapes.tape(id) is .Some(t) { st.tapes.over(t) }
+    assert st.end("=run", "@1") == .Clear
+    st.ended("=run", .Ended)
+    // The owner itself still learns it after a new start.
+    assert enters(mut st, mine, 2, true) == "again" && st.tapes.last("=run", "@1", "@1").is_some()
+    assert st.end("=run", "@1") == .Clear
+    st.ended("=run", .Ended)
+    assert st.closed("@1") == .Some([])
+    assert enters(mut st, theirs, 3, true) == "again" && st.tapes.last("=run", "@2", "@2").is_none()
+}
+
+test "a call that no tool can take starts no session, and does not wake one that rests" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.os.Libc } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let c = Caller { full: true, session: "@1", client: .Mcp }
+        let a = Args.parse("{\"session\":\"run\"}")?
+        for (tool, json, code) in [("no_such_tool", "{\"session\":\"run\"}", "unknown_tool"), ("get_config", "{\"session\":\"run\",\"more\":1}", "invalid_arguments"), ("click", "{\"session\":\"run\",\"x\":\"left\"}", "invalid_arguments")] {
+            assert code_of(call(tool, Args.parse(json)?, d, c)) == code
+            assert code_of(get_session(a, d, c)) == "session_not_started"
+        }
+        assert d.with { mut st => st.sessions.is_empty() && st.cursors.is_empty() }
+        assert !call("get_config", a, d, c).failed && !get_session(a, d, c).failed
+        d.with { mut st => st.ended("=run", .Resting) }
+        assert code_of(call("no_such_tool", a, d, c)) == "unknown_tool"
+        assert code_of(get_session(a, d, c)) == "session_not_started"
+    } }
+}

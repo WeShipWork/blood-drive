@@ -1,0 +1,175 @@
+namespace drive
+
+/// A picture that goes back to the agent, already encoded.
+pub struct Picture { pub bytes: std.bytes.Bytes, pub mime: str }
+
+/// What a tool returns: text for the agent, one JSON object, and perhaps a picture.
+pub struct Reply {
+    pub text: str
+    pub data: str = "{}"
+    pub picture: Option<Picture> = .None
+    /// The pictures after the first one, for a tool that runs other tools.
+    pub more: Vec<Picture> = []
+    pub failed: bool = false
+    /// True for a reply whose text says everything, as in the combined tools. `data` is then a note for programs and goes into
+    /// `_meta`, because some clients show an agent the structured result in place of the text.
+    pub prose: bool = false
+    /// Earlier pictures of a window, the oldest first. They come before the text.
+    pub before: Vec<Preview> = []
+}
+
+/// An earlier picture, with a line that says how old it is.
+pub struct Preview { pub text: str, pub picture: Picture }
+
+pub fn Reply.of(text: str, data: Out) -> Reply { Reply { text: text.clone(), data: data.done() } }
+
+/// A reply in words: what happened, and the next step. Both can hold names from an app, such as the items of a menu, so each stays on
+/// one line: an app can write neither a row nor a `Next:` of its own.
+pub fn next_text(said: str, hint: str) -> str { if hint.is_empty() { flat_text(said) } else { "${flat_text(said)}\nNext: ${flat_text(hint)}" } }
+
+/// A refusal: nothing was sent. `code` is for programs and `hint` says what to do next.
+pub fn refuse(code: str, why: str, hint: str) -> Reply {
+    let o = Out.new()
+    o.object("")
+    o.put("code", code)
+    o.put("message", why)
+    if !hint.is_empty() { o.put("hint", hint) }
+    o.end_object()
+    Reply { text: next_text(why, hint), data: o.done(), failed: true }
+}
+
+/// A refusal on its way up through the shared parts. A tool ends with it: `catch { Refused { reply } => return reply }`.
+pub struct Refused { pub reply: Reply }
+
+/// The JSON object of a reply. It has no members when the tool sent none.
+pub fn Reply.facts(r: Reply) -> Args { Args.parse(r.data) ?? Args { value: .Null } }
+
+/// The same refusal with one more member, such as the windows to choose from. `json` is its value.
+pub fn Reply.with(r: Reply, key: str, json: str) -> Reply {
+    let start = if r.data.len() < 3 { "{" } else { "${r.data[0..r.data.len() - 1]}," }
+    Reply { data: "$start\"$key\":$json}", ..r.clone() }
+}
+
+/// The same refusal with its exact cause in `reason`. `code` is the general word that an agent branches on, and `reason` tells two
+/// causes of one code apart. The general codes and this pair of members follow Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI,
+/// Inc.; `RefusalCode` in cua-driver-core/src/os/refusal.rs), so an agent that was written for it reads the same code here.
+pub fn Reply.because(r: Reply, reason: str) -> Reply { r.with("reason", std.json.encode(reason)) }
+
+/// How sure Blood Drive is that an action worked.
+@derive(Copy, Eq)
+pub enum Effect { Confirmed, Partial, Unverifiable, SuspectedNoop }
+
+@derive(Copy, Eq)
+/// `Trusted` is input that the app itself hands to its page.
+pub enum Route { Accessibility, Events, Global, System, Trusted }
+
+pub fn Effect.word(e: Effect) -> str {
+    match e { .Confirmed => "confirmed", .Partial => "partial", .Unverifiable => "unverifiable", .SuspectedNoop => "suspected_noop" }
+}
+
+pub fn Route.word(r: Route) -> str {
+    match r { .Accessibility => "accessibility", .Events => "synthetic_events", .Global => "global_input", .System => "system_api", .Trusted => "trusted_input" }
+}
+
+/// The result of an action. `evidence` is the value that was read back; without it, an effect is never `confirmed`.
+/// `pid` and `window` name the window to read again: the reply then holds the exact call, in the way of Cua Driver.
+pub struct Done {
+    pub effect: Effect
+    pub route: Route
+    pub foreground: bool = false
+    /// True when no app gets anything, for a move of the agent's own cursor.
+    pub nobody: bool = false
+    pub evidence: str = ""
+    /// Windows, menus and dialogs that came with the action. `Desk.report` fills it.
+    pub changes: Vec<str> = []
+    pub summary: str
+    pub hint: str = ""
+    pub pid: i32 = 0
+    pub window: u32 = 0
+    pub session: str = ""
+    /// True when the window closed with the action, so nobody can read it again.
+    pub closed: bool = false
+    /// For a new value: `committed` when the app took it over, `not_committed` when the field still holds it as a draft, or
+    /// `unproven`. Empty for every other action.
+    pub committed: str = ""
+    /// How long after the input something can still come, in nanoseconds. `Desk.report` waits no longer than this.
+    pub patience: u64 = ANSWER_WAIT
+    /// How many characters or keys went out.
+    pub delivered: Option<u64> = .None
+    /// The next stronger way to try, and why, in the words of the contract. Empty for none.
+    pub stronger: str = ""
+    pub because: str = ""
+}
+
+/// Names the target of the action and the session, for the call that reads the window again.
+pub fn Done.aimed(mut d: Done, t: Aim, a: Args) {
+    d.pid = t.pid
+    d.window = t.id
+    d.session = a.text("session")
+}
+
+/// Says that the app stopped answering, so that `what` was sent waits there.
+pub fn Done.waits_in(mut d: Done, app: str, what: str) {
+    d.summary.push(", and $app stopped answering meanwhile")
+    d.hint = "$app is busy or hangs. The $what waits in its queue and takes effect when the app goes on, so do not send it again. Wait, then read the window. When it stays like this, tell the person that the app hangs."
+}
+
+/// Adds a sentence to a hint. An empty one changes nothing.
+pub fn add_sentence(mut hint: str, more: str) {
+    if !hint.is_empty() && !more.is_empty() { hint.push(" ") }
+    hint.push(more)
+}
+
+priv fn put_evidence(mut o: Out, kind: str, detail: str) {
+    o.object("")
+    o.put("kind", kind)
+    o.put("detail", detail)
+    o.end_object()
+}
+
+pub fn Done.reply(d: Done) -> Reply {
+    let effect: Effect = if d.effect == .Confirmed && d.evidence.is_empty() { .Unverifiable } else { d.effect }
+    let o = Out.new()
+    o.object("")
+    o.put("effect", effect.word())
+    o.put("route", d.route.word())
+    o.object("delivery")
+    o.put("mode", if d.foreground { "foreground" } else if d.nobody || d.route == .Global { "not_applicable" } else { "background" })
+    if d.delivered is .Some(n) { o.int("delivered_count", n.to_i64()) }
+    o.end_object()
+    if !d.committed.is_empty() { o.put("committed", d.committed) }
+    if effect != .Confirmed && !d.stronger.is_empty() {
+        o.object("escalation")
+        o.put("target", d.stronger)
+        o.put("reason", d.because)
+        o.end_object()
+    }
+    if !d.evidence.is_empty() || !d.changes.is_empty() {
+        o.list("evidence")
+        if !d.evidence.is_empty() { put_evidence(mut o, "value_readback", d.evidence) }
+        for change in d.changes { put_evidence(mut o, "window_change", change) }
+        o.end_list()
+    }
+    let summary = d.summary.clone()
+    for change in d.changes { summary.push(". $change") }
+    o.put("summary", summary)
+    if !d.hint.is_empty() { o.put("hint", d.hint) }
+    if effect != .Confirmed && d.pid != 0 && d.window != 0 {
+        o.object("next_call")
+        o.put("tool", if d.closed { "list_windows" } else { "get_window_state" })
+        o.object("arguments")
+        o.int("pid", d.pid.to_i64())
+        if !d.closed { o.int("window_id", d.window.to_i64()) }
+        if !d.session.is_empty() { o.put("session", d.session) }
+        o.end_object()
+        o.end_object()
+    }
+    o.end_object()
+    let lead = match effect {
+        .Confirmed => "Done: "
+        .Partial => "Partly done: "
+        .Unverifiable => "Sent, effect not verified: "
+        .SuspectedNoop => "Sent, but probably had no effect: "
+    }
+    Reply { text: next_text("$lead$summary", d.hint), data: o.done() }
+}

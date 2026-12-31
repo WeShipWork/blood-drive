@@ -1,0 +1,109 @@
+namespace drive
+
+priv fn asked() -> EyeAsk { EyeAsk { line: "", request: "q1", capture: "capture_1", width: 200, height: 100, sha: "ab" } }
+
+/// An answer of the add-on with these regions.
+priv fn eye_says(regions: str) -> str {
+    "{\"schema\":\"cua.visual_regions_v1\",\"request_id\":\"q1\",\"capture\":{\"capture_id\":\"capture_1\",\"screenshot\":{\"sha256\":\"ab\",\"width\":200,\"height\":100}},\"parser\":{\"extension_id\":\"blood-drive-vision\"},\"timing\":{\"duration_ms\":5},\"warnings\":[],\"regions\":[$regions]}"
+}
+
+priv fn a_region(id: str, box: str, more: str) -> str { "{\"id\":\"$id\",\"kind\":\"text\",\"text\":\"Donate\",\"label\":null,\"bounds\":{$box},\"confidence\":0.9,\"interactive\":true,\"parent_id\":$more}" }
+
+const WHOLE_BOX: str = "\"x\":0,\"y\":0,\"width\":200,\"height\":100"
+
+test "a whole answer passes, and a region that a click must not follow does not" {
+    assert eye_fault(eye_says(""), asked()) == ""
+    assert eye_fault(eye_says("${a_region("r1", WHOLE_BOX, "null")},${a_region("r2", "\"x\":199,\"y\":99,\"width\":1,\"height\":1", "\"r1\"")}"), asked()) == ""
+    for box in ["\"x\":1,\"y\":0,\"width\":200,\"height\":100", "\"x\":-1,\"y\":0,\"width\":5,\"height\":5", "\"x\":0,\"y\":0,\"width\":0,\"height\":5", "\"x\":9223372036854775807,\"y\":0,\"width\":9223372036854775807,\"height\":5", "\"x\":\"a\""] {
+        assert eye_fault(eye_says(a_region("r1", box, "null")), asked()) == "region r1 lies outside the picture"
+    }
+    assert eye_fault(eye_says("${a_region("r1", WHOLE_BOX, "null")},${a_region("r1", WHOLE_BOX, "null")}"), asked()).contains("no name of its own")
+    assert eye_fault(eye_says(a_region("r1", WHOLE_BOX, "\"r9\"")), asked()).contains("not there")
+    assert eye_fault(eye_says(a_region("r1", WHOLE_BOX, "null").replace("0.9", "1.5")), asked()).contains("no confidence")
+    assert eye_fault(eye_says(a_region("r1", WHOLE_BOX, "null").replace("\"kind\":\"text\"", "\"kind\":\"photo\"")), asked()).contains("no kind")
+}
+
+test "an answer to another question does not reach the agent" {
+    let good = eye_says(a_region("r1", WHOLE_BOX, "null"))
+    for change in [("\"q1\"", "\"q2\""), ("capture_1", "capture_2"), ("\"ab\"", "\"cd\""), ("\"width\":200,\"height\":100}},", "\"width\":100,\"height\":50}},"), ("visual_regions_v1", "visual_regions_v2"), ("[{", "{"), ("blood-drive-vision", "")] {
+        assert !eye_fault(good.replace(change.0, change.1), asked()).is_empty()
+    }
+    assert eye_fault(good[0..good.len() - 9].clone(), asked()) == "it is not JSON"
+}
+
+test "the first line of the program says whether it can work" {
+    assert eye_ready(.Whole, "{\"ready\":true,\"warm_ms\":3}") == ("", "")
+    assert eye_ready(.Whole, "{\"ready\":false,\"problem\":{\"code\":\"inference_failed\",\"message\":\"No text.\",\"hint\":\"Start the Mac again.\"}}") == ("worker_launch_failed", "The vision add-on cannot work: No text. Start the Mac again.")
+    assert eye_ready(.Whole, "Hello").0 == "incompatible_protocol"
+    assert eye_ready(.Whole, "{}").0 == "incompatible_protocol"
+    assert eye_ready(.Gone, "").0 == "worker_launch_failed"
+    assert eye_ready(.Late, "").0 == "timeout"
+}
+
+test "a question gets a second program and no third one" {
+    let e = Eye { made: 1 }
+    e.jobs.push(EyeJob { id: 1, ask: asked() })
+    assert e.next_job().is_some()
+    assert !e.job_waits()
+    e.job_again(1, "worker_crashed", "It ended.")
+    assert e.job_waits()
+    assert e.next_job().is_some()
+    e.job_again(1, "worker_crashed", "It ended.")
+    assert !e.job_waits()
+    let .Some(done) = e.take_answer(1) else { assert false; return }
+    assert done.code == "worker_crashed"
+    assert e.take_answer(1).is_none()
+}
+
+test "a question that waits for a missing program gets a refusal" {
+    let e = Eye {}
+    e.jobs.push(EyeJob { id: 1, ask: asked() })
+    e.jobs.push(EyeJob { id: 2, ask: asked() })
+    e.settle_job(1, "{}", "", "")
+    e.fail_jobs("not_installed", "It is not there.")
+    let .Some(first) = e.take_answer(1) else { assert false; return }
+    let .Some(second) = e.take_answer(2) else { assert false; return }
+    assert first.code == "" && second.code == "not_installed"
+}
+
+test "questions get no answer from an add-on whose folder is gone" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc } {
+        let d = Desk.new("/home", "/data")
+        defer { d.close() }
+        std.sys.Fs.make_dir_all(d.addon_place()) ?? ()
+        d.with { mut st => st.eye.jobs.push(EyeJob { id: 1, ask: asked(), step: .Working }) }
+        assert !d.eye_removed()
+        assert d.with({ mut st => st.eye.take_answer(1) }).is_none()
+        // The person removes the add-on while its program rests. The question that the program has in its hands is refused too.
+        std.sys.Fs.remove_tree(d.addon_folder()) ?? ()
+        d.with { mut st => st.eye.jobs.push(EyeJob { id: 2, ask: asked() }) }
+        assert d.eye_removed()
+        let .Some(first) = d.with({ mut st => st.eye.take_answer(1) }) else { assert false; return }
+        let .Some(second) = d.with({ mut st => st.eye.take_answer(2) }) else { assert false; return }
+        assert first.code == "not_installed" && second.code == "not_installed"
+    } }
+}
+
+test "no program starts from a folder that an installation moves" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc } {
+        let d = Desk.new("/home", "/data")
+        defer { d.close() }
+        assert d.with { mut st => st.eye.may_run() }
+        assert !d.with({ mut st => st.eye.old })
+        // The program still runs, and the installation waits for its end.
+        d.with { mut st => st.ending = true }
+        assert !d.hold_eye(Caller {})
+        d.with { mut st => { st.ending = false; st.eye.runs = false } }
+        assert d.hold_eye(Caller {})
+        assert d.with({ mut st => st.eye.old })
+        assert !d.with({ mut st => st.eye.may_run() || st.eye.runs })
+        d.renew_eye()
+        assert d.with { mut st => st.eye.may_run() }
+    } }
+}
+
+test "the lines for the agent name the place to click" {
+    let text = regions_text(eye_says("${a_region("r1", WHOLE_BOX, "null")},${a_region("r2", "\"x\":10,\"y\":20,\"width\":31,\"height\":10", "\"r1\"")}"), false)
+    assert text.contains("Found 2 regions")
+    assert text.contains("\nr2 \"Donate\" 25,25 in r1")
+}

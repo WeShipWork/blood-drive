@@ -1,0 +1,242 @@
+namespace drive
+
+// Keeps the person's window in front while an agent works behind it. An app that opens a dialog gets the front and the keyboard from
+// most window managers, whoever clicked. X11 has no way to forbid that, so a thread listens for each change of the front and gives it
+// back at once.
+
+/// How long after an action a window of the app still counts as opened by the agent.
+const STAY_NS: u64 = 2_000_000_000
+
+/// How long an app that Blood Drive started is watched, and how often it can lose the front before it counts as the wish of the person.
+const START_STAY_NS: u64 = 12_000_000_000
+const START_PUSHES: u64 = 5
+/// COSMIC says up to 150 ms late who has the front. What the watch sees in this time after it gave the front back is still the same push.
+const PUSH_NS: u64 = 300_000_000
+const COSMIC_LATE_NS: u64 = 170_000_000
+
+/// How the watch asks a window manager of X11 for the front: it looks every `BACK_LOOK_MS`, and asks again when the front is not
+/// back after `BACK_WAIT_MS`, at most `BACK_TRIES` times. The person types into nothing in that time, so it has to stay short.
+const BACK_WAIT_MS: u64 = 6
+const BACK_LOOK_MS: u64 = 3
+const BACK_TRIES: u64 = 40
+
+/// How long the X server can be away before the app ends with its desktop.
+const DESKTOP_GONE_NS: u64 = 5_000_000_000
+
+/// The window that stays in front, and the app that an agent works in. `above` are the windows of that app which lay over it before.
+/// `start` is there while the app starts, and `pushes` counts how often the front went back. `mine` are its windows as far as they are known, `known` those of all
+/// apps and `classes` its names, for a desktop whose quick answer names no process.
+pub struct Stay { pub pid: i64, front: u32, above: Vec<u32>, until: u64, pub start: Option<Starting> = .None, pub pushes: u64 = 0, pushed: u64 = 0, mine: Vec<u32> = [], known: Vec<u32> = [], classes: Vec<str> = [] }
+
+/// An app that starts. Its window can belong to another process than the one that Blood Drive started: a program that it starts itself,
+/// or one that ran already and takes the wish. So a window counts by the family of its process, and by the class of the app.
+pub struct Starting { pub number: u64, pub app: DesktopApp, pub families: Vec<i64> = [], pub known: Vec<u32> = [], front_pid: i64 = 0 }
+
+/// Whether a window belongs to the app that has to stay behind.
+priv fn Stay.holds(s: Stay, w: XWindow) -> bool needs { std.sys.Fs } {
+    if s.start is .Some(one) { return w.id != s.front && w.over != s.front && (s.mine.contains(w.id) || one.opened(w)) }
+    if w.pid == LAND_NO_PID { s.mine.contains(w.id) || (!s.known.contains(w.id) && s.classes.contains(w.class)) } else { w.pid == s.pid }
+}
+
+/// Whether this app opened the window. One in the process of the person's own window counts only when it is new.
+pub fn Starting.opened(one: Starting, w: XWindow) -> bool needs { std.sys.Fs } {
+    if one.known.contains(w.id) && w.pid == one.front_pid { return false }
+    one.app.has_class(w.class) > 0 || one.app.has_class(w.instance) > 0 || (w.pid > 0 && one.families.contains(linux_stat(w.pid.to_i32()).family))
+}
+
+/// Begins before an app starts. The answer finds it again.
+pub fn Desk.stay_for_start(d: Desk, mut x: XWire, app: DesktopApp) -> u64 needs { Wires } fails { WireFault } {
+    let front = x.front()?
+    let all = x.windows()?
+    let front_pid = match all.find_index({ w => w.id == front }) { .Some(at) => all[at].pid, .None => 0 }
+    let now = std.sys.Clock.now()
+    let one = Stay { pid: -1, front, above: [], until: now + 60_000_000_000, start: .Some(Starting { number: now, app: app.clone(), known: [w.id for w in all], front_pid }) }
+    d.with { mut st => st.stays.push(one.clone()) }
+    d.guard_front(mut x)
+    now
+}
+
+/// Lets the desktop itself hold the front, where it can: the thread that listens needs a few hundredths of a second, and a letter that the
+/// person types in that time is lost. Without the guard the thread still does its work.
+pub fn Desk.guard_front(d: Desk, mut x: XWire) needs { Wires } {
+    if !x.seat.is_told() { return }
+    let now = std.sys.Clock.now()
+    let words: Vec<str> = []
+    for s in d.with({ mut st => st.stays.clone() }) {
+        let front = x.told.get_cloned(s.front) ?? continue
+        if s.until < now { continue }
+        let known: Vec<str> = []
+        for id in if s.start is .Some(one) { one.known.clone() } else { s.known.clone() } { if x.told.get_cloned(id) is .Some(name) { known.push(name) } }
+        let names: Vec<str> = if s.start is .Some(one) { one.app.classes() } else { [] }
+        let pids: Vec<str> = if s.start is .Some(one) { ["$f" for f in one.families] } else { ["${s.pid}"] }
+        words.push("{\"front\":${std.json.encode(front)},\"pids\":[${std.text.join(pids, ",")}],\"ms\":${(s.until - now) / 1_000_000},\"start\":${s.start.is_some()},\"known\":${std.json.encode(known)},\"names\":${std.json.encode(names)}}")
+    }
+    let about = "[${std.text.join(words, ",")}]"
+    if x.seat.teller != TELLER_KDE { let _ = x.ask_teller("guard", about) ?? ""; return }
+    d.queue("guard of the front") {
+        let name = "blood-drive-guard-$now"
+        let old = d.with { mut st => { let old = st.guard.clone(); st.guard = name.clone(); old } }
+        let _ = x.helper.ask_kwin(x.seat.runtime, "guard", about, name, old) ?? ""
+    }
+}
+
+/// The window that the person works in. When an app of an agent took the front a moment ago, it is the one that gets the front back.
+pub fn Desk.front_of_person(d: Desk, mut x: XWire) -> u32 needs { Wires } fails { WireFault } {
+    let front = x.front()?
+    let now = std.sys.Clock.now()
+    let stays = d.with({ mut st => st.stays.clone() }).filter({ s => s.until > now && s.front != 0 && s.front != front && !s.above.contains(front) })
+    if stays.is_empty() { return front }
+    let all = x.windows()?
+    let w = all.find({ w => w.id == front }) ?? return front
+    match stays.find({ s => s.holds(w) && all.any({ o => o.id == s.front && o.is_visible() }) }) { .Some(s) => s.front, .None => front }
+}
+
+/// The app of an agent may come to the front now.
+pub fn Desk.free_front(d: Desk, mut x: XWire) needs { Wires } {
+    let any = d.with { mut st => { let any = !st.stays.is_empty(); st.stays = []; any } }
+    if any && x.seat.teller == TELLER_KDE { d.queue("guard of the front") { x.helper.end_kwin_script(d.with({ mut st => { let old = st.guard.clone(); st.guard = ""; old } })) ?? () } } else if any { d.guard_front(mut x) }
+}
+
+/// Tells the watch which processes the start made.
+pub fn State.stay_with(mut st: State, number: u64, family: i64) {
+    for i in 0..st.stays.len() { if st.stays[i].start is .Some(one) { if one.number == number { let more = one.clone(); more.families.push(family); st.stays[i].start = .Some(move more) } } }
+}
+
+/// The app is up as this process. It can still come forward late.
+pub fn State.stay_until(mut st: State, number: u64, pid: i64, now: u64) {
+    for i in 0..st.stays.len() { if st.stays[i].start is .Some(one) { if one.number == number { st.stays[i].pid = pid; st.stays[i].until = now + START_STAY_NS } } }
+}
+
+pub fn State.stay_of(st: State, number: u64) -> Option<Stay> { st.stays.find({ s => match s.start { .Some(one) => one.number == number, .None => false } }) }
+
+pub fn State.end_stay(mut st: State, number: u64) { st.stays.retain({ s => match s.start { .Some(one) => one.number != number, .None => true } }) }
+
+/// Begins before an action behind the front. Nothing to keep when the app has the front itself.
+pub fn Desk.stay(d: Desk, mut x: XWire, pid: i32) needs { Wires } fails { WireFault } {
+    let front = x.front()?
+    let all = x.windows()?
+    let now = std.sys.Clock.now()
+    let at = all.find_index({ w => w.id == front }) ?? return
+    if all[at].pid == pid.to_i64() { return }
+    let own = all.filter({ w => w.pid == pid.to_i64() })
+    let one = Stay { pid: pid.to_i64(), front, above: [], until: now + STAY_NS, mine: [w.id for w in own], known: [w.id for w in all], classes: [w.class.clone() for w in own] }
+    one.above = one.over_front(all)
+    d.with { mut st => { st.keep_stays(now, one.pid); st.stays.push(one.clone()) } }
+    d.guard_front(mut x)
+    // The watch sleeps until the X server has news, and a new window of Wayland is none. This wakes it before the action.
+    if !x.seat.land.is_empty() { let name = x.atom("_BLOOD_DRIVE_WAKE")?; let root = x.root; x.put_property(root, name, 0, [(now & 0xffff_ffff).to_u32()]); x.settle()? }
+}
+
+/// The windows of the app that show over the person's window. `all` goes from the back to the front.
+priv fn Stay.over_front(s: Stay, all: Vec<XWindow>) -> Vec<u32> needs { std.sys.Fs } {
+    let at = all.find_index({ w => w.id == s.front }) ?? return []
+    [w.id for w in all[at + 1..all.len()] if w.is_visible() && s.holds(w)]
+}
+
+/// The thread that listens. The app runs it until it ends.
+pub fn hold_front(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World } {
+    let d = Desk { state: move state, locks: move locks }
+    let seat = System.seat()
+    // When the desktop answered for the last time, or 0 when it never did.
+    let there: u64 = 0
+    while !d.with({ mut st => st.ending }) {
+        let x = XWire.open(seat) catch { WireFault { .. } => {
+            // The person logged out. The next agent starts the app again, in the desktop that is there then.
+            if there != 0 && std.sys.Clock.now() - there > DESKTOP_GONE_NS { d.stop() }
+            std.sys.Clock.sleep(std.time.millis(500))
+            continue
+        } }
+        let _ = try {
+            x.hear_front()?
+            // Without a seat of its own the agent still has the actions of accessibility.
+            x.keep_agent_seat() ?? ()
+            // The first question to COSMIC takes long, so it comes before the first action.
+            if seat.is_plain() { x.on_land() ?? (); if x.is_cosmic() { let _ = x.look_of_cosmic()? } }
+            let fences = XFences {}
+            let seen = ""
+            let again: u64 = 0
+            while !d.with({ mut st => st.ending }) {
+                d.fence_displays(mut x, mut fences)?
+                // The X server tells nothing of a window of Wayland, so after an action in one Blood Drive looks for itself.
+                let clock = std.sys.Clock.now()
+                let looks = !seat.land.is_empty() && d.with({ mut st => { st.keep_stays(clock, 0); !st.stays.is_empty() } })
+                // COSMIC tells about its windows without a question. An action after a pause has to find the list of today, and COSMIC ends a
+                // connection that nobody reads.
+                if !looks && x.is_cosmic() { let _ = x.look_of_cosmic()?; x.land.seen_all() }
+                let news = x.has_news(if looks { 4 } else { 100 })?
+                if looks { let now = if x.has_sway() { x.order_on_sway()? } else if seat.is_told() { x.look_of_told()? } else if x.is_cosmic() { x.look_of_cosmic()? } else { x.look_of_plain()? }; news = news || now != seen; seen = now }
+                // An app that comes forward twice within one report of COSMIC shows no change, so after each time the watch looks once more.
+                if again != 0 && clock >= again { news = true }
+                if news { again = if d.put_back(mut x)? && x.is_cosmic() { clock + COSMIC_LATE_NS } else { 0 } }
+            }
+        }
+        x.close()
+        there = std.sys.Clock.now()
+    }
+    d.close()
+}
+
+/// Gives the front back when an app took it that an agent works in, and says whether one did.
+priv fn Desk.put_back(d: Desk, mut x: XWire) -> bool needs { Wires } fails { WireFault } {
+    let now = std.sys.Clock.now()
+    let stays = d.with { mut st => { st.keep_stays(now, 0); st.stays.clone() } }
+    if stays.is_empty() { return false }
+    let any = false
+    // The person can type a letter at any moment, so one answer of the desktop has to do. An app that starts needs what the X server knows
+    // too, and the process of each window.
+    let quick = stays.all({ s => s.start.is_none() })
+    let (front, all) = if quick && x.has_sway() { x.scene_of_sway()? } else if quick && x.seat.is_told() { x.scene_of_told(stays.all({ s => is_land(s.front) && !s.mine.is_empty() && s.mine.all({ id => is_land(id) }) }))? } else if x.is_cosmic() && { let _ = x.look_of_cosmic()?; !d.asks_who(mut x, stays)? } { x.scene_of_cosmic()? } else if quick && x.seat.is_plain() && stays.all({ s => !s.mine.is_empty() }) { x.scene_of_plain(stays.all({ s => is_land(s.front) && s.mine.all({ id => is_land(id) }) }))? } else { (x.front()?, x.windows()?) }
+    let at = all.find_index({ w => w.id == front })
+    // An agent can start two apps one after the other. The second one in front is not the person's wish for the first one either.
+    let theirs = match at { .Some(i) => stays.any({ s => s.holds(all[i]) }), .None => false }
+    for s in stays {
+        if s.front == 0 { continue }
+        let took = match at { .Some(i) => s.holds(all[i]), .None => false }
+        // A quick answer names no process. A window that was not there before the start can then still belong to the app.
+        let left = match at { .Some(i) => front != s.front && all[i].pid != 0 && !theirs && (all[i].pid != LAND_NO_PID || s.known.contains(front) || match s.start { .Some(one) => one.known.contains(front), .None => true }), .None => false }
+        let over = s.over_front(all)
+        let pushed = (front != s.front && took) || over.any({ id => !s.above.contains(id) })
+        // The person closed that window, or went to another one. A press of the person on the new app is their wish too.
+        if !all.any({ w => w.id == s.front && w.is_visible() }) || left || (pushed && s.start.is_some() && (s.pushes >= START_PUSHES || x.person_presses()?)) { d.with { mut st => st.drop_stay(s) }; continue }
+        if took && s.start is .Some(one) { if !s.mine.contains(front) { d.with { mut st => for i in 0..st.stays.len() { if st.stays[i].start is .Some(o) { if o.number == one.number { st.stays[i].mine.push(front) } } } } } }
+        if pushed {
+            // An action in the foreground can have begun since the question. It takes the word back that keeps this window in front.
+            if !d.with({ mut st => st.stays.any({ one => one.pid == s.pid && one.front == s.front }) }) { continue }
+            any = true
+            // COSMIC says late who has the front, and the next new window can come while somebody waits for that.
+            // Elsewhere an app that asks for the front twice can win against one request, and Mutter drops a request that comes
+            // while it gives the keyboard to a new dialog. So the next request follows soon: at once for a window manager of X11,
+            // where a request is one message, and after 40 ms for Sway and for a window of Wayland, where it is a question.
+            let (tries, wait, look) = if x.is_cosmic() { (1u64, 0u64, 10u64) } else if x.has_sway() || is_land(s.front) { (5u64, 40u64, 10u64) } else { (BACK_TRIES, BACK_WAIT_MS, BACK_LOOK_MS) }
+            for _ in 0..tries { if x.bring(s.front, wait, look)? { break } }
+            if s.start is .Some(one) { d.with { mut st => for i in 0..st.stays.len() { if st.stays[i].start is .Some(o) { if o.number == one.number && now >= st.stays[i].pushed + PUSH_NS { st.stays[i].pushes += 1; st.stays[i].pushed = now } } } } }
+        }
+    }
+    any
+}
+
+/// Whether the front has a window of Wayland that could belong to an app which starts, and only its process tells.
+priv fn Desk.asks_who(_d: Desk, mut x: XWire, stays: Vec<Stay>) -> bool needs { Wires } fails { WireFault } {
+    if stays.all({ s => s.start.is_none() }) { return false }
+    let new = x.land.bar.tops.filter({ t => t.fresh })
+    let some = [t.app.clone() for t in new]
+    let told = some.all({ app => stays.any({ s => match s.start { .Some(one) => one.app.has_class(app) > 0, .None => s.classes.contains(app) } }) })
+    if told { return false }
+    let own = x.listed_by_manager()?
+    tops_of_land(own, new).any({ t => t.fresh })
+}
+
+/// Takes away what is over, and what is about the actions in this app.
+priv fn State.keep_stays(mut st: State, now: u64, pid: i64) { st.stays.retain({ s => s.until > now && (s.pid != pid || s.start.is_some()) }) }
+
+/// Takes one away: that of a start by its number, and any other by its app.
+priv fn State.drop_stay(mut st: State, one: Stay) {
+    if one.start is .Some(s) { st.end_stay(s.number) } else { st.stays.retain({ s => s.start.is_some() || s.pid != one.pid }) }
+}
+
+/// Whether the person holds a button of their own pointer down now.
+priv fn XWire.person_presses(mut x: XWire) -> bool needs { Wires } fails { WireFault } {
+    let root = x.root
+    let r = x.ask(38, 0, x_word(root))?
+    std.bytes.load_u16_le(r, 24) & 0x1f00 != 0
+}

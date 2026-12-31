@@ -1,0 +1,179 @@
+/// Blood Drive: the time zone of the machine, and dates as people write them. Upstream keeps every `Date` in UTC, so a
+/// script that types the date of today would type tomorrow's in the evening.
+namespace ps
+
+/// The milliseconds that the machine's zone is ahead of UTC at `t`. The clock knows the years 1677 to 2262; a time
+/// outside them takes the offset at the nearest end. A clock without a zone counts as UTC.
+priv fn date_ahead(t: f64) -> f64 needs { std.sys.Clock } {
+    if !std.f64.is_finite(t) { return 0.0 }
+    let near = std.f64.max(-9.2e12, std.f64.min(9.2e12, t))
+    let east = std.sys.Clock.zone_offset(std.time.Timestamp { ns: near.to_i64() * 1_000_000 }) catch { std.sys.IoError { .. } => 0 }
+    east.to_f64() * 1000.0
+}
+
+/// The time at which the machine's clocks show `local`. A time that they show twice is the first one. A time that they
+/// skip counts on from the moment before (ECMA-262 UTC).
+priv fn date_from_local(local: f64) -> f64 needs { std.sys.Clock } {
+    let before = date_ahead(local - BI_MS_PER_DAY)
+    let after = date_ahead(local + BI_MS_PER_DAY)
+    if before == after || date_ahead(local - before) == before { return local - before }
+    if date_ahead(local - after) == after { local - after } else { local - before }
+}
+
+/// The offset for a locale text of `t`: the machine's, or none for `{timeZone: "UTC"}`. The driver has no list of zones,
+/// so it refuses any other name instead of showing a wrong time.
+priv fn date_wanted_zone(mut vm: Vm, options: Slot, t: f64) -> Option<f64> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(options) { return .Some(date_ahead(t)) }
+    let key = str_intern(mut vm.strs, "timeZone")
+    let .Some(wanted) = ops_get_prop(mut vm, options, key, false) else { return .None }
+    if val_is_undef(wanted) { return .Some(date_ahead(t)) }
+    let .Some(id) = ops_to_string(mut vm, wanted) else { return .None }
+    let name = str_get_utf8(vm.strs, id)
+    if bi_date_eq_token(name, 0, name.len(), "utc") || bi_date_eq_token(name, 0, name.len(), "gmt") || name == "Etc/UTC" { return .Some(0.0) }
+    vm_throw_range(mut vm, "The time zone '$name' is not known here. Leave timeZone out for the zone of this computer, or use 'UTC'.")
+    .None
+}
+
+/// What a date text said so far.
+priv struct DateWords {
+    year: Option<i64> = .None
+    month: Option<i64> = .None
+    day: Option<i64> = .None
+    time: Option<f64> = .None
+    half: Option<bool> = .None
+    zone: Option<i64> = .None
+}
+
+/// A date that is not in the ISO form: `Mar 7, 2021 10:00 PM`, `7 March 2021`, `3/7/2021`, `2021-03-07 10:00`,
+/// `Sun, 07 Mar 2021 10:00:00 +0100`. A word that means nothing makes the whole text no date.
+priv fn date_parse_loose(s: str) -> Option<f64> needs { std.sys.Clock } {
+    let d = DateWords {}
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == ' ' || c == '\t' || c == ',' {
+            at += 1
+        } else if c == '(' {
+            while at < s.len() && s.byte(at) != ')' { at += 1 }
+            at += 1
+        } else if bi_date_is_digit(c) {
+            let .Some(next) = date_take_number(s, at, mut d) else { return .None }
+            at = next
+        } else if bi_date_is_alpha(c) {
+            let .Some(next) = date_take_word(s, at, mut d) else { return .None }
+            at = next
+        } else if (c == '+' || c == '-') && (d.time.is_some() || d.zone.is_some()) {
+            let (hour_end, hours, count) = bi_date_scan_int(s, at + 1, 4)
+            if count == 0 || count == 3 { return .None }
+            let minutes = if count == 4 { hours / 100 * 60 + hours % 100 } else { hours * 60 }
+            at = hour_end
+            if count < 3 && at < s.len() && s.byte(at) == ':' {
+                let (end, more, digits) = bi_date_scan_int(s, at + 1, 2)
+                if digits != 2 { return .None }
+                minutes += more
+                at = end
+            }
+            if minutes >= 1440 { return .None }
+            d.zone = .Some(if c == '-' { 0 - minutes } else { minutes })
+        } else if c == '-' {
+            at += 1
+        } else {
+            return .None
+        }
+    }
+    let .Some(month) = d.month else { return .None }
+    let .Some(day) = d.day else { return .None }
+    if month < 0 || month > 11 || day < 1 || day > 31 { return .None }
+    let time = d.time ?? 0.0
+    if d.half is .Some(late) {
+        let hour = (time / 3600000.0).trunc()
+        if d.time.is_none() || hour < 1.0 || hour > 12.0 { return .None }
+        if hour == 12.0 { time -= 43200000.0 }
+        if late { time += 43200000.0 }
+    }
+    let local = bi_date_make_date(bi_date_make_day((d.year ?? 2001).to_f64(), month.to_f64(), day.to_f64()), 0.0) + time
+    .Some(match d.zone { .Some(minutes) => local - minutes.to_f64() * 60000.0, .None => date_from_local(local) })
+}
+
+/// A number of a date text: a time, a date of numbers, a year or a day. Answers the place after it.
+priv fn date_take_number(s: str, at: u64, mut d: DateWords) -> Option<u64> {
+    let (next, value, count) = bi_date_scan_int(s, at, 9)
+    let sign: u8 = if next < s.len() { s.byte(next) } else { ' ' }
+    if sign == ':' { return date_take_time(s, next, value, mut d) }
+    let (second_end, second, second_count): (u64, i64, u64) = if sign == '/' || sign == '-' { bi_date_scan_int(s, next + 1, 2) } else { (next, 0, 0) }
+    if second_count > 0 {
+        if d.month.is_some() || d.year.is_some() || d.day.is_some() { return .None }
+        let more = second_end < s.len() && s.byte(second_end) == sign
+        let (third_end, third, third_count): (u64, i64, u64) = if more { bi_date_scan_int(s, second_end + 1, 6) } else { (second_end, 0, 0) }
+        if more && third_count == 0 { return .None }
+        if count > 2 {
+            if !more { return .None }
+            d.year = .Some(value)
+            d.month = .Some(second - 1)
+            d.day = .Some(third)
+        } else {
+            d.month = .Some(value - 1)
+            d.day = .Some(second)
+            if more { d.year = .Some(date_whole_year(third, third_count)) }
+        }
+        return .Some(third_end)
+    }
+    if count > 2 || d.day.is_some() {
+        if d.year.is_some() { return .None }
+        d.year = .Some(date_whole_year(value, count))
+    } else {
+        d.day = .Some(value)
+    }
+    .Some(next)
+}
+
+/// A year of two digits is one of 1950 to 2049.
+priv fn date_whole_year(year: i64, count: u64) -> i64 { if count > 2 { year } else if year < 50 { 2000 + year } else { 1900 + year } }
+
+/// The rest of a time whose hours end at the `:` at `colon`.
+priv fn date_take_time(s: str, colon: u64, hours: i64, mut d: DateWords) -> Option<u64> {
+    let (at, minutes, count) = bi_date_scan_int(s, colon + 1, 2)
+    if count == 0 || d.time.is_some() || hours > 24 || minutes > 59 { return .None }
+    let ms = (hours * 60 + minutes).to_f64() * 60000.0
+    if at < s.len() && s.byte(at) == ':' {
+        let (end, seconds, digits) = bi_date_scan_int(s, at + 1, 2)
+        if digits == 0 || seconds > 59 { return .None }
+        ms += seconds.to_f64() * 1000.0
+        at = end
+        if at < s.len() && s.byte(at) == '.' {
+            let (last, part, places) = bi_date_scan_int(s, at + 1, 3)
+            if places == 0 { return .None }
+            ms += part.to_f64() * (if places == 1 { 100.0 } else if places == 2 { 10.0 } else { 1.0 })
+            at = last
+            while at < s.len() && bi_date_is_digit(s.byte(at)) { at += 1 }
+        }
+    }
+    if ms > 86400000.0 { return .None }
+    d.time = .Some(ms)
+    .Some(at)
+}
+
+/// A word of a date text: a month, a day of the week, AM or PM, a zone, or the `T` before a time.
+priv fn date_take_word(s: str, at: u64, mut d: DateWords) -> Option<u64> {
+    let end = at
+    while end < s.len() && bi_date_is_alpha(s.byte(end)) { end += 1 }
+    let after = if end < s.len() && s.byte(end) == '.' { end + 1 } else { end }
+    if bi_date_zone_at(s, at, end) is .Some(minutes) {
+        d.zone = .Some(minutes)
+        return .Some(end)
+    }
+    if bi_date_eq_token(s, at, end, "am") || bi_date_eq_token(s, at, end, "pm") {
+        if d.half.is_some() { return .None }
+        d.half = .Some(bi_date_eq_token(s, at, end, "pm"))
+        return .Some(end)
+    }
+    if bi_date_eq_token(s, at, end, "t") { return .Some(end) }
+    if end - at < 3 { return .None }
+    if bi_date_month_at(s, at) is .Some(month) {
+        if d.month.is_some() { return .None }
+        d.month = .Some(month)
+        return .Some(after)
+    }
+    for day in 0i64..7i64 { if bi_date_eq3(s, at, bi_date_day_name(day)) { return .Some(after) } }
+    .None
+}

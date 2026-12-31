@@ -1,0 +1,408 @@
+namespace drive
+
+// One recorded call: what the target looked like before and after it, and what the tool said. `call` in gate.blood wraps every
+// tool in `tape_begin` and `tape_end`, so a new tool is recorded without a word about it. The files of a turn and the
+// words in evidence.json follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/recording.rs).
+
+/// The place of one call in one recording. `tape` is a copy from the last look at it.
+pub struct TapeTurn { pub tape: Tape, pub number: u64 }
+
+/// One call that runs now.
+pub struct Taping {
+    pub turns: Vec<TapeTurn>
+    pub tool: str
+    pub args: std.json.Value
+    pub target: TapeTarget = TapeTarget {}
+    pub before: TapeView = TapeView {}
+    /// The start in milliseconds since 1970.
+    pub began: u64 = 0
+    /// Inputs that are never written down.
+    pub masked: Vec<str> = []
+    /// The answer of the tool can tell a secret, so only its kind is written down.
+    pub silent: bool = false
+    /// Where a click goes, in points from the corner of the image.
+    pub click: Option<Point> = .None
+    pub is_click: bool = false
+    /// A secret waits on the clipboard, and this call could paste it.
+    pub pasting: bool = false
+    /// The app did not answer a moment ago, so nobody asks it for its controls.
+    pub hangs: bool = false
+    /// Nobody could tell whether the text goes into a password field.
+    pub unsure: bool = false
+}
+
+/// The time of day in milliseconds since 1970.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Starts to record a call when somebody records this session. No other agent waits meanwhile, because this holds no lock.
+/// A video shows the work of all agents, so a call that nobody records can end one too, and it can paste a secret into an app that a
+/// later call shows. While somebody records, each call that begins here needs its `tape_end`.
+pub fn Desk.tape_begin(d: Desk, tool: str, a: Args, c: Caller) -> Option<Taping> needs { Ground } {
+    let session = c.session_of(a)
+    let now = std.sys.Clock.now()
+    if !d.with({ mut st => st.touch_tapes(session, c.session, now) }) || !is_taped(tool) { return .None }
+    let target = tape_target(a, d)
+    d.with { mut st => st.aim_at(target.pid) }
+    let p = Taping { turns: [], tool: tool.clone(), args: a.value.clone(), target, began: wall_ms(), pasting: d.watch_clip() }
+    p.turns = d.with { mut st => st.open_turns(session, c.session) }
+    let types = !typed_inputs(tool).is_empty()
+    let app = if target.pid != 0 { target.pid } else if types { System.front() } else { 0 }
+    // A slow app is no app that hangs, and before a text goes into it the answer matters more than the time.
+    if app != 0 && (types || !p.turns.is_empty()) && d.trusted() { p.hangs = System.hangs(app, target.window, if types { VIEW_PATIENCE } else { p.patience() }) }
+    d.mask(mut p, a, app)
+    if p.turns.is_empty() { return .Some(p) }
+    p.is_click = tool == "click" && a.text("button") != "none"
+    p.before = if d.is_private(p) { hidden_view() } else { d.tape_view(target, p.budget(), "", p.has_secrets(), if p.hangs { 0 } else { p.patience() }) }
+    if p.is_click && p.before.image.is_some() && !p.hangs {
+        // The same check as the one of the tool, which sends nothing.
+        if (try aim(a, d, c)) is .Ok(t) {
+            p.click = .Some(Point { x: t.at.x - p.before.frame.x, y: t.at.y - p.before.frame.y })
+            t.close()
+        }
+    }
+    .Some(p)
+}
+
+/// Finds the inputs that hold a secret or a piece of one. What an agent types into a password field is a secret from then on: a
+/// field that reveals it, a title or the answer of a tool can show it later.
+priv fn Desk.mask(d: Desk, mut p: Taping, a: Args, app: i32) needs { Ground } {
+    if p.tool == "clipboard_write" { p.masked = ["text", "image_path", "file_path"]; p.silent = true; return }
+    let secrets: Vec<str> = []
+    for t in p.turns { for one in t.tape.secrets { if !secrets.contains(one) { secrets.push(one.clone()) } } }
+    p.masked = pieces_in(p.tool, a, secrets)
+    if !typed_inputs(p.tool).is_empty() {
+        let into = if p.hangs { Option<bool>.None } else { types_password(a, d, app) }
+        if into != .Some(false) { p.masked = typed_inputs(p.tool); p.silent = true }
+        // The text goes nowhere while the app hangs. When it gets there after all, `tape_end` asks again.
+        p.unsure = into.is_none()
+        if into == .Some(true) { d.end_films(FILM_TYPED) }
+    }
+    if p.masked.is_empty() || p.unsure { return }
+    d.learn(mut p, a)
+}
+
+const FILM_TYPED: str = "The video ended before a password was typed, because an app can show it later."
+
+/// Remembers a typed secret for all recordings.
+priv fn Desk.learn(d: Desk, mut p: Taping, a: Args) needs { Ground } {
+    let typed = a.text(if p.tool == "type_text" { "text" } else { "value" })
+    if typed.len() <= SECRET_PIECE { p.silent = true; return }
+    for one in spellings([typed]) {
+        d.with { mut st => st.learn_secret(one) }
+        for t in mut p.turns { t.tape.secrets = with_forms(t.tape.secrets, one) }
+    }
+}
+
+/// Unicode has two ways to write a letter with an accent, and an app or the name of a file can hold the other one than the agent sent.
+pub fn spellings(values: Vec<str>) -> Vec<str> needs { System } {
+    let out = values.clone()
+    for value in values {
+        if !std.bytes.of_str(value).any({ b => b >= 128 }) { continue }
+        for other in System.spellings(value) { if !other.is_empty() && !out.contains(other) { out.push(other.clone()) } }
+    }
+    out
+}
+
+pub fn with_forms(known: Vec<str>, value: str) -> Vec<str> {
+    let out = known.clone()
+    for one in secret_forms([value.clone()]) { if !out.contains(one) { out.push(one.clone()) } }
+    out
+}
+
+/// Nothing of this app may be seen or read, because a pasted secret can stand in it. A picture of the whole display can show it too.
+priv fn Desk.is_private(d: Desk, p: Taping) -> bool { p.pasting || d.with({ mut st => st.tapes.is_quiet(p.target.pid) }) }
+pub fn Tapes.is_quiet(t: Tapes, pid: i32) -> bool { if pid == 0 { !t.quiet.is_empty() } else { t.quiet.contains(pid) } }
+
+priv fn Taping.has_secrets(p: Taping) -> bool { p.turns.any({ t => t.tape.veiled || !t.tape.secrets.is_empty() }) }
+
+/// The longest time that one of the recordings allows for a read of the controls.
+priv fn Taping.budget(p: Taping) -> Option<u64> {
+    let most: Option<u64> = .None
+    for t in p.turns { if t.tape.budget is .Some(ms) { most = .Some(std.num.max(ms, most ?? 0)) } }
+    most
+}
+
+/// How long a small question may take, in milliseconds. An app that needs longer hangs.
+priv fn Taping.patience(p: Taping) -> u64 { std.num.min(p.budget() ?? VIEW_PATIENCE, VIEW_PATIENCE) }
+
+/// Gives a call its number in each recording that holds it. Each of these turns needs its `turn_over`.
+pub fn State.open_turns(mut st: State, session: str, connection: str) -> Vec<TapeTurn> {
+    let out: Vec<TapeTurn> = []
+    st.share_secrets([t.id for t in st.tapes.live if !t.shut && t.covers(session, connection)])
+    for i in 0..st.tapes.live.len() {
+        if st.tapes.live[i].shut || !st.tapes.live[i].covers(session, connection) { continue }
+        let number = st.tapes.live[i].next
+        out.push(TapeTurn { tape: st.tapes.live[i].clone(), number })
+        st.tapes.running.push(RunningTurn { id: st.tapes.live[i].id, number })
+        st.tapes.live[i].next += 1
+    }
+    out
+}
+
+/// Recordings of the same calls keep the same things out, because a call looks the same in each of them: what one of them must not show
+/// goes out of all, from now on.
+pub fn State.share_secrets(mut st: State, ids: Vec<u64>) {
+    let mine = st.tapes.live.filter({ t => ids.contains(t.id) })
+    if mine.len() < 2 || !mine.any({ t => t.veiled || !t.secrets.is_empty() }) { return }
+    let (secrets, hot): (Vec<str>, Vec<HotSpot>) = ([], [])
+    for t in mine {
+        for one in t.secrets { if !secrets.contains(one) { secrets.push(one.clone()) } }
+        for one in t.hot { if !hot.contains(one) { hot.push(one) } }
+    }
+    let veiled = mine.any({ t => t.veiled })
+    for t in mut st.tapes.live { if ids.contains(t.id) { t.secrets = secrets.clone(); t.hot = hot.clone(); t.veiled = veiled } }
+}
+
+/// Lets a call write its files, and gives it the recording as it is now, with all secrets that came up meanwhile. Nothing when the
+/// recording ended without this call.
+pub fn State.take_turn(mut st: State, id: u64, number: u64) -> Option<Tape> {
+    let at = st.tapes.running.find_index({ one => one.id == id && one.number == number }) ?? return .None
+    st.tapes.running[at].writing = true
+    st.tapes.tape(id)
+}
+
+/// The files of a call are written, or nobody wants them. `why` says what went wrong. The end of the recording may wait for this call,
+/// so it must hear of it here.
+pub fn State.turn_over(mut st: State, id: u64, number: u64, why: str) {
+    if st.tapes.at(id) is .Some(at) { st.tapes.live[at].tell(why) }
+    st.tapes.running.retain({ one => one.id != id || one.number != number })
+}
+
+/// Adds a typed secret to all recordings.
+pub fn State.learn_secret(mut st: State, value: str) {
+    if !st.tapes.live.is_empty() && !st.tapes.learned.contains(value) { st.tapes.learned.push(value.clone()) }
+    for t in mut st.tapes.live { t.secrets = with_forms(t.secrets, value) }
+}
+
+/// Ends the record of a call and writes its files.
+pub fn Desk.tape_end(d: Desk, move p: Taping, r: Reply) needs { Ground } {
+    defer { p.before.close() }
+    // An app can put a password on the clipboard while the tool runs.
+    if d.watch_clip() { p.pasting = true }
+    if p.unsure && !r.failed {
+        let a = Args { value: p.args.clone() }
+        if types_password(a, d, if p.target.pid != 0 { p.target.pid } else { System.front() }) != .Some(false) { d.end_films(FILM_TYPED); d.learn(mut p, a) }
+    }
+    if p.turns.is_empty() { d.with { mut st => st.aim_over(p.target.pid) }; return }
+    // Another agent can have typed a password meanwhile.
+    for t in mut p.turns { if d.with({ mut st => st.tapes.tape(t.tape.id) }) is .Some(now) { t.tape = now.clone() } }
+    let patience = if p.hangs || code_in(r) == "app_unresponsive" { VIEW_AGAIN } else { p.patience() }
+    let after = if d.is_private(p) { hidden_view() } else { d.tape_view(p.target, p.budget(), if r.failed { REFUSED_EARLY } else { "" }, p.has_secrets(), patience) }
+    defer { after.close() }
+    // A person can have pasted a password while the pictures were made.
+    if d.watch_clip() { p.pasting = true }
+    d.with { mut st => st.aim_over(p.target.pid) }
+    for t in p.turns { if d.with({ mut st => st.tapes.tape(t.tape.id) }) is .Some(now) { if now.film.reel is .Some(reel) { System.film_ask(reel) } } }
+    let broken: Vec<(u64, str)> = []
+    for t in p.turns {
+        let id = t.tape.id
+        let fault = ""
+        if d.with({ mut st => st.take_turn(id, t.number) }) is .Some(tape) {
+            let why = if d.is_private(p) {
+                p.silent = true
+                d.write_turn(p, tape, t.number, hidden_view(), hidden_view(), r)
+            } else { d.write_turn(p, tape, t.number, p.before, after, r) }
+            if why is .Some(words) { fault = "$words The recording ended there."; broken.push((id, fault.clone())) }
+        }
+        d.with { mut st => st.turn_over(id, t.number, fault) }
+    }
+    // Only now, because the end of a recording waits for all of its calls.
+    for (id, why) in broken { d.end_tape(id, why, 0) }
+}
+
+priv fn code_in(r: Reply) -> str {
+    if !r.failed { return "" }
+    let data = Args.parse(r.data) ?? return ""
+    data.text("code")
+}
+
+const REFUSED_EARLY: str = "action_refused_before_dispatch"
+
+/// Remembers where secrets stand, also for the pictures that come later, and returns all such places of a recording.
+pub fn State.note_hot(mut st: State, id: u64, spots: Vec<HotSpot>) -> Vec<HotSpot> {
+    let at = st.tapes.at(id) ?? return spots.clone()
+    for one in spots { if !st.tapes.live[at].hot.contains(one) { st.tapes.live[at].hot.push(one) } }
+    st.tapes.live[at].hot.clone()
+}
+
+/// The image of a view as one recording may show it, or nothing. The caller drops it.
+priv fn TapeView.for_tape(v: TapeView, t: Tape, hot: Vec<HotSpot>) -> Option<Still> needs { System } {
+    let image = v.image.clone() ?? return .None
+    if !t.veiled && t.secrets.is_empty() { return .Some(System.keep_still(image)) }
+    let boxes = [one.at for one in hot if one.window == v.window]
+    // A black box needs a whole read: a control that nobody read can hold a password.
+    if t.veiled { if v.sure.is_empty() { .None } else { System.blackened(image, clean_spots(v.sure, v.frame, t.secrets, boxes), true) } } else if v.checked { System.blackened(image, boxes, false) } else { .None }
+}
+
+/// Packs an image and drops it.
+priv fn as_file(image: Still) -> Option<std.bytes.Bytes> needs { System } {
+    defer { System.drop_still(image) }
+    match System.packed(image) { .Some(p) => .Some(p.bytes.clone()), .None => .None }
+}
+
+priv fn text_file(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out
+}
+
+/// Puts the whole folder of a turn in its place, unless the recording ended without it. Returns what went wrong. It runs in
+/// `turns_queue`, so nothing comes into a recording after its end.
+priv fn Desk.publish(d: Desk, t: Tape, number: u64, made: str) -> Option<str> needs { Ground } {
+    if !d.with({ mut st => st.tapes.holds(t.id, number) }) { return .None }
+    if !t.has_folder() || (try std.sys.Fs.rename(made, t.turn_folder(number))).is_err() { return .Some(t.no_file(turn_name(number))) }
+    d.with { mut st => if st.tapes.at(t.id) is .Some(at) { st.tapes.live[at].saved += 1 } }
+    .None
+}
+
+/// Writes the files of one turn into a hidden folder, which gets its name when all of them are there. Returns what went wrong.
+pub fn Desk.write_turn(d: Desk, p: Taping, t: Tape, number: u64, before: TapeView, after: TapeView, r: Reply) -> Option<str> needs { Ground } {
+    let folder = "${t.folder}/.${turn_name(number)}"
+    let spots: Vec<HotSpot> = []
+    for one in hot_spots(before.all, before.window, before.frame, t.secrets) { spots.push(one) }
+    for one in hot_spots(after.all, after.window, after.frame, t.secrets) { spots.push(one) }
+    let hot = d.with { mut st => st.note_hot(t.id, spots) }
+    // The recording itself can be gone, and then nobody wants its folder back.
+    if !t.has_folder() || (try std.sys.Fs.create_dir_mode(folder, 0o700)).is_err() { return .Some(t.no_file(turn_name(number))) }
+    defer { if t.has_folder() { std.sys.Fs.remove_tree(folder) ?? () } }
+    let files: Vec<(str, std.bytes.Bytes)> = []
+    let click: Option<Point> = .None
+    if p.click is .Some(at) { if at.x >= 0.0 && at.y >= 0.0 && at.x < p.before.frame.width && at.y < p.before.frame.height { click = .Some(at) } }
+    if before.for_tape(t, hot) is .Some(image) {
+        if p.is_click && !r.failed { if click is .Some(at) { if System.crossed(image, at) is .Some(shown) { if as_file(shown) is .Some(png) { files.push(("click.png", png)) } } } }
+        if as_file(image) is .Some(png) { files.push(("before.png", png)) }
+    }
+    if after.for_tape(t, hot) is .Some(image) { if as_file(image) is .Some(png) { files.push(("after.png", png.clone())); files.push(("screenshot.png", png)) } }
+    if t.budget.is_some() {
+        if before.tree is .Some(tree) { files.push(("before_state.json", text_file(tree.file(t.secrets)))) }
+        if after.tree is .Some(tree) { let s = text_file(tree.file(t.secrets)); files.push(("after_state.json", s.clone())); files.push(("app_state.json", s)) }
+    }
+    let names = [name.clone() for (name, _) in files]
+    files.push(("action.json", text_file(p.action_file(t, click, r, wall_ms()))))
+    let no_click = if !p.is_click { "not_a_click_action" } else if r.failed { if click.is_some() { REFUSED_EARLY } else { "action_refused_before_target_resolution" } } else if before.why.is_empty() { "capture_failed" } else { before.why }
+    files.push(("evidence.json", text_file(p.evidence_file(before, after, no_click, names))))
+    for (name, bytes) in files { std.sys.Fs.write_atomic("$folder/$name", bytes) catch { std.sys.IoError { .. } => return .Some(t.no_file("${turn_name(number)}/$name")) } }
+    d.queue(turns_queue(t.id)) { d.publish(t, number, folder) }
+}
+
+/// The content of action.json.
+pub fn Taping.action_file(p: Taping, t: Tape, click: Option<Point>, r: Reply, now: u64) -> str {
+    let o = Out.new()
+    o.object("")
+    o.put("tool", p.tool)
+    o.object("arguments")
+    let hit = false
+    // The answer says how many letters were typed, and with the rest of the text that tells how long a hidden part is.
+    let quiet = p.silent || p.pasting
+    if p.args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            // Names with this start are for programs in between.
+            if keys[i].starts_with("_") { continue }
+            let typed = typed_inputs(p.tool).contains(keys[i])
+            let hidden = p.masked.contains(keys[i])
+            if hidden { o.put(keys[i], REDACTED) } else { hidden = o.scrubbed(hide_in_name(keys[i], t.secrets), values[i], t.secrets, typed) }
+            if hidden { hit = true; quiet = quiet || typed }
+        }
+    }
+    o.end_object()
+    o.put("result_summary", if quiet { REDACTED } else { hide_secrets(r.text, t.secrets) })
+    o.flag("result_error", r.failed)
+    o.put("timestamp", day_time(now))
+    o.int("t_ms_from_session_start", (now - std.num.min(now, t.began)).to_i64())
+    o.int("t_start_ms_from_session_start", (p.began - std.num.min(p.began, t.began)).to_i64())
+    if click is .Some(at) {
+        o.object("click_point")
+        o.real("x", at.x * p.before.scale)
+        o.real("y", at.y * p.before.scale)
+        o.end_object()
+    }
+    p.put_truth(mut o, t, r, quiet)
+    if hit { o.flag("redacted", true) }
+    o.end_object()
+    pretty(o.done())
+}
+
+/// `2026-01-01T00:00:00.000Z`
+pub fn day_time(ms: u64) -> str {
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: (ms / 1000).to_i64() * 1_000_000_000 })
+    let rest = "${ms % 1000}"
+    "${whole[0..19]}.${"0".repeat(3 - rest.len())}${rest}Z"
+}
+
+/// The word that Cua Driver has on a system for the way of an action, or an empty text. A press on Windows can also switch or select a
+/// control, which Cua Driver tells apart. The answer of our tools does not, so one word stands for all of them.
+pub fn transport_word(system: std.os.Os, tool: str, route: str) -> str {
+    let (mac, windows, linux) = match (route, tool) {
+        ("accessibility", "set_value") => ("macos_ax_value", "windows_uia_value", "linux_at_spi_value")
+        (_, "set_window_frame") => ("macos_ax_window_frame", "windows_set_window_pos", "linux_x11_configure_window")
+        ("accessibility", "type_text") => ("macos_ax_action", "windows_uia_value", "linux_at_spi_action")
+        ("accessibility", "scroll") => ("macos_ax_action", "windows_uia_scroll", "linux_at_spi_action")
+        ("accessibility", _) => ("macos_ax_action", "windows_uia_invoke", "linux_at_spi_action")
+        ("synthetic_events", _) => ("macos_cg_event_pid", "windows_post_message", "linux_x_test")
+        ("global_input", "hover") => return "agent_cursor_overlay"
+        ("global_input", _) => ("macos_cg_event_hid", "windows_send_input", "linux_x_test")
+        _ => return ""
+    }
+    match system { .MacOs => mac, .Windows => windows, _ => linux }
+}
+
+/// How the action went, in the words that Cua Driver has for it. With `quiet`, nothing in it tells of the text.
+priv fn Taping.put_truth(p: Taping, mut o: Out, t: Tape, r: Reply, quiet: bool) {
+    let data = Args.parse(r.data) ?? return
+    if !data.has("effect") && !r.failed { return }
+    let mode = data.part("delivery").text("mode")
+    let transport = transport_word(std.os.target(), p.tool, data.text("route"))
+    let input = Args { value: p.args.clone() }
+    o.object("action_truth")
+    o.put("effect", if r.failed { "refused" } else { data.text("effect") })
+    if transport.is_empty() { o.none("transport") } else { o.put("transport", transport) }
+    if data.has("route") { o.put("route", data.text("route")) } else { o.none("route") }
+    o.put("requested_delivery", if input.has("delivery_mode") { hide_secrets(input.text("delivery_mode"), t.secrets) } else if p.target.pid == 0 { "not_applicable" } else { "background" })
+    if mode.is_empty() { o.none("actual_delivery") } else { o.put("actual_delivery", mode) }
+    if !quiet && data.part("delivery").int("delivered_count") is .Some(n) { o.int("delivered_count", n) } else { o.none("delivered_count") }
+    for empty in ["attempts", "fallbacks"] { o.list(empty); o.end_list() }
+    if data.has("evidence") && !quiet { if data.value.get_view("evidence") is .Some(v) { let _ = o.scrubbed("evidence", v, t.secrets, true) } } else { o.list("evidence"); o.end_list() }
+    if data.has("escalation") { o.raw("escalation", data.json("escalation")) } else { o.none("escalation") }
+    o.none("detail")
+    if r.failed {
+        o.object("refusal")
+        o.put("code", data.text("code"))
+        o.put("hint", if quiet { REDACTED } else { hide_secrets(data.text("hint"), t.secrets) })
+        o.end_object()
+    } else { o.none("refusal") }
+    o.end_object()
+}
+
+/// The content of evidence.json: which files of the turn are there, and why another one is not. `no_click` says it for click.png.
+pub fn Taping.evidence_file(p: Taping, before: TapeView, after: TapeView, no_click: str, files: Vec<str>) -> str {
+    let o = Out.new()
+    o.object("")
+    o.put("schema", "cua-turn-evidence/v1")
+    for (name, v) in [("before", before.clone()), ("after", after.clone())] {
+        o.object(name)
+        o.object("state")
+        if files.contains("${name}_state.json") {
+            o.put("status", "captured")
+            if v.tree is .Some(tree) { tree.walk_facts(mut o) }
+        } else { put_missing(mut o, if v.tree_why.is_empty() { "state_capture_disabled" } else { v.tree_why }) }
+        o.end_object()
+        o.object("screenshot")
+        if files.contains("$name.png") { o.put("status", "captured") } else { put_missing(mut o, if v.why.is_empty() { "privacy_suppressed" } else { v.why }) }
+        o.end_object()
+        o.end_object()
+    }
+    o.object("click")
+    if files.contains("click.png") { o.put("status", "captured"); o.put("source_image", "before.png") } else {
+        o.put("status", if no_click.starts_with("action_refused") || no_click == "not_a_click_action" { "not_applicable" } else { "unavailable" })
+        o.put("classification", no_click)
+        if files.contains("before.png") { o.put("source_image", "before.png") }
+    }
+    o.end_object()
+    o.end_object()
+    pretty(o.done())
+}
+
+priv fn put_missing(mut o: Out, why: str) {
+    o.put("status", match why { "no_target_pid" | "state_capture_disabled" | "action_refused_before_dispatch" => "not_applicable", _ => "unavailable" })
+    o.put("classification", why)
+}

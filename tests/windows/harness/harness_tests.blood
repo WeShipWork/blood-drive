@@ -1,0 +1,261 @@
+/// Cross-platform unit tests for `blood-drive-win-harness` (run on macOS and Windows).
+namespace win_harness
+
+priv fn must_parse_json(s: str) -> std.json.Value {
+    std.json.Value.parse(s) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            wh_empty_obj()
+        }
+    }
+}
+
+test "cli dispatch parses subcommands and arguments" {
+    let (c0, r0) = wh_parse_cli([])
+    assert(c0 == "help")
+    assert(r0.is_empty())
+
+    let args1: Vec<str> = ["run-cases", "click", "--only", "Blood Drive"]
+    let (c1, r1) = wh_parse_cli(args1.view_of())
+    assert(c1 == "run-cases")
+    assert(r1.len() == 3)
+    assert(r1[0] == "click")
+    assert(r1[1] == "--only")
+    assert(r1[2] == "Blood Drive")
+
+    for sub in ["recording", "cursor", "prompts", "addon", "dense", "kits", "installer", "density", "seen"] {
+        let a: Vec<str> = [sub.clone(), "part1"]
+        let (c, r) = wh_parse_cli(a.view_of())
+        assert(c == sub)
+        assert(r.len() == 1)
+        assert(r[0] == "part1")
+    }
+}
+
+test "known validates selected part names" {
+    let allowed: Vec<str> = ["press", "point", "values"]
+    assert(wh_known([], allowed).is_ok())
+    assert(wh_known(["press", "values"], allowed).is_ok())
+    let err = wh_known(["nope"], allowed)
+    assert(err.is_err())
+}
+
+test "windows override merges keys, Donor.app, web, key_code, and folder slashes" {
+    let raw = must_parse_json(
+        r#"{
+            "name": "sample",
+            "tool": "press_key",
+            "calls": [
+                {
+                    "tool": "launch_app",
+                    "args": {"path": "$apps/Donor.app", "web": "$apps/web"},
+                    "expect": {"path": "$folder/a.txt"},
+                    "linux": {"expect": {"path": "$folder/linux.txt"}},
+                    "windows": "linux"
+                }
+            ],
+            "log": [{"event": "key_down", "key_code": 36}],
+            "linux": {"extra": "from-linux"},
+            "windows": "linux"
+        }"#,
+    )
+
+    let merged = wh_on_windows(raw)
+    assert(wh_json_str(merged, "extra") == "from-linux")
+    assert(wh_json_bool(merged, "returns", false))
+    let calls = wh_list_items(wh_reach(merged, "calls"))
+    assert(calls.len() == 1)
+    assert(wh_json_str(wh_reach(calls[0], "args"), "path") == r"$apps\donor.exe")
+    assert(wh_json_str(wh_reach(calls[0], "args"), "web") == r"$web")
+    assert(wh_json_str(wh_reach(calls[0], "expect"), "path") == r"$folder\linux.txt")
+    let logs = wh_list_items(wh_reach(merged, "log"))
+    assert(logs.len() == 1)
+    assert(wh_json_i64(logs[0], "key_code", 0) == 13)
+}
+
+test "windows override with object replaces top-level keys" {
+    let raw = must_parse_json(
+        r#"{
+            "name": "override-obj",
+            "calls": [],
+            "log": [],
+            "note": "mac",
+            "windows": {"note": "win", "added": 3},
+            "linux": {"note": "lin"}
+        }"#,
+    )
+    let merged = wh_on_windows(raw)
+    assert(wh_json_str(merged, "note") == "win")
+    assert(wh_json_i64(merged, "added", 0) == 3)
+}
+
+test "left_out and here filter Windows-excluded cases and map AX roles" {
+    let c_ok = must_parse_json(r#"{"name": "ok"}"#)
+    assert(wh_left_out(c_ok).is_empty())
+
+    let c_skip = must_parse_json(r#"{"name": "mac", "not": "macOS only"}"#)
+    assert(wh_left_out(c_skip) == "macOS only")
+
+    let c_disp = must_parse_json(r#"{"name": "disp", "display": "second"}"#)
+    assert(wh_left_out(c_disp) == "display")
+
+    let expect_mac = must_parse_json(r#"{"role": "AXButton"}"#)
+    let expect_win = wh_here(expect_mac)
+    assert(wh_json_str(expect_win, "role") == "Button")
+}
+
+test "row extracts snapshot token from tree_markdown" {
+    let reply = must_parse_json(
+        r#"{"structuredContent": {"snapshot_id": "s1234", "tree_markdown": "- [1] Window \"Donor\"\n  - [42] Button \"Donate\" (10,20)"}}"#,
+    )
+    let tok = wh_row(reply, "\"Donate\"")
+    assert(tok == .Ok(std.json.Value.Str { value: "s1234:42" }))
+    let miss = wh_row(reply, "\"Missing\"")
+    assert(miss.is_err())
+}
+
+test "hands strips window and focus tokens from front status" {
+    let cleaned = wh_hands("pid=12 window=34 focus=56 app=Donor")
+    assert(cleaned == "pid=12 app=Donor")
+}
+
+test "schema validation catches type, required, enum, pattern, range and unknown members" {
+    let schema = must_parse_json(
+        r#"{
+            "type": "object",
+            "required": ["name", "count"],
+            "additionalProperties": false,
+            "properties": {
+                "name": {"type": "string", "pattern": "^[A-Z]"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 10},
+                "kind": {"enum": ["a", "b"]}
+            }
+        }"#,
+    )
+
+    let good = must_parse_json(r#"{"name": "Ana", "count": 5, "kind": "a"}"#)
+    assert(wh_schema_faults(good, schema, "reply").is_empty())
+
+    let bad = must_parse_json(r#"{"name": "ana", "count": 99, "kind": "z", "extra": 1}"#)
+    let faults = wh_schema_faults(bad, schema, "reply")
+    assert(faults.len() == 4)
+}
+
+test "match helpers: meets, fits, compared, fill, reach, told, refusal" {
+    let names = Map.new<str, std.json.Value>()
+    names.insert("Donor.x", std.json.Value.from_i64(100))
+    names.insert("file", std.json.Value.Str { value: "C:\\drive\\bag.txt" })
+    let v1 = wh_fill(std.json.Value.Str { value: r"$Donor.x+15" }, names)
+    assert(wh_num_f64(v1) == .Some(115.0))
+    let v2 = wh_fill(std.json.Value.Str { value: r"open $file now" }, names)
+    assert(wh_py_str(v2) == "open C:\\drive\\bag.txt now")
+
+    let line = must_parse_json(r#"{"app": "Donor", "event": "down", "x": 101, "y": 49, "label": "Bag 42"}"#)
+    let want = must_parse_json(r#"{"app": "Donor", "event": "down", "x": 100, "y": 50, "label": "~Bag \\d+"}"#)
+    assert(wh_fits(line, want))
+
+    let lines: Vec<std.json.Value> = [line]
+    let wants: Vec<std.json.Value> = [want]
+    let (extra, miss) = wh_compared(lines, wants)
+    assert(extra.is_empty())
+    assert(miss.is_empty())
+
+    let ref_data = must_parse_json(
+        r#"{"refusal": {"code": "background_unavailable"}}"#,
+    )
+    assert(wh_json_str(wh_refusal(ref_data), "code") == "background_unavailable")
+}
+
+test "bitmap, PNG encoding/decoding, and color distance helpers" {
+    let row: Vec<u8> = [0x12u8, 0x34, 0x56, 0x12, 0x34, 0x56, 0x12, 0x34, 0x56, 0x12, 0x34, 0x56]
+    let png_bytes = wh_make_png_bytes(4, 3, 8, row.view_of())
+    let img_res = try image.decode(png_bytes.view_of(), image.Caps {})
+    assert(img_res.is_ok())
+    if img_res is .Ok(img) {
+        assert(img.w == 4)
+        assert(img.h == 3)
+        assert(img.pixels[0] == 0x12u8)
+        assert(img.pixels[1] == 0x34u8)
+        assert(img.pixels[2] == 0x56u8)
+    }
+
+    let raw: Vec<u8> = [
+        0x56u8, 0x34, 0x12, 0xFF, // (0,0) = #123456
+        0x00, 0xFF, 0x00, 0xFF,   // (1,0) = #00FF00
+        0xFF, 0x00, 0x00, 0xFF,   // (0,1) = #0000FF
+        0x00, 0x00, 0xFF, 0xFF,   // (1,1) = #FF0000
+    ]
+    let bmp = WhBitmap.from_bgra(move raw, 2, 2)
+    let c00 = wh_color(bmp, 0.0, 0.0)
+    assert(c00 == "#123456")
+    assert(wh_alike_hex(c00, "#123456"))
+    assert(!wh_alike_hex(c00, "#FF0000"))
+    assert(wh_drop_alike(WH_DROP_PILL, WH_DROP_PILL))
+    let samples: Vec<(f64, str)> = [(0.0, "win=1"), (1.0, "win=2"), (2.5, "win=1")]
+    let (longest, away_lines) = wh_away("win=1", samples)
+    assert(longest == 1.5)
+    assert(!away_lines.is_empty())
+}
+
+test "JSONL log parsing adjusts web coordinates and CSV parses quoted fields" {
+    let raw_log = "{\"app\":\"Web\",\"event\":\"down\",\"x\":150,\"y\":200,\"page_y\":180}\n{\"app\":\"Donor\",\"event\":\"press\"}\n"
+    let pages = Map.new<str, (i32, i32, i32, i32)>()
+    pages.insert("Web", (10i32, 30i32, 0i32, 0i32))
+    let lines = wh_parse_log_lines(raw_log, pages)
+    assert(lines.len() == 2)
+    assert(wh_json_f64(lines[0], "x", 0.0) == 140.0)
+    assert(wh_json_f64(lines[0], "y", 0.0) == 170.0)
+
+    let csv = wh_parse_csv_line("\"blood-drive.exe\",\"1234\",\"Console\",\"1\",\"10,240 K\"")
+    assert(csv.len() == 5)
+    assert(csv[0] == "blood-drive.exe")
+    assert(csv[1] == "1234")
+    assert(csv[4] == "10,240 K")
+}
+
+test "json stream parser and attack/drops templates" {
+    let stream = "{\"a\": 1}\n{\"b\": [2, 3]}\n"
+    let vals = wh_parse_json_stream(stream)
+    assert(vals.len() == 2)
+    assert(wh_json_i64(vals[0], "a", 0) == 1)
+
+    let atk = wh_attack_script("{\"aim\":{},\"donor\":{}}")
+    assert(atk.contains("get_window_state"))
+    assert(atk.contains("get_desktop_state"))
+    assert(atk.contains("{\"aim\":{},\"donor\":{}}"))
+
+    let lkd = wh_locked_script("{\"pid\":1}")
+    assert(lkd.contains("locked_input"))
+
+    assert(WH_DROP_PILL > 0u32)
+    assert(density_steps_table().len() == 12)
+}
+
+test "local HTTP server serves ReleaseLatest on loopback" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let srv_res = wh_http_start(.ReleaseLatest { latest: "9.9.9" })
+        assert(srv_res.is_ok())
+        if move srv_res is .Ok(srv) {
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: srv.port }
+            let fd_res = try std.sys.Net.connect(addr, .None)
+            assert(fd_res.is_ok())
+            let resp = ""
+            if move fd_res is .Ok(fd) {
+                let req = "GET /latest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                std.sys.Net.send(fd, std.bytes.of_str(req).view_of()) ?? ()
+                let buf = std.bytes.Bytes.new()
+                loop {
+                    let n_opt: Option<u64> = try std.sys.Net.recv_upto(fd, mut buf, 4096)
+                    let .Some(n) = n_opt else { break }
+                    if n == 0 { break }
+                }
+                std.sys.Net.close(move fd) ?? ()
+                resp = wh_bytes_to_str(buf)
+            }
+            srv.close()
+            assert(resp.contains("200 OK"))
+            assert(resp.contains("v9.9.9"))
+            assert(resp.contains("Blood-Drive-9.9.9-windows-x64.zip"))
+        }
+    }
+}

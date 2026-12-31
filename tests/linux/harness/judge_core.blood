@@ -1,0 +1,2026 @@
+/// Case loading, JSON Schema validation, log/reply matching, cursor visual analysis, and Linux world/release helpers.
+/// Port of `tests/vm/guest/{schema,match,look,stage,world}.py` and `tests/vm/cases.py` subset needed on Linux.
+namespace linux_harness
+
+// ============================================================================
+// Part A: JSON helpers and Python-compatible serialization
+// ============================================================================
+
+pub fn jc_is_json_float_text(text: str) -> bool {
+    text.contains(".") || text.contains("e") || text.contains("E")
+}
+
+priv fn jc_py_format_f64(x: f64) -> str {
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let e_pos = raw.find("e") catch { NotFound => return raw }
+    let mant = raw[0..e_pos]
+    let exp = raw[e_pos + 1..raw.len()]
+    if exp.starts_with("-") {
+        let digits = exp[1..exp.len()]
+        if digits.len() == 1 {
+            return "${mant}e-0$digits"
+        }
+        return "${mant}e-$digits"
+    }
+    let digits = if exp.starts_with("+") {
+        exp[1..exp.len()]
+    } else {
+        exp
+    }
+    if digits.len() == 1 {
+        return "${mant}e+0$digits"
+    }
+    "${mant}e+$digits"
+}
+
+priv fn jc_hex_digit(n: u32) -> u8 {
+    let d = (n & 15).to_u8()
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+priv fn jc_push_u4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(92)
+    out.push_byte(117)
+    out.push_byte(jc_hex_digit((v >> 12) & 15))
+    out.push_byte(jc_hex_digit((v >> 8) & 15))
+    out.push_byte(jc_hex_digit((v >> 4) & 15))
+    out.push_byte(jc_hex_digit(v & 15))
+}
+
+priv fn jc_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn jc_py_push_str(mut out: std.bytes.Bytes, s: str, ensure_ascii: bool) {
+    out.push_byte(34)
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 34 {
+            out.push_str("\\\"")
+        } else if cp == 92 {
+            out.push_str("\\\\")
+        } else if cp == 8 {
+            out.push_str("\\b")
+        } else if cp == 12 {
+            out.push_str("\\f")
+        } else if cp == 10 {
+            out.push_str("\\n")
+        } else if cp == 13 {
+            out.push_str("\\r")
+        } else if cp == 9 {
+            out.push_str("\\t")
+        } else if cp < 32 {
+            jc_push_u4(mut out, cp)
+        } else if cp == 127 {
+            if ensure_ascii {
+                jc_push_u4(mut out, cp)
+            } else {
+                out.push_byte(127)
+            }
+        } else if cp < 127 {
+            out.push_byte(cp.to_u8())
+        } else if !ensure_ascii {
+            jc_push_utf8(mut out, cp)
+        } else if cp <= 65535 {
+            jc_push_u4(mut out, cp)
+        } else {
+            let n = cp - 65536
+            let hi = 55296 + (n >> 10)
+            let lo = 56320 + (n & 1023)
+            jc_push_u4(mut out, hi)
+            jc_push_u4(mut out, lo)
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn jc_py_push_value(mut out: std.bytes.Bytes, v: std.json.Value, ensure_ascii: bool) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => {
+            if jc_is_json_float_text(value.text) {
+                let parsed = std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }
+                out.push_str(jc_py_format_f64(parsed))
+            } else if value.text == "-0" {
+                out.push_str("0")
+            } else {
+                out.push_str(value.text)
+            }
+        }
+        .Str { value } => jc_py_push_str(mut out, value, ensure_ascii)
+        .List { items } => {
+            out.push_byte(91)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                jc_py_push_value(mut out, items[i], ensure_ascii)
+            }
+            out.push_byte(93)
+        }
+        .Object { keys, values } => {
+            let last_idx = Map.new<str, u64>()
+            for i in 0..keys.len() {
+                last_idx.insert(keys[i].clone(), i)
+            }
+            let sorted_keys: Vec<str> = []
+            for k in last_idx.keys_view() {
+                sorted_keys.push(k.clone())
+            }
+            sorted_keys.sort()
+            out.push_byte(123)
+            for i in 0..sorted_keys.len() {
+                if i > 0 { out.push_str(", ") }
+                let k = sorted_keys[i].clone()
+                jc_py_push_str(mut out, k, ensure_ascii)
+                out.push_str(": ")
+                let idx = last_idx.lookup(k) ?? 0
+                jc_py_push_value(mut out, values[idx], ensure_ascii)
+            }
+            out.push_byte(125)
+        }
+    }
+}
+
+pub fn jc_py_json_dumps(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    jc_py_push_value(mut out, v, true)
+    out.to_str() ?? ""
+}
+
+pub fn jc_py_json_dumps_utf8(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    jc_py_push_value(mut out, v, false)
+    out.to_str() ?? ""
+}
+
+pub fn jc_py_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "'$value'"
+        .Bool { value } => if value { "True" } else { "False" }
+        .Null => "None"
+        _ => jc_py_json_dumps(v)
+    }
+}
+
+pub fn jc_py_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Number { value } => {
+            if jc_is_json_float_text(value.text) {
+                jc_py_json_dumps(v)
+            } else if value.text == "-0" {
+                "0"
+            } else {
+                value.text.clone()
+            }
+        }
+        .Bool { value } => if value { "True" } else { "False" }
+        .Null => "None"
+        _ => jc_py_json_dumps(v)
+    }
+}
+
+pub fn jc_num_f64(v: std.json.Value) -> Option<f64> {
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+        return .Some(f)
+    }
+    .None
+}
+
+pub fn jc_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null()
+        .Bool { value } => {
+            if b.as_bool() is .Some(bv) { value == bv } else { false }
+        }
+        .Number { value } => {
+            if b is .Number { value: bv } {
+                if value.text == bv.text { return true }
+                let fa = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                let fb = std.num.parse_f64(bv.text) catch { std.Malformed => return false }
+                fa == fb
+            } else {
+                false
+            }
+        }
+        .Str { value } => {
+            if b.as_str() is .Some(bs) { value == bs } else { false }
+        }
+        .List { items } => {
+            if b is .List { items: bi } {
+                if items.len() != bi.len() { return false }
+                for i in 0..items.len() {
+                    if !jc_json_eq(items[i], bi[i]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Object { keys, values } => {
+            if b is .Object { keys: bk, values: bv } {
+                let ma = Map.new<str, u64>()
+                for i in 0..keys.len() { ma.insert(keys[i].clone(), i) }
+                let mb = Map.new<str, u64>()
+                for i in 0..bk.len() { mb.insert(bk[i].clone(), i) }
+                if ma.len() != mb.len() { return false }
+                for k in ma.keys_view() {
+                    let .Some(ib) = mb.lookup(k) else { return false }
+                    let .Some(ia) = ma.lookup(k) else { return false }
+                    if !jc_json_eq(values[ia], bv[ib]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn jc_obj_map(v: std.json.Value) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.insert(keys[i].clone(), values[i].clone())
+        }
+    }
+    out
+}
+
+pub fn jc_obj_from_map(m: Map<str, std.json.Value>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for k in m.keys_view() {
+        if m.lookup(k) is .Some(val) {
+            keys.push(k.clone())
+            values.push(val)
+        }
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+pub fn jc_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+pub fn jc_without(v: std.json.Value, names: Set<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if !names.contains(keys[i]) {
+                    nk.push(keys[i].clone())
+                    nv.push(jc_without(values[i], names))
+                }
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                ni.push(jc_without(items[i], names))
+            }
+            std.json.Value.List { items: ni.items }
+        }
+        _ => v.clone()
+    }
+}
+
+pub fn jc_parse_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(val)
+}
+
+priv fn jc_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+// ============================================================================
+// Part B: Tool discovery & case loading
+// ============================================================================
+
+pub fn jc_is_web_app(kind: str) -> bool {
+    match kind {
+        "chromium" | "webkit" | "electron" => true
+        _ => false
+    }
+}
+
+/// The tools of the contract on one system (e.g. `"linux"`).
+pub fn jc_tools(home: str, system: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(home, "contract"), "tools")
+    let entries = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let .Some(stem) = jc_strip_suffix(e.name, ".json") else { continue }
+        let .Some(doc) = jc_parse_file(std.path.join(dir, e.name)) else { continue }
+        let matches = match doc.get_view("only") {
+            .Some(v) => (v.as_str() ?? "") == system
+            .None => true
+        }
+        if matches { out.push(stem) }
+    }
+    out.sort()
+    out
+}
+
+/// The cases of one tool in `folder`, by name (`tool/stem`), in sorted order.
+pub fn jc_cases_of(folder: str, tool: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let dir = std.path.join(folder, tool)
+    let out = Map.new<str, std.json.Value>()
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return out
+    }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let stems: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let .Some(stem) = jc_strip_suffix(e.name, ".json") else { continue }
+        if stem == "result" { continue }
+        stems.push(stem)
+    }
+    stems.sort()
+    for stem in stems {
+        if jc_parse_file(std.path.join(dir, "$stem.json")) is .Some(doc) {
+            out.insert("$tool/$stem", doc)
+        }
+    }
+    out
+}
+
+/// Cover stands for the person's app, so it is in front unless a case says otherwise.
+pub fn jc_in_front(app: std.json.Value) -> bool {
+    if app.get_view("front") is .Some(v) {
+        return v.as_bool() ?? false
+    }
+    if app.get_view("app") is .Some(v) {
+        return (v.as_str() ?? "") == "cover"
+    }
+    false
+}
+
+// ============================================================================
+// Part C: Regex & JSON Schema validation
+// ============================================================================
+
+pub fn jc_regex_search(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false,
+    }
+    regex.find(m, text).is_some()
+}
+
+pub fn jc_regex_replace_all(pattern: str, text: str, repl: str) -> str {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    let spans = regex.find_all(m, text)
+    if spans.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        out.push_str(text[prev..sp.lo])
+        out.push_str(repl)
+        prev = sp.hi
+    }
+    out.push_str(text[prev..text.len()])
+    out.to_str() catch { std.Malformed => text.clone() }
+}
+
+priv fn jc_py_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType"
+        .Bool { .. } => "bool"
+        .Number { value } => if jc_is_json_float_text(value.text) { "float" } else { "int" }
+        .Str { .. } => "str"
+        .List { .. } => "list"
+        .Object { .. } => "dict"
+    }
+}
+
+pub fn jc_schema_is_kind(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => v.is_object()
+        "array" => v.is_array()
+        "string" => v.is_str()
+        "boolean" => v.is_bool()
+        "null" => v.is_null()
+        "number" => v.is_number()
+        "integer" => {
+            if v is .Number { value } {
+                if !jc_is_json_float_text(value.text) {
+                    return true
+                }
+                let f = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                std.f64.is_finite(f) && std.f64.trunc(f) == f
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Every way in which `value` breaks `schema`, as short texts.
+pub fn jc_schema_faults(value: std.json.Value, schema: std.json.Value, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            kinds.push(s)
+        } else if tv.is_array() {
+            for item in jc_list_items(tv.to_owned()) {
+                if item.as_str() is .Some(s) { kinds.push(s) }
+            }
+        }
+    }
+    if !kinds.is_empty() {
+        let ok_kind = false
+        for k in kinds {
+            if jc_schema_is_kind(value, k) { ok_kind = true }
+        }
+        if !ok_kind {
+            out.push("$at is ${jc_py_type_name(value)}, not ${std.text.join(kinds, " or ")}")
+            return out
+        }
+    }
+    if schema.get_view("const") is .Some(cv) {
+        let c = cv.to_owned()
+        if !jc_json_eq(value, c) {
+            out.push("$at is not ${jc_py_repr(c)}")
+        }
+    }
+    if schema.get_view("enum") is .Some(ev) {
+        let items = jc_list_items(ev.to_owned())
+        let matched = false
+        for item in items {
+            if jc_json_eq(value, item) { matched = true }
+        }
+        if !matched {
+            out.push("$at is ${jc_py_repr(value)}, not one of ${jc_py_json_dumps(ev.to_owned())}")
+        }
+    }
+    for word in ["anyOf", "oneOf"] {
+        if schema.get_view(word) is .Some(ov) {
+            let opts = jc_list_items(ov.to_owned())
+            let tries: Vec<Vec<str>> = []
+            let all_bad = true
+            for opt in opts {
+                let res = jc_schema_faults(value, opt, at)
+                if res.is_empty() { all_bad = false }
+                tries.push(res)
+            }
+            if !tries.is_empty() && all_bad {
+                let parts: Vec<str> = []
+                for t in tries {
+                    let lim = if t.len() < 3 { t.len() } else { 3 }
+                    parts.push(std.text.join(t.slice(0, lim), "; "))
+                }
+                out.push("$at fits no option: ${std.text.join(parts, " | ")}")
+            }
+        }
+    }
+    if value.as_str() is .Some(s) {
+        if schema.get_view("pattern") is .Some(pv) {
+            if pv.as_str() is .Some(pat) {
+                if !jc_regex_search(pat, s) {
+                    out.push("$at does not match $pat")
+                }
+            }
+        }
+    }
+    if jc_num_f64(value) is .Some(num) {
+        let min_v = match schema.get_view("minimum") {
+            .Some(mv) => jc_num_f64(mv.to_owned()) ?? num
+            .None => num
+        }
+        let max_v = match schema.get_view("maximum") {
+            .Some(mv) => jc_num_f64(mv.to_owned()) ?? num
+            .None => num
+        }
+        if num < min_v || num > max_v {
+            out.push("$at is out of range")
+        }
+    }
+    if value.is_object() {
+        let vm = jc_obj_map(value)
+        let known = match schema.get_view("properties") {
+            .Some(pv) => jc_obj_map(pv.to_owned())
+            .None => Map.new<str, std.json.Value>()
+        }
+        if schema.get_view("required") is .Some(rv) {
+            for ritem in jc_list_items(rv.to_owned()) {
+                if ritem.as_str() is .Some(req) {
+                    if !vm.contains(req) {
+                        out.push("$at lacks $req")
+                    }
+                }
+            }
+        }
+        let add_prop: Option<std.json.Value> = match schema.get_view("additionalProperties") {
+            .Some(ap) => .Some(ap.to_owned())
+            .None => .None
+        }
+        for name in vm.keys_view() {
+            let .Some(item) = vm.get_view(name) else { continue }
+            if known.get_view(name) is .Some(sub_schema) {
+                for f in jc_schema_faults(item.to_owned(), sub_schema.to_owned(), "$at.$name") {
+                    out.push(f.clone())
+                }
+            } else if add_prop is .Some(ap) {
+                if ap.as_bool() == Option<bool>.Some(false) {
+                    out.push("$at has an unknown member $name")
+                } else if ap.is_object() {
+                    for f in jc_schema_faults(item.to_owned(), ap, "$at.$name") {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    if value.is_array() {
+        if schema.get_view("items") is .Some(iv) {
+            if iv.is_object() {
+                let isch = iv.to_owned()
+                let items = jc_list_items(value)
+                for i in 0..items.len() {
+                    for f in jc_schema_faults(items[i], isch, "$at[$i]") {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Part D: Log and reply matching (port of `tests/vm/guest/match.py`)
+// ============================================================================
+
+priv fn jc_is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn jc_is_coord_key(k: str) -> bool {
+    if k == "x" || k == "y" { return true }
+    let bs = std.bytes.of_str(k)
+    let n = bs.len()
+    if n < 3 { return false }
+    let last = bs[n - 1]
+    if last != 120 && last != 121 { return false }
+    if bs[n - 2] != 95 { return false }
+    for i in 0..(n - 2) {
+        if !jc_is_word_byte(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn jc_in_quiet_kinds(kind: str) -> bool {
+    match kind {
+        "control" | "window" | "app" | "menu" => true
+        _ => false
+    }
+}
+
+priv fn jc_is_quiet_event(kind: str, event: str) -> bool {
+    match kind {
+        "control" => match event { "focus" | "enter" | "leave" | "move" | "up" => true, _ => false }
+        "window" => match event { "key" | "resign_key" | "main" | "resign_main" | "visible" | "hidden" => true, _ => false }
+        "app" => match event { "ready" | "loaded" | "places" | "page" | "active" | "inactive" => true, _ => false }
+        "menu" => event == "read"
+        _ => false
+    }
+}
+
+/// A list means any of its items, and a text that starts with `~` is a regular expression.
+pub fn jc_meets(value: std.json.Value, wanted: std.json.Value) -> bool {
+    if wanted.is_array() && !jc_json_eq(value, wanted) {
+        for w in jc_list_items(wanted) {
+            if jc_meets(value, w) { return true }
+        }
+        return false
+    }
+    if wanted.as_str() is .Some(ws) {
+        if ws.starts_with("~") {
+            let pat = ws[1..ws.len()]
+            let hay = match value.as_str() {
+                .Some(s) => s
+                .None => jc_py_json_dumps(value)
+            }
+            return jc_regex_search(pat, hay)
+        }
+    }
+    jc_json_eq(value, wanted)
+}
+
+/// Whether a log line has all wanted members. A point may lie one pixel off.
+pub fn jc_fits(line: std.json.Value, wanted: std.json.Value) -> bool {
+    let wm = jc_obj_map(wanted)
+    for k in wm.keys_view() {
+        if k == "many" { continue }
+        let .Some(wv) = wm.get_view(k) else { continue }
+        let lv = match line.get_view(k) {
+            .Some(v) => v.to_owned()
+            .None => std.json.Value.Null
+        }
+        if jc_is_coord_key(k) && !wv.is_null() {
+            let .Some(lf) = jc_num_f64(lv) else { return false }
+            let .Some(wf) = jc_num_f64(wv.to_owned()) else { return false }
+            if std.f64.abs(lf - wf) > 1.0 { return false }
+        } else if !jc_meets(lv, wv.to_owned()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn jc_frame_wh(line: std.json.Value) -> (f64, f64) {
+    if line.get_view("frame") is .Some(fv) {
+        let items = jc_list_items(fv.to_owned())
+        if items.len() >= 4 {
+            let w = jc_num_f64(items[2]) ?? 0.0
+            let h = jc_num_f64(items[3]) ?? 0.0
+            return (w, h)
+        }
+    }
+    (0.0, 0.0)
+}
+
+pub fn jc_is_effect(line: std.json.Value) -> bool {
+    let kind = match line.get_view("kind") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let event = match line.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let win = match line.get_view("window") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let untitled = kind == "window" && win.is_empty()
+    let (fw, fh) = jc_frame_wh(line)
+    let hidden = untitled && (event == "move" || event == "resize" || (event == "close" && (fh == 30.0 || (fw == 500.0 && fh == 500.0))))
+    jc_in_quiet_kinds(kind) && !jc_is_quiet_event(kind, event) && !hidden
+}
+
+pub fn jc_is_title_bar(line: std.json.Value) -> bool {
+    let kind = match line.get_view("kind") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let win = match line.get_view("window") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let (fw, fh) = jc_frame_wh(line)
+    kind == "window" && win == "Window" && fw == 66.0 && fh == 20.0
+}
+
+priv struct JcPlace {
+    here: u64
+    has_inside: bool
+    inside: Vec<JcPlace>
+}
+
+priv fn jc_place_start() -> JcPlace {
+    JcPlace { here: 0, has_inside: false, inside: [] }
+}
+
+priv fn jc_place_eq(a: JcPlace, b: JcPlace) -> bool {
+    if a.here != b.here || a.has_inside != b.has_inside || a.inside.len() != b.inside.len() {
+        return false
+    }
+    for i in 0..a.inside.len() {
+        if !jc_place_eq(a.inside[i], b.inside[i]) { return false }
+    }
+    true
+}
+
+priv fn jc_is_many(item: std.json.Value) -> bool {
+    match item.get_view("many") {
+        .Some(v) => v.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn jc_missing(wanted: Vec<std.json.Value>, at: JcPlace) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if at.here >= wanted.len() { return out }
+    for n in 0..(wanted.len() - at.here) {
+        let item = wanted[at.here + n].clone()
+        if item.get_view("mixed") is .Some(mv) {
+            let rows = jc_list_items(mv.to_owned())
+            for k in 0..rows.len() {
+                let row = jc_list_items(rows[k])
+                let sub_place = if at.has_inside && n == 0 && k < at.inside.len() {
+                    at.inside[k].clone()
+                } else {
+                    jc_place_start()
+                }
+                for w in jc_missing(row, sub_place) {
+                    out.push(w.clone())
+                }
+            }
+        } else {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn jc_taken(line: std.json.Value, wanted: Vec<std.json.Value>, at: JcPlace) -> Option<JcPlace> {
+    let here = at.here
+    if here < wanted.len() {
+        if wanted[here].get_view("mixed") is .Some(mv) {
+            let raw_rows = jc_list_items(mv.to_owned())
+            let rows: Vec<Vec<std.json.Value>> = []
+            for r in raw_rows { rows.push(jc_list_items(r)) }
+            let inside: Vec<JcPlace> = if at.has_inside {
+                at.inside.clone()
+            } else {
+                let init: Vec<JcPlace> = []
+                for _ in 0..rows.len() { init.push(jc_place_start()) }
+                init
+            }
+            let steps: Vec<Option<JcPlace>> = []
+            for i in 0..rows.len() {
+                steps.push(jc_taken(line, rows[i], inside[i]))
+            }
+            let best: Option<u64> = .None
+            for n in 0..steps.len() {
+                if steps[n] is .Some(st) {
+                    if !jc_place_eq(st, inside[n]) {
+                        best = .Some(n)
+                        break
+                    }
+                    if best.is_none() {
+                        best = .Some(n)
+                    }
+                }
+            }
+            if best is .Some(bi) {
+                let next_inside: Vec<JcPlace> = []
+                for i in 0..inside.len() {
+                    if i == bi {
+                        if steps[i] is .Some(st) {
+                            next_inside.push(st.clone())
+                        } else {
+                            next_inside.push(inside[i].clone())
+                        }
+                    } else {
+                        next_inside.push(inside[i].clone())
+                    }
+                }
+                return .Some(JcPlace { here, has_inside: true, inside: next_inside })
+            }
+            let done = true
+            for i in 0..rows.len() {
+                for w in jc_missing(rows[i], inside[i]) {
+                    if !jc_is_many(w) { done = false }
+                }
+            }
+            if done {
+                return jc_taken(line, wanted, JcPlace { here: here + 1, has_inside: false, inside: [] })
+            }
+            return .None
+        }
+    }
+    let many = here < wanted.len() && jc_is_many(wanted[here])
+    let after = here + (if many { 1 } else { 0 })
+    if after < wanted.len() && jc_fits(line, wanted[after]) {
+        return .Some(JcPlace { here: after + 1, has_inside: false, inside: [] })
+    }
+    if many && jc_fits(line, wanted[here]) {
+        return .Some(at.clone())
+    }
+    .None
+}
+
+/// Reads the log against the wanted lines, in order. Returns `(extra_effects, missing_wanted)`.
+pub fn jc_compared(lines: Vec<std.json.Value>, wanted: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<std.json.Value>) {
+    let extra: Vec<std.json.Value> = []
+    let at = jc_place_start()
+    for line in lines {
+        if jc_taken(line, wanted, at) is .Some(step) {
+            at = step
+        } else if jc_is_effect(line) && !jc_is_title_bar(line) {
+            extra.push(line.clone())
+        }
+    }
+    let miss: Vec<std.json.Value> = []
+    for w in jc_missing(wanted, at) {
+        if !jc_is_many(w) {
+            miss.push(w.clone())
+        }
+    }
+    (extra, miss)
+}
+
+pub fn jc_brief(line: std.json.Value) -> std.json.Value {
+    let skip = Set.new<str>()
+    for k in ["seq", "time_ms", "pid", "window_id", "kind"] {
+        let _ = skip.insert(k.clone())
+    }
+    jc_without(line, skip)
+}
+
+priv struct JcNameMatch {
+    end: u64
+    key: str
+    op: u8
+    delta: i64
+}
+
+priv fn jc_scan_name_at(s: str, bs: [u8], pos: u64) -> Option<JcNameMatch> {
+    let n = bs.len()
+    if pos + 1 >= n || bs[pos] != 36 { return .None }
+    let c1 = bs[pos + 1]
+    if !((c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122)) { return .None }
+    let i = pos + 2
+    while i < n && jc_is_word_byte(bs[i]) { i += 1 }
+    if i < n && bs[i] == 46 {
+        let j = i + 1
+        while j < n && (jc_is_word_byte(bs[j]) || bs[j] == 45) { j += 1 }
+        if j > i + 1 && j < n && bs[j] == 46 {
+            i = j
+            if i + 1 < n && jc_is_word_byte(bs[i + 1]) {
+                i += 2
+                while i < n && jc_is_word_byte(bs[i]) { i += 1 }
+            }
+        } else if i + 1 < n && jc_is_word_byte(bs[i + 1]) {
+            i += 2
+            while i < n && jc_is_word_byte(bs[i]) { i += 1 }
+        }
+    }
+    let key = s[pos + 1..i].clone()
+    let op: u8 = 0
+    let delta: i64 = 0
+    if i + 1 < n && (bs[i] == 43 || bs[i] == 45) && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
+        op = bs[i]
+        let ds = i + 1
+        let de = ds
+        while de < n && bs[de] >= 48 && bs[de] <= 57 { de += 1 }
+        delta = std.num.parse_i64(s[ds..de]) catch {
+            std.Malformed => 0,
+            std.Overflow => 0,
+        }
+        i = de
+    }
+    .Some(JcNameMatch { end: i, key, op, delta })
+}
+
+priv fn jc_apply_name_match(m: JcNameMatch, names: Map<str, std.json.Value>) -> std.json.Value {
+    let base = names.lookup(m.key) ?? std.json.Value.Null
+    if m.op == 0 {
+        return base
+    }
+    let signed = if m.op == 45 { -m.delta } else { m.delta }
+    if base is .Number { value } {
+        if !jc_is_json_float_text(value.text) {
+            let iv = std.num.parse_i64(value.text) catch {
+                std.Malformed => return base,
+                std.Overflow => return base,
+            }
+            return std.json.Value.from_i64(iv + signed)
+        }
+        let fv = std.num.parse_f64(value.text) catch { std.Malformed => return base }
+        return std.json.Value.from_f64(fv + signed.to_f64())
+    }
+    base
+}
+
+/// Substitutes `$Name.member`, `$Name.control.member`, and `$Name.member+12` placeholders.
+pub fn jc_fill(thing: std.json.Value, names: Map<str, std.json.Value>) -> std.json.Value {
+    match thing {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let fk = jc_fill(std.json.Value.Str { value: keys[i].clone() }, names)
+                nk.push(jc_py_str(fk))
+                nv.push(jc_fill(values[i], names))
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                ni.push(jc_fill(items[i], names))
+            }
+            std.json.Value.List { items: ni.items }
+        }
+        .Str { value } => {
+            let bs = std.bytes.of_str(value)
+            let n = bs.len()
+            if n > 0 && bs[0] == 36 {
+                if jc_scan_name_at(value, bs, 0) is .Some(m) {
+                    if m.end == n {
+                        return jc_apply_name_match(m, names)
+                    }
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < n {
+                if bs[i] == 36 {
+                    if jc_scan_name_at(value, bs, i) is .Some(m) {
+                        out.push_str(jc_py_str(jc_apply_name_match(m, names)))
+                        i = m.end
+                        continue
+                    }
+                }
+                out.push_byte(bs[i])
+                i += 1
+            }
+            let text = out.to_str() catch { std.Malformed => value.clone() }
+            std.json.Value.Str { value: text }
+        }
+        _ => thing.clone()
+    }
+}
+
+priv fn jc_reach_steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(path)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 46 {
+            i += 1
+            continue
+        }
+        if bs[i] == 91 {
+            let start = i
+            i += 1
+            while i < n && bs[i] != 93 { i += 1 }
+            if i < n { i += 1 }
+            out.push(path[start..i].clone())
+        } else {
+            let start = i
+            while i < n && bs[i] != 46 && bs[i] != 91 { i += 1 }
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn jc_is_empty_helper_window(item: std.json.Value) -> bool {
+    if !item.is_object() { return false }
+    let title = match item.get_view("title") {
+        .Some(tv) => match tv.as_str() { .Some(s) => s, .None => return false }
+        .None => return false
+    }
+    if !title.is_empty() { return false }
+    let bounds = match item.get_view("bounds") {
+        .Some(bv) => if bv.is_object() { bv.to_owned() } else { return false }
+        .None => return false
+    }
+    let w = match bounds.get_view("width") { .Some(v) => jc_num_f64(v.to_owned()) ?? 0.0, .None => 0.0 }
+    let h = match bounds.get_view("height") { .Some(v) => jc_num_f64(v.to_owned()) ?? 0.0, .None => 0.0 }
+    w == 0.0 && h == 0.0
+}
+
+/// The value at a path such as `windows.[title=Donor].bounds.x` or `windows.sorted`.
+pub fn jc_reach(data: std.json.Value, path: str) -> std.json.Value {
+    let cur = data.clone()
+    for step in jc_reach_steps(path) {
+        if step.starts_with("[") && step.ends_with("]") {
+            let inner = step[1..step.len() - 1]
+            let eq_pos = inner.find("=") catch { NotFound => inner.len() }
+            let key = inner[0..eq_pos]
+            let wanted = if eq_pos < inner.len() { inner[eq_pos + 1..inner.len()] } else { "" }
+            let found = std.json.Value.Null
+            if cur.is_array() {
+                for item in jc_list_items(cur) {
+                    let actual = match item.get_view(key) {
+                        .Some(v) => jc_py_str(v.to_owned())
+                        .None => "None"
+                    }
+                    if actual == wanted {
+                        found = item.clone()
+                        break
+                    }
+                }
+            }
+            cur = found
+        } else if cur.is_array() && step == "sorted" {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for item in jc_list_items(cur) {
+                if !jc_is_empty_helper_window(item) {
+                    pairs.push((jc_py_json_dumps(item), item.clone()))
+                }
+            }
+            pairs.sort_by({ a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            })
+            let sorted_items: Vec<std.json.Value> = []
+            for p in pairs { sorted_items.push(p.1.clone()) }
+            cur = std.json.Value.List { items: sorted_items.items }
+        } else if cur.is_array() {
+            let idx = std.num.parse_u64(step) catch {
+                std.Malformed => { cur = .Null; continue },
+                std.Overflow => { cur = .Null; continue },
+            }
+            let items = jc_list_items(cur)
+            cur = if idx < items.len() { items[idx].clone() } else { .Null }
+        } else if cur.is_object() {
+            cur = match cur.get_view(step) {
+                .Some(v) => v.to_owned()
+                .None => .Null
+            }
+        } else {
+            cur = .Null
+        }
+    }
+    cur
+}
+
+/// What a reply says to a program.
+pub fn jc_told(reply: std.json.Value) -> std.json.Value {
+    if reply.get_view("structuredContent") is .Some(sc) {
+        return sc.to_owned()
+    }
+    let texts: Vec<str> = []
+    let pictures: i64 = 0
+    if reply.get_view("content") is .Some(cv) {
+        for c in jc_list_items(cv.to_owned()) {
+            let t = match c.get_view("text") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+            texts.push(t)
+            let kind = match c.get_view("type") { .Some(kv) => kv.as_str() ?? "", .None => "" }
+            if kind == "image" { pictures += 1 }
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    let view_val = std.json.Value.Null
+    let view_re = regex.Matcher.compile("^(?:View|.*Current view) (\\d+)", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => {
+            let out_m = Map.new<str, std.json.Value>()
+            out_m.insert("text", std.json.Value.Str { value: text })
+            out_m.insert("view", .Null)
+            out_m.insert("pictures", std.json.Value.from_i64(pictures))
+            return jc_obj_from_map(out_m)
+        }
+    }
+    for line in text.split("\n") {
+        if view_re.captures(line) is .Some(cap) {
+            if cap.text(line, 1) is .Some(num_s) {
+                let parsed_n: Option<i64> = try std.num.parse_i64(num_s)
+                if parsed_n is .Some(n) {
+                    view_val = std.json.Value.from_i64(n)
+                }
+            }
+        }
+    }
+    let out_m = Map.new<str, std.json.Value>()
+    if reply.get_view("_meta") is .Some(mv) {
+        let meta_m = jc_obj_map(mv.to_owned())
+        for k in meta_m.keys_view() {
+            if k.ends_with("blood-drive/turn") {
+                if meta_m.get_view(k) is .Some(nv) {
+                    let note_m = jc_obj_map(nv.to_owned())
+                    for nk in note_m.keys_view() {
+                        if note_m.get_view(nk) is .Some(val) {
+                            out_m.insert(nk.clone(), val.to_owned())
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    out_m.insert("text", std.json.Value.Str { value: text })
+    out_m.insert("view", view_val)
+    out_m.insert("pictures", std.json.Value.from_i64(pictures))
+    jc_obj_from_map(out_m)
+}
+
+priv fn jc_is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false
+        .Bool { value } => value
+        .Number { value } => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0
+        .Str { value } => !value.is_empty()
+        .List { items } => items.len() > 0
+        .Object { keys, .. } => keys.len() > 0
+    }
+}
+
+/// Normalizes a refusal object so `code` holds `refusal.code` when missing.
+pub fn jc_refusal(data: std.json.Value) -> std.json.Value {
+    let inner = jc_reach(data, "refusal.code")
+    let has_code = match data.get_view("code") {
+        .Some(cv) => jc_is_truthy(cv.to_owned())
+        .None => false
+    }
+    if jc_is_truthy(inner) && !has_code {
+        let m = jc_obj_map(data)
+        m.insert("code", inner)
+        return jc_obj_from_map(m)
+    }
+    data.clone()
+}
+
+priv fn jc_plain_watch_line(line: str) -> str {
+    let head = match try line.find(" menu of ") {
+        .Ok(pos) => line[0..pos].clone()
+        .Err(_) => line.clone()
+    }
+    jc_regex_replace_all(" window=\\S+", head, "")
+}
+
+/// Watcher lines recorded while front app, front window, or pointer deviated from `first`.
+pub fn jc_strayed(first: str, seen: Vec<(f64, str)>, returns: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let since: Option<f64> = .None
+    let plain_first = jc_plain_watch_line(first)
+    for i in 0..seen.len() {
+        let (at, line) = seen[i].clone()
+        if line == first {
+            since = .None
+            continue
+        }
+        let s_at = match since {
+            .Some(s) => s
+            .None => {
+                since = .Some(at)
+                at
+            }
+        }
+        let back: Option<f64> = .None
+        for j in 0..seen.len() {
+            let (t, l) = seen[j].clone()
+            if t >= at && l == first {
+                back = .Some(t)
+                break
+            }
+        }
+        let excused = if returns && jc_plain_watch_line(line) == plain_first {
+            match back {
+                .Some(bt) => bt != 0.0 && (bt - s_at) <= 0.5
+                .None => false
+            }
+        } else {
+            false
+        }
+        if !excused {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Longest duration (in seconds) that `seen` deviated from `first`, plus all off-target lines.
+pub fn jc_away(first: str, seen: Vec<(f64, str)>) -> (f64, Vec<str>) {
+    let longest: f64 = 0.0
+    let since: Option<f64> = .None
+    let lines: Vec<str> = []
+    for i in 0..seen.len() {
+        let (at, line) = seen[i].clone()
+        if line == first {
+            if since is .Some(s) {
+                let d = at - s
+                if d > longest { longest = d }
+                since = .None
+            }
+        } else {
+            if since.is_none() { since = .Some(at) }
+            lines.push(line)
+        }
+    }
+    if since.is_some() {
+        (1.0e99, lines)
+    } else {
+        (longest, lines)
+    }
+}
+
+// ============================================================================
+// Part E: Cursor visual look analysis & stage pixel helpers
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub struct JcRgb {
+    pub r: i64
+    pub g: i64
+    pub b: i64
+}
+
+pub const JC_BLOOD: JcRgb = JcRgb { r: 211, g: 10, b: 30 }
+pub const JC_SHADE: JcRgb = JcRgb { r: 142, g: 4, b: 32 }
+priv const JC_FAINT: f64 = 0.03
+priv const JC_CLEAR: f64 = 0.5
+priv const JC_UPRIGHT: f64 = -40.0
+priv const JC_MIDDLE_X: f64 = 8.7
+priv const JC_MIDDLE_Y: f64 = 10.3
+
+pub struct JcBitmap {
+    pub raw: Vec<u8>
+    pub start: u64
+    pub width: i64
+    pub height: i64
+    pub upward: bool
+    pub step: u64
+    pub stride: u64
+}
+
+pub fn JcBitmap.from_bgrx(move raw: Vec<u8>, width: i64, height: i64) -> JcBitmap {
+    let stride = if width > 0 { width.to_u64() * 4u64 } else { 0u64 }
+    JcBitmap {
+        raw,
+        start: 0u64,
+        width,
+        height,
+        upward: false,
+        step: 4u64,
+        stride,
+    }
+}
+
+priv fn jc_row_offset(b: JcBitmap, y: i64) -> u64 {
+    let row_idx = if b.upward { b.height - 1 - y } else { y }
+    b.start + row_idx.to_u64() * b.stride
+}
+
+pub fn JcBitmap.at(b: JcBitmap, x: i64, y: i64) -> JcRgb {
+    if x < 0 || x >= b.width || y < 0 || y >= b.height {
+        return JcRgb { r: -999, g: -999, b: -999 }
+    }
+    let off = jc_row_offset(b, y) + x.to_u64() * b.step
+    if off + 2u64 >= b.raw.len() {
+        return JcRgb { r: -999, g: -999, b: -999 }
+    }
+    JcRgb {
+        r: b.raw[off + 2].to_i64(),
+        g: b.raw[off + 1].to_i64(),
+        b: b.raw[off].to_i64(),
+    }
+}
+
+priv fn jc_hex2(v: i64) -> str {
+    let b = if v < 0 { 0u32 } else if v > 255 { 255u32 } else { v.to_u32() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(jc_hex_digit((b >> 4) & 15u32))
+    out.push_byte(jc_hex_digit(b & 15u32))
+    out.to_str() ?? "00"
+}
+
+pub fn jc_color(picture: JcBitmap, x: f64, y: f64) -> str {
+    let rx = std.f64.round_ties_even(x).to_i64()
+    let ry = std.f64.round_ties_even(y).to_i64()
+    let c = picture.at(rx, ry)
+    if c.r < 0 || c.g < 0 || c.b < 0 { return "outside" }
+    "#${jc_hex2(c.r)}${jc_hex2(c.g)}${jc_hex2(c.b)}"
+}
+
+/// Decodes the first image block in a tool reply and samples `"x,y"` points as `"#rrggbb"`.
+pub fn jc_colors_from_reply(reply: std.json.Value, places: Vec<str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let b64: Option<str> = .None
+    if reply.get_view("content") is .Some(cv) {
+        for c in jc_list_items(cv.to_owned()) {
+            let kind = match c.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if kind == "image" {
+                if c.get_view("data") is .Some(dv) {
+                    if dv.as_str() is .Some(ds) {
+                        b64 = .Some(ds)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let .Some(encoded) = b64 else {
+        for p in places { out.insert(p.clone(), "no picture") }
+        return out
+    }
+    let raw_img: Vec<u8> = []
+    let _ = std.enc.base64_decode(std.bytes.of_str(encoded).view_of(), .Standard, mut raw_img.items) catch {
+        std.Malformed { .. } => {
+            for p in places { out.insert(p.clone(), "no picture") }
+            return out
+        }
+    }
+    let dec = image.decode(raw_img.view_of(), image.Caps {}) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            for p in places { out.insert(p.clone(), "no picture") }
+            return out
+        }
+    }
+    let w = dec.w.to_i64()
+    let h = dec.h.to_i64()
+    let bgrx = Vec.filled<u8>((w * h * 4).to_u64(), 255u8)
+    let pix = dec.pixels.view_of()
+    let px_count = (w * h).to_u64()
+    let i: u64 = 0u64
+    while i < px_count && i * 4u64 + 3u64 < pix.len() {
+        bgrx[i * 4u64] = pix[i * 4u64 + 2u64]
+        bgrx[i * 4u64 + 1u64] = pix[i * 4u64 + 1u64]
+        bgrx[i * 4u64 + 2u64] = pix[i * 4u64]
+        bgrx[i * 4u64 + 3u64] = 255u8
+        i += 1u64
+    }
+    let bmp = JcBitmap.from_bgrx(move bgrx, w, h)
+    for p in places {
+        let parts = p.split(",")
+        if parts.len() >= 2 {
+            let x = std.num.parse_f64(parts[0].trim()) catch { std.Malformed => -1.0 }
+            let y = std.num.parse_f64(parts[1].trim()) catch { std.Malformed => -1.0 }
+            out.insert(p.clone(), jc_color(bmp, x, y))
+        } else {
+            out.insert(p.clone(), "outside")
+        }
+    }
+    out
+}
+
+priv fn jc_abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn jc_apart(one: JcRgb, other: JcRgb) -> i64 {
+    let dr = jc_abs_i64(one.r - other.r)
+    let dg = jc_abs_i64(one.g - other.g)
+    let db = jc_abs_i64(one.b - other.b)
+    let m = if dr >= dg { dr } else { dg }
+    if m >= db { m } else { db }
+}
+
+priv fn jc_hex_byte(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() { return .None }
+    let sub = s[at..at + 2]
+    let v = std.num.parse_i64_radix(sub, 16) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    .Some(v)
+}
+
+pub fn jc_alike(one: str, other: str) -> bool {
+    if !one.starts_with("#") || !other.starts_with("#") { return false }
+    for idx in [1u64, 3, 5] {
+        let .Some(a) = jc_hex_byte(one, idx) else { return false }
+        let .Some(b) = jc_hex_byte(other, idx) else { return false }
+        if jc_abs_i64(a - b) >= 48 { return false }
+    }
+    true
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct JcPt {
+    x: i64
+    y: i64
+}
+
+@derive(Copy)
+priv struct JcChangedPx {
+    pt: JcPt
+    now: JcRgb
+    old: JcRgb
+}
+
+priv fn jc_changed(now: JcBitmap, rest: JcBitmap) -> Vec<JcChangedPx> {
+    let out: Vec<JcChangedPx> = []
+    let row_bytes = now.width.to_u64() * now.step
+    for y in 0..now.height {
+        let noff = jc_row_offset(now, y)
+        let roff = jc_row_offset(rest, y)
+        let same = for k in 0..row_bytes {
+            if now.raw[noff + k] != rest.raw[roff + k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if same { continue }
+        let x: i64 = 0
+        while x < now.width {
+            let p = x.to_u64() * now.step
+            let nb = now.raw[noff + p]
+            let ng = now.raw[noff + p + 1]
+            let nr = now.raw[noff + p + 2]
+            let ob = rest.raw[roff + p]
+            let og = rest.raw[roff + p + 1]
+            let or_ = rest.raw[roff + p + 2]
+            if nb != ob || ng != og || nr != or_ {
+                out.push(JcChangedPx {
+                    pt: JcPt { x, y },
+                    now: JcRgb { r: nr.to_i64(), g: ng.to_i64(), b: nb.to_i64() },
+                    old: JcRgb { r: or_.to_i64(), g: og.to_i64(), b: ob.to_i64() },
+                })
+            }
+            x += 1
+        }
+    }
+    out
+}
+
+priv fn jc_share_of_blood(color: JcRgb, ground: JcRgb) -> f64 {
+    let cs = [color.r, color.g, color.b]
+    let gs = [ground.r, ground.g, ground.b]
+    let bs = [JC_BLOOD.r, JC_BLOOD.g, JC_BLOOD.b]
+    let shares: Vec<f64> = []
+    let close_ok = true
+    for i in 0..3 {
+        let diff = jc_abs_i64(bs[i] - gs[i])
+        if diff > 40 {
+            shares.push((cs[i] - gs[i]).to_f64() / (bs[i] - gs[i]).to_f64())
+        } else if jc_abs_i64(cs[i] - gs[i]) >= 24 {
+            close_ok = false
+        }
+    }
+    if shares.is_empty() || !close_ok { return 0.0 }
+    let lo = shares[0]
+    let hi = shares[0]
+    let sum = 0.0
+    for s in shares {
+        if s < lo { lo = s }
+        if s > hi { hi = s }
+        sum += s
+    }
+    if hi - lo < 0.06 { sum / shares.len().to_f64() } else { 0.0 }
+}
+
+priv fn jc_pieces(points: Vec<JcPt>) -> Vec<Vec<JcPt>> {
+    let left = Set.new<JcPt>()
+    for p in points { let _ = left.insert(p) }
+    let out: Vec<Vec<JcPt>> = []
+    for seed in points {
+        if !left.contains(seed) { continue }
+        let _ = left.remove(seed)
+        let todo: Vec<JcPt> = [seed]
+        let group: Vec<JcPt> = []
+        while !todo.is_empty() {
+            let cur = todo.pop() catch { NotFound => break }
+            group.push(cur)
+            for dx in [-1i64, 0, 1] {
+                for dy in [-1i64, 0, 1] {
+                    let near = JcPt { x: cur.x + dx, y: cur.y + dy }
+                    if left.remove(near) {
+                        todo.push(near)
+                    }
+                }
+            }
+        }
+        out.push(group)
+    }
+    out
+}
+
+priv fn jc_pts_away(points: Vec<JcPt>, left: i64, top: i64, right: i64, bottom: i64, least: i64) -> bool {
+    for p in points {
+        let d1 = left - p.x
+        let d2 = p.x - right
+        let d3 = top - p.y
+        let d4 = p.y - bottom
+        let m1 = if d1 >= d2 { d1 } else { d2 }
+        let m2 = if d3 >= d4 { d3 } else { d4 }
+        let m = if m1 >= m2 { m1 } else { m2 }
+        if m < least { return false }
+    }
+    true
+}
+
+priv fn jc_body(picture: JcBitmap, points: Vec<JcPt>) -> Vec<JcPt> {
+    let out: Vec<JcPt> = []
+    for p in points {
+        let col = picture.at(p.x, p.y)
+        let d1 = jc_apart(col, JC_BLOOD)
+        let d2 = jc_apart(col, JC_SHADE)
+        let m = if d1 <= d2 { d1 } else { d2 }
+        if m < 60 { out.push(p) }
+    }
+    out
+}
+
+priv fn jc_middle(points: Vec<JcPt>) -> (f64, f64) {
+    let sx: i64 = 0
+    let sy: i64 = 0
+    for p in points {
+        sx += p.x
+        sy += p.y
+    }
+    let n = points.len().to_f64()
+    (sx.to_f64() / n, sy.to_f64() / n)
+}
+
+priv fn jc_drop_at(picture: JcBitmap, tip_x: i64, tip_y: i64, near: Vec<JcPt>) -> Vec<JcPt> {
+    let px = tip_x.to_f64() + JC_MIDDLE_X
+    let py = tip_y.to_f64() + JC_MIDDLE_Y
+    let groups = jc_pieces(jc_body(picture, near))
+    if groups.is_empty() { return [] }
+    let best_i: u64 = 0
+    let (mx0, my0) = jc_middle(groups[0])
+    let best_d = std.f64.hypot(mx0 - px, my0 - py)
+    for i in 1..groups.len() {
+        let (mx, my) = jc_middle(groups[i])
+        let d = std.f64.hypot(mx - px, my - py)
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+    }
+    groups[best_i].clone()
+}
+
+pub fn jc_turned(picture: JcBitmap, rest: JcBitmap, tip_x: i64, tip_y: i64) -> Option<f64> {
+    let away_pts: Vec<JcPt> = []
+    for ch in jc_changed(picture, rest) {
+        let dx = jc_abs_i64(ch.pt.x - tip_x)
+        let dy = jc_abs_i64(ch.pt.y - tip_y)
+        let m = if dx >= dy { dx } else { dy }
+        if m >= 40 { away_pts.push(ch.pt) }
+    }
+    let groups = jc_pieces(jc_body(picture, away_pts))
+    if groups.is_empty() { return .None }
+    let best_i: u64 = 0
+    for i in 1..groups.len() {
+        if groups[i].len() > groups[best_i].len() { best_i = i }
+    }
+    let drop = groups[best_i].clone()
+    if drop.len() < 120 { return .None }
+    let (mx, my) = jc_middle(drop)
+    let far = 0.0
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far { far = d }
+    }
+    let tips: Vec<JcPt> = []
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far - 1.5 { tips.push(p) }
+    }
+    let (tx, ty) = jc_middle(tips)
+    let deg = std.f64.atan2(tx - mx, my - ty) * 180.0 / std.f64.PI
+    .Some(std.f64.rem_euclid(deg - JC_UPRIGHT + 180.0, 360.0) - 180.0)
+}
+
+pub fn jc_on_way(pictures: Vec<JcBitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let out = Set.new<str>()
+    if pictures.len() < 2 { return out }
+    let rest = pictures[pictures.len() - 1].clone()
+    let turns: Vec<f64> = []
+    for i in 0..(pictures.len() - 1) {
+        if jc_turned(pictures[i], rest, tip_x, tip_y) is .Some(t) {
+            turns.push(std.f64.abs(t))
+        }
+    }
+    if turns.len() <= 1 { return out }
+    turns.sort_by({ a, b =>
+        if a > b { .Less } else if a < b { .Greater } else { .Equal }
+    })
+    let most = turns[1]
+    if most > 45.0 {
+        let _ = out.insert("heading")
+    } else if most > 6.0 {
+        let _ = out.insert("lean")
+    }
+    out
+}
+
+pub fn jc_at_rest(pictures: Vec<JcBitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let found = Set.new<str>()
+    if pictures.is_empty() { return found }
+    let near: Vec<JcPt> = []
+    let dx: i64 = -16
+    while dx < 40 {
+        let dy: i64 = -10
+        while dy < 38 {
+            near.push(JcPt { x: tip_x + dx, y: tip_y + dy })
+            dy += 1
+        }
+        dx += 1
+    }
+    let ground = pictures[0].at(tip_x - 40, tip_y)
+    let halo_ok = true
+    for a_deg in [-40.0f64, 0.0, 90.0, 140.0] {
+        let rad = a_deg * std.f64.PI / 180.0
+        let ca = std.f64.cos(rad)
+        let sa = std.f64.sin(rad)
+        let dir_ok = for r in 13..19 {
+            let rf = r.to_f64()
+            let px = tip_x + std.f64.round_ties_even(JC_MIDDLE_X + rf * ca).to_i64()
+            let py = tip_y + std.f64.round_ties_even(JC_MIDDLE_Y + rf * sa).to_i64()
+            let sh = jc_share_of_blood(pictures[0].at(px, py), ground)
+            if sh > 0.06 && sh < JC_CLEAR { break true }
+        } else {
+            false
+        }
+        if !dir_ok { halo_ok = false }
+    }
+    if halo_ok { let _ = found.insert("halo") }
+
+    let up_rad = JC_UPRIGHT * std.f64.PI / 180.0
+    let cu = std.f64.cos(up_rad)
+    let su = std.f64.sin(up_rad)
+    let min_side: f64 = 0.0
+    let max_side: f64 = 0.0
+    for i in 0..pictures.len() {
+        let grp = jc_drop_at(pictures[i], tip_x, tip_y, near)
+        let (mx, my) = if grp.is_empty() { (0.0f64, 0.0f64) } else { jc_middle(grp) }
+        let side = mx * cu + my * su
+        if i == 0 {
+            min_side = side
+            max_side = side
+        } else {
+            if side < min_side { min_side = side }
+            if side > max_side { max_side = side }
+        }
+    }
+    if max_side - min_side > 1.0f64 { let _ = found.insert("float") }
+    found
+}
+
+pub fn jc_beats(pictures: Vec<JcBitmap>, tip_x: i64, tip_y: i64) -> bool {
+    if pictures.len() < 2 { return false }
+    let first = pictures[0].clone()
+    for i in 1..pictures.len() {
+        let dx: i64 = -4
+        while dx < 28 {
+            let dy: i64 = -2
+            while dy < 28 {
+                if jc_apart(first.at(tip_x + dx, tip_y + dy), pictures[i].at(tip_x + dx, tip_y + dy)) > 24 {
+                    return true
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+    false
+}
+
+pub fn jc_effects(pictures: Vec<JcBitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let found = Set.new<str>()
+    if pictures.len() < 2 { return found }
+    let rest = pictures[pictures.len() - 1].clone()
+    let ways: Vec<(f64, f64)> = [
+        (-1.0, 0.18), (-1.0, 0.0), (-0.98, -0.17), (-0.87, -0.5),
+        (-0.71, -0.71), (-0.5, -0.87), (-0.17, -0.98), (0.0, -1.0), (0.17, -0.98),
+    ]
+    let magnet_pts: Vec<(i64, i64)> = [
+        (-18, -8), (-18, 0), (-18, 8), (-8, -18), (0, -18), (8, -18), (18, -8),
+    ]
+    for pi in 0..(pictures.len() - 1) {
+        let p = pictures[pi].clone()
+        let ripple = for r in 5..16 {
+            let rf = r.to_f64()
+            let hits: u64 = 0
+            for w in ways {
+                let dx = std.f64.round_ties_even(rf * w.0).to_i64()
+                let dy = std.f64.round_ties_even(rf * w.1).to_i64()
+                if jc_apart(p.at(tip_x + dx, tip_y + dy), rest.at(tip_x + dx, tip_y + dy)) > 24 {
+                    hits += 1
+                }
+            }
+            if hits >= ways.len() - 1 { break true }
+        } else {
+            false
+        }
+        if ripple { let _ = found.insert("ripple") }
+
+        let magnet = for mp in magnet_pts {
+            if jc_apart(p.at(tip_x + mp.0, tip_y + mp.1), rest.at(tip_x + mp.0, tip_y + mp.1)) <= 24 {
+                break false
+            }
+        } else {
+            true
+        }
+        if magnet { let _ = found.insert("magnet") }
+
+        if jc_apart(p.at(tip_x + 5, tip_y + 6), JC_BLOOD) < 60 {
+            let low = p.at(tip_x + 12, tip_y + 15)
+            if jc_apart(low, JC_BLOOD) > 60 && jc_apart(low, JC_SHADE) > 60 {
+                let _ = found.insert("squish")
+            }
+        }
+
+        let diff = jc_changed(p, rest)
+        let blood_far: Vec<JcPt> = []
+        let glow_count: u64 = 0
+        for ch in diff {
+            let near32 = jc_abs_i64(ch.pt.x - tip_x) < 32 && jc_abs_i64(ch.pt.y - tip_y) < 32
+            if !near32 && jc_apart(ch.now, JC_BLOOD) < 48 { blood_far.push(ch.pt) }
+            let near48 = jc_abs_i64(ch.pt.x - tip_x) < 48 && jc_abs_i64(ch.pt.y - tip_y) < 48
+            if !near48 {
+                let sh = jc_share_of_blood(ch.now, ch.old)
+                if sh > JC_FAINT && sh < JC_CLEAR { glow_count += 1 }
+            }
+        }
+        let groups = jc_pieces(blood_far)
+        groups.sort_by({ a, b =>
+            if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+        })
+        if !groups.is_empty() && groups[groups.len() - 1].len() > 60 {
+            let last = groups[groups.len() - 1].clone()
+            let min_x = last[0].x
+            let max_x = last[0].x
+            let min_y = last[0].y
+            let max_y = last[0].y
+            for pt in last {
+                if pt.x < min_x { min_x = pt.x }
+                if pt.x > max_x { max_x = pt.x }
+                if pt.y < min_y { min_y = pt.y }
+                if pt.y > max_y { max_y = pt.y }
+            }
+            for gi in 0..(groups.len() - 1) {
+                let gl = groups[gi].len()
+                if gl >= 4 && gl <= 60 && jc_pts_away(groups[gi], min_x, min_y, max_x, max_y, 12) {
+                    let _ = found.insert("trail")
+                    break
+                }
+            }
+        }
+        if glow_count > 1400 { let _ = found.insert("glow") }
+    }
+    found
+}
+
+/// Saves a BGRX `JcBitmap` as a PNG file.
+pub fn jc_save_bgrx_png(bmp: JcBitmap, path: str) needs { std.sys.Fs } fails { HarnessFault } {
+    let w = bmp.width.to_u32()
+    let h = bmp.height.to_u32()
+    let px = (bmp.width * bmp.height).to_u64()
+    let rgba = Vec.filled<u8>(px * 4u64, 255u8)
+    let i: u64 = 0u64
+    while i < px && i * 4u64 + 2u64 < bmp.raw.len() {
+        rgba[i * 4u64] = bmp.raw[i * 4u64 + 2u64]
+        rgba[i * 4u64 + 1u64] = bmp.raw[i * 4u64 + 1u64]
+        rgba[i * 4u64 + 2u64] = bmp.raw[i * 4u64]
+        rgba[i * 4u64 + 3u64] = 255u8
+        i += 1u64
+    }
+    let img = image.Image { w, h, pixels: rgba }
+    let encoded = image.png_encode(img) catch {
+        _ => fail HarnessFault { code: "png_encode", message: "could not encode PNG for $path" },
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $path" },
+    }
+}
+
+// ============================================================================
+// Part F: World files, vision installer, Cua cache, and embedded release server
+// ============================================================================
+
+priv fn jc_crc32(data: [u8]) -> u32 {
+    let c: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        c = c ^ b.to_u32()
+        for _ in 0..8 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                c = c >> 1u32
+            }
+        }
+    }
+    c ^ 0xFFFF_FFFFu32
+}
+
+priv fn jc_png_chunk(mut out: std.bytes.Bytes, tag: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let body = std.bytes.Bytes.with_capacity(tag.len() + data.len())
+    body.push_bytes(tag)
+    body.push_bytes(data)
+    out.push_bytes(body.view_of())
+    out.push_u32_be(jc_crc32(body.view_of()))
+}
+
+/// Writes a synthetic PNG where every row holds `row` (matching `world.png`).
+pub fn jc_write_png(path: str, width: u32, height: u32, depth: u8, row: [u8]) needs { std.sys.Fs } fails { HarnessFault } {
+    let kind: u8 = if depth == 8u8 { 2u8 } else { 0u8 }
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(depth)
+    ihdr.push_byte(kind)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let raw = std.bytes.Bytes.with_capacity((1u64 + row.len()) * height.to_u64())
+    for _ in 0..height.to_u64() {
+        raw.push_byte(0u8)
+        raw.push_bytes(row)
+    }
+    let idat = std.compress.deflate.deflate_zlib(raw.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    jc_png_chunk(mut out, std.bytes.of_str("IHDR").view_of(), ihdr.view_of())
+    jc_png_chunk(mut out, std.bytes.of_str("IDAT").view_of(), idat.view_of())
+    jc_png_chunk(mut out, std.bytes.of_str("IEND").view_of(), [])
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out)) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $path" },
+    }
+}
+
+/// Writes a solid-color RGB JPEG file of `(width, height)` (used for `photo.jpg` and `huge.jpg`).
+pub fn jc_write_solid_jpeg(path: str, width: u32, height: u32, r: u8, g: u8, b: u8) needs { std.sys.Fs } fails { HarnessFault } {
+    let px = width.to_u64() * height.to_u64()
+    let rgba = Vec.filled<u8>(px * 4u64, 255u8)
+    let i: u64 = 0u64
+    while i < px {
+        rgba[i * 4u64] = r
+        rgba[i * 4u64 + 1u64] = g
+        rgba[i * 4u64 + 2u64] = b
+        i += 1u64
+    }
+    let img = image.Image { w: width, h: height, pixels: rgba }
+    let encoded = image.jpeg_encode(img, 85u32) catch {
+        _ => fail HarnessFault { code: "jpeg_encode", message: "could not encode JPEG for $path" },
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $path" },
+    }
+}
+
+/// Writes a minimal valid JPEG header+SOS with arbitrary dimensions `(width, height)` without allocating 480MB of pixels.
+/// Used for `huge.jpg` (20000x6000) so Blood Driver's image decoder rejects oversized dimensions cleanly.
+pub fn jc_write_huge_jpeg(path: str, width: u16, height: u16) needs { std.sys.Fs } fails { HarnessFault } {
+    // 1x1 valid baseline JPEG with SOF0 height/width patched to `(height, width)` and valid entropy-coded stream.
+    let small = image.Image { w: 1u32, h: 1u32, pixels: [255u8, 255u8, 255u8, 255u8] }
+    let encoded = image.jpeg_encode(small, 85u32) catch {
+        _ => fail HarnessFault { code: "jpeg_encode", message: "could not encode JPEG" },
+    }
+    // Locate SOF0 marker (0xFF 0xC0) and replace height (bytes +5..+7) and width (bytes +7..+9).
+    let i: u64 = 2u64
+    while i + 9u64 < encoded.len() {
+        if encoded[i] == 0xFFu8 && encoded[i + 1u64] == 0xC0u8 {
+            encoded[i + 5u64] = ((height >> 8u16) & 0xFFu16).to_u8()
+            encoded[i + 6u64] = (height & 0xFFu16).to_u8()
+            encoded[i + 7u64] = ((width >> 8u16) & 0xFFu16).to_u8()
+            encoded[i + 8u64] = (width & 0xFFu16).to_u8()
+            break
+        }
+        if encoded[i] == 0xFFu8 && encoded[i + 1u64] != 0x00u8 && encoded[i + 1u64] != 0xD8u8 && encoded[i + 1u64] != 0xD9u8 {
+            let seg_len = (encoded[i + 2u64].to_u64() << 8u64) | encoded[i + 3u64].to_u64()
+            i += 2u64 + seg_len
+        } else {
+            i += 1u64
+        }
+    }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $path" },
+    }
+}
+
+/// Creates `/tmp/drive-files` fixture files and returns the case placeholder map (port of `world.names()`).
+pub fn jc_world_names() -> Map<str, std.json.Value> needs { HarnessSys } fails { HarnessFault } {
+    let root = "/tmp/drive-files"
+    lh_remove_tree(root)
+    std.sys.Fs.make_dir_all("$root/folder") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $root/folder" },
+    }
+    let note_name = "Bericht für Zoë 🩸.txt"
+    let note_path = "$root/$note_name"
+    std.sys.write_text(note_path, "a note\n") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $note_path" },
+    }
+    let pic_row = std.bytes.Bytes.with_capacity(120u64)
+    for _ in 0..40 {
+        pic_row.push_byte(0xD0u8)
+        pic_row.push_byte(0x20u8)
+        pic_row.push_byte(0x20u8)
+    }
+    jc_write_png("$root/picture.png", 40u32, 30u32, 8u8, pic_row.view_of())?
+    jc_write_solid_jpeg("$root/photo.jpg", 40u32, 30u32, 0xD0u8, 0x20u8, 0x20u8)?
+    let huge_row = Vec.filled<u8>(2500u64, 0xFFu8)
+    jc_write_png("$root/huge.png", 20000u32, 6000u32, 1u8, huge_row.view_of())?
+    jc_write_huge_jpeg("$root/huge.jpg", 20000u16, 6000u16)?
+    std.sys.write_text("$root/broken.png", "this is no picture\n") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write broken.png" },
+    }
+    let whole = std.sys.Fs.read("$root/picture.png") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read_failed", message: "could not read picture.png" },
+    }
+    let half = whole.slice(0u64, whole.len() / 2u64)
+    std.sys.Fs.write("$root/cut.png", half) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write cut.png" },
+    }
+    let changed = whole.clone()
+    if changed.len() > 50u64 {
+        changed[50u64] = changed[50u64] ^ 0xFFu8
+    }
+    std.sys.Fs.write("$root/changed.png", changed) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write changed.png" },
+    }
+    let _ = lh_symlink(note_path, "$root/link.txt")
+    let out = Map.new<str, std.json.Value>()
+    let entries: Vec<(str, str)> = [
+        ("files.note", note_name),
+        ("files.picture", "picture.png"),
+        ("files.photo", "photo.jpg"),
+        ("files.huge", "huge.png"),
+        ("files.hugephoto", "huge.jpg"),
+        ("files.broken", "broken.png"),
+        ("files.cut", "cut.png"),
+        ("files.changed", "changed.png"),
+        ("files.folder", "folder"),
+        ("files.link", "link.txt"),
+        ("files.missing", "missing.txt"),
+    ]
+    for e in entries {
+        out.insert(e.0.clone(), std.json.Value.Str { value: "$root/${e.1}" })
+    }
+    let line = "Zeile ☕ 👩‍👩‍👧 blood\n"
+    let long_buf = std.bytes.Bytes.with_capacity(line.len() * 60000u64)
+    let line_bytes = std.bytes.of_str(line)
+    for _ in 0..60000 {
+        long_buf.push_bytes(line_bytes.view_of())
+    }
+    let long_text = long_buf.to_str() ?? ""
+    out.insert("texts.long", std.json.Value.Str { value: long_text })
+    out
+}
+
+/// Writes Cua Driver's cached `version_check.json` so release checks stay offline and deterministic.
+pub fn jc_keep_cua_answer(folder: str, latest: str) needs { std.sys.Fs, std.sys.Clock } fails { HarnessFault } {
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $folder" },
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let m = Map.new<str, std.json.Value>()
+    m.insert("last_checked_unix", std.json.Value.from_i64(now_s))
+    m.insert("latest_version", std.json.Value.Str { value: latest.clone() })
+    m.insert("channel", std.json.Value.Str { value: "stable" })
+    m.insert("checked_by_version", std.json.Value.Str { value: "0.90.0" })
+    let body = jc_py_json_dumps_utf8(jc_obj_from_map(m))
+    std.sys.write_text(std.path.join(folder, "version_check.json"), body) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write version_check.json" },
+    }
+}
+
+/// Runs `printf 'yes\n' | <program> vision install` for cases with `"addon": "installed"`.
+pub fn jc_install_vision(program: str, env: Map<str, str>) needs { HarnessSys } fails { HarnessFault } {
+    let cmd = lh_make_cmd(program, ["vision", "install"], env, .None)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn_failed", message: "could not spawn $program vision install" },
+    }
+    let init_w = try child.write_all(std.bytes.of_str("yes\n").view_of())
+    if init_w is .Err(_) {
+        child.abort()
+        fail HarnessFault { code: "write_failed", message: "could not write yes to $program vision install" }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "wait_failed", message: "vision install failed to close" },
+    }
+    let ok = out.status is .Code { code: 0u8 }
+    if !ok {
+        let combined = "${out.stdout}${out.stderr}"
+        let tail = if combined.len() > 600u64 { combined[combined.len() - 600u64..combined.len()].clone() } else { combined }
+        fail HarnessFault { code: "vision_install", message: "blood-drive vision install failed: $tail" }
+    }
+}
+
+/// Runs a lightweight HTTP/1.1 fake release server on `127.0.0.1:0` for `latest`.
+/// Prints `http://127.0.0.1:<port>/latest` on stdout when ready, then serves until terminated.
+pub fn run_releases_cmd(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    if args.is_empty() {
+        lh_eprintln("usage: linux-harness releases <latest-version>")
+        return 2u8
+    }
+    let latest = args[0].clone()
+    let body = "{\"tag_name\":\"v$latest\",\"assets\":[{\"name\":\"install.sh\"},{\"name\":\"Blood-Drive-$latest-linux-arm64.tar.gz\"},{\"name\":\"Blood-Drive-$latest-linux-x86_64.tar.gz\"}]}"
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        std.sys.IoError { .. } => {
+            lh_eprintln("could not bind release server")
+            return 1u8
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+    lh_println("http://127.0.0.1:$port/latest")
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let resp_bytes = std.bytes.of_str(resp)
+    loop {
+        let conn = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => break,
+        }
+        let req = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(conn, mut req) catch { std.sys.IoError { .. } => 0u64 }
+        std.sys.Net.send(conn, resp_bytes.view_of()) catch {
+            std.sys.IoError { .. } => lh_eprintln("release server send failed"),
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    0u8
+}

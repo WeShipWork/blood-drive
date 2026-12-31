@@ -1,0 +1,1814 @@
+/// Case loading, JSON helpers, outputSchema validation, reply/log matching, and cursor bitmap look checks.
+/// Port of tests/vm/cases.py, tests/vm/guest/schema.py, tests/vm/guest/match.py, and tests/vm/guest/look.py.
+namespace vm_harness
+
+// ============================================================================
+// Part 1: JSON helpers and Python-compatible serialization / equality
+// ============================================================================
+
+pub fn is_json_float_text(text: str) -> bool {
+    text.contains(".") || text.contains("e") || text.contains("E")
+}
+
+priv fn py_format_f64(x: f64) -> str {
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let e_pos = raw.find("e") catch { NotFound => return raw }
+    let mant = raw[0..e_pos]
+    let exp = raw[e_pos + 1..raw.len()]
+    if exp.starts_with("-") {
+        let digits = exp[1..exp.len()]
+        if digits.len() == 1 { return "${mant}e-0$digits" }
+        return "${mant}e-$digits"
+    }
+    let digits = if exp.starts_with("+") { exp[1..exp.len()] } else { exp }
+    if digits.len() == 1 { return "${mant}e+0$digits" }
+    "${mant}e+$digits"
+}
+
+priv fn hex_nibble_byte(n: u32) -> u8 {
+    let d = (n & 15).to_u8()
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+priv fn push_u4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(92)
+    out.push_byte(117)
+    out.push_byte(hex_nibble_byte((v >> 12) & 15))
+    out.push_byte(hex_nibble_byte((v >> 8) & 15))
+    out.push_byte(hex_nibble_byte((v >> 4) & 15))
+    out.push_byte(hex_nibble_byte(v & 15))
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn py_push_str(mut out: std.bytes.Bytes, s: str, ensure_ascii: bool) {
+    out.push_byte(34)
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 34 {
+            out.push_str("\\\"")
+        } else if cp == 92 {
+            out.push_str("\\\\")
+        } else if cp == 8 {
+            out.push_str("\\b")
+        } else if cp == 12 {
+            out.push_str("\\f")
+        } else if cp == 10 {
+            out.push_str("\\n")
+        } else if cp == 13 {
+            out.push_str("\\r")
+        } else if cp == 9 {
+            out.push_str("\\t")
+        } else if cp < 32 {
+            push_u4(mut out, cp)
+        } else if cp == 127 {
+            if ensure_ascii { push_u4(mut out, cp) } else { out.push_byte(127) }
+        } else if cp < 127 {
+            out.push_byte(cp.to_u8())
+        } else if !ensure_ascii {
+            push_utf8_cp(mut out, cp)
+        } else if cp <= 65535 {
+            push_u4(mut out, cp)
+        } else {
+            let n = cp - 65536
+            push_u4(mut out, 55296 + (n >> 10))
+            push_u4(mut out, 56320 + (n & 1023))
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn py_push_val(mut out: std.bytes.Bytes, v: std.json.Value, ensure_ascii: bool, compact: bool) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => {
+            if is_json_float_text(value.text) {
+                let parsed = std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }
+                out.push_str(py_format_f64(parsed))
+            } else if value.text == "-0" {
+                out.push_str("0")
+            } else {
+                out.push_str(value.text)
+            }
+        }
+        .Str { value } => py_push_str(mut out, value, ensure_ascii),
+        .List { items } => {
+            out.push_byte(91)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(if compact { "," } else { ", " }) }
+                py_push_val(mut out, items[i], ensure_ascii, compact)
+            }
+            out.push_byte(93)
+        }
+        .Object { keys, values } => {
+            let last_idx = Map.new<str, u64>()
+            for i in 0..keys.len() { last_idx.insert(keys[i].clone(), i) }
+            let sorted_keys: Vec<str> = []
+            for k in last_idx.keys_view() { sorted_keys.push(k.clone()) }
+            sorted_keys.sort()
+            out.push_byte(123)
+            for i in 0..sorted_keys.len() {
+                if i > 0 { out.push_str(if compact { "," } else { ", " }) }
+                let k = sorted_keys[i].clone()
+                py_push_str(mut out, k, ensure_ascii)
+                out.push_str(if compact { ":" } else { ": " })
+                let idx = last_idx.lookup(k) ?? 0
+                py_push_val(mut out, values[idx], ensure_ascii, compact)
+            }
+            out.push_byte(125)
+        }
+    }
+}
+
+pub fn json_dumps(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    py_push_val(mut out, v, true, false)
+    out.to_str() ?? ""
+}
+
+pub fn json_dumps_utf8(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    py_push_val(mut out, v, false, false)
+    out.to_str() ?? ""
+}
+
+pub fn json_dumps_compact(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    py_push_val(mut out, v, false, true)
+    out.to_str() ?? ""
+}
+
+pub fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn json_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn json_f64(x: f64) -> std.json.Value {
+    std.json.Value.from_f64(x)
+}
+
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.clone().items }
+}
+
+pub fn json_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for p in pairs {
+        keys.push(p.0.clone())
+        values.push(p.1.clone())
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+pub fn json_empty_obj() -> std.json.Value {
+    std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+}
+
+pub fn obj_map(v: std.json.Value) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.insert(keys[i].clone(), values[i].clone())
+        }
+    }
+    out
+}
+
+pub fn obj_from_map(m: Map<str, std.json.Value>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for k in m.keys_view() {
+        if m.lookup(k) is .Some(val) {
+            keys.push(k.clone())
+            values.push(val)
+        }
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+pub fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+pub fn val_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn val_bool(v: std.json.Value, key: str, default: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? default,
+        .None => default,
+    }
+}
+
+pub fn val_f64_opt(v: std.json.Value) -> Option<f64> {
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+        if std.f64.is_finite(f) { return .Some(f) }
+        return .None
+    }
+    .None
+}
+
+pub fn val_i64_opt(v: std.json.Value) -> Option<i64> {
+    if v is .Number { value } {
+        if !is_json_float_text(value.text) {
+            let n = std.num.parse_i64(value.text) catch {
+                std.Malformed => return .None,
+                std.Overflow => return .None,
+            }
+            return .Some(n)
+        }
+        let f = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+        if std.f64.is_finite(f) { return .Some(f.to_i64()) }
+    }
+    .None
+}
+
+pub fn val_i64(v: std.json.Value, key: str, default: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => val_i64_opt(x.to_owned()) ?? default,
+        .None => default,
+    }
+}
+
+pub fn val_f64(v: std.json.Value, key: str, default: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => val_f64_opt(x.to_owned()) ?? default,
+        .None => default,
+    }
+}
+
+pub fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => if b.as_bool() is .Some(bv) { value == bv } else { false },
+        .Number { value } => {
+            if b is .Number { value: bv } {
+                if value.text == bv.text { return true }
+                let fa = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                let fb = std.num.parse_f64(bv.text) catch { std.Malformed => return false }
+                fa == fb
+            } else {
+                false
+            }
+        }
+        .Str { value } => if b.as_str() is .Some(bs) { value == bs } else { false },
+        .List { items } => {
+            if b is .List { items: bi } {
+                if items.len() != bi.len() { return false }
+                for i in 0..items.len() {
+                    if !json_eq(items[i], bi[i]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Object { keys, values } => {
+            if b is .Object { keys: bk, values: bv } {
+                let ma = Map.new<str, u64>()
+                for i in 0..keys.len() { ma.insert(keys[i].clone(), i) }
+                let mb = Map.new<str, u64>()
+                for i in 0..bk.len() { mb.insert(bk[i].clone(), i) }
+                if ma.len() != mb.len() { return false }
+                for k in ma.keys_view() {
+                    let .Some(ib) = mb.lookup(k) else { return false }
+                    let .Some(ia) = ma.lookup(k) else { return false }
+                    if !json_eq(values[ia], bv[ib]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn parse_json_strict(text: str) -> Result<std.json.Value, str> {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .Err("the answer is not JSON"),
+    }
+    .Ok(val)
+}
+
+pub fn parse_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(val)
+}
+
+pub fn strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+pub fn splitlines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && bs[i] != 10 && bs[i] != 13 { i += 1 }
+        out.push(s[start..i].clone())
+        if i < n {
+            if bs[i] == 13 && i + 1 < n && bs[i + 1] == 10 { i += 2 } else { i += 1 }
+        }
+    }
+    out
+}
+
+pub fn str_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0..cut].clone()
+}
+
+pub fn str_suffix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let start = s.len() - max_bytes
+    let cut = s.floor_char_boundary(start)
+    s[cut..s.len()].clone()
+}
+
+pub fn without_keys(v: std.json.Value, skip: Set<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if !skip.contains(keys[i]) {
+                    nk.push(keys[i].clone())
+                    nv.push(without_keys(values[i], skip))
+                }
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() { ni.push(without_keys(items[i], skip)) }
+            std.json.Value.List { items: ni.items }
+        }
+        _ => v.clone(),
+    }
+}
+
+// ============================================================================
+// Part 2: Case discovery and contract helpers (tests/vm/cases.py)
+// ============================================================================
+
+pub fn vm_app_title(kind: str) -> str {
+    match kind {
+        "donor" => "Donor",
+        "cover" => "Cover",
+        "chromium" => "Chrome for Testing",
+        "webkit" => "Donor WebKit",
+        "electron" => "Donor Electron",
+        "chat" => "Chat",
+        _ => kind.clone(),
+    }
+}
+
+pub fn vm_is_web_app(kind: str) -> bool {
+    match kind {
+        "chromium" | "webkit" | "electron" | "chat" => true,
+        _ => false,
+    }
+}
+
+pub fn vm_in_front(app: std.json.Value) -> bool {
+    if app.get_view("front") is .Some(v) {
+        return v.as_bool() ?? false
+    }
+    val_str(app, "app") == "cover"
+}
+
+pub fn vm_tools(contract_dir: str, system: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = std.path.join(contract_dir, "tools")
+    let entries = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let .Some(stem) = strip_suffix(e.name, ".json") else { continue }
+        let .Some(doc) = parse_json_file(std.path.join(dir, e.name)) else { continue }
+        let matches = match doc.get_view("only") {
+            .Some(v) => (v.as_str() ?? "") == system,
+            .None => true,
+        }
+        if matches { out.push(stem) }
+    }
+    out.sort()
+    out
+}
+
+pub fn vm_cases_of(vm_dir: str, tool: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let dir = std.path.join(vm_dir, tool)
+    let out = Map.new<str, std.json.Value>()
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let stems: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let .Some(stem) = strip_suffix(e.name, ".json") else { continue }
+        if stem == "result" { continue }
+        stems.push(stem)
+    }
+    stems.sort()
+    for stem in stems {
+        if parse_json_file(std.path.join(dir, "$stem.json")) is .Some(doc) {
+            out.insert("$tool/$stem", doc)
+        }
+    }
+    out
+}
+
+pub fn vm_load_contract(contract_dir: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let out = Map.new<str, std.json.Value>()
+    for tool in vm_tools(contract_dir, "mac") {
+        let p = std.path.join(std.path.join(contract_dir, "tools"), "$tool.json")
+        if parse_json_file(p) is .Some(doc) {
+            out.insert(tool.clone(), doc)
+        }
+    }
+    out
+}
+
+pub fn vm_load_better(contract_dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let p = std.path.join(contract_dir, "differences.json")
+    match parse_json_file(p) {
+        .Some(doc) => list_items(doc),
+        .None => [],
+    }
+}
+
+// ============================================================================
+// Part 3: JSON Schema validation (tests/vm/guest/schema.py)
+// ============================================================================
+
+priv fn py_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value } => if is_json_float_text(value.text) { "float" } else { "int" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn py_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "'$value'",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        _ => json_dumps(v),
+    }
+}
+
+pub fn py_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => {
+            if is_json_float_text(value.text) {
+                json_dumps(v)
+            } else if value.text == "-0" {
+                "0"
+            } else {
+                value.text.clone()
+            }
+        }
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        _ => json_dumps(v),
+    }
+}
+
+pub fn schema_is_kind(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_str(),
+        "boolean" => v.is_bool(),
+        "null" => v.is_null(),
+        "number" => v.is_number(),
+        "integer" => {
+            if v is .Number { value } {
+                if !is_json_float_text(value.text) { return true }
+                let f = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                std.f64.is_finite(f) && std.f64.trunc(f) == f
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn regex_search(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false,
+    }
+    regex.find(m, text).is_some()
+}
+
+pub fn regex_replace_all(pattern: str, text: str, repl: str) -> str {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    let spans = regex.find_all(m, text)
+    if spans.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        out.push_str(text[prev..sp.lo])
+        out.push_str(repl)
+        prev = sp.hi
+    }
+    out.push_str(text[prev..text.len()])
+    out.to_str() catch { std.Malformed => text.clone() }
+}
+
+pub fn schema_faults(value: std.json.Value, schema: std.json.Value, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            kinds.push(s)
+        } else if tv.is_array() {
+            for item in list_items(tv.to_owned()) {
+                if item.as_str() is .Some(s) { kinds.push(s) }
+            }
+        }
+    }
+    if !kinds.is_empty() {
+        let ok_kind = false
+        for k in kinds {
+            if schema_is_kind(value, k) { ok_kind = true }
+        }
+        if !ok_kind {
+            out.push("$at is ${py_type_name(value)}, not ${std.text.join(kinds, " or ")}")
+            return out
+        }
+    }
+    if schema.get_view("const") is .Some(cv) {
+        let c = cv.to_owned()
+        if !json_eq(value, c) { out.push("$at is not ${py_repr(c)}") }
+    }
+    if schema.get_view("enum") is .Some(ev) {
+        let items = list_items(ev.to_owned())
+        let matched = false
+        for item in items {
+            if json_eq(value, item) { matched = true }
+        }
+        if !matched {
+            out.push("$at is ${py_repr(value)}, not one of ${json_dumps(ev.to_owned())}")
+        }
+    }
+    for word in ["anyOf", "oneOf"] {
+        if schema.get_view(word) is .Some(ov) {
+            let opts = list_items(ov.to_owned())
+            let tries: Vec<Vec<str>> = []
+            let all_bad = true
+            for opt in opts {
+                let res = schema_faults(value, opt, at)
+                if res.is_empty() { all_bad = false }
+                tries.push(res)
+            }
+            if !tries.is_empty() && all_bad {
+                let parts: Vec<str> = []
+                for t in tries {
+                    let lim = if t.len() < 3 { t.len() } else { 3 }
+                    parts.push(std.text.join(t.slice(0, lim), "; "))
+                }
+                out.push("$at fits no option: ${std.text.join(parts, " | ")}")
+            }
+        }
+    }
+    if value.as_str() is .Some(s) {
+        if schema.get_view("pattern") is .Some(pv) {
+            if pv.as_str() is .Some(pat) {
+                if !regex_search(pat, s) { out.push("$at does not match $pat") }
+            }
+        }
+    }
+    if val_f64_opt(value) is .Some(num) {
+        let min_v = match schema.get_view("minimum") {
+            .Some(mv) => val_f64_opt(mv.to_owned()) ?? num,
+            .None => num,
+        }
+        let max_v = match schema.get_view("maximum") {
+            .Some(mv) => val_f64_opt(mv.to_owned()) ?? num,
+            .None => num,
+        }
+        if num < min_v || num > max_v { out.push("$at is out of range") }
+    }
+    if value.is_object() {
+        let vm = obj_map(value)
+        let known = match schema.get_view("properties") {
+            .Some(pv) => obj_map(pv.to_owned()),
+            .None => Map.new<str, std.json.Value>(),
+        }
+        if schema.get_view("required") is .Some(rv) {
+            for ritem in list_items(rv.to_owned()) {
+                if ritem.as_str() is .Some(req) {
+                    if !vm.contains(req) { out.push("$at lacks $req") }
+                }
+            }
+        }
+        let add_prop: Option<std.json.Value> = match schema.get_view("additionalProperties") {
+            .Some(ap) => .Some(ap.to_owned()),
+            .None => .None,
+        }
+        for name in vm.keys_view() {
+            let .Some(item) = vm.get_view(name) else { continue }
+            if known.get_view(name) is .Some(sub_schema) {
+                for f in schema_faults(item.to_owned(), sub_schema.to_owned(), "$at.$name") {
+                    out.push(f.clone())
+                }
+            } else if add_prop is .Some(ap) {
+                if ap.as_bool() == Option<bool>.Some(false) {
+                    out.push("$at has an unknown member $name")
+                } else if ap.is_object() {
+                    for f in schema_faults(item.to_owned(), ap, "$at.$name") {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    if value.is_array() {
+        if schema.get_view("items") is .Some(iv) {
+            if iv.is_object() {
+                let isch = iv.to_owned()
+                let items = list_items(value)
+                for i in 0..items.len() {
+                    for f in schema_faults(items[i], isch, "$at[$i]") {
+                        out.push(f.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn lstrip_dots(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bs.len() && bs[i] == 46 { i += 1 }
+    s[i..s.len()].clone()
+}
+
+pub fn schema_members(value: std.json.Value, schema: std.json.Value, at: str) -> Set<str> {
+    let known = Map.new<str, std.json.Value>()
+    let parts: Vec<std.json.Value> = [schema.clone()]
+    for word in ["anyOf", "oneOf"] {
+        if schema.get_view(word) is .Some(ov) {
+            for item in list_items(ov.to_owned()) { parts.push(item.clone()) }
+        }
+    }
+    for part in parts {
+        if part.get_view("properties") is .Some(pv) {
+            let pm = obj_map(pv.to_owned())
+            for k in pm.keys_view() {
+                if pm.get_view(k) is .Some(sub) { known.insert(k.clone(), sub.to_owned()) }
+            }
+        }
+    }
+    let out = Set.new<str>()
+    if value.is_object() {
+        let vm = obj_map(value)
+        for name in vm.keys_view() {
+            let .Some(item) = vm.get_view(name) else { continue }
+            if known.get_view(name) is .Some(sub_schema) {
+                if !item.is_null() {
+                    let next_at = "$at.$name"
+                    let _ = out.insert(lstrip_dots(next_at))
+                    for sub in schema_members(item.to_owned(), sub_schema.to_owned(), next_at).items_view() {
+                        let _ = out.insert(lstrip_dots(sub))
+                    }
+                }
+            }
+        }
+    }
+    if value.is_array() {
+        if schema.get_view("items") is .Some(iv) {
+            if iv.is_object() {
+                let isch = iv.to_owned()
+                for item in list_items(value) {
+                    for sub in schema_members(item, isch, "${at}[]").items_view() {
+                        let _ = out.insert(lstrip_dots(sub))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Part 4: Reply & log matching (tests/vm/guest/match.py)
+// ============================================================================
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn is_coord_key(k: str) -> bool {
+    if k == "x" || k == "y" { return true }
+    let bs = std.bytes.of_str(k)
+    let n = bs.len()
+    if n < 3 { return false }
+    let last = bs[n - 1]
+    if last != 120 && last != 121 { return false }
+    if bs[n - 2] != 95 { return false }
+    for i in 0..(n - 2) {
+        if !is_word_byte(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn is_quiet_kind(kind: str) -> bool {
+    match kind {
+        "control" | "window" | "app" | "menu" => true,
+        _ => false,
+    }
+}
+
+priv fn is_quiet_event(kind: str, event: str) -> bool {
+    match kind {
+        "control" => match event { "focus" | "enter" | "leave" | "move" | "up" => true, _ => false },
+        "window" => match event { "key" | "resign_key" | "main" | "resign_main" | "visible" | "hidden" => true, _ => false },
+        "app" => match event { "ready" | "loaded" | "places" | "page" | "active" | "inactive" => true, _ => false },
+        "menu" => event == "read",
+        _ => false,
+    }
+}
+
+pub fn meets(value: std.json.Value, wanted: std.json.Value) -> bool {
+    if wanted.is_array() && !json_eq(value, wanted) {
+        for w in list_items(wanted) {
+            if meets(value, w) { return true }
+        }
+        return false
+    }
+    if wanted.as_str() is .Some(ws) {
+        if ws.starts_with("~") {
+            let pat = ws[1..ws.len()]
+            let hay = match value.as_str() {
+                .Some(s) => s,
+                .None => json_dumps(value),
+            }
+            return regex_search(pat, hay)
+        }
+    }
+    json_eq(value, wanted)
+}
+
+pub fn fits(line: std.json.Value, wanted: std.json.Value) -> bool {
+    let wm = obj_map(wanted)
+    for k in wm.keys_view() {
+        if k == "many" { continue }
+        let .Some(wv) = wm.get_view(k) else { continue }
+        let lv = match line.get_view(k) {
+            .Some(v) => v.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if is_coord_key(k) && !wv.is_null() {
+            let .Some(lf) = val_f64_opt(lv) else { return false }
+            let .Some(wf) = val_f64_opt(wv.to_owned()) else { return false }
+            if std.f64.abs(lf - wf) > 1.0 { return false }
+        } else if !meets(lv, wv.to_owned()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn frame_wh(line: std.json.Value) -> (f64, f64) {
+    if line.get_view("frame") is .Some(fv) {
+        let items = list_items(fv.to_owned())
+        if items.len() >= 4 {
+            return (val_f64_opt(items[2]) ?? 0.0, val_f64_opt(items[3]) ?? 0.0)
+        }
+    }
+    (0.0, 0.0)
+}
+
+pub fn is_log_effect(line: std.json.Value) -> bool {
+    let kind = val_str(line, "kind")
+    let event = val_str(line, "event")
+    let win = val_str(line, "window")
+    let untitled = kind == "window" && win.is_empty()
+    let (fw, fh) = frame_wh(line)
+    let hidden = untitled && (event == "move" || event == "resize" || (event == "close" && (fh == 30.0 || (fw == 500.0 && fh == 500.0))))
+    is_quiet_kind(kind) && !is_quiet_event(kind, event) && !hidden
+}
+
+pub fn is_title_bar_line(line: std.json.Value) -> bool {
+    let kind = val_str(line, "kind")
+    let win = val_str(line, "window")
+    let (fw, fh) = frame_wh(line)
+    kind == "window" && win == "Window" && fw == 66.0 && fh == 20.0
+}
+
+priv struct MatchPlace {
+    here: u64,
+    has_inside: bool,
+    inside: Vec<MatchPlace>,
+}
+
+priv fn match_place_start() -> MatchPlace {
+    MatchPlace { here: 0, has_inside: false, inside: [] }
+}
+
+priv fn match_place_eq(a: MatchPlace, b: MatchPlace) -> bool {
+    if a.here != b.here || a.has_inside != b.has_inside || a.inside.len() != b.inside.len() { return false }
+    for i in 0..a.inside.len() {
+        if !match_place_eq(a.inside[i], b.inside[i]) { return false }
+    }
+    true
+}
+
+priv fn is_many_item(item: std.json.Value) -> bool {
+    val_bool(item, "many", false)
+}
+
+priv fn missing_wanted(wanted: Vec<std.json.Value>, at: MatchPlace) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if at.here >= wanted.len() { return out }
+    for n in 0..(wanted.len() - at.here) {
+        let item = wanted[at.here + n].clone()
+        if item.get_view("mixed") is .Some(mv) {
+            let rows = list_items(mv.to_owned())
+            for k in 0..rows.len() {
+                let row = list_items(rows[k])
+                let sub_place = if at.has_inside && n == 0 && k < at.inside.len() {
+                    at.inside[k].clone()
+                } else {
+                    match_place_start()
+                }
+                for w in missing_wanted(row, sub_place) { out.push(w.clone()) }
+            }
+        } else {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn taken_step(line: std.json.Value, wanted: Vec<std.json.Value>, at: MatchPlace) -> Option<MatchPlace> {
+    let here = at.here
+    if here < wanted.len() {
+        if wanted[here].get_view("mixed") is .Some(mv) {
+            let raw_rows = list_items(mv.to_owned())
+            let rows: Vec<Vec<std.json.Value>> = []
+            for r in raw_rows { rows.push(list_items(r)) }
+            let inside: Vec<MatchPlace> = if at.has_inside {
+                at.inside.clone()
+            } else {
+                let init: Vec<MatchPlace> = []
+                for _ in 0..rows.len() { init.push(match_place_start()) }
+                init
+            }
+            let steps: Vec<Option<MatchPlace>> = []
+            for i in 0..rows.len() { steps.push(taken_step(line, rows[i], inside[i])) }
+            let best: Option<u64> = .None
+            for n in 0..steps.len() {
+                if steps[n] is .Some(st) {
+                    if !match_place_eq(st, inside[n]) {
+                        best = .Some(n)
+                        break
+                    }
+                    if best.is_none() { best = .Some(n) }
+                }
+            }
+            if best is .Some(bi) {
+                let next_inside: Vec<MatchPlace> = []
+                for i in 0..inside.len() {
+                    if i == bi {
+                        if steps[i] is .Some(st) { next_inside.push(st.clone()) } else { next_inside.push(inside[i].clone()) }
+                    } else {
+                        next_inside.push(inside[i].clone())
+                    }
+                }
+                return .Some(MatchPlace { here: here, has_inside: true, inside: next_inside })
+            }
+            let done = true
+            for i in 0..rows.len() {
+                for w in missing_wanted(rows[i], inside[i]) {
+                    if !is_many_item(w) { done = false }
+                }
+            }
+            if done {
+                return taken_step(line, wanted, MatchPlace { here: here + 1, has_inside: false, inside: [] })
+            }
+            return .None
+        }
+    }
+    let many = here < wanted.len() && is_many_item(wanted[here])
+    let after = here + (if many { 1 } else { 0 })
+    if after < wanted.len() && fits(line, wanted[after]) {
+        return .Some(MatchPlace { here: after + 1, has_inside: false, inside: [] })
+    }
+    if many && fits(line, wanted[here]) {
+        return .Some(at.clone())
+    }
+    .None
+}
+
+pub fn compared(lines: Vec<std.json.Value>, wanted: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<std.json.Value>) {
+    let extra: Vec<std.json.Value> = []
+    let at = match_place_start()
+    for line in lines {
+        if taken_step(line, wanted, at) is .Some(step) {
+            at = step
+        } else if is_log_effect(line) && !is_title_bar_line(line) {
+            extra.push(line.clone())
+        }
+    }
+    let miss: Vec<std.json.Value> = []
+    for w in missing_wanted(wanted, at) {
+        if !is_many_item(w) { miss.push(w.clone()) }
+    }
+    (extra, miss)
+}
+
+pub fn brief_line(line: std.json.Value) -> std.json.Value {
+    let skip = Set.new<str>()
+    for k in ["seq", "time_ms", "pid", "window_id", "kind"] { let _ = skip.insert(k.clone()) }
+    without_keys(line, skip)
+}
+
+priv struct NameScan {
+    end: u64,
+    key: str,
+    op: u8,
+    delta: i64,
+}
+
+priv fn scan_name_at(s: str, bs: [u8], pos: u64) -> Option<NameScan> {
+    let n = bs.len()
+    if pos + 1 >= n || bs[pos] != 36 { return .None }
+    let c1 = bs[pos + 1]
+    if !((c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122)) { return .None }
+    let i = pos + 2
+    while i < n && is_word_byte(bs[i]) { i += 1 }
+    if i < n && bs[i] == 46 {
+        let j = i + 1
+        while j < n && (is_word_byte(bs[j]) || bs[j] == 45) { j += 1 }
+        if j > i + 1 && j < n && bs[j] == 46 {
+            i = j
+            if i + 1 < n && is_word_byte(bs[i + 1]) {
+                i += 2
+                while i < n && is_word_byte(bs[i]) { i += 1 }
+            }
+        } else if i + 1 < n && is_word_byte(bs[i + 1]) {
+            i += 2
+            while i < n && is_word_byte(bs[i]) { i += 1 }
+        }
+    }
+    let key = s[pos + 1..i].clone()
+    let op: u8 = 0
+    let delta: i64 = 0
+    if i + 1 < n && (bs[i] == 43 || bs[i] == 45) && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
+        op = bs[i]
+        let ds = i + 1
+        let de = ds
+        while de < n && bs[de] >= 48 && bs[de] <= 57 { de += 1 }
+        delta = std.num.parse_i64(s[ds..de]) catch {
+            std.Malformed => 0,
+            std.Overflow => 0,
+        }
+        i = de
+    }
+    .Some(NameScan { end: i, key: key, op: op, delta: delta })
+}
+
+priv fn apply_name_scan(m: NameScan, names: Map<str, std.json.Value>) -> std.json.Value {
+    let base = names.lookup(m.key) ?? std.json.Value.Null
+    if m.op == 0 { return base }
+    let signed = if m.op == 45 { -m.delta } else { m.delta }
+    if base is .Number { value } {
+        if !is_json_float_text(value.text) {
+            let iv = std.num.parse_i64(value.text) catch {
+                std.Malformed => return base,
+                std.Overflow => return base,
+            }
+            return json_i64(iv + signed)
+        }
+        let fv = std.num.parse_f64(value.text) catch { std.Malformed => return base }
+        return json_f64(fv + signed.to_f64())
+    }
+    base
+}
+
+pub fn fill_value(thing: std.json.Value, names: Map<str, std.json.Value>) -> std.json.Value {
+    match thing {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let fk = fill_value(json_str(keys[i]), names)
+                nk.push(py_str(fk))
+                nv.push(fill_value(values[i], names))
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() { ni.push(fill_value(items[i], names)) }
+            std.json.Value.List { items: ni.items }
+        }
+        .Str { value } => {
+            let bs = std.bytes.of_str(value)
+            let n = bs.len()
+            if n > 0 && bs[0] == 36 {
+                if scan_name_at(value, bs, 0) is .Some(m) {
+                    if m.end == n { return apply_name_scan(m, names) }
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < n {
+                if bs[i] == 36 {
+                    if scan_name_at(value, bs, i) is .Some(m) {
+                        out.push_str(py_str(apply_name_scan(m, names)))
+                        i = m.end
+                        continue
+                    }
+                }
+                out.push_byte(bs[i])
+                i += 1
+            }
+            let text = out.to_str() catch { std.Malformed => value.clone() }
+            json_str(text)
+        }
+        _ => thing.clone(),
+    }
+}
+
+priv fn reach_steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(path)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 46 { i += 1; continue }
+        if bs[i] == 91 {
+            let start = i
+            i += 1
+            while i < n && bs[i] != 93 { i += 1 }
+            if i < n { i += 1 }
+            out.push(path[start..i].clone())
+        } else {
+            let start = i
+            while i < n && bs[i] != 46 && bs[i] != 91 { i += 1 }
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_empty_helper_win(item: std.json.Value) -> bool {
+    if !item.is_object() { return false }
+    let title = match item.get_view("title") {
+        .Some(tv) => match tv.as_str() { .Some(s) => s, .None => return false },
+        .None => return false,
+    }
+    if !title.is_empty() { return false }
+    let bounds = match item.get_view("bounds") {
+        .Some(bv) => if bv.is_object() { bv.to_owned() } else { return false },
+        .None => return false,
+    }
+    val_f64(bounds, "width", 0.0) == 0.0 && val_f64(bounds, "height", 0.0) == 0.0
+}
+
+pub fn reach(data: std.json.Value, path: str) -> std.json.Value {
+    let cur = data.clone()
+    for step in reach_steps(path) {
+        if step.starts_with("[") && step.ends_with("]") {
+            let inner = step[1..step.len() - 1]
+            let eq_pos = inner.find("=") catch { NotFound => inner.len() }
+            let key = inner[0..eq_pos]
+            let wanted = if eq_pos < inner.len() { inner[eq_pos + 1..inner.len()] } else { "" }
+            let found = std.json.Value.Null
+            if cur.is_array() {
+                for item in list_items(cur) {
+                    let actual = match item.get_view(key) {
+                        .Some(v) => py_str(v.to_owned()),
+                        .None => "None",
+                    }
+                    if actual == wanted { found = item.clone(); break }
+                }
+            }
+            cur = found
+        } else if cur.is_array() && step == "sorted" {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for item in list_items(cur) {
+                if !is_empty_helper_win(item) {
+                    pairs.push((json_dumps(item), item.clone()))
+                }
+            }
+            pairs.sort_by({ a, b =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            })
+            let sorted_items: Vec<std.json.Value> = []
+            for p in pairs { sorted_items.push(p.1.clone()) }
+            cur = json_list(sorted_items)
+        } else if cur.is_array() {
+            let idx = std.num.parse_u64(step) catch {
+                std.Malformed => { cur = .Null; continue },
+                std.Overflow => { cur = .Null; continue },
+            }
+            let items = list_items(cur)
+            cur = if idx < items.len() { items[idx].clone() } else { .Null }
+        } else if cur.is_object() {
+            cur = match cur.get_view(step) {
+                .Some(v) => v.to_owned(),
+                .None => .Null,
+            }
+        } else {
+            cur = .Null
+        }
+    }
+    cur
+}
+
+pub fn reply_text(reply: std.json.Value) -> str {
+    let texts: Vec<str> = []
+    if reply.get_view("content") is .Some(cv) {
+        for c in list_items(cv.to_owned()) {
+            texts.push(val_str(c, "text"))
+        }
+    }
+    std.text.join(texts, "\n")
+}
+
+pub fn reply_image_b64(reply: std.json.Value) -> Option<str> {
+    if reply.get_view("content") is .Some(cv) {
+        for c in list_items(cv.to_owned()) {
+            if val_str(c, "type") == "image" {
+                let d = val_str(c, "data")
+                if !d.is_empty() { return .Some(d) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn told(reply: std.json.Value) -> std.json.Value {
+    if reply.get_view("structuredContent") is .Some(sc) {
+        return sc.to_owned()
+    }
+    let texts: Vec<str> = []
+    let pictures: i64 = 0
+    if reply.get_view("content") is .Some(cv) {
+        for c in list_items(cv.to_owned()) {
+            texts.push(val_str(c, "text"))
+            if val_str(c, "type") == "image" { pictures += 1 }
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    let view_val = std.json.Value.Null
+    let view_re = regex.Matcher.compile("^(?:View|.*Current view) (\\d+)", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => {
+            let out_m = Map.new<str, std.json.Value>()
+            out_m.insert("text", json_str(text))
+            out_m.insert("view", .Null)
+            out_m.insert("pictures", json_i64(pictures))
+            return obj_from_map(out_m)
+        }
+    }
+    for line in text.split("\n") {
+        if view_re.captures(line) is .Some(cap) {
+            if cap.text(line, 1) is .Some(num_s) {
+                let parsed_n: Option<i64> = try std.num.parse_i64(num_s)
+                if parsed_n is .Some(n) { view_val = json_i64(n) }
+            }
+        }
+    }
+    let out_m = Map.new<str, std.json.Value>()
+    if reply.get_view("_meta") is .Some(mv) {
+        let meta_m = obj_map(mv.to_owned())
+        for k in meta_m.keys_view() {
+            if k.ends_with("blood-drive/turn") {
+                if meta_m.get_view(k) is .Some(nv) {
+                    let note_m = obj_map(nv.to_owned())
+                    for nk in note_m.keys_view() {
+                        if note_m.get_view(nk) is .Some(val) { out_m.insert(nk.clone(), val.to_owned()) }
+                    }
+                }
+                break
+            }
+        }
+    }
+    out_m.insert("text", json_str(text))
+    out_m.insert("view", view_val)
+    out_m.insert("pictures", json_i64(pictures))
+    obj_from_map(out_m)
+}
+
+pub fn is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0,
+        .Str { value } => !value.is_empty(),
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+pub fn refusal(data: std.json.Value) -> std.json.Value {
+    let inner = reach(data, "refusal.code")
+    let has_code = match data.get_view("code") {
+        .Some(cv) => is_truthy(cv.to_owned()),
+        .None => false,
+    }
+    if is_truthy(inner) && !has_code {
+        let m = obj_map(data)
+        m.insert("code", inner)
+        return obj_from_map(m)
+    }
+    data.clone()
+}
+
+pub fn unsent(calls: Vec<std.json.Value>, answered: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if answered >= calls.len() { return out }
+    for i in answered..calls.len() {
+        if val_str(calls[i], "tool") == "set_config" { out.push(calls[i].clone()) }
+    }
+    out
+}
+
+pub fn scrub(thing: std.json.Value, names: Map<str, std.json.Value>) -> std.json.Value {
+    match thing {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                nk.push(keys[i].clone())
+                nv.push(scrub(values[i], names))
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() { ni.push(scrub(items[i], names)) }
+            std.json.Value.List { items: ni.items }
+        }
+        .Str { value } => {
+            let s = regex_replace_all("\\n\\W*PARTIAL TREE:[^\\n]*\\n?", value, "\nPARTIAL TREE")
+            s = regex_replace_all("\\n\\W*\\d+ row\\(s\\) scrolled out of view are not listed\\.[^\\n]*\\n?", s, "\nPARTIAL TREE")
+            s = regex_replace_all("\\bs[0-9a-f]{8}\\b", s, "SNAPSHOT")
+            s = regex_replace_all("\\(menus collapsed:[^)]*\\)", s, "(menus collapsed)")
+            json_str(s)
+        }
+        _ => {
+            if thing.as_bool() == Option<bool>.Some(true) { return thing.clone() }
+            for k in names.keys_view() {
+                if k.ends_with(".pid") || k.ends_with(".window") {
+                    if names.get_view(k) is .Some(v) {
+                        if json_eq(v.to_owned(), thing) { return json_str(k) }
+                    }
+                }
+            }
+            thing.clone()
+        }
+    }
+}
+
+priv fn plain_watch_line(line: str) -> str {
+    let head = match try line.find(" menu of ") {
+        .Ok(pos) => line[0..pos].clone(),
+        .Err(_) => line.clone(),
+    }
+    regex_replace_all(" window=\\S+", head, "")
+}
+
+pub fn strayed(first: str, seen: Vec<(f64, str)>, returns: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let since: Option<f64> = .None
+    let plain_first = plain_watch_line(first)
+    for i in 0..seen.len() {
+        let (at, line) = seen[i].clone()
+        if line == first { since = .None; continue }
+        let s_at = match since {
+            .Some(s) => s,
+            .None => { since = .Some(at); at }
+        }
+        let back: Option<f64> = .None
+        for j in 0..seen.len() {
+            let (t, l) = seen[j].clone()
+            if t >= at && l == first { back = .Some(t); break }
+        }
+        let excused = if returns && plain_watch_line(line) == plain_first {
+            match back {
+                .Some(bt) => bt != 0.0 && (bt - s_at) <= 0.5,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !excused { out.push(line) }
+    }
+    out
+}
+
+// ============================================================================
+// Part 5: Cursor visual look analysis (tests/vm/guest/look.py)
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub struct Rgb {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+}
+
+pub const BLOOD_RGB: Rgb = Rgb { r: 211, g: 10, b: 30 }
+pub const SHADE_RGB: Rgb = Rgb { r: 142, g: 4, b: 32 }
+priv const LOOK_FAINT: f64 = 0.03
+priv const LOOK_CLEAR: f64 = 0.5
+priv const LOOK_UPRIGHT: f64 = -40.0
+priv const LOOK_MIDDLE_X: f64 = 8.7
+priv const LOOK_MIDDLE_Y: f64 = 10.3
+
+pub struct Bitmap {
+    pub raw: Vec<u8>,
+    pub start: u64,
+    pub width: i64,
+    pub height: i64,
+    pub upward: bool,
+    pub step: u64,
+    pub stride: u64,
+}
+
+priv fn u16_le(raw: [u8], at: u64) -> u64 {
+    raw[at].to_u64() | (raw[at + 1].to_u64() << 8)
+}
+
+priv fn u32_le(raw: [u8], at: u64) -> u64 {
+    raw[at].to_u64() | (raw[at + 1].to_u64() << 8) | (raw[at + 2].to_u64() << 16) | (raw[at + 3].to_u64() << 24)
+}
+
+priv fn i32_le(raw: [u8], at: u64) -> i64 {
+    let u = u32_le(raw, at)
+    if u >= 2147483648 { u.to_i64() - 4294967296 } else { u.to_i64() }
+}
+
+pub fn Bitmap.from_bytes(move raw: Vec<u8>) -> Bitmap {
+    let start = u32_le(raw.view_of(), 10)
+    let width = i32_le(raw.view_of(), 18)
+    let high = i32_le(raw.view_of(), 22)
+    let bits = u16_le(raw.view_of(), 28)
+    let height = if high < 0 { -high } else { high }
+    let upward = high > 0
+    let step = bits / 8
+    let stride = ((width.to_u64() * step + 3) / 4) * 4
+    Bitmap { raw: raw, start: start, width: width, height: height, upward: upward, step: step, stride: stride }
+}
+
+/// Constructs a top-down 4-byte BGRX bitmap from raw pixels (matches stage.Pixels).
+pub fn Bitmap.from_bgrx(move raw: Vec<u8>, width: i64, height: i64) -> Bitmap {
+    Bitmap { raw: raw, start: 0, width: width, height: height, upward: false, step: 4, stride: width.to_u64() * 4 }
+}
+
+priv fn bmp_row_offset(b: Bitmap, y: i64) -> u64 {
+    let row_idx = if b.upward { b.height - 1 - y } else { y }
+    b.start + row_idx.to_u64() * b.stride
+}
+
+pub fn Bitmap.at(b: Bitmap, x: i64, y: i64) -> Rgb {
+    if x < 0 || x >= b.width || y < 0 || y >= b.height {
+        return Rgb { r: -999, g: -999, b: -999 }
+    }
+    let off = bmp_row_offset(b, y) + x.to_u64() * b.step
+    if off + 2 >= b.raw.len() {
+        return Rgb { r: -999, g: -999, b: -999 }
+    }
+    Rgb { r: b.raw[off + 2].to_i64(), g: b.raw[off + 1].to_i64(), b: b.raw[off].to_i64() }
+}
+
+pub fn rgb_to_hex(c: Rgb) -> str {
+    if c.r < 0 || c.g < 0 || c.b < 0 { return "outside" }
+    let bs: Vec<u8> = [c.r.to_u8(), c.g.to_u8(), c.b.to_u8()]
+    "#${std.enc.hex_str(bs.view_of())}"
+}
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn apart(one: Rgb, other: Rgb) -> i64 {
+    let dr = abs_i64(one.r - other.r)
+    let dg = abs_i64(one.g - other.g)
+    let db = abs_i64(one.b - other.b)
+    let m = if dr >= dg { dr } else { dg }
+    if m >= db { m } else { db }
+}
+
+priv fn parse_hex_byte(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() { return .None }
+    let v = std.num.parse_i64_radix(s[at..at + 2], 16) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    .Some(v)
+}
+
+pub fn alike_hex(one: str, other: str) -> bool {
+    if !one.starts_with("#") || !other.starts_with("#") { return false }
+    for idx in [1u64, 3, 5] {
+        let .Some(a) = parse_hex_byte(one, idx) else { return false }
+        let .Some(b) = parse_hex_byte(other, idx) else { return false }
+        if abs_i64(a - b) >= 48 { return false }
+    }
+    true
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct LookPt { x: i64, y: i64 }
+
+@derive(Copy)
+priv struct ChangedPx { pt: LookPt, now: Rgb, old: Rgb }
+
+priv fn bmp_changed(now: Bitmap, rest: Bitmap) -> Vec<ChangedPx> {
+    let out: Vec<ChangedPx> = []
+    let row_bytes = now.width.to_u64() * now.step
+    for y in 0..now.height {
+        let noff = bmp_row_offset(now, y)
+        let roff = bmp_row_offset(rest, y)
+        let same = for k in 0..row_bytes {
+            if now.raw[noff + k] != rest.raw[roff + k] { break false }
+        } else {
+            true
+        }
+        if same { continue }
+        let x: i64 = 0
+        while x < now.width {
+            let p = x.to_u64() * now.step
+            let nb = now.raw[noff + p]
+            let ng = now.raw[noff + p + 1]
+            let nr = now.raw[noff + p + 2]
+            let ob = rest.raw[roff + p]
+            let og = rest.raw[roff + p + 1]
+            let or_ = rest.raw[roff + p + 2]
+            if nb != ob || ng != og || nr != or_ {
+                out.push(ChangedPx {
+                    pt: LookPt { x: x, y: y },
+                    now: Rgb { r: nr.to_i64(), g: ng.to_i64(), b: nb.to_i64() },
+                    old: Rgb { r: or_.to_i64(), g: og.to_i64(), b: ob.to_i64() },
+                })
+            }
+            x += 1
+        }
+    }
+    out
+}
+
+priv fn share_of_blood(color: Rgb, ground: Rgb) -> f64 {
+    let cs = [color.r, color.g, color.b]
+    let gs = [ground.r, ground.g, ground.b]
+    let bs = [BLOOD_RGB.r, BLOOD_RGB.g, BLOOD_RGB.b]
+    let shares: Vec<f64> = []
+    let close_ok = true
+    for i in 0..3 {
+        if abs_i64(bs[i] - gs[i]) > 40 {
+            shares.push((cs[i] - gs[i]).to_f64() / (bs[i] - gs[i]).to_f64())
+        } else if abs_i64(cs[i] - gs[i]) >= 24 {
+            close_ok = false
+        }
+    }
+    if shares.is_empty() || !close_ok { return 0.0 }
+    let lo = shares[0]
+    let hi = shares[0]
+    let sum = 0.0
+    for s in shares {
+        if s < lo { lo = s }
+        if s > hi { hi = s }
+        sum += s
+    }
+    if hi - lo < 0.06 { sum / shares.len().to_f64() } else { 0.0 }
+}
+
+priv fn look_pieces(points: Vec<LookPt>) -> Vec<Vec<LookPt>> {
+    let left = Set.new<LookPt>()
+    for p in points { let _ = left.insert(p) }
+    let out: Vec<Vec<LookPt>> = []
+    for seed in points {
+        if !left.contains(seed) { continue }
+        let _ = left.remove(seed)
+        let todo: Vec<LookPt> = [seed]
+        let group: Vec<LookPt> = []
+        while !todo.is_empty() {
+            let cur = todo.pop() catch { NotFound => break }
+            group.push(cur)
+            for dx in [-1i64, 0, 1] {
+                for dy in [-1i64, 0, 1] {
+                    let near = LookPt { x: cur.x + dx, y: cur.y + dy }
+                    if left.remove(near) { todo.push(near) }
+                }
+            }
+        }
+        out.push(group)
+    }
+    out
+}
+
+priv fn look_away_rect(points: Vec<LookPt>, left: i64, top: i64, right: i64, bottom: i64, least: i64) -> bool {
+    for p in points {
+        let d1 = left - p.x
+        let d2 = p.x - right
+        let d3 = top - p.y
+        let d4 = p.y - bottom
+        let m1 = if d1 >= d2 { d1 } else { d2 }
+        let m2 = if d3 >= d4 { d3 } else { d4 }
+        let m = if m1 >= m2 { m1 } else { m2 }
+        if m < least { return false }
+    }
+    true
+}
+
+priv fn look_body(picture: Bitmap, points: Vec<LookPt>) -> Vec<LookPt> {
+    let out: Vec<LookPt> = []
+    for p in points {
+        let col = picture.at(p.x, p.y)
+        let d1 = apart(col, BLOOD_RGB)
+        let d2 = apart(col, SHADE_RGB)
+        let m = if d1 <= d2 { d1 } else { d2 }
+        if m < 60 { out.push(p) }
+    }
+    out
+}
+
+priv fn look_middle(points: Vec<LookPt>) -> (f64, f64) {
+    let sx: i64 = 0
+    let sy: i64 = 0
+    for p in points { sx += p.x; sy += p.y }
+    let n = points.len().to_f64()
+    (sx.to_f64() / n, sy.to_f64() / n)
+}
+
+priv fn look_drop_at(picture: Bitmap, tip_x: i64, tip_y: i64, near: Vec<LookPt>) -> Vec<LookPt> {
+    let px = tip_x.to_f64() + LOOK_MIDDLE_X
+    let py = tip_y.to_f64() + LOOK_MIDDLE_Y
+    let groups = look_pieces(look_body(picture, near))
+    if groups.is_empty() { return [] }
+    let best_i: u64 = 0
+    let (mx0, my0) = look_middle(groups[0])
+    let best_d = std.f64.hypot(mx0 - px, my0 - py)
+    for i in 1..groups.len() {
+        let (mx, my) = look_middle(groups[i])
+        let d = std.f64.hypot(mx - px, my - py)
+        if d < best_d { best_d = d; best_i = i }
+    }
+    groups[best_i].clone()
+}
+
+priv fn look_turned(picture: Bitmap, rest: Bitmap, tip_x: i64, tip_y: i64) -> Option<f64> {
+    let away_pts: Vec<LookPt> = []
+    for ch in bmp_changed(picture, rest) {
+        let dx = abs_i64(ch.pt.x - tip_x)
+        let dy = abs_i64(ch.pt.y - tip_y)
+        let m = if dx >= dy { dx } else { dy }
+        if m >= 40 { away_pts.push(ch.pt) }
+    }
+    let groups = look_pieces(look_body(picture, away_pts))
+    if groups.is_empty() { return .None }
+    let best_i: u64 = 0
+    for i in 1..groups.len() {
+        if groups[i].len() > groups[best_i].len() { best_i = i }
+    }
+    let drop = groups[best_i].clone()
+    if drop.len() < 120 { return .None }
+    let (mx, my) = look_middle(drop)
+    let far = 0.0
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far { far = d }
+    }
+    let tips: Vec<LookPt> = []
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far - 1.5 { tips.push(p) }
+    }
+    let (tx, ty) = look_middle(tips)
+    let deg = std.f64.atan2(tx - mx, my - ty) * 180.0 / std.f64.PI
+    .Some(std.f64.rem_euclid(deg - LOOK_UPRIGHT + 180.0, 360.0) - 180.0)
+}
+
+pub fn look_on_way(pictures: Vec<Bitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let out = Set.new<str>()
+    if pictures.len() < 2 { return out }
+    let rest = pictures[pictures.len() - 1].clone()
+    let turns: Vec<f64> = []
+    for i in 0..(pictures.len() - 1) {
+        if look_turned(pictures[i], rest, tip_x, tip_y) is .Some(t) { turns.push(std.f64.abs(t)) }
+    }
+    if turns.len() <= 1 { return out }
+    turns.sort_by({ a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } })
+    let most = turns[1]
+    if most > 45.0 {
+        let _ = out.insert("heading")
+    } else if most > 6.0 {
+        let _ = out.insert("lean")
+    }
+    out
+}
+
+pub fn look_at_rest(pictures: Vec<Bitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let found = Set.new<str>()
+    if pictures.is_empty() { return found }
+    let near: Vec<LookPt> = []
+    let dx: i64 = -16
+    while dx < 40 {
+        let dy: i64 = -10
+        while dy < 38 {
+            near.push(LookPt { x: tip_x + dx, y: tip_y + dy })
+            dy += 1
+        }
+        dx += 1
+    }
+    let ground = pictures[0].at(tip_x - 40, tip_y)
+    let halo_ok = true
+    for a_deg in [-40.0f64, 0.0, 90.0, 140.0] {
+        let rad = a_deg * std.f64.PI / 180.0
+        let ca = std.f64.cos(rad)
+        let sa = std.f64.sin(rad)
+        let dir_ok = for r in 13..19 {
+            let rf = r.to_f64()
+            let px = tip_x + std.f64.round_ties_even(LOOK_MIDDLE_X + rf * ca).to_i64()
+            let py = tip_y + std.f64.round_ties_even(LOOK_MIDDLE_Y + rf * sa).to_i64()
+            let sh = share_of_blood(pictures[0].at(px, py), ground)
+            if sh > 0.06 && sh < LOOK_CLEAR { break true }
+        } else {
+            false
+        }
+        if !dir_ok { halo_ok = false }
+    }
+    if halo_ok { let _ = found.insert("halo") }
+
+    let up_rad = LOOK_UPRIGHT * std.f64.PI / 180.0
+    let cu = std.f64.cos(up_rad)
+    let su = std.f64.sin(up_rad)
+    let min_side: f64 = 0.0
+    let max_side: f64 = 0.0
+    for i in 0..pictures.len() {
+        let grp = look_drop_at(pictures[i], tip_x, tip_y, near)
+        let (mx, my) = if grp.is_empty() { (0.0f64, 0.0f64) } else { look_middle(grp) }
+        let side = mx * cu + my * su
+        if i == 0 { min_side = side; max_side = side } else {
+            if side < min_side { min_side = side }
+            if side > max_side { max_side = side }
+        }
+    }
+    if max_side - min_side > 1.0f64 { let _ = found.insert("float") }
+    found
+}
+
+pub fn look_beats(pictures: Vec<Bitmap>, tip_x: i64, tip_y: i64) -> bool {
+    if pictures.len() < 2 { return false }
+    let first = pictures[0].clone()
+    for i in 1..pictures.len() {
+        let dx: i64 = -4
+        while dx < 28 {
+            let dy: i64 = -2
+            while dy < 28 {
+                if apart(first.at(tip_x + dx, tip_y + dy), pictures[i].at(tip_x + dx, tip_y + dy)) > 24 {
+                    return true
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+    false
+}
+
+pub fn look_effects(pictures: Vec<Bitmap>, tip_x: i64, tip_y: i64) -> Set<str> {
+    let found = Set.new<str>()
+    if pictures.len() < 2 { return found }
+    let rest = pictures[pictures.len() - 1].clone()
+    let ways: Vec<(f64, f64)> = [
+        (-1.0, 0.18), (-1.0, 0.0), (-0.98, -0.17), (-0.87, -0.5),
+        (-0.71, -0.71), (-0.5, -0.87), (-0.17, -0.98), (0.0, -1.0), (0.17, -0.98),
+    ]
+    let magnet_pts: Vec<(i64, i64)> = [
+        (-18, -8), (-18, 0), (-18, 8), (-8, -18), (0, -18), (8, -18), (18, -8),
+    ]
+    for pi in 0..(pictures.len() - 1) {
+        let p = pictures[pi].clone()
+        let ripple = for r in 5..16 {
+            let rf = r.to_f64()
+            let hits: u64 = 0
+            for w in ways {
+                let dx = std.f64.round_ties_even(rf * w.0).to_i64()
+                let dy = std.f64.round_ties_even(rf * w.1).to_i64()
+                if apart(p.at(tip_x + dx, tip_y + dy), rest.at(tip_x + dx, tip_y + dy)) > 24 { hits += 1 }
+            }
+            if hits >= ways.len() - 1 { break true }
+        } else {
+            false
+        }
+        if ripple { let _ = found.insert("ripple") }
+
+        let magnet = for mp in magnet_pts {
+            if apart(p.at(tip_x + mp.0, tip_y + mp.1), rest.at(tip_x + mp.0, tip_y + mp.1)) <= 24 { break false }
+        } else {
+            true
+        }
+        if magnet { let _ = found.insert("magnet") }
+
+        if apart(p.at(tip_x + 5, tip_y + 6), BLOOD_RGB) < 60 {
+            let low = p.at(tip_x + 12, tip_y + 15)
+            if apart(low, BLOOD_RGB) > 60 && apart(low, SHADE_RGB) > 60 { let _ = found.insert("squish") }
+        }
+
+        let diff = bmp_changed(p, rest)
+        let blood_far: Vec<LookPt> = []
+        let glow_count: u64 = 0
+        for ch in diff {
+            let near32 = abs_i64(ch.pt.x - tip_x) < 32 && abs_i64(ch.pt.y - tip_y) < 32
+            if !near32 && apart(ch.now, BLOOD_RGB) < 48 { blood_far.push(ch.pt) }
+            let near48 = abs_i64(ch.pt.x - tip_x) < 48 && abs_i64(ch.pt.y - tip_y) < 48
+            if !near48 {
+                let sh = share_of_blood(ch.now, ch.old)
+                if sh > LOOK_FAINT && sh < LOOK_CLEAR { glow_count += 1 }
+            }
+        }
+        let groups = look_pieces(blood_far)
+        groups.sort_by({ a, b => if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal } })
+        if !groups.is_empty() && groups[groups.len() - 1].len() > 60 {
+            let last = groups[groups.len() - 1].clone()
+            let min_x = last[0].x
+            let max_x = last[0].x
+            let min_y = last[0].y
+            let max_y = last[0].y
+            for pt in last {
+                if pt.x < min_x { min_x = pt.x }
+                if pt.x > max_x { max_x = pt.x }
+                if pt.y < min_y { min_y = pt.y }
+                if pt.y > max_y { max_y = pt.y }
+            }
+            for gi in 0..(groups.len() - 1) {
+                let gl = groups[gi].len()
+                if gl >= 4 && gl <= 60 && look_away_rect(groups[gi], min_x, min_y, max_x, max_y, 12) {
+                    let _ = found.insert("trail")
+                    break
+                }
+            }
+        }
+        if glow_count > 1400 { let _ = found.insert("glow") }
+    }
+    found
+}
+
+pub fn set_to_sorted_vec(s: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in s.items_view() { out.push(item.clone()) }
+    out.sort()
+    out
+}

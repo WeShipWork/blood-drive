@@ -1,0 +1,252 @@
+namespace gtk4_apps
+
+/// A JSON field value for a line in the app's JSONL log.
+pub enum LogVal {
+    Str(str)
+    Int(i64)
+    Real(f64)
+    Bool(bool)
+    Strs(Vec<str>)
+    Ints(Vec<i64>)
+    Reals(Vec<f64>)
+    IntReal(i64, f64)
+    Controls(Vec<ControlBox>)
+}
+
+/// One named control bounding box `[x, y, width, height]` reported in the `places` event.
+pub struct ControlBox {
+    id: str
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+}
+
+/// One key-value field attached to a JSONL log event.
+pub struct LogField {
+    key: str
+    val: LogVal
+}
+
+/// Parsed CLI flags for `donor-gtk4` (matching `tests/linux/apps/log.py`).
+pub struct Flags {
+    log: str
+    title: str
+    at_x: f64
+    at_y: f64
+    size_w: f64
+    size_h: f64
+    page: str
+    activate: bool
+}
+
+/// Failure when parsing CLI flags.
+pub struct FlagError {
+    message: str
+}
+
+/// Append-only JSONL logger that opens the file per line so tests can delete it between steps.
+pub struct AppLog {
+    path: str
+    app: str
+    seq: u64 = 0u64
+}
+
+pub fn round2(v: f64) -> f64 {
+    std.f64.round(v * 100.0) / 100.0
+}
+
+pub fn f_str(key: str, v: str) -> LogField { LogField { key: key.clone(), val: .Str(v.clone()) } }
+pub fn f_int(key: str, v: i64) -> LogField { LogField { key: key.clone(), val: .Int(v) } }
+pub fn f_real(key: str, v: f64) -> LogField { LogField { key: key.clone(), val: .Real(v) } }
+pub fn f_bool(key: str, v: bool) -> LogField { LogField { key: key.clone(), val: .Bool(v) } }
+pub fn f_strs(key: str, move v: Vec<str>) -> LogField { LogField { key: key.clone(), val: .Strs(move v) } }
+pub fn f_ints(key: str, move v: Vec<i64>) -> LogField { LogField { key: key.clone(), val: .Ints(move v) } }
+pub fn f_reals(key: str, move v: Vec<f64>) -> LogField { LogField { key: key.clone(), val: .Reals(move v) } }
+pub fn f_int_real(key: str, a: i64, b: f64) -> LogField { LogField { key: key.clone(), val: .IntReal(a, b) } }
+pub fn f_controls(key: str, move v: Vec<ControlBox>) -> LogField { LogField { key: key.clone(), val: .Controls(move v) } }
+
+pub fn AppLog.new(path: str, app: str) -> AppLog {
+    AppLog { path: path.clone(), app: app.clone(), seq: 0u64 }
+}
+
+priv fn write_val(mut w: std.json.Writer, val: LogVal) {
+    match val {
+        .Str(s) => w.str(s)
+        .Int(n) => w.i64(n)
+        .Real(r) => {
+            if std.f64.is_finite(r) {
+                w.f64(r)
+            } else {
+                w.null()
+            }
+        }
+        .Bool(b) => w.bool(b)
+        .Strs(xs) => {
+            w.begin_array()
+            for x in xs { w.str(x) }
+            w.end_array()
+        }
+        .Ints(xs) => {
+            w.begin_array()
+            for x in xs { w.i64(x) }
+            w.end_array()
+        }
+        .Reals(xs) => {
+            w.begin_array()
+            for x in xs {
+                if std.f64.is_finite(x) { w.f64(x) } else { w.null() }
+            }
+            w.end_array()
+        }
+        .IntReal(a, b) => {
+            w.begin_array()
+            w.i64(a)
+            if std.f64.is_finite(b) { w.f64(b) } else { w.null() }
+            w.end_array()
+        }
+        .Controls(boxes) => {
+            w.begin_object()
+            for b in boxes {
+                w.key(b.id)
+                w.begin_array()
+                w.f64(b.x)
+                w.f64(b.y)
+                w.f64(b.w)
+                w.f64(b.h)
+                w.end_array()
+            }
+            w.end_object()
+        }
+    }
+}
+
+/// Encodes one JSONL line with explicit `time_ms` and `pid` (used directly by tests and `note`).
+pub fn AppLog.format_line(mut log: AppLog, time_ms: i64, pid: u32, active: bool, kind: str, event: str, fields: Vec<LogField>) -> str {
+    log.seq += 1u64
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", log.seq)
+    w.field_i64("time_ms", time_ms)
+    w.field_str("app", log.app)
+    w.field_u64("pid", pid.to_u64())
+    w.field_bool("active", active)
+    w.field_str("kind", kind)
+    w.field_str("event", event)
+    for f in fields {
+        w.key(f.key)
+        write_val(mut w, f.val)
+    }
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    line
+}
+
+/// Appends one formatted JSONL line to `log.path`, opening and closing the file per write.
+pub fn AppLog.append_line(log: AppLog, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log.path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    std.sys.Fs.close_quiet(move fd)
+    match wrote {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Records one event to the JSONL log file using live wall time and process ID.
+pub fn AppLog.note(mut log: AppLog, active: bool, kind: str, event: str, fields: Vec<LogField>) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let time_ms = std.time.wall_ns() / 1_000_000i64
+    let pid = std.os.current_pid()
+    let line = log.format_line(time_ms, pid, active, kind, event, fields)
+    log.append_line(line)?
+}
+
+priv fn parse_pair(name: str, value: str, sample: str) -> (f64, f64) fails { FlagError } {
+    let parts = value.split(",")
+    let parsed: Vec<f64> = []
+    for p in parts {
+        let trimmed = p.trim()
+        let v = std.num.parse_f64(trimmed) catch {
+            std.Malformed { .. } => fail FlagError { message: "--$name must be like $sample, not $value" }
+        }
+        if !std.f64.is_finite(v) {
+            fail FlagError { message: "--$name must be like $sample, not $value" }
+        }
+        parsed.push(v)
+    }
+    if parsed.len() != 2u64 {
+        fail FlagError { message: "--$name must be two numbers with a comma, not $value" }
+    }
+    (parsed[0], parsed[1])
+}
+
+/// Parses `--name value`, `--name=value`, and `--activate` flags for `donor-gtk4`.
+pub fn parse_donor_flags(args: Vec<str>) -> Flags fails { FlagError } {
+    let out = Flags {
+        log: "/tmp/blood-drive-donor.log"
+        title: "Donor"
+        at_x: 200.0
+        at_y: 150.0
+        size_w: 760.0
+        size_h: 600.0
+        page: "buttons"
+        activate: false
+    }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1u64
+        if !word.starts_with("--") {
+            fail FlagError { message: "unexpected word: $word" }
+        }
+        let body = word[2..word.len()].clone()
+        let name = body.clone()
+        let has_eq = false
+        let val = ""
+        let eq = try body.find("=")
+        if eq is .Ok(pos) {
+            name = body[0..pos].clone()
+            val = body[pos + 1u64..body.len()].clone()
+            has_eq = true
+        }
+        if name == "activate" {
+            out.activate = true
+            continue
+        }
+        if name != "log" && name != "title" && name != "at" && name != "size" && name != "page" {
+            fail FlagError { message: "unknown flag: --$name" }
+        }
+        if !has_eq {
+            if i >= args.len() {
+                fail FlagError { message: "--$name needs a value" }
+            }
+            val = args[i].clone()
+            i += 1u64
+        }
+        match name {
+            "log" => out.log = val.clone()
+            "title" => out.title = val.clone()
+            "page" => out.page = val.clone()
+            "at" => {
+                let (x, y) = parse_pair("at", val, "(200, 150)")?
+                out.at_x = x
+                out.at_y = y
+            }
+            "size" => {
+                let (w, h) = parse_pair("size", val, "(760, 600)")?
+                out.size_w = w
+                out.size_h = h
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn is_valid_gtk4_page(page: str) -> bool {
+    match page {
+        "buttons" | "text" | "scroll" | "canvas" | "drag" => true
+        _ => false
+    }
+}

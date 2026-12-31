@@ -1,0 +1,281 @@
+/// Renders ./drive progress: tool completion across macOS, Linux (X11), and Windows.
+namespace tools
+
+pub struct PgGroup {
+    pub title: str,
+    pub tools: Vec<str>,
+    pub absent: Vec<str>,
+}
+
+priv fn pg_is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn pg_extract_backtick_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(line)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 96 { // '`'
+            let start = i + 1
+            let j = start
+            while j < n && pg_is_word_byte(bs[j]) {
+                j += 1
+            }
+            if j > start && j < n && bs[j] == 96 {
+                out.push(line[start..j].clone())
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pg_matches_any(tool: str, names: Vec<str>) -> bool {
+    for n in names {
+        if tool == n || tool.starts_with("${n}_") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pg_split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(s)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && bs[i] != 10 && bs[i] != 13 {
+            i += 1
+        }
+        out.push(s[start..i].clone())
+        if i < n {
+            if bs[i] == 13 && i + 1 < n && bs[i + 1] == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn pg_tool_list_kind(paths: CsPaths, tool: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(paths.contract, "tools"), "$tool.json")
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return "",
+        std.Malformed { .. } => return "",
+    }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return "" }
+    match doc.get_view("list") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// The groups of docs/spec.md: a title, its tools, and names missing from contract/tools.
+pub fn pg_groups(paths: CsPaths) -> Vec<PgGroup> needs { std.sys.Fs } {
+    let left = Set.new<str>()
+    for t in cs_tools(paths, "mac") {
+        let _ = left.insert(t.clone())
+    }
+    let spec_path = std.path.join(std.path.join(paths.root, "docs"), "spec.md")
+    let spec = std.sys.Fs.read_text(spec_path) ?? ""
+    let parsed: Vec<PgGroup> = []
+    for line in pg_split_lines(spec) {
+        if !line.starts_with("- **") { continue }
+        let sep = line.find(":** `") catch { NotFound => continue }
+        let title = line[4..sep].clone()
+        let rest = line[sep + 4..line.len()].clone()
+        let names = pg_extract_backtick_words(rest)
+        let sorted_left: Vec<str> = []
+        for t in left.items_view() {
+            sorted_left.push(t.clone())
+        }
+        sorted_left.sort()
+        let mine: Vec<str> = []
+        for t in sorted_left {
+            if pg_matches_any(t, names) {
+                mine.push(t.clone())
+            }
+        }
+        for t in mine {
+            let _ = left.remove(t)
+        }
+        let absent: Vec<str> = []
+        for n in names {
+            let matched = for t in mine {
+                if t == n || t.starts_with("${n}_") {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                absent.push(n.clone())
+            }
+        }
+        parsed.push(PgGroup { title: title, tools: mine, absent: absent })
+    }
+
+    let rem: Vec<str> = []
+    for t in left.items_view() {
+        rem.push(t.clone())
+    }
+    rem.sort()
+    let combined: Vec<str> = []
+    let ungrouped: Vec<str> = []
+    for t in rem {
+        if pg_tool_list_kind(paths, t) == "combined" {
+            combined.push(t.clone())
+        } else {
+            ungrouped.push(t.clone())
+        }
+    }
+
+    let out: Vec<PgGroup> = []
+    if !combined.is_empty() {
+        out.push(PgGroup { title: "Combined tools", tools: combined, absent: [] })
+    }
+    for g in parsed {
+        if !g.tools.is_empty() || !g.absent.is_empty() {
+            out.push(g.clone())
+        }
+    }
+    if !ungrouped.is_empty() {
+        out.push(PgGroup { title: "In the contract, in no group of the spec", tools: ungrouped, absent: [] })
+    }
+    out
+}
+
+priv fn pg_last_passed(paths: CsPaths, tool: str) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(paths.vm, tool), "result.json")
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return false }
+    match doc.get_view("passed") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// How far a tool is on macOS: none, merged, before, or proven.
+pub fn pg_stage(paths: CsPaths, tool: str, word: str) -> str needs { std.sys.Fs } {
+    let driver_tool = std.path.join(std.path.join(paths.driver, "tools"), "$tool.blood")
+    if !(std.sys.Fs.exists(driver_tool) ?? false) {
+        return "none"
+    }
+    if word == "done" {
+        return "proven"
+    }
+    if pg_last_passed(paths, tool) { "before" } else { "merged" }
+}
+
+/// The stage of each tool on Linux or Windows (insertion order follows sorted cs_tools).
+pub fn pg_stages_on(paths: CsPaths, system: str) -> Map<str, str> needs { std.sys.Fs } {
+    let there = cs_tools_on(paths, system)
+    let last = cs_last_on(paths, system)
+    let out = Map.new<str, str>()
+    for tool in cs_tools(paths, system) {
+        let st = cs_stage_on(paths, system, tool, there, last)
+        out.insert(tool.clone(), st)
+    }
+    out
+}
+
+priv fn pg_pad4(word: str) -> str {
+    let s = word.clone()
+    while s.len() < 4 {
+        s.push(" ")
+    }
+    s
+}
+
+/// Formats the full ./drive progress report.
+pub fn pg_format_progress(paths: CsPaths) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let done: u64 = 0
+    let total: u64 = 0
+    let again: Vec<str> = []
+    let none_count: u64 = 0
+    let before_count: u64 = 0
+
+    for g in pg_groups(paths) {
+        let found: Vec<(str, str, str)> = []
+        let count: u64 = 0
+        for tool in g.tools {
+            let (word, more) = cs_standing(paths, tool)
+            if word == "done" { count += 1 }
+            found.push((tool.clone(), word, more))
+        }
+        lines.push("${g.title}: $count / ${g.tools.len() + g.absent.len()}")
+        for row in found {
+            let (tool, word, more) = row
+            let tail = if more.is_empty() { "" } else { "  $more" }
+            lines.push("  ${pg_pad4(word)}  $tool$tail")
+            if word == "old" {
+                again.push(tool.clone())
+            }
+            let st = pg_stage(paths, tool, word)
+            if st == "none" { none_count += 1 }
+            if st == "before" { before_count += 1 }
+        }
+        for name in g.absent {
+            lines.push("  -     $name  is not in contract/tools")
+        }
+        done += count
+        total += g.tools.len() + g.absent.len()
+    }
+
+    lines.push("")
+    lines.push("$done / $total tools on macOS")
+    lines.push("${total - none_count} / $total are merged. $before_count of them passed before and need a new comparison")
+    if !again.is_empty() {
+        lines.push("${again.len()} more need a new comparison: ./drive compare ${std.text.join(again, " ")}")
+    }
+
+    let systems: Vec<(str, str)> = [("linux", "Linux (X11)"), ("windows", "Windows")]
+    for pair in systems {
+        let (system, name) = pair
+        let there = pg_stages_on(paths, system)
+        let proven: Vec<str> = []
+        let before: Vec<str> = []
+        let merged: Vec<str> = []
+        let none: Vec<str> = []
+        for tool in there.keys_view() {
+            let st = there.lookup(tool) ?? ""
+            match st {
+                "proven" => proven.push(tool.clone()),
+                "before" => before.push(tool.clone()),
+                "merged" => merged.push(tool.clone()),
+                "none" => none.push(tool.clone()),
+                _ => {}
+            }
+        }
+        lines.push("")
+        lines.push("${proven.len()} / ${there.len()} tools on $name")
+        if !before.is_empty() {
+            lines.push("${before.len()} passed before and need a new run: ./drive $system cases --ours ${std.text.join(before, " ")}")
+        }
+        if !merged.is_empty() {
+            lines.push("${merged.len()} are there and have not passed all their cases: ${std.text.join(merged, " ")}")
+        }
+        if !none.is_empty() {
+            lines.push("${none.len()} are not there yet: ${std.text.join(none, " ")}")
+        }
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+pub fn run_progress() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    write_stdout(pg_format_progress(cs_default_paths()))
+    0
+}

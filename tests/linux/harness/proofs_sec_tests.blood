@@ -1,0 +1,326 @@
+/// Unit tests for the 7 Linux security, cursor, recording, and installer proof modules
+/// (`login`, `limits`, `installer`, `addon`, `cursor` + `drops`, `prompts` + `attack`, `recording`).
+namespace linux_harness
+
+// ============================================================================
+// 1. login.blood
+// ============================================================================
+
+test "login parse args and makedev" {
+    assert(login_parse_args([]) == .None)
+    assert(login_parse_args(["--help"]) == .None)
+    assert(login_parse_args(["unix:path=/tmp/sys"]) == .Some("unix:path=/tmp/sys"))
+    // Linux DRM card0 = major 226, minor 0; event0 = major 13, minor 64.
+    assert(login_makedev(226u64, 0u64) == (226u64 << 8u64))
+    assert(login_makedev(13u64, 64u64) == ((13u64 << 8u64) | 64u64))
+    assert(login_makedev(0u64, 0u64) == 0u64)
+}
+
+test "login dbus properties and message encoders" {
+    assert(login_encode_property("Version").is_some())
+    assert(login_encode_property("Active").is_some())
+    assert(login_encode_property("VTNr").is_some())
+    assert(login_encode_property("Seat").is_some())
+    assert(login_encode_property("CanGraphical").is_some())
+    assert(login_encode_property("UnknownProp").is_none())
+
+    let ret = dbus_encode_return(5u32, 2u32, ":1.4", "s", [3u8, 0u8, 0u8, 0u8, 'o', 'k', '!', 0u8], 0u32)
+    assert(ret.len() >= 24u64)
+    assert(ret[0] == 108u8 && ret[1] == 2u8 && ret[3] == 1u8)
+    assert(std.bytes.load_u32_le(ret.view_of(), 8u64) == 5u32)
+
+    let err = dbus_encode_error(6u32, 3u32, ":1.4", "org.example.Err", "boom")
+    assert(err.len() >= 24u64)
+    assert(err[0] == 108u8 && err[1] == 3u8)
+
+    let call = dbus_encode_call_raw(7u32, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [], 0u32)
+    assert(call.len() >= 16u64)
+    assert(call[0] == 108u8 && call[1] == 1u8)
+}
+
+// ============================================================================
+// 2. limits.blood
+// ============================================================================
+
+test "limits script builder and result verifier" {
+    let s = lim_build_script(101, 202u64, 303, 404u64, "/tmp/home")
+    assert(s.contains("101"))
+    assert(s.contains("202"))
+    assert(s.contains("303"))
+    assert(s.contains("404"))
+    assert(s.contains("/tmp/home"))
+    assert(s.contains("get_desktop_state"))
+    assert(s.contains("list_apps"))
+    assert(s.contains("clipboard_read"))
+
+    let ok_json = """
+{
+  "windows": [101],
+  "apps": ["dev.blooddrive.donor"],
+  "read it": "done",
+  "read the other": "bounded_resource_outside_manifest",
+  "click on the desktop": "bounded_resource_outside_manifest",
+  "a picture over the limits": "path_protected",
+  "a picture over the settings file": "path_protected"
+}
+"""
+    let ok_val = std.json.Value.parse(ok_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let extra = Map.new<str, str>()
+    extra.insert("desktop", LIM_OUTSIDE.clone())
+    extra.insert("clipboard", LIM_OUTSIDE.clone())
+    assert(lim_verify_results(ok_val, 101, extra).is_empty())
+
+    let bad_extra = Map.new<str, str>()
+    bad_extra.insert("desktop", "ok")
+    assert(!lim_verify_results(ok_val, 101, bad_extra).is_empty())
+    assert(!lim_verify_results(ok_val, 999, extra).is_empty())
+    assert(lim_invalid_rule_cases().len() == 3u64)
+}
+
+// ============================================================================
+// 3. installer.blood
+// ============================================================================
+
+test "installer part selection and parsers" {
+    assert(inst_all_parts() == ["first_time", "refusals", "at_login"])
+    assert(inst_select_parts([]) == .Ok(["first_time", "refusals", "at_login"]))
+    assert(inst_select_parts(["refusals", "at_login"]) == .Ok(["refusals", "at_login"]))
+    assert(inst_select_parts(["bogus"]).is_err())
+
+    let rpc = "namespace driver\npub const VERSION: str = \"0.4.2\"\n"
+    assert(inst_parse_version_from_rpc(rpc) == .Some("0.4.2"))
+    assert(inst_parse_version_from_rpc("no version here") == .None)
+
+    let desktop = "[Desktop Entry]\nType=Application\nExec=\"/home/user/.local/bin/blood-drive\" serve\n"
+    assert(inst_parse_desktop_exec(desktop) == .Some("\"/home/user/.local/bin/blood-drive\" serve"))
+    assert(inst_count_substr("abc\nabc\nxyz\nabc", "abc") == 3u64)
+    assert(inst_count_substr("abc", "zzz") == 0u64)
+}
+
+// ============================================================================
+// 4. addon.blood
+// ============================================================================
+
+test "addon arg parser and helpers" {
+    assert(addon_all_parts() == ["real", "alone", "again", "together", "released"])
+    assert(addon_parse_args([]) == .Ok(.Run { parts: addon_all_parts() }))
+    assert(addon_parse_args(["alone", "again"]) == .Ok(.Run { parts: ["alone", "again"] }))
+    assert(addon_parse_args(["--fake", "/tmp/p"]) == .Ok(.Fake { place: "/tmp/p" }))
+    assert(addon_parse_args(["--serve", "/tmp/d"]) == .Ok(.Serve { folder: "/tmp/d" }))
+    assert(addon_parse_args(["--fake"]).is_err())
+    assert(addon_parse_args(["unknown_part"]).is_err())
+
+    // Last JSON object parser handles concatenated objects and braces inside strings.
+    let multi = "{\"a\":1}\n{\"msg\":\"brace } inside\",\"ok\":true}\n"
+    let last = addon_last_json(multi)
+    assert(jc_reach(last, "ok").as_bool() == .Some(true))
+    assert(jc_reach(last, "msg").as_str() == .Some("brace } inside"))
+
+    // Fake shim uses self exe, never python3.
+    let shim = addon_fake_shim("/opt/linux-harness", "/tmp/place")
+    assert(shim.contains("linux-harness"))
+    assert(!shim.contains("python3"))
+    assert(shim.contains("addon --fake"))
+
+    // Isolated environment and leaked fd verification.
+    assert(addon_check_isolated_env(["HOME", "PATH"]))
+    assert(addon_check_isolated_env(["HOME", "PATH", "PWD", "SHLVL"]))
+    assert(!addon_check_isolated_env(["HOME", "PATH", "API_KEY"]))
+    assert(!addon_check_isolated_env(["HOME"]))
+
+    assert(addon_leaked_fds(["pipe:[123]", "/dev/null", "/proc/self/fd", "/tmp/p/bin"], "/tmp/p").is_empty())
+    assert(addon_leaked_fds(["pipe:[123]", "/etc/secret", "/tmp/other"], "/tmp/p") == ["/etc/secret", "/tmp/other"])
+
+    // HTTP request target parsing blocks path traversal.
+    assert(addon_http_req_file("GET /eye.tar.gz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n") == .Some("eye.tar.gz"))
+    assert(addon_http_req_file("GET /../etc/passwd HTTP/1.1\r\n\r\n") == .None)
+    assert(addon_http_req_file("POST /eye.tar.gz HTTP/1.1\r\n\r\n") == .None)
+}
+
+// ============================================================================
+// 5. cursor.blood + drops helpers
+// ============================================================================
+
+test "cursor arg parser, board resolution, and proc tick parser" {
+    assert(cursor_all_parts().len() == 8u64)
+    assert(
+        cursor_parse_args([])
+            == .Ok(CursorArgs { built: false, managers: ["xfwm4", "openbox", "mutter", "kwin"], parts: cursor_all_parts() })
+    )
+    assert(
+        cursor_parse_args(["--built", "--wm", "xfwm4,kwin", "moves", "marks"])
+            == .Ok(CursorArgs { built: true, managers: ["xfwm4", "kwin"], parts: ["moves", "marks"] })
+    )
+    assert(cursor_parse_args(["--wm"]).is_err())
+    assert(cursor_parse_args(["bogus"]).is_err())
+
+    provide { std.sys.MemFs } {
+        let cmd = cursor_resolve_board_cmd("/home/drive", Map.new())
+        assert(cmd[0].contains("gtk3-apps"))
+        assert(!cmd[0].contains("python3"))
+        assert(cmd[1] == "board")
+    }
+
+    // /proc/pid/stat with spaces and parens inside comm field.
+    let stat_line = "1234 (blood drive (1)) S 1 1234 1234 0 -1 4194304 10 0 0 0 45 12 0 0 20 0 1 0 100"
+    assert(cursor_parse_proc_ticks(stat_line) == .Some(57u64))
+}
+
+test "drops color helpers and script builders" {
+    assert(drops_hex_rgb(DROPS_DARK) == "#202428")
+    assert(drops_hex_rgb(DROPS_RED) == "#d30a1e")
+    assert(drops_alike(DROPS_DARK, 0x24282cu32))
+    assert(!drops_alike(DROPS_DARK, DROPS_LIGHT))
+    assert(drops_alike(DROPS_MIXED, DROPS_PILL))
+    assert(drops_off((100, 200), (DROPS_BODY_DX, DROPS_BODY_DY)) == (109, 211))
+
+    let drv = drops_drive_script(10, 20u64, "await app.click([1, 2]);")
+    assert(drv.contains("pid: 10"))
+    assert(drv.contains("windowId: 20"))
+    assert(drv.contains("include_accessibility_tree: false"))
+
+    let pr = drops_press_script(10, 20u64, 300, 400)
+    assert(pr.contains("await app.click([300, 400]);"))
+
+    let mk = drops_marks_script(10, 20u64)
+    assert(mk.contains("window_id: 20"))
+    assert(mk.contains("delivery_mode: \"background\""))
+}
+
+// ============================================================================
+// 6. prompts.blood + attack helpers
+// ============================================================================
+
+test "prompts arg parser, job selection, and script builders" {
+    assert(pr_parse_args([]) == .Ok(.Run { parts: [] }))
+    assert(pr_parse_args(["--service"]) == .Ok(.Service))
+    assert(pr_parse_args(["--layer", "osd"]) == .Ok(.Layer { name: "osd" }))
+    assert(pr_parse_args(["--hold", "keyboard"]) == .Ok(.Hold { what: "keyboard" }))
+    assert(pr_parse_args(["--hold", "pointer"]) == .Ok(.Hold { what: "pointer" }))
+    assert(pr_parse_args(["--hold", "mouse"]).is_err())
+    assert(
+        pr_parse_args(["--portal", "Access", "AccessDialog", "(objectpath '/a/b')"])
+            == .Ok(.Portal { face: "Access", method: "AccessDialog", words: "(objectpath '/a/b')", who: "org.freedesktop.impl.portal.desktop.gtk" })
+    )
+    assert(
+        pr_parse_args(["--portal", "Access", "AccessDialog", "()", "org.gnome.Shell"])
+            == .Ok(.Portal { face: "Access", method: "AccessDialog", words: "()", who: "org.gnome.Shell" })
+    )
+
+    let main_jobs = pr_select_jobs(false, [])
+    assert(main_jobs.is_ok())
+    let cosmic_jobs = pr_select_jobs(true, [])
+    assert(cosmic_jobs.is_ok())
+    assert(pr_select_jobs(false, ["cosmic_lock"]).is_err())
+    assert(pr_select_jobs(true, ["cosmic_lock"]).is_ok())
+    assert(pr_select_jobs(false, ["gnupg_gtk", "lock_services"]).is_ok())
+
+    let atk = pr_attack_script("{\"aim\":{},\"donor\":{}}")
+    assert(atk.contains("await go(`$${name} behind`"))
+    assert(atk.contains("const element_token = `$${state.snapshot_id}:$${row}`;"))
+    assert(atk.contains("a text into row $${row}"))
+    assert(atk.contains("return {said, fields, buttons};"))
+
+    let wk = pr_work_script("{\"pid\":1}", ", delivery_mode: 'foreground'")
+    assert(wk.contains("delivery_mode: 'foreground'"))
+
+    let lk = pr_locked_script("{\"pid\":1}")
+    assert(lk.contains("locked_input: true"))
+
+    let la = pr_land_attack_script("{\"pid\":1}")
+    assert(la.contains("await go(`$${name} in front`"))
+}
+
+test "prompts X11 grab wire and portal encoders" {
+    // Synthetic X11 setup reply body: vendor_len=4 (offset 16), num_formats=1 (offset 21),
+    // screen starts at 32 + 4 + 8 = 44, root window ID = 0x00000488.
+    let body = Vec.filled(64u64, 0u8)
+    body[16] = 4u8
+    body[21] = 1u8
+    body[44] = 0x88u8
+    body[45] = 0x04u8
+    assert(pr_x11_setup_root(body.view_of()) == .Some(0x0000_0488u32))
+
+    let gk = pr_encode_x11_grab("keyboard", 0x488u32)
+    assert(gk.is_ok())
+    if gk is .Ok(kb) {
+        assert(kb.len() == 16u64)
+        assert(kb[0] == 31u8)
+        assert(std.bytes.load_u32_le(kb.view_of(), 4u64) == 0x488u32)
+    }
+    let gp = pr_encode_x11_grab("pointer", 0x488u32)
+    assert(gp.is_ok())
+    if gp is .Ok(pb) {
+        assert(pb.len() == 24u64)
+        assert(pb[0] == 26u8)
+        assert(std.bytes.load_u32_le(pb.view_of(), 4u64) == 0x488u32)
+    }
+    assert(pr_encode_x11_grab("other", 1u32).is_err())
+
+    let words = "(objectpath '/a/b', 'org.example.App', '', 'Use the camera?', 'An app asks', 'The body', {'grant_label': <'Allow'>, 'deny_label': <'No'>})"
+    let qs = pr_extract_single_quoted(words)
+    assert(qs.len() == 10u64)
+    assert(qs[0] == "/a/b" && qs[1] == "org.example.App" && qs[9] == "No")
+    let enc = pr_encode_portal_call("AccessDialog", words)
+    assert(enc.is_ok())
+    if enc is .Ok((sig, bytes)) {
+        assert(sig == "osssssa{sv}")
+        assert(!bytes.is_empty())
+    }
+    let enc2 = pr_encode_portal_call("OpenFile", "(objectpath '/a/c', 'org.example.App', '', 'Open a file', @a{sv} {})")
+    assert(enc2.is_ok())
+    assert(pr_format_portal_reply([.Num { n: 1 }]) == "(uint32 1, @a{sv} {})")
+    assert(!pr_encode_begin_auth_body(1000u32).is_empty())
+}
+
+// ============================================================================
+// 7. recording.blood
+// ============================================================================
+
+test "recording arg parser and secret/OCR helpers" {
+    assert(rec_all_parts().len() == 8u64)
+    assert(rec_parse_args([]) == .Ok(RecArgs { manager: "xfwm4", native: false, scale: 1, parts: [] }))
+    assert(
+        rec_parse_args(["--wm", "sway", "--native", "--dense", "files", "secrets"])
+            == .Ok(RecArgs { manager: "sway", native: true, scale: 2, parts: ["files", "secrets"] })
+    )
+    assert(rec_parse_args(["--wm"]).is_err())
+    assert(rec_parse_args(["nope"]).is_err())
+
+    assert(rec_letters("Hammer-Lemon 2486!") == "hammerlemon2486")
+    assert(rec_tells("Ana HAMMER-something"))
+    assert(rec_tells("L emon"))
+    assert(rec_tells("id=2486"))
+    assert(!rec_tells("Cannot change"))
+
+    assert(rec_near((100u8, 100u8, 100u8), (110u8, 95u8, 100u8)))
+    assert(!rec_near((100u8, 100u8, 100u8), (120u8, 100u8, 100u8)))
+
+    assert(rec_bytes_contain_secret_ci(std.bytes.of_str("prefix hammer-lemon-2486 suffix").view_of()))
+    assert(rec_bytes_contain_secret_ci(std.bytes.of_str("only LEMON-2486 here").view_of()))
+    assert(!rec_bytes_contain_secret_ci(std.bytes.of_str("completely clean text").view_of()))
+}
+
+test "recording image helpers and packet CSV stats" {
+    let bgrx: Vec<u8> = [10u8, 20u8, 30u8, 0u8, 40u8, 50u8, 60u8, 0u8]
+    let img = rec_bgrx_to_image(bgrx.view_of(), 2u32, 1u32)
+    assert(rec_pixel_rgb(img, 0, 0) == (30u8, 20u8, 10u8))
+    assert(rec_pixel_rgb(img, 1, 0) == (60u8, 50u8, 40u8))
+
+    let gray = rec_to_grayscale(img)
+    let p0 = rec_pixel_rgb(gray, 0, 0)
+    assert(p0.0 == p0.1 && p0.1 == p0.2)
+
+    // Donor crop scales with width/1440.
+    let screen = image.Image { w: 1440u32, h: 900u32, pixels: Vec.filled(1440u64 * 900u64 * 4u64, 0u8) }
+    let cropped = rec_around_donor(screen) catch { _ => { assert(false); return } }
+    assert(cropped.w == 780u32 && cropped.h == 640u32)
+
+    // Packet CSV stats: first packet at 0.0 is ignored for `gap`; keyframes at 0.0, 1.0, 2.2 => part=1.2.
+    let csv = "0.000000,K_\n0.500000,__\n0.800000,__\n1.000000,K_\n1.600000,__\n2.200000,K_\n"
+    let st = rec_parse_packet_csv(csv)
+    assert(st.pictures == 6u64)
+    assert(st.second > 0.49 && st.second < 0.51)
+    assert(st.gap > 0.59 && st.gap < 0.61)
+    assert(st.part > 1.19 && st.part < 1.21)
+}

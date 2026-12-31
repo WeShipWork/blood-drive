@@ -1,0 +1,528 @@
+namespace drive
+
+// How content scrolls, and how Blood Drive knows that it did. The wheel goes to one point of one window, so a covered window
+// scrolls too and the person's pointer stays. The order of the wheel events follows Cua Driver 0.85 (MIT, Copyright (c) 2026
+// Cua AI, Inc.; platform-macos/src/input/mouse.rs).
+
+shareable extern service Wheels {
+    fn turn(source: u64, unit: u32, count: u32, down: i32, right: i32, third: i32) -> u64 = "CGEventCreateScrollWheelEvent2"
+    fn put(event: u64, x: f64, y: f64) = "CGEventSetLocation"
+}
+
+/// One element on the way up from a point to its window. `bar` is its scroll bar for this direction, or 0. A part of a page
+/// has no bar there: when its content is longer than itself, `first` and `last` are the two ends of that content. In Chromium
+/// they are content out of sight before and after the shown part, or 0.
+@derive(Copy)
+struct ScrollStep { el: u64, bar: u64, frame: Rect, first: u64 = 0, last: u64 = 0 }
+
+/// Everything around a point that could scroll, from the inside to the outside. Each step holds the one before it. `pins` are
+/// parts of the content that were in sight at the start: their places show how far a part of a page scrolled. `clamps` is
+/// true for Chromium, which cuts the frame of each element to the part in sight. `since` and `seen` belong to the turn of the
+/// scroll: when it began, and what moved in it. `silent` says that the app stopped answering.
+pub struct ScrollTrail { roll: Roll, steps: Vec<ScrollStep> = [], marks: Vec<f64> = [], bars: Vec<f64> = [], heads: Vec<f64> = [], pins: Vec<u64> = [], clamps: bool = false, pid: i32 = 0, since: u64 = 0, seen: Option<Rolled> = .None, pub silent: bool = false }
+
+/// No scroll bar tells this number.
+const NO_BAR: f64 = -1.0
+const TRAIL_STEPS: u64 = 60
+/// How long one question to an app may take while the wheel turns, because all other agents wait then.
+const SCROLL_ASK_S: f32 = 0.4
+const SCROLL_ASK_NS: u64 = 350_000_000
+/// How long nothing may move before the reply says so. In the test machine a move showed after 63 milliseconds at the latest.
+const SCROLL_WAIT_NS: u64 = 300_000_000
+/// How long the turn of a scroll waits for the move, and then for its end.
+const SCROLL_LOOK_NS: u64 = 150_000_000
+/// A smooth scroll goes on for less than this after its turn.
+const SCROLL_REST_NS: u64 = 700_000_000
+
+/// Takes the way up from an element. An empty scroll area brings one of its parts along, whose place shows whether it scrolled.
+pub fn ScrollTrail.from(roll: Roll, el: u64, w: Window) -> ScrollTrail needs { Mac, std.sys.Clock, std.sys.Fs } {
+    let t = ScrollTrail { roll, clamps: runs_chromium(w.pid), pid: w.pid }
+    if el == 0 { return t }
+    let at = Mac.retain(el)
+    let first = part_of(el)
+    if first != 0 { t.steps.push(ScrollStep { el: first, bar: 0, frame: frame_of(first) }) }
+    while at != 0 && t.steps.len() < TRAIL_STEPS {
+        let role = attribute_text(at, "AXRole")
+        if role == "AXWindow" || role == "AXSheet" || role == "AXApplication" || role.is_empty() { break }
+        t.steps.push(ScrollStep { el: at, bar: bar_of(roll, at), frame: frame_of(at) })
+        at = attribute(at, "AXParent")
+    }
+    if at != 0 { Mac.release(at) }
+    if t.clamps { t.find_clamped_parts() } else { t.find_page_parts() }
+    t.bars = [bar_value(s.bar) for s in t.steps]
+    t.pins = [t.pin(i) for i in 0..t.steps.len()]
+    for s in t.steps { for one in [s.el, s.bar, s.first, s.last] { if one != 0 { let _ = Mac.ax_timeout(one, SCROLL_ASK_S) } } }
+    for one in t.pins { if one != 0 { let _ = Mac.ax_timeout(one, SCROLL_ASK_S) } }
+    t.marks = t.places()
+    t.heads = t.starts()
+    t
+}
+
+pub fn ScrollTrail.empty(roll: Roll) -> ScrollTrail { ScrollTrail { roll } }
+
+pub fn ScrollTrail.close(t: ScrollTrail) needs { Mac } { for s in t.steps { for one in [s.el, s.bar, s.first, s.last] { if one != 0 { Mac.release(one) } } }; for one in t.pins { if one != 0 { Mac.release(one) } } }
+
+/// Finds the parts of a page that are shorter than their content.
+priv fn ScrollTrail.find_page_parts(mut t: ScrollTrail) needs { Mac } {
+    let page = t.steps.find_index({ s => attribute_text(s.el, "AXRole") == "AXWebArea" }) ?? return
+    for i in 0..=page {
+        if t.steps[i].bar != 0 { continue }
+        let all = children(t.steps[i].el, "AXChildren")
+        if all.is_empty() { continue }
+        let (first, last) = (all[0], all[all.len() - 1])
+        let (head, tail, box) = (frame_of(first), frame_of(last), t.steps[i].frame)
+        let longer = t.roll.is_out(head) || t.roll.is_out(tail) || t.roll.start(head) < t.roll.start(box) - 1.5 || t.roll.end(tail) > t.roll.end(box) + 1.5
+        if longer && t.roll.size(box) >= 20.0 {
+            t.steps[i].first = Mac.retain(first)
+            t.steps[i].last = Mac.retain(last)
+        }
+        for one in all { Mac.release(one) }
+    }
+}
+
+/// The same for Chromium. A part that only lies around the one that scrolls shares its edge, and does not count.
+priv fn ScrollTrail.find_clamped_parts(mut t: ScrollTrail) needs { Mac, std.sys.Clock } {
+    let page = t.steps.find_index({ s => attribute_text(s.el, "AXRole") == "AXWebArea" }) ?? return
+    for i in 0..=page {
+        if t.steps[i].bar != 0 || t.roll.size(t.steps[i].frame) < 20.0 { continue }
+        let (before, after) = t.roll.beyond(t.steps[i].el, t.steps[i].frame)
+        t.steps[i].first = before
+        t.steps[i].last = after
+    }
+    for i in 0..page {
+        let s = t.steps[i]
+        if !s.is_part() { continue }
+        let mine = s.frame
+        let shared = [j for j in i + 1..=page].any({ j =>
+            let o = t.steps[j]
+            let same_start = (t.roll.start(o.frame) - t.roll.start(mine)).abs() <= 2.0
+            let same_end = (t.roll.end(o.frame) - t.roll.end(mine)).abs() <= 2.0
+            o.is_part() && (s.first == 0 || same_start) && (s.last == 0 || same_end)
+        })
+        if !shared { continue }
+        for one in [s.first, s.last] { if one != 0 { Mac.release(one) } }
+        t.steps[i].first = 0
+        t.steps[i].last = 0
+    }
+}
+
+priv fn ScrollStep.is_part(s: ScrollStep) -> bool { s.first != 0 || s.last != 0 }
+priv fn ScrollStep.scrolls(s: ScrollStep) -> bool { s.bar != 0 || s.is_part() }
+
+/// How many elements of a page one question looks at.
+const PAGE_LOOKS: u64 = 500
+
+/// Chromium lays content out of sight as a thin line at the edge of the part that scrolls. This finds one before and one
+/// after the part in sight. Each is kept for the caller, or 0.
+priv fn Roll.beyond(r: Roll, el: u64, box: Rect) -> (u64, u64) needs { Mac, std.sys.Clock } {
+    let (before, after) = (0u64, 0u64)
+    let level = children(el, "AXChildren")
+    let looks: u64 = 0
+    while !level.is_empty() {
+        let next: Vec<u64> = []
+        for one in level {
+            looks += 1
+            if looks <= PAGE_LOOKS && (before == 0 || after == 0) {
+                let asked = std.sys.Clock.now()
+                let f = frame_of(one)
+                // An app that stopped answering would take this long for each of them.
+                if std.sys.Clock.now() - asked > SCROLL_ASK_NS { looks = PAGE_LOOKS }
+                if r.is_out(f) {
+                    if r.across(f) > 2.0 {
+                        if before == 0 && (r.start(f) - r.start(box)).abs() <= 3.0 { before = Mac.retain(one) } else if after == 0 && (r.end(f) - r.end(box)).abs() <= 3.0 { after = Mac.retain(one) }
+                    }
+                } else { for part in children(one, "AXChildren") { next.push(part) } }
+            }
+            Mac.release(one)
+        }
+        level = move next
+    }
+    (before, after)
+}
+
+priv fn Roll.across(r: Roll, f: Rect) -> f64 { if r.upright { f.width } else { f.height } }
+
+/// The small part of a page that lies nearest to the middle of a frame and wholly in sight, kept for the caller, or 0.
+priv fn Roll.middle_of(r: Roll, el: u64, box: Rect) -> u64 needs { Mac } {
+    let (best, far) = (0u64, std.f64.MAX)
+    let level = children(el, "AXChildren")
+    let looks: u64 = 0
+    while !level.is_empty() {
+        let next: Vec<u64> = []
+        for one in level {
+            looks += 1
+            if looks <= PAGE_LOOKS {
+                let f = frame_of(one)
+                let off = (r.start(f) + r.size(f) / 2.0 - r.start(box) - r.size(box) / 2.0).abs()
+                let whole = r.start(f) > r.start(box) + 3.0 && r.end(f) < r.end(box) - 3.0
+                if !r.is_out(f) && whole && r.size(f) <= r.size(box) / 2.0 && off < far {
+                    if best != 0 { Mac.release(best) }
+                    best = Mac.retain(one)
+                    far = off
+                }
+                if !r.is_out(f) { for part in children(one, "AXChildren") { next.push(part) } }
+            }
+            Mac.release(one)
+        }
+        level = move next
+    }
+    best
+}
+
+/// The part of the content that lies nearest to the middle of a step, kept for the caller, or 0.
+priv fn ScrollTrail.pin(t: ScrollTrail, at: u64) -> u64 needs { Mac } {
+    if !t.steps[at].is_part() { return 0 }
+    if t.clamps { return t.roll.middle_of(t.steps[at].el, t.steps[at].frame) }
+    let box = t.steps[at].frame
+    let middle = t.roll.start(box) + t.roll.size(box) / 2.0
+    let (best, far) = (0u64, std.f64.MAX)
+    for one in children(t.steps[at].el, "AXChildren") {
+        let f = frame_of(one)
+        let off = (t.roll.start(f) + t.roll.size(f) / 2.0 - middle).abs()
+        if !t.roll.is_out(f) && off < far {
+            if best != 0 { Mac.release(best) }
+            best = one
+            far = off
+        } else { Mac.release(one) }
+    }
+    best
+}
+
+/// Chromium tells no place for content out of sight. It lays such a part as a thin line at the edge.
+priv fn Roll.is_out(r: Roll, f: Rect) -> bool { r.size(f) <= 2.0 }
+
+priv fn bar_of(r: Roll, el: u64) -> u64 needs { Mac } { attribute(el, if r.upright { "AXVerticalScrollBar" } else { "AXHorizontalScrollBar" }) }
+
+/// How far a scroll bar is, from 0 to 1.
+priv fn bar_value(bar: u64) -> f64 needs { Mac } {
+    if bar == 0 { return NO_BAR }
+    std.num.parse_f64(attribute_text(bar, "AXValue")) ?? NO_BAR
+}
+
+/// The first part inside of an element that is no scroll bar, kept for the caller, or 0.
+priv fn part_of(el: u64) -> u64 needs { Mac } {
+    let found: u64 = 0
+    for one in children(el, "AXChildren") { if found == 0 && attribute_text(one, "AXRole") != "AXScrollBar" { found = one } else { Mac.release(one) } }
+    found
+}
+
+/// The place of one element along the way. After the first question without an answer nobody asks again.
+priv fn ScrollTrail.place(mut t: ScrollTrail, el: u64) -> f64 needs { Mac, std.sys.Clock } {
+    if t.silent { return 0.0 }
+    let asked = std.sys.Clock.now()
+    let f = frame_of(el)
+    if std.sys.Clock.now() - asked > SCROLL_ASK_NS { t.silent = true }
+    t.roll.start(f)
+}
+
+/// Where each step lies inside the step around it. Only the part that scrolled changes its number.
+priv fn ScrollTrail.places(mut t: ScrollTrail) -> Vec<f64> needs { Mac, std.sys.Clock } {
+    let at: Vec<f64> = []
+    for i in 0..t.steps.len() { at.push(t.place(t.steps[i].el)) }
+    [if i + 1 < at.len() { at[i] - at[i + 1] } else { 0.0 } for i in 0..at.len()]
+}
+
+/// Where the pin of each part of a page lies, seen from that part.
+priv fn ScrollTrail.starts(mut t: ScrollTrail) -> Vec<f64> needs { Mac, std.sys.Clock } {
+    let out: Vec<f64> = []
+    for i in 0..t.steps.len() { out.push(if i >= t.pins.len() || t.pins[i] == 0 { 0.0 } else { t.place(t.pins[i]) - t.place(t.steps[i].el) }) }
+    out
+}
+
+/// Whether a step can scroll this way: it has a scroll bar, or it is a part of a page with more content than it shows.
+pub fn ScrollTrail.scrolls(t: ScrollTrail, at: u64) -> bool { t.steps[at].scrolls() }
+
+/// The first step that can scroll this way.
+pub fn ScrollTrail.box(t: ScrollTrail) -> Option<u64> { t.steps.find_index({ s => s.scrolls() }) }
+
+pub fn ScrollTrail.is_box(t: ScrollTrail, at: u64, el: u64) -> bool needs { Mac } { at < t.steps.len() && Mac.same(t.steps[at].el, el) != 0 }
+pub fn ScrollTrail.element(t: ScrollTrail, at: u64) -> u64 { t.steps[at].el }
+pub fn ScrollTrail.frame(t: ScrollTrail, at: u64) -> Rect { t.steps[at].frame }
+
+/// Whether a part stands at the end that the direction leads to. False when nothing tells that. The bar of a part knows it
+/// exactly. In a page only the content tells it, and a small space after the content can still be left.
+pub fn ScrollTrail.at_end(t: ScrollTrail, at: u64) -> bool needs { Mac, std.sys.Clock } {
+    let s = t.steps[at]
+    if s.bar != 0 { return bar_is_out(t.roll, bar_value(s.bar)) }
+    if !s.is_part() { return false }
+    let box = frame_of(s.el)
+    if t.clamps {
+        let one = if t.roll.ahead { s.last } else { s.first }
+        if one == 0 { return true }
+        if t.roll.is_out(frame_of(one)) { return false }
+        let (before, after) = t.roll.beyond(s.el, box)
+        for found in [before, after] { if found != 0 { Mac.release(found) } }
+        return (if t.roll.ahead { after } else { before }) == 0
+    }
+    let head = frame_of(s.first)
+    if !t.roll.ahead { return !t.roll.is_out(head) && t.roll.start(head) >= t.roll.start(box) - 1.5 }
+    let tail = frame_of(s.last)
+    if t.roll.is_out(tail) { return false }
+    t.roll.end(tail) <= t.roll.end(box) + 1.5
+}
+
+/// Whether another notch can move nothing any more: `only` one step, or any of them. `last` keeps the look before. An app that
+/// stopped answering gets no more notches either.
+pub fn ScrollTrail.is_spent(mut t: ScrollTrail, only: Option<u64>, mut last: Vec<f64>) -> bool needs { Mac, std.sys.Clock } {
+    let all = [i for i in 0..t.steps.len() if t.scrolls(i) && (only.is_none() || only == .Some(i))]
+    if all.is_empty() { return false }
+    let _ = t.place(t.steps[all[0]].el)
+    if t.silent { return true }
+    if !all.all({ i => t.at_end(i) }) { return false }
+    let now = t.starts()
+    let rests = now == last
+    last = move now
+    rests || all.all({ i => t.steps[i].bar != 0 })
+}
+
+pub fn bar_is_out(r: Roll, value: f64) -> bool { value != NO_BAR && (if r.ahead { value >= 0.9999 } else { value <= 0.0001 }) }
+
+/// How much one page is: most of what the scrolled part shows, so that a line or two stay in sight.
+pub fn ScrollTrail.page(t: ScrollTrail, around: Rect) -> f64 {
+    let seen = around
+    for i in 0..t.steps.len() {
+        let f = t.steps[i].frame.shared(around)
+        let wide = i > 0 && t.roll.size(t.steps[i - 1].frame) > t.roll.size(t.steps[i].frame) + 2.0
+        if (t.scrolls(i) || wide) && t.roll.size(f) >= 20.0 { seen = f; break }
+    }
+    std.f64.max(std.f64.min(t.roll.size(seen) * 0.9, 3000.0), 10.0).round()
+}
+
+/// Reads the state again right before the first notch: another agent can have scrolled here while this call waited for its turn.
+/// `busy` says that one did a moment ago, and then a smooth scroll of it comes to its end first.
+pub fn ScrollTrail.begin(mut t: ScrollTrail, busy: bool) needs { Mac, std.sys.Clock } {
+    let now = t.look_again()
+    if busy { now = t.at_rest(now, 10) }
+    t.marks = now.0.clone()
+    t.heads = now.1.clone()
+    if !t.silent { t.bars = [bar_value(s.bar) for s in t.steps] }
+    t.since = std.sys.Clock.now()
+}
+
+/// Looks right after the last notch, before another agent gets its turn.
+pub fn ScrollTrail.look(mut t: ScrollTrail) needs { Mac, std.sys.Clock } { t.seen = t.settled(SCROLL_LOOK_NS, 3) }
+
+/// What this scroll moved. It waits a moment, because an app can be slow. A change that comes only after the turn counts when no
+/// other agent had a turn on the app meanwhile.
+pub fn ScrollTrail.moved(mut t: ScrollTrail, d: Desk, caller: str, wait: u64) -> Option<Rolled> needs { Mac, std.sys.Clock } {
+    let late = t.settled(wait, 20)
+    let (pid, since, now) = (t.pid, t.since, std.sys.Clock.now())
+    if !d.with({ mut st => st.others_on(caller, pid, since, now) }) { return late }
+    if t.seen is .Some(m) { return .Some(m) }
+    match late { .Some(m) => .Some(Rolled { shared: true, ..m }), .None => .None }
+}
+
+/// Whether another agent worked in this app a moment ago.
+pub fn ScrollTrail.is_busy(t: ScrollTrail, d: Desk, caller: str) -> bool needs { std.sys.Clock } {
+    let (pid, now) = (t.pid, std.sys.Clock.now())
+    d.with { mut st => st.others_on(caller, pid, now - std.num.min(now, SCROLL_REST_NS), now) }
+}
+
+/// Looks for a change until `wait` is over. A smooth scroll goes on for a moment, so the number must be the same in two looks.
+priv fn ScrollTrail.settled(mut t: ScrollTrail, wait: u64, looks: u64) -> Option<Rolled> needs { Mac, std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait
+    let now = t.look_again()
+    while true {
+        if t.silent { return .None }
+        let good = match t.change(now.0, now.1) { .Some(m) => !m.against, .None => false }
+        if good || std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+        now = t.look_again()
+    }
+    if t.change(now.0, now.1).is_none() { return .None }
+    now = t.at_rest(now, looks)
+    if t.silent { return .None }
+    let m = t.change(now.0, now.1) ?? return .None
+    .Some(Rolled { out: !m.against && t.at_end(m.step), ..m })
+}
+
+/// Looks again until two looks are the same.
+priv fn ScrollTrail.at_rest(mut t: ScrollTrail, first: (Vec<f64>, Vec<f64>), looks: u64) -> (Vec<f64>, Vec<f64>) needs { Mac, std.sys.Clock } {
+    let last = first.clone()
+    for _ in 0..looks {
+        if t.silent { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let now = t.look_again()
+        let same = now.0 == last.0 && now.1 == last.1
+        last = move now
+        if same { break }
+    }
+    last
+}
+
+priv fn ScrollTrail.look_again(mut t: ScrollTrail) -> (Vec<f64>, Vec<f64>) needs { Mac, std.sys.Clock } {
+    let marks = t.places()
+    (marks, t.starts())
+}
+
+/// The part that lies somewhere else now. One that moved the way of the wheel comes before one that moved against it.
+pub fn ScrollTrail.change(t: ScrollTrail, now: Vec<f64>, heads: Vec<f64>) -> Option<Rolled> needs { Mac } {
+    let all: Vec<Rolled> = []
+    // The frames of Chromium change also where they are only cut, so there the content speaks first.
+    if t.clamps { for m in t.content_changes(heads) { all.push(m) } }
+    // The outermost part comes first.
+    for back in 0..t.marks.len() {
+        let i = t.marks.len() - 1 - back
+        if i >= now.len() || i + 1 >= t.steps.len() || (now[i] - t.marks[i]).abs() < 0.5 { continue }
+        let by = now[i] - t.marks[i]
+        all.push(Rolled { step: i + 1, by, against: t.roll.is_against(by) })
+    }
+    if !t.clamps { for m in t.content_changes(heads) { all.push(m) } }
+    for i in 0..t.bars.len() {
+        if t.bars[i] == NO_BAR { continue }
+        let value = bar_value(t.steps[i].bar)
+        // A bar goes the other way than the content.
+        if value != NO_BAR && (value - t.bars[i]).abs() > 0.0001 { all.push(Rolled { step: i, by: 0.0, against: t.roll.is_against(t.bars[i] - value) }) }
+    }
+    for m in all { if !m.against { return .Some(m) } }
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+/// The parts of a page whose content lies somewhere else now, from the inside to the outside.
+priv fn ScrollTrail.content_changes(t: ScrollTrail, heads: Vec<f64>) -> Vec<Rolled> needs { Mac } {
+    let out: Vec<Rolled> = []
+    for i in 0..t.heads.len() {
+        if i >= heads.len() || (heads[i] - t.heads[i]).abs() < 0.5 { continue }
+        let by = heads[i] - t.heads[i]
+        if t.roll.is_out(frame_of(t.pins[i])) {
+            // Out of sight, only the edge behind which it lies tells the way.
+            out.push(Rolled { step: i, by: 0.0, against: t.roll.is_against(if heads[i] < t.roll.size(t.steps[i].frame) / 2.0 { -1.0 } else { 1.0 }) })
+        } else { out.push(Rolled { step: i, by, against: t.roll.is_against(by) }) }
+    }
+    out
+}
+
+/// The name of a step for a reply.
+pub fn ScrollTrail.name(t: ScrollTrail, at: u64) -> str needs { Mac } {
+    let el = t.steps[at].el
+    let role = attribute_text(el, "AXRole")
+    let name = attribute_text(el, "AXTitle")
+    if name.trim().is_empty() { name = attribute_text(el, "AXDescription") }
+    if name.trim().is_empty() { role } else { "$role \"${short_text(name)}\"" }
+}
+
+/// The element at a point, kept for the caller, or 0. A covered Chromium window answers with the element of an earlier
+/// question first, and has the right one a moment later. So it gets the question again until two answers are the same, and
+/// the frames below that element have the last word.
+pub fn element_under(w: Window, at: Point) -> u64 needs { Mac, std.sys.Clock, std.sys.Fs } {
+    let el = element_at(w, at)
+    if el == 0 || !runs_chromium(w.pid) { return el }
+    for _ in 0..4 {
+        std.sys.Clock.sleep(std.time.millis(80))
+        let next = element_at(w, at)
+        let same = next != 0 && Mac.same(next, el) != 0
+        if next != 0 { Mac.release(el); el = next }
+        if same { break }
+    }
+    while el != 0 && !frame_of(el).has(at) {
+        let up = attribute(el, "AXParent")
+        Mac.release(el)
+        el = up
+    }
+    if el == 0 { return 0 }
+    for _ in 0..40 {
+        let inner: u64 = 0
+        for one in children(el, "AXChildren") { if inner == 0 && frame_of(one).has(at) { inner = one } else { Mac.release(one) } }
+        if inner == 0 { break }
+        Mac.release(el)
+        el = inner
+    }
+    el
+}
+
+/// Sends the wheel to a point of a window, and leaves the person's pointer alone. `enough` ends it early.
+pub fn roll_behind(calls: Calls, w: Window, at: Point, r: Roll, page: f64, enough: () -> bool from { enough }) -> bool needs { Maps, Mac, Sky, Hand, Wheels, std.sys.Clock } {
+    let source = Sky.source(1)
+    if source == 0 { return false }
+    defer { Mac.release(source) }
+    Sky.suppress(source, 0.0)
+    arrive(calls, source, w, Point { x: at.x - w.frame.x, y: at.y - w.frame.y }, toolkit(w.pid))
+    for _ in 0..r.amount {
+        let e = r.event(source, page)
+        if e == 0 { return false }
+        Wheels.put(e, at.x, at.y)
+        let id = w.id.to_i64()
+        Sky.field(calls.field, e, 40, w.pid.to_i64())
+        for key in [51u32, 91, 92] { Sky.field(calls.field, e, key, id) }
+        Sky.place(calls.place, e, at.x - w.frame.x, at.y - w.frame.y)
+        Sky.post(calls.post, w.pid, e)
+        Mac.release(e)
+        std.sys.Clock.sleep(std.time.millis(30))
+        if enough() { break }
+    }
+    true
+}
+
+/// Turns the real wheel at a point. The pointer has to be there. Returns how many notches went out: when the person goes to
+/// another app, the rest could scroll that app. Each notch also takes the pointer to its point, so when the person moves the mouse,
+/// the next one would pull the pointer out of their hand.
+pub fn roll_in_front(d: Desk, at: Point, r: Roll, page: f64) -> i64 needs { Ground } {
+    d.lead_pointer(at)
+    std.sys.Clock.sleep(std.time.millis(40))
+    let source = Sky.source(1)
+    let sent: i64 = 0
+    while sent < r.amount && !d.saw_leave() && d.keeps_pointer() {
+        let e = r.event(source, page)
+        if e == 0 { break }
+        Wheels.put(e, at.x, at.y)
+        Hand.post(0, e)
+        Mac.release(e)
+        sent += 1
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    if source != 0 { Mac.release(source) }
+    sent
+}
+
+/// One notch: a line of the wheel, or the points of a page.
+priv fn Roll.event(r: Roll, source: u64, page: f64) -> u64 needs { Wheels } {
+    let size: i32 = if r.pages { page.to_i64().to_i32() } else { r.lines }
+    let turn: i32 = if r.ahead { 0 - size } else { size }
+    Wheels.turn(source, if r.pages { 0 } else { 1 }, 2, if r.upright { turn } else { 0 }, if r.upright { 0 } else { turn }, 0)
+}
+
+/// The largest part of a window that scrolls this way, kept for the caller, or 0. The part with the keyboard comes first.
+pub fn main_scroller(w: Window, r: Roll) -> u64 needs { Mac, std.sys.Clock, std.sys.Fs } {
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    let focus = attribute(app, "AXFocusedUIElement")
+    if focus != 0 {
+        defer { Mac.release(focus) }
+        if window_id_of(focus) == w.id {
+            let t = ScrollTrail.from(r, focus, w)
+            defer { t.close() }
+            if t.box() is .Some(at) { return Mac.retain(t.element(at)) }
+        }
+    }
+    let best: u64 = 0
+    let size: f64 = 0.0
+    let level = window_parts(app, w.id)
+    let looks: u64 = 0
+    while !level.is_empty() {
+        let next: Vec<u64> = []
+        for el in level {
+            looks += 1
+            let role = attribute_text(el, "AXRole")
+            if looks < 400 && role != "AXMenuBar" {
+                let bar = bar_of(r, el)
+                let seen = frame_of(el).shared(w.frame)
+                if (bar != 0 || role == "AXWebArea") && seen.width * seen.height > size {
+                    if best != 0 { Mac.release(best) }
+                    best = Mac.retain(el)
+                    size = seen.width * seen.height
+                }
+                if bar != 0 { Mac.release(bar) }
+                if role != "AXTable" && role != "AXOutline" && role != "AXList" { for one in children(el, "AXChildren") { next.push(one) } }
+            }
+            Mac.release(el)
+        }
+        level = move next
+    }
+    best
+}
+
+/// Whether the app still answers nothing, for as long as macOS lets it. This runs where nobody else waits.
+pub fn ScrollTrail.hangs(t: ScrollTrail) -> bool needs { Mac, std.sys.Clock } { t.pid > 0 && hangs_for(t.pid, 2000) }
+
+pub fn ScrollTrail.size(t: ScrollTrail) -> u64 { t.steps.len() }
+pub fn ScrollTrail.has_bar(t: ScrollTrail, at: u64) -> bool { t.steps[at].bar != 0 }

@@ -1,0 +1,319 @@
+/// The engine behind `run_script`: it runs JavaScript in Psychoscript, which has no files, network, processes, timers
+/// or environment. A script reaches the computer only through `tool`, the callback that its caller gives. The names,
+/// limits and messages follow Cua Driver 0.85 (MIT, Cua AI, Inc.; script_tool.rs and script_tool/engine.rs).
+namespace drive
+
+@derive(Copy)
+pub struct ScriptLimits {
+    pub source: u64 = 65_536
+    pub heap: u64 = 33_554_432
+    pub calls: u64 = 100
+    pub time_ms: u64 = 30_000
+}
+
+/// One call that the script made.
+pub struct ScriptCall { pub number: u64, pub op: str, pub line: i64, pub ok: bool, pub ms: u64, pub detail: str }
+
+/// Why a script did not finish. `kind` is exception, syntax, timeout, cancelled, memory, stalled or internal.
+pub struct ScriptFault { pub kind: str, pub why: str, pub line: i64 = 0, pub call: i64 = 0, pub op: str = "", pub code: str = "" }
+
+/// The end of one run. `value` is JSON.
+pub struct ScriptRun {
+    pub value: str = "null"
+    pub fault: Option<ScriptFault> = .None
+    pub console: Vec<str> = []
+    pub console_cut: bool = false
+    pub calls: Vec<ScriptCall> = []
+    pub used: u64 = 0
+    pub limit: u64 = 0
+    pub ms: u64 = 0
+    /// Until when a window can still come that the last action set off.
+    pub late: u64 = 0
+    /// How much memory the engine held at the end, used or not.
+    pub held: u64 = 0
+}
+
+const CONSOLE_LINES: u64 = 200
+const CONSOLE_BYTES: u64 = 32_768
+/// The script chooses the names and texts in its errors, so the log of the calls cuts them.
+const LOG_NAME: u64 = 100
+const LOG_WORDS: u64 = 2_000
+/// Marks `__send` for the engine. It is no pointer: `ScriptGate` answers each call before the engine would use it.
+const SCRIPT_GATE: u64 = 4096
+/// How often a run asks whether it must stop, also while the script only computes.
+const STOP_CHECK_NS: u64 = 50_000_000
+
+/// How long a script waits for the thread that answers it, which is ready from the start.
+const SCRIPT_THREAD_NS: u64 = 5_000_000_000
+
+/// A call that waits for its answer: `[op, arguments as JSON, line]`.
+priv struct ScriptAsk { json: str }
+
+/// What the engine leaves behind. `kind` is a kind of diagnostic of Psychoscript, or -1 when the script came to its end.
+priv struct ScriptEnd { kind: i64, why: str = "", line: u64 = 0, value: str = "", logs: Vec<str> = [], held: u64 = 0 }
+
+/// The only way out of the engine. Each call goes to the thread that started the run, which holds the answer in
+/// `reply`; so a tool never runs on the stack of the script. Everything else stays shut, as in `ps.NoOs`.
+layer ScriptGate(asks: std.sync.Channel<ScriptAsk>, ready: std.sync.Channel<bool>, reply: Mutex<str>, open: std.sync.WaitFlag): ps.OsAbi needs { ps.OsAbi } {
+    fn invoke(_fp: u64, _user: u64, _call: u64, _path: [u8], args: [u8], _lent: [u8], _kind: u32, mut _out: [u8]) -> i64 {
+        // Without a free thread in the process the script runs on the thread that must answer it.
+        if !open.wait_timeout(SCRIPT_THREAD_NS) { return PS_STOP }
+        if asks.send(ScriptAsk { json: std.text.from_utf8_lossy(args) }) is .Err(_) { return PS_STOP }
+        if ready.recv() catch { std.sync.ChannelClosed { .. } => false } { PS_REPLY } else { PS_STOP }
+    }
+    fn reply_len() -> i64 { reply.with { mut r => r.len().to_i64() } }
+    fn take_reply(mut out: [u8]) -> i64 {
+        reply.with { mut r =>
+            let all = std.bytes.of_str(r)
+            let n = std.num.min(all.len(), out.len())
+            for i in 0..n { out[i] = all[i] }
+            r = ""
+            n.to_i64()
+        }
+    }
+    ..
+}
+/// Codes of Psychoscript for `invoke`: end the program, and read the answer with `take_reply`.
+const PS_STOP: i64 = -101
+const PS_REPLY: i64 = -102
+
+/// Time stands at the end of all time after a stop, so the engine finds at its next check that its time is over.
+layer ScriptClock(stop: std.sync.Atomic<bool>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { if stop.load(.Acquire) { 1_000_000_000_000_000_000 } else { std.sys.Clock.now() } }
+    ..
+}
+
+/// Runs a script to its end. `tool` runs one driver tool by name with JSON arguments and returns an MCP tool result
+/// (`content`, `structuredContent`, `isError`). `stopped` is asked about 20 times a second, before each call and
+/// while the script waits. Both run on the thread of the caller; the script has a thread of its own.
+pub fn run_js(script: str, session: str, limits: ScriptLimits, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptRun needs { std.sys.Clock, std.tasks.Tasks } {
+    let start = std.sys.Clock.now()
+    let turn = ScriptTurn { session: session.clone(), until: start + limits.time_ms * 1_000_000 }
+    let run = ScriptRun { limit: limits.calls }
+    if script.len() > limits.source {
+        run.fault = .Some(ScriptFault { kind: "syntax", why: "the script is ${script.len()} bytes long; the limit is ${limits.source}" })
+        return run
+    }
+    let asks = std.sync.Channel.new<ScriptAsk>(1)
+    let ready = std.sync.Channel.new<bool>(1)
+    let reply = Mutex.new("")
+    let stop = std.sync.Atomic.new(false)
+    let open = std.sync.WaitFlag.new()
+    let end = scope {
+        let engine = fork {
+            let end = script_engine(script, limits, asks, ready, reply, open, stop)
+            std.sync.Channel.close(asks)
+            end
+        }
+        open.notify_all()
+        while true {
+            match asks.recv_timeout(STOP_CHECK_NS) {
+                .Ok(ask) => {
+                    let sent = Args.parse(ask.json) ?? Args { value: std.json.Value.Null }
+                    let got: Result<str, str> = if run.fault.is_some() { .Err("cancelled") } else { run.answer(script_nth(sent, 0).as_str() ?? "", script_nth(sent, 1).as_str() ?? "", script_nth(sent, 2).as_i64() ?? 0, turn, tool, stopped) }
+                    match got {
+                        .Ok(json) if json.len() <= limits.heap / 2 => { reply.with { mut r => r = json.clone() }; let _ = ready.send(true) }
+                        // An answer that cannot fit is no error to catch: a loop around it would repeat the action.
+                        .Ok(_) => { run.fault = .Some(script_full(limits, 0)); stop.store(true, .Release); let _ = ready.send(false) }
+                        .Err(kind) => { if run.fault.is_none() { run.fault = .Some(script_stop(kind)) }; stop.store(true, .Release); let _ = ready.send(false) }
+                    }
+                }
+                .Err(e) => {
+                    if e is .Closed { break }
+                    if run.fault.is_none() && stopped() { run.fault = .Some(script_stop("cancelled")); stop.store(true, .Release) }
+                }
+            }
+        }
+        engine.join_ok()
+    }
+    std.sync.WaitFlag.close(move open)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move ready)
+    let _ = Mutex.into_inner(move reply)
+    if run.fault.is_none() { run.finish(end, limits) }
+    run.keep_console(end.logs)
+    run.held = end.held
+    run.ms = (std.sys.Clock.now() - start) / 1_000_000
+    run
+}
+
+/// The part of a run that happens in the engine, on its own thread.
+priv fn script_engine(script: str, limits: ScriptLimits, asks: std.sync.Channel<ScriptAsk>, ready: std.sync.Channel<bool>, reply: Mutex<str>, open: std.sync.WaitFlag, stop: std.sync.Atomic<bool>) -> ScriptEnd needs { std.sys.Clock } {
+    let rt = ps.rt_new()
+    let _ = ps.rt_set_limits(mut rt, ps.VmLimits {
+        has_timeout_ms: true, timeout_ms: limits.time_ms, has_max_heap_bytes: true, max_heap_bytes: limits.heap
+        max_array_length: 1_000_000, max_value_depth: 100, max_source_bytes: limits.source + 65_536, ..ps.diag_limits_default()
+    })
+    // The script must be whole on its own, so that no bracket in it can close the function around it.
+    match ps.rt_compile(mut rt, script) {
+        .Ok(_) => {}
+        // A script of comments only does nothing and returns null.
+        .Err(d) if d.message == "Code cannot be empty." => {}
+        .Err(d) => { return ScriptEnd { kind: 0, why: d.message.clone(), line: d.line.to_u64() } }
+    }
+    let first = SCRIPT_PRELUDE.split("\n").len() - 1
+    ps.rt_set_bindings_json(mut rt, "{\"__facts\":{\"first\":$first,\"target\":\"${script_target()}\"}}")
+    ps.rt_register_host_fn(mut rt, "__send", 3, ps.HOST_FLAG_SYNC, SCRIPT_GATE, 0)
+    let out = provide { ps.NoOs, ScriptGate(asks, ready, reply, open), ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, ScriptClock(stop) } { ps.rt_eval(mut rt, "$SCRIPT_PRELUDE$script$SCRIPT_END") }
+    let held = ps.rt_held_bytes(rt)
+    if out.ok { return ScriptEnd { kind: -1, value: out.value_json.clone(), logs: out.logs.clone(), held } }
+    let line = if out.error.has_loc && out.error.line.to_u64() > first { out.error.line.to_u64() - first } else { 0 }
+    ScriptEnd { kind: out.error.kind.to_i64(), why: out.error.message.clone(), line, logs: out.logs.clone(), held }
+}
+
+/// The names of the systems in `drive.computer.target`.
+priv fn script_target() -> str { if std.os.target() is .MacOs { "mac" } else if std.os.target() is .Windows { "windows" } else { "linux" } }
+
+priv fn script_nth(list: Args, i: u64) -> std.json.Value { match list.value.at_view(i) { .Some(v) => v.to_owned(), .None => std.json.Value.Null } }
+
+priv fn script_stop(kind: str) -> ScriptFault {
+    ScriptFault { kind: kind.clone(), why: if kind == "cancelled" { "the script was cancelled" } else { "the script's wall-time limit was reached" } }
+}
+
+priv fn script_full(limits: ScriptLimits, line: i64) -> ScriptFault { ScriptFault { line, kind: "memory", why: "the script ran out of memory (limit ${limits.heap / 1_048_576} MiB)" } }
+
+/// Answers one call of the script with JSON for the prelude, or stops the run with a kind of fault.
+priv fn ScriptRun.answer(mut run: ScriptRun, op: str, args: str, line: i64, t: ScriptTurn, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> Result<str, str> needs { std.sys.Clock } {
+    let over = t.over(stopped)
+    if !over.is_empty() { return .Err(over) }
+    let begun = std.sys.Clock.now()
+    let a = Args.parse(args) catch { std.json.Bad { .. } => Args { value: std.json.Value.Null } }
+    if op == "sleep" { return t.sleep(a, stopped) }
+    let name = script_op(op)
+    if run.used >= run.limit { return .Ok(script_no(name, ScriptMiss { code: "call_limit", why: "driver call limit reached (max_calls=${run.limit})" }, 0)) }
+    run.used += 1
+    let number = run.used
+    if looks_once(op, a) { t.wait_until(run.late, stopped) }
+    let got = try t.serve(op, a, tool, stopped)
+    if got.is_ok() && is_script_action(op) { run.late = std.sys.Clock.now() + ANSWER_WAIT - STEP_WAIT }
+    let ms = (std.sys.Clock.now() - begun) / 1_000_000
+    match got {
+        .Ok(g) => {
+            run.calls.push(ScriptCall { number, op: name, line, ok: true, ms, detail: script_clip(g.detail, LOG_WORDS) })
+            let o = Out.new()
+            o.object("")
+            o.flag("ok", true)
+            if g.window is .Some(w) { o.raw("window", w.json()) }
+            o.raw("result", g.json)
+            o.end_object()
+            .Ok(o.done())
+        }
+        .Err(m) => {
+            m.why = script_clip(m.why, LOG_WORDS)
+            run.calls.push(ScriptCall { number, op: name.clone(), line, ok: false, ms, detail: m.why.clone() })
+            if m.ends { .Err(m.code.clone()) } else { .Ok(script_no(name, m, number)) }
+        }
+    }
+}
+
+priv fn script_no(op: str, m: ScriptMiss, number: u64) -> str {
+    let o = Out.new()
+    o.object("")
+    o.flag("ok", false)
+    o.put("op", op)
+    o.put("error", m.why)
+    o.put("code", m.code)
+    if number > 0 { o.int("call", number.to_i64()) }
+    o.end_object()
+    o.done()
+}
+
+/// Reads what the engine reports at the end: the outcome that the prelude wrote, or a limit that stopped the script.
+priv fn ScriptRun.finish(mut run: ScriptRun, end: ScriptEnd, limits: ScriptLimits) {
+    if end.kind < 0 {
+        let said = script_nth(Args.parse("[${end.value}]") catch { std.json.Bad { .. } => Args { value: std.json.Value.Null } }, 0).as_str() ?? ""
+        let a = Args.parse(said) catch { std.json.Bad { .. } => { run.fault = .Some(ScriptFault { kind: "internal", why: "the script's result is not JSON" }); return } }
+        if a.flag("ok", false) { run.value = a.json("value"); return }
+        run.fault = .Some(ScriptFault { kind: "exception", why: script_clip(a.text("message"), 8_000), line: a.int("line") ?? 0, call: a.int("call") ?? 0, op: script_clip(a.text("op"), LOG_NAME), code: script_clip(a.text("code"), LOG_NAME) })
+        return
+    }
+    let line = end.line.to_i64()
+    run.fault = .Some(match end.kind {
+        0 | 1 => ScriptFault { kind: "syntax", why: if end.why.starts_with("SyntaxError: ") { end.why.clone() } else { "SyntaxError: ${end.why}" }, line }
+        3 => script_stop("timeout")
+        5 => script_full(limits, line)
+        _ => if end.why.contains("unresolved promise") {
+            ScriptFault { kind: "stalled", why: "the script awaited something that never settles (a promise that nothing resolves); run_script has no timers or events, only driver calls" }
+        } else {
+            ScriptFault { kind: "exception", why: script_clip(end.why, 8_000), line }
+        }
+    })
+}
+
+priv fn ScriptRun.keep_console(mut run: ScriptRun, logs: Vec<str>) {
+    let bytes: u64 = 0
+    for one in logs {
+        if run.console.len() >= CONSOLE_LINES || bytes >= CONSOLE_BYTES { run.console_cut = true; return }
+        let line = script_clip(one, 2_001)
+        bytes += line.len()
+        run.console.push(line)
+    }
+}
+
+/// The whole run as the JSON object that `run_script` returns.
+pub fn ScriptRun.json(run: ScriptRun) -> str {
+    let o = Out.new()
+    o.object("")
+    o.flag("ok", run.fault.is_none())
+    if run.fault is .Some(f) {
+        o.object("error")
+        o.put("kind", f.kind)
+        o.put("message", f.why)
+        if f.line > 0 { o.int("line", f.line) } else { o.none("line") }
+        if f.call > 0 { o.int("call", f.call) } else { o.none("call") }
+        if f.op.is_empty() { o.none("op") } else { o.put("op", f.op) }
+        if f.code.is_empty() { o.none("code") } else { o.put("code", f.code) }
+        o.end_object()
+    } else {
+        o.raw("value", run.value)
+    }
+    o.int("elapsed_ms", run.ms.to_i64())
+    o.int("driver_calls", run.used.to_i64())
+    o.int("max_calls", run.limit.to_i64())
+    o.list("console")
+    for line in run.console { o.put("", line) }
+    o.end_list()
+    o.flag("console_truncated", run.console_cut)
+    o.list("calls")
+    for c in run.calls {
+        o.object("")
+        o.int("call", c.number.to_i64())
+        o.put("op", c.op)
+        if c.line > 0 { o.int("line", c.line) } else { o.none("line") }
+        o.flag("ok", c.ok)
+        o.int("ms", c.ms.to_i64())
+        o.put("detail", c.detail)
+        o.end_object()
+    }
+    o.end_list()
+    o.end_object()
+    o.done()
+}
+
+/// The run as text for the agent.
+pub fn ScriptRun.words(run: ScriptRun) -> str {
+    let s = ""
+    if run.fault is .Some(f) {
+        let spots: Vec<str> = []
+        let line = f.line
+        for c in run.calls { if c.number.to_i64() == f.call && line == 0 { line = c.line } }
+        if line > 0 { spots.push("line $line") }
+        if f.call > 0 { spots.push("call ${f.call} (${f.op})") } else if !f.op.is_empty() { spots.push("call to ${f.op}") }
+        s.push("run_script: ERROR (${f.kind})${if spots.is_empty() { "" } else { " at ${std.text.join(spots, ", ")}" }}: ${f.why}\n")
+        s.push("after ${run.ms} ms and ${run.used} driver call(s); calls before the error took effect")
+    } else {
+        s.push("run_script: ok in ${run.ms} ms, ${run.used} driver call(s)\nreturn value: ${script_clip(run.value, 8_000)}")
+    }
+    if !run.console.is_empty() {
+        s.push("\nconsole (${run.console.len()} line(s)${if run.console_cut { ", truncated" } else { "" }}):")
+        for line in run.console { s.push("\n  $line") }
+    }
+    if !run.calls.is_empty() {
+        s.push("\ncalls:")
+        for c in run.calls {
+            s.push("\n  ${c.number}. ${if c.line > 0 { "line ${c.line} " } else { "" }}${c.op} ${if c.ok { "ok" } else { "ERROR" }} (${c.ms} ms)")
+            if !c.detail.is_empty() { s.push(": ${script_clip(c.detail, 160)}") }
+        }
+    }
+    s
+}

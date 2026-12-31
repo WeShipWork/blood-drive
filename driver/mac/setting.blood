@@ -1,0 +1,318 @@
+namespace drive
+
+// Gives a control a new value, and reads it back. A switch gets presses, a number goes in through accessibility or in steps,
+// and a text goes in as if a person typed it. Which control takes which way, what counts as `committed`, and the codes
+// follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/tools/set_value.rs).
+
+/// The most steps that one call takes on a control that only goes up and down.
+const SETTING_STEPS: u64 = 500
+
+/// Finds the way for a control of macOS, and goes it.
+pub fn Setting.on_mac(mut s: Setting, d: Desk, c: Caller) -> Done needs { World } fails { Refused } {
+    s.role = attribute_text(s.el, "AXRole")
+    if attribute_text(s.el, "AXEnabled") == "false" { fail s.is_off() }
+    let sheet = sheet_place(s.t.pid, s.el, s.role)
+    let kind = if sheet.is_some() { ValueKind.Text } else { value_kind(s.el, s.role) }
+    if kind != .Text { d.lead(s.t, .Click, RING_MS, 0.0) }
+    match kind {
+        .State => s.state(d)?
+        .Choice => s.choose(d)?
+        .Number => s.number(d, c)?
+        .Date => s.date(d)?
+        .Parts => s.parts(d, c)?
+        .Part => s.part(d, c)?
+        .Text => if sheet is .Some(place) { s.sheet(d, c, place)? } else if names_file(s.el) { s.rename(d)? } else { s.text(d, c)? }
+        .Other => s.other(d)?
+    }
+}
+
+/// Which way a control takes a value.
+@derive(Copy, Eq)
+pub enum ValueKind { State, Choice, Number, Date, Parts, Part, Text, Other }
+
+/// Sorts a control by its role and by what it holds.
+pub fn value_kind(el: u64, role: str) -> ValueKind needs { Mac, Dates } {
+    match role {
+        "AXCheckBox" | "AXRadioButton" | "AXDisclosureTriangle" | "AXSwitch" | "AXToggle" => return .State
+        "AXPopUpButton" => return .Choice
+        "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXSearchField" | "AXComboBox" => return .Text
+        _ => {}
+    }
+    let v = attribute(el, "AXValue")
+    let kind = if v == 0 { 0u64 } else { Mac.kind(v) }
+    if v != 0 { Mac.release(v) }
+    let web = is_in_page(el)
+    // A page shows a date as one small field for each of its parts.
+    if web && (role == "AXDateField" || role == "AXDateTimeArea" || role == "AXTimeField") { return .Parts }
+    if kind != 0 && kind == Dates.date_kind() { return .Date }
+    if web && role == "AXIncrementor" { return if can_set(el, "AXSelectedText") { .Text } else { .Part } }
+    if holds_number(role) { return .Number }
+    // A switch of AppKit is a button with a number.
+    if kind != 0 && (kind == Mac.bool_kind() || (kind == Mac.number_kind() && role == "AXButton")) { return .State }
+    if kind != 0 && kind == Mac.number_kind() { return .Number }
+    // An editor in a page can have any role.
+    if can_set(el, "AXSelectedText") && role != "AXWebArea" { return .Text }
+    .Other
+}
+
+/// Runs one step of the work in a turn of its own. A step can change the tree that the agent planned on, and the next one must
+/// follow, so only the first one checks it.
+pub fn Setting.send<R>(mut s: Setting, d: Desk, f: () -> R from { f }) -> R needs { Ground } fails { Refused } {
+    let t = s.t.clone()
+    s.t = t.under_way()
+    d.deliver(t, .Behind, false) { f() }?.answer
+}
+
+/// Sends one accessibility action to a control. The answer is the code of macOS.
+pub fn Setting.act(mut s: Setting, d: Desk, el: u64, action: str) -> i32 needs { Ground } fails { Refused } {
+    let name = cf(action)
+    defer { Mac.release(name) }
+    let pid = s.t.pid
+    s.send(d) { act_and_ask(pid, el, name) }?
+}
+
+/// Waits until an attribute has another value, and gives the value back.
+pub fn attribute_after(el: u64, name: str, old: str, wait: u64) -> str needs { Mac, std.sys.Clock } {
+    let now = old.clone()
+    let _ = comes_true(wait, 20) { now = attribute_text(el, name); now != old }
+    now
+}
+
+/// Presses a switch until it has the state.
+pub fn Setting.state(mut s: Setting, d: Desk) -> Done needs { Ground } fails { Refused } {
+    let goal = s.wanted_switch()?
+    let now = state_number(attribute_text(s.el, "AXValue"))
+    if now == "$goal" { return s.same("it is ${state_word(now)}") }
+    if s.role == "AXRadioButton" && goal != 1 { fail s.stays_on() }
+    let first = now.clone()
+    for _ in 0..3 {
+        let code = s.act(d, s.el, "AXPress")?
+        if code != 0 && code != CANNOT_COMPLETE { fail Refused { reply: refuse("press_refused", "${s.who} refused the press (code $code).", "Click its position with x and y.") } }
+        let next = state_number(attribute_after(s.el, "AXValue", now, 700_000_000))
+        if next == "$goal" { return s.done(.Confirmed, "it is ${state_word(next)} now, and was ${state_word(first)}", "committed") }
+        if next == now { break }
+        now = next
+    }
+    s.stuck(goal, first, now)
+}
+
+priv fn state_number(s: str) -> str { match s { "true" => "1", "false" => "0", _ => s.clone() } }
+
+/// A number attribute of a control, or nothing.
+pub fn number_at(el: u64, name: str) -> Option<f64> needs { Mac } {
+    let v = attribute(el, name)
+    if v == 0 { return .None }
+    defer { Mac.release(v) }
+    if Mac.kind(v) == Mac.bool_kind() { return .Some(if Mac.truth(v) != 0 { 1.0 } else { 0.0 }) }
+    // Some controls give their number as a text.
+    if Mac.kind(v) == Mac.string_kind() { return wanted_number(text_of(v)) }
+    if Mac.kind(v) != Mac.number_kind() { return .None }
+    let f: f64 = 0.0
+    if Mac.real(v, 13, mut f) == 0 { .None } else { .Some(f) }
+}
+
+shareable extern service Numbers { fn new_number(alloc: u64, kind: i64, @ptr value: [f64]) -> u64 = "CFNumberCreate" }
+
+priv fn set_number_at(el: u64, n: f64) -> i32 needs { Mac, Numbers } {
+    let v = Numbers.new_number(0, 13, [n])
+    let key = cf("AXValue")
+    defer { Mac.release(key); Mac.release(v) }
+    Mac.ax_set(el, key, v)
+}
+
+/// Waits until a number is there, or until it stays away from it for `wait`.
+pub fn number_after(el: u64, old: f64, goal: f64, width: f64, wait: u64) -> f64 needs { Mac, std.sys.Clock } {
+    let now = old
+    let _ = comes_true(wait, 20) { now = number_at(el, "AXValue") ?? old; same_number(now, goal, width) }
+    now
+}
+
+/// Moves a slider, a stepper or another control that holds a number.
+pub fn Setting.number(mut s: Setting, d: Desk, c: Caller) -> Done needs { Ground } fails { Refused } {
+    let (least, most) = (number_at(s.el, "AXMinValue") ?? 0.0, number_at(s.el, "AXMaxValue") ?? 0.0)
+    let goal = s.wanted_place(least, most)?
+    let width = if most > least { most - least } else { 1.0 }
+    let first = number_at(s.el, "AXValue") ?? { fail Refused { reply: refuse("set_value_unavailable", "${s.who} does not tell its number, so nobody could check a new one. Nothing was sent.", "Click it, and send the arrow keys with press_key.").because("value_not_settable") } }
+    if same_number(first, goal, width) { return s.same("it is ${number(first)}") }
+    let now = first
+    if can_set(s.el, "AXValue") {
+        let el = s.el
+        let _ = s.send(d) { set_number_at(el, goal) }?
+        now = number_after(s.el, first, goal, width, 400_000_000)
+    }
+    if now == first { now = s.step(d, c, first, goal, width)? }
+    s.placed(first, now, goal, width)
+}
+
+/// Goes to a number with single steps, and stops at the nearest place.
+priv fn Setting.step(mut s: Setting, d: Desk, c: Caller, first: f64, goal: f64, width: f64) -> f64 needs { Ground } fails { Refused } {
+    let offered = action_names(s.el)
+    let up = goal > first
+    let word = if up { "AXIncrement" } else { "AXDecrement" }
+    if !offered.contains(word) { return first }
+    let now = first
+    for _ in 0..SETTING_STEPS {
+        if d.over(c) || same_number(now, goal, width) { break }
+        let code = s.act(d, s.el, word)?
+        if code != 0 && code != CANNOT_COMPLETE { break }
+        let old = now
+        if !(comes_true(400_000_000, 10) { now = number_at(s.el, "AXValue") ?? old; now != old }) { break }
+        if (up && now > goal) || (!up && now < goal) {
+            // One step too far. The place before can be nearer.
+            if !same_number(now, goal, width) && std.f64.abs(old - goal) < std.f64.abs(now - goal) {
+                let _ = s.act(d, s.el, if up { "AXDecrement" } else { "AXIncrement" })?
+                now = number_after(s.el, now, old, width, 400_000_000)
+            }
+            break
+        }
+    }
+    now
+}
+
+pub fn date_at(el: u64) -> Option<f64> needs { Mac, Dates } {
+    let v = attribute(el, "AXValue")
+    if v == 0 { return .None }
+    defer { Mac.release(v) }
+    if Mac.kind(v) == Dates.date_kind() { .Some(Dates.seconds_of(v)) } else { .None }
+}
+
+/// Sets a date, a time or both.
+pub fn Setting.date(mut s: Setting, d: Desk) -> Done needs { Ground } fails { Refused } {
+    let wish = wanted_date(s.value) ?? { fail Refused { reply: s.wrong("takes a date, and ${quoted(s.value)} is none.", "Write it as 2026-03-04, 2026-03-04 15:30 or 15:30, in the time zone of this Mac.") } }
+    let first = date_at(s.el) ?? { fail Refused { reply: refuse("set_value_unavailable", "${s.who} does not tell its date.", "Read the window again.").because("value_not_settable") } }
+    let goal = wish.on(first)
+    // A field without seconds can drop them.
+    if std.f64.abs(first - goal) < 1.0 { return s.same("it is ${date_words(first)}") }
+    let el = s.el
+    s.send(d) {
+        let v = Dates.new_date(0, goal)
+        let key = cf("AXValue")
+        let _ = Mac.ax_set(el, key, v)
+        Mac.release(key)
+        Mac.release(v)
+    }?
+    let now = first
+    let came = comes_true(500_000_000, 20) { now = date_at(el) ?? first; std.f64.abs(now - goal) < 1.0 }
+    let told = "it is ${date_words(now)} now, and was ${date_words(first)}"
+    if came { return s.done(.Confirmed, told, "committed") }
+    if now == first { return Done { hint: "The app did not take this date. It can lie outside of what the app allows.", ..s.done(.SuspectedNoop, "it is still ${date_words(now)}", "") } }
+    Done { hint: "The app changed the date. It can lie outside of what the app allows.", ..s.done(.Partial, told, "committed") }
+}
+
+/// Writes a text or a number into a control that has a value and no kind of its own.
+pub fn Setting.other(mut s: Setting, d: Desk) -> Done needs { Ground } fails { Refused } {
+    if !can_set(s.el, "AXValue") { fail s.nothing_to_set() }
+    let first = attribute_text(s.el, "AXValue")
+    if first == s.value { return s.same("it holds this value") }
+    let (el, value) = (s.el, s.value.clone())
+    let code = s.send(d) { set_text(el, "AXValue", value) }?
+    let now = attribute_after(s.el, "AXValue", first, 400_000_000)
+    if now == s.value { return s.done(.Confirmed, "it holds ${quoted(now)} now", "unproven") }
+    if now == first { fail Refused { reply: refuse("write_not_applied", "${s.who} did not take the value (code $code).", "Click it, and type the value with type_text.") } }
+    Done { hint: "The app changed the value.", ..s.done(.Partial, "it holds ${quoted(now)} now", "unproven") }
+}
+
+/// Replaces a text as a person does: all of it is selected, the new one takes its place, and Tab ends the work in a field of
+/// one line. Only then does an app take the new text over.
+pub fn Setting.text(s: Setting, d: Desk, c: Caller) -> Done needs { Ground } fails { Refused } {
+    let app = Mac.ax_app(s.t.pid)
+    defer { Mac.release(app) }
+    // A page behind other windows can still show the text of before the last click.
+    if is_in_page(s.el) { wake_point(app, s.el) }
+    let f = Field.of(s.el)
+    let several = s.value.contains("\n") || s.value.contains("\r") || s.value.contains("\t")
+    let bar = !f.web && !f.multi && runs_chromium(s.t.pid)
+    if (f.web || bar) && !f.multi && several && (f.role == "AXTextField" || f.role == "AXSearchField") { fail s.one_line() }
+    let k = KeyAim { t: s.t.clone(), way: .Behind }
+    let room = room_for_text(d, s.t, f)?
+    defer { if f.secret { room.leave(d, true) } else { room.finish(d) } }
+    let el = keys_go_to(d, mut k, room)?
+    defer { Mac.release(el) }
+    let w = writer_for(k, room, s.t.pid)?
+    let door = w.door
+    defer { door.close(); room = w.room }
+    d.lead(s.t, .Text, 300.0, 0.0)
+    let units = if f.value is .Some(old) { utf16_units(old).len().to_i64() } else { 0 }
+    let again = f.web && !f.secret && !several
+    loop {
+        if units > 0 {
+            if !w.push(d, s.el, .Select(TextRange { at: 0, len: units })) && !w.push(d, s.el, .Stroke(KeyStroke { code: 0, flags: KEY_CMD })) { fail Refused { reply: w.lost(s.who) } }
+            // Without a selection the new text would only join the old one. A page that draws at this moment can drop the first one.
+            if !f.secret && !is_all_chosen(app, s.el, f.web, units) {
+                if !w.push(d, s.el, .Stroke(KeyStroke { code: 0, flags: KEY_CMD })) { fail Refused { reply: w.lost(s.who) } }
+                if !is_all_chosen(app, s.el, f.web, units) { fail Refused { reply: refuse("write_not_applied", "${s.who} did not let its text be selected, so nothing was typed.", "Click it, press the key a with the modifier cmd through press_key, then use type_text.") } }
+            }
+        }
+        if s.value.is_empty() {
+            if units > 0 && !(w.room.quiet && w.push(d, s.el, .Clear)) && !w.push(d, s.el, .Stroke(KeyStroke { code: 51 })) { fail Refused { reply: w.lost(s.who) } }
+        } else if several && !f.multi && !f.web {
+            // In a field of one line, Return and Tab would end the work. The app takes them only as a part of a value.
+            let _ = w.push(d, s.el, .Insert(s.value.clone()))
+        } else { w.run(d, c, s.el, s.value) }
+        if w.out.fault is .Some(no) { fail Refused { reply: no.clone() } }
+        if !again || s.value.is_empty() { break }
+        again = false
+        let now = f.read()
+        let _ = comes_true(300_000_000, 25) { wake_point(app, s.el); now = f.read(); fit_of(f.value, now, s.value) == .Whole }
+        if !is_start_lost(now, s.value) { break }
+        // The value replaces the whole text, so to write it once more adds nothing twice.
+        units = utf16_units(now ?? "").len().to_i64()
+        w.out.effect = .Confirmed
+    }
+    // The address bar of a browser is the other way round: Tab there chooses a suggestion, and Return opens the address.
+    // An open or save panel hears each key, and a Tab there would open the list of tags.
+    let ends = !f.multi && !bar && f.role != "AXTextArea" && !w.panel && !c.stays
+    // Tab ends the work in the field, and only then the app takes the text over.
+    let moved = ends && w.out.effect != .SuspectedNoop && (s.step_aside(d, mut w, f) || (w.push(d, s.el, .Stroke(KeyStroke { code: KEY_TAB })) && s.keys_left(600_000_000)))
+    // The next field can be a password, and macOS opens the menu of saved passwords for it some milliseconds later.
+    if moved { w.room.quit_secret(d) }
+    s.judge_text(w, f, moved, ends)
+}
+
+/// Ends the work in a field next to a password without a key. A key needs an app that believes that it is active, and such an app opens
+/// the menu of saved passwords, or that of AutoFill for a name, over the window of the person. An app without that belief opens none.
+priv fn Setting.step_aside(s: Setting, d: Desk, mut w: Writer, f: Field) -> bool needs { Ground } {
+    if !w.room.quiet || f.web || f.role != "AXTextField" { return false }
+    let up = attribute(s.el, "AXParent")
+    if up == 0 { return false }
+    defer { Mac.release(up) }
+    let peers = children(up, "AXChildren")
+    defer { release_all(peers) }
+    let at = peers.find_index({ one => Mac.same(one, s.el) != 0 }) ?? return false
+    // Another field is the best place, as after Tab. A button is the next best, and the password itself never.
+    let fields: Vec<u64> = []
+    let others: Vec<u64> = []
+    let secret = false
+    for i in 1..peers.len() {
+        let one = peers[(at + i) % peers.len()]
+        let role = attribute_text(one, "AXRole")
+        if hides_text(one, role) { secret = true; continue }
+        if attribute_text(one, "AXEnabled") == "false" || !can_set(one, "AXFocused") { continue }
+        if takes_text(role) { fields.push(one) } else { others.push(one) }
+    }
+    if !secret { return false }
+    fields.append_copy(others)
+    for i in 0..std.num.min(fields.len(), 3) { if w.push(d, s.el, .Leave(fields[i])) && s.keys_left(120_000_000) { return true } }
+    false
+}
+
+pub fn Writer.lost(w: Writer, who: str) -> Reply needs { Mac } { match w.out.fault { .Some(no) => no.clone(), .None => unfocused_reply(who, w.room.app, w.t.id) } }
+
+/// Waits until the control has no keyboard any more.
+priv fn Setting.keys_left(s: Setting, wait: u64) -> bool needs { Ground } {
+    comes_true(wait, 5) { !has_focus(s.t.pid, s.el, 0) }
+}
+
+priv fn is_all_chosen(app: u64, el: u64, web: bool, units: i64) -> bool needs { Mac, Fields, std.sys.Clock } {
+    comes_true(if web { 400_000_000 } else { 200_000_000 }, 20) { if web { wake_point(app, el) }; match selection_of(el) { .Some(r) => r.at == 0 && r.len >= units, .None => false } }
+}
+
+priv fn Setting.judge_text(s: Setting, w: Writer, f: Field, moved: bool, ends: bool) -> Done needs { Ground } {
+    let e = TextEnd { effect: w.out.effect, route: w.out.route, before: f.value.clone(), now: .None, says: "", web: f.web, secret: f.secret, panel: w.panel, ends, moved, draft: if ends { "" } else { w.draft_of(f) } }
+    if f.secret { return s.written(e) }
+    // A field can take a while to write its value in its own way.
+    e.now = f.read()
+    let _ = comes_true(300_000_000, 25) { if f.web { wake_point(w.room.app, s.el) }; e.now = f.read(); fit_of(f.value, e.now, s.value) == .Whole }
+    e.says = f.says(e.now)
+    s.written(e)
+}

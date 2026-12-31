@@ -1,0 +1,274 @@
+namespace drive
+
+// Recordings. The names of the files and the members inside follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// cua-driver-core/src/recording.rs), because programs of agents read them. The design is new: each session has a recording of its
+// own, so two agents can record at the same time, and each file is checked for secrets before it is written.
+
+/// What stands in a file in the place of a secret.
+pub const REDACTED: str = "[redacted]"
+
+/// One recording. `key` is the session that it belongs to; the empty key is the one of a shell command without a session, which
+/// covers the calls of all agents.
+pub struct Tape {
+    pub id: u64
+    pub key: str
+    /// Who owns that session (`Caller.owner`).
+    pub owner: str = ""
+    pub folder: str
+    /// The folder itself. Somebody can move it, and then another one can stand at its path.
+    pub made: Option<std.sys.FileId> = .None
+    pub next: u64 = 1
+    /// The calls whose files are all there.
+    pub saved: u64 = 0
+    /// The start: milliseconds since 1970, and the same moment on the clock of the video.
+    pub began: u64
+    pub born: u64
+    /// How long one read of the controls may take; nothing without the controls.
+    pub budget: Option<u64> = .None
+    /// The agent named secrets, so a picture shows only what is known to hold none.
+    pub veiled: bool = false
+    /// The secrets, as `secret_forms` gives them. They live only in memory.
+    pub secrets: Vec<str> = []
+    /// Where in a window a secret stood at any time.
+    pub hot: Vec<HotSpot> = []
+    pub film: Reeling = Reeling {}
+    pub error: str = ""
+    /// The way of the person's pointer that is not in the file yet, and how many places are.
+    pub path: str = ""
+    pub samples: u64 = 0
+    /// When a call that it covers came last, in nanoseconds of the clock that sessions use.
+    pub used: u64 = 0
+    /// It takes no new call. It leaves the list when its files are complete.
+    pub shut: bool = false
+    /// The agent cancelled its start. Without a call in it, nobody hears of it again.
+    pub undone: bool = false
+}
+
+/// A place in a window, measured from its top left corner.
+@derive(Copy, Eq)
+pub struct HotSpot { pub window: u32, pub at: Rect }
+
+/// The video of a recording. `starting` is true until the thread that starts it says how that went, with `State.set_film`. `reel` is
+/// there while the video runs, and `done` after it.
+pub struct Reeling { pub starting: bool = false, pub reel: Option<Reel> = .None, pub size: Point = Point { x: 0.0, y: 0.0 }, pub scale: f64 = 1.0, pub done: Option<Wrapped> = .None, pub error: str = "" }
+
+/// What stays known of a recording that is over. Another connection can use the name of its session later, so `owner` counts too.
+pub struct PastTape { pub id: u64, pub key: str, pub owner: str, pub error: str, pub video: str, pub actions: u64 }
+
+/// A call that runs and belongs into a recording. `writing` is true while its files are written.
+@derive(Copy)
+pub struct RunningTurn { pub id: u64, pub number: u64, pub writing: bool = false }
+
+pub struct Tapes {
+    pub live: Vec<Tape> = []
+    pub past: Vec<PastTape> = []
+    pub running: Vec<RunningTurn> = []
+    /// What agents typed into password fields while somebody recorded. A recording that starts meanwhile must know it too.
+    pub learned: Vec<str> = []
+    /// Apps that could have taken a secret from the clipboard. Nothing of them is written down any more.
+    pub quiet: Vec<i32> = []
+    /// The app of each call that runs now while somebody records. A call can paste into an app that is not in front.
+    pub aimed: Vec<i32> = []
+    pub numbered: u64 = 0
+    /// Wakes `keep_tapes`, which follows the pointer. That thread makes it, and until then nobody has to be woken.
+    pub bell: u64 = 0
+    /// The same for `watch_clips`.
+    pub clip_bell: u64 = 0
+    /// The last look at the clipboard: its count, and whether it held a secret.
+    pub clip: u64 = 0
+    pub secret_clip: bool = false
+    /// How often all videos had to end because of a password. A video that starts in such a moment must not stay.
+    pub alarms: u64 = 0
+}
+
+const PAST_TAPES: u64 = 64
+
+/// The key of the recording that a call starts.
+pub fn tape_key(a: Args, c: Caller) -> str { if c.client == .Cli && session_label(a).is_empty() { "" } else { c.session_of(a) } }
+
+/// Whether a recording holds the calls of this session, on this connection.
+pub fn Tape.covers(t: Tape, session: str, connection: str) -> bool { t.key.is_empty() || t.key == session || t.key == connection }
+
+/// The recording that a caller means: that of its session, else that of its connection, else the one of a shell for all agents.
+pub fn Tapes.meant(t: Tapes, session: str, connection: str) -> Option<Tape> { t.own(session, connection, true) }
+
+/// The recording that a caller may end. That of a shell for all agents belongs to the person, so only a shell may (`shell`).
+pub fn Tapes.own(t: Tapes, session: str, connection: str, shell: bool) -> Option<Tape> {
+    for key in [session.clone(), connection.clone()] { if t.of_key(key) is .Some(one) { return .Some(one) } }
+    if shell { t.of_key("") } else { .None }
+}
+
+pub fn Tapes.at(t: Tapes, id: u64) -> Option<u64> { t.live.find_index({ one => one.id == id }) }
+pub fn Tapes.tape(t: Tapes, id: u64) -> Option<Tape> { t.live.find({ one => one.id == id }) }
+pub fn Tapes.of_key(t: Tapes, key: str) -> Option<Tape> { t.live.find({ one => one.key == key && !one.shut }) }
+
+/// The recordings of a caller that end at this moment.
+pub fn Tapes.closing(t: Tapes, session: str, connection: str) -> Vec<u64> { [one.id for one in t.live if one.shut && one.covers(session, connection)] }
+
+/// Whether a call that belongs into a recording still runs.
+pub fn Tapes.runs(t: Tapes, id: u64) -> bool { t.running.any({ one => one.id == id }) }
+
+/// Whether a recording still waits for one of its calls.
+pub fn Tapes.holds(t: Tapes, id: u64, number: u64) -> bool { t.running.any({ one => one.id == id && one.number == number }) }
+
+pub fn Tapes.starts_film(t: Tapes, id: u64) -> bool { t.live.any({ one => one.id == id && one.film.starting }) }
+
+/// How many actions a recording that is over holds.
+pub fn Tapes.actions_of(t: Tapes, id: u64) -> u64 { match t.past.find({ one => one.id == id }) { .Some(one) => one.actions, .None => 0 } }
+
+/// How the last recording of a session went. That of a shell for all agents is there for everybody.
+pub fn Tapes.last(t: Tapes, session: str, connection: str, owner: str) -> Option<PastTape> {
+    for key in [session.clone(), connection.clone(), ""] { if t.past.find({ one => one.key == key && (key.is_empty() || one.owner == owner) }) is .Some(one) { return .Some(one) } }
+    .None
+}
+
+/// Adds what went wrong. An earlier message stays, because each one names something else that is missing.
+pub fn Tape.tell(mut t: Tape, why: str) {
+    if why.is_empty() || t.error.contains(why) { return }
+    t.error = if t.error.is_empty() { why.clone() } else { "${t.error} $why" }
+}
+
+/// Takes a recording out of the list and remembers how it went.
+pub fn Tapes.over(mut t: Tapes, last: Tape) {
+    t.live.retain({ one => one.id != last.id })
+    if t.live.is_empty() { t.learned.clear() }
+    // The one before it stays the last recording of the session.
+    if last.undone && last.saved == 0 { return }
+    t.past.retain({ one => one.key != last.key || one.owner != last.owner })
+    if t.past.len() >= PAST_TAPES { let _ = t.past.remove(0) ?? return }
+    t.past.push(PastTape { id: last.id, actions: last.saved, key: last.key.clone(), owner: last.owner.clone(), error: last.error.clone(), video: if last.film.done.is_some() { last.video() } else { "" } })
+}
+
+/// Marks a recording whose start the agent cancelled.
+pub fn Tapes.undo(mut t: Tapes, id: u64) -> Option<Tape> {
+    let at = t.at(id) ?? return .None
+    t.live[at].undone = true
+    .Some(t.live[at].clone())
+}
+
+/// The folder that a path leads to now.
+pub fn folder_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether the folder still stands where the recording began. Each write asks this first, because another recording can have a new
+/// folder at the same path.
+pub fn Tape.has_folder(t: Tape) -> bool needs { std.sys.Fs } { t.made.is_some() && folder_at(t.folder) == t.made }
+
+/// Why a file is missing.
+pub fn Tape.no_file(t: Tape, name: str) -> str needs { std.sys.Fs } { if t.has_folder() { "Blood Drive could not write $name in ${t.folder}." } else { "Somebody moved or removed the folder ${t.folder}, so $name is missing." } }
+
+/// Makes a file that nobody but the person can read. An agent can choose an empty folder that is open to all users of the Mac.
+pub fn open_own(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? }
+
+/// Puts a text into such a file, in place of the one that is there. A program that reads it at any moment finds a whole file.
+priv fn put_own(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = "$path.new"
+    // One that is there comes from an app that ended in the middle.
+    std.sys.Fs.remove(next) ?? ()
+    let fd = open_own(next)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    errdefer { std.sys.Fs.remove(next) ?? () }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    std.sys.Fs.rename(next, path)?
+}
+
+/// Writes session.json.
+pub fn Tape.write_manifest(t: Tape, now: u64) -> bool needs { std.sys.Fs } { t.has_folder() && (try put_own("${t.folder}/session.json", t.manifest(now))).is_ok() }
+
+pub fn Tape.video(t: Tape) -> str { std.path.join_in(std.path.host_flavor(), t.folder, "recording.mp4") }
+
+/// The folder of one turn.
+pub fn Tape.turn_folder(t: Tape, n: u64) -> str { "${t.folder}/${turn_name(n)}" }
+
+pub fn turn_name(n: u64) -> str {
+    let digits = "$n"
+    "turn-${"0".repeat(5 - std.num.min(5, digits.len()))}$digits"
+}
+
+/// One line of cursor.jsonl.
+pub fn pointer_line(ms: u64, p: Point) -> str { "{\"t_ms\":$ms.000,\"x\":${two_digits(p.x)},\"y\":${two_digits(p.y)}}\n" }
+
+priv fn two_digits(v: f64) -> str {
+    let n = (v * 100.0).round().to_i64()
+    let rest = (if n < 0 { -n } else { n }) % 100
+    "${if n < 0 { "-" } else { "" }}${(if n < 0 { -n } else { n }) / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// The content of session.json. `now` is the clock of the video.
+pub fn Tape.manifest(t: Tape, now: u64) -> str {
+    let o = Out.new()
+    o.object("")
+    o.int("schema_version", 1)
+    o.int("started_at_unix_ms", t.began.to_i64())
+    o.int("started_at_monotonic_ms", t.began.to_i64())
+    o.object("video")
+    let f = t.film
+    o.flag("present", f.reel.is_some() || f.done.is_some())
+    if f.reel.is_some() || f.done.is_some() {
+        o.put("path", "recording.mp4")
+        o.put("absolute_path", t.video())
+        // After a crash this file is up to one second old, and the video plays up to about that point.
+        o.int("duration_ms", (match f.done { .Some(end) => end.ms, .None => now - std.num.min(now, t.born) }).to_i64())
+        o.flag("finalized", match f.done { .Some(end) => end.whole, .None => false })
+        o.int("width", f.size.x.to_i64())
+        o.int("height", f.size.y.to_i64())
+        o.real("display_scale_factor", f.scale)
+    }
+    if !f.error.is_empty() { o.put("error", f.error) }
+    o.end_object()
+    o.object("cursor")
+    o.flag("present", true)
+    o.int("sample_count", t.samples.to_i64())
+    o.end_object()
+    o.end_object()
+    pretty(o.done())
+}
+
+pub fn pretty(json: str) -> str { std.json.format_pretty(json) ?? json.clone() }
+
+/// The answer of the three tools: the recording that the caller means, or how its last one ended.
+pub fn Desk.tape_reply(d: Desk, a: Args, c: Caller, text: str) -> Reply needs { std.sys.Clock } {
+    let session = c.session_of(a)
+    // Only a recording that is all written can say how it went.
+    for id in d.with({ mut st => st.tapes.closing(session, c.session) }) { d.await_tape(id) }
+    let (live, past) = d.with { mut st =>
+        (st.tapes.meant(session, c.session), st.tapes.last(session, c.session, c.owner()))
+    }
+    let o = Out.new()
+    o.object("")
+    o.flag("recording", live.is_some())
+    o.flag("enabled", live.is_some())
+    let error = match live { .Some(t) => t.error.clone(), .None => match past { .Some(p) => p.error.clone(), .None => "" } }
+    let video = match past { .Some(p) => if live.is_some() { "" } else { p.video.clone() }, .None => "" }
+    if live is .Some(t) { o.put("output_dir", t.folder) } else { o.none("output_dir") }
+    o.int("next_turn", match live { .Some(t) => t.next.to_i64(), .None => 1 })
+    if error.is_empty() { o.none("last_error") } else { o.put("last_error", error) }
+    o.flag("video_active", match live { .Some(t) => t.film.reel.is_some(), .None => false })
+    if video.is_empty() { o.none("last_video_path") } else { o.put("last_video_path", video) }
+    let owner = match live { .Some(t) => if t.key.is_empty() { "" } else { label_of(t.key) }, .None => "" }
+    if owner.is_empty() { o.none("owner") } else { o.put("owner", owner) }
+    o.end_object()
+    let said = text.clone()
+    if !video.is_empty() { said.push(" The video is $video.") }
+    if !error.is_empty() { said.push("\nNote: $error") }
+    Reply.of(said, o)
+}
+
+/// Whether a tool is written down: each one that can change something, but not those that only run other tools, whose steps are
+/// written down one by one, and not the recorder itself.
+pub fn is_taped(tool: str) -> bool {
+    match tool {
+        "start_recording" | "stop_recording" => false
+        _ => is_tool(tool) && !runs_others(tool) && !only_reads(tool)
+    }
+}
+
+/// The largest side that H.264 takes.
+const REEL_SIDE: f64 = 4096.0
+
+/// The size of a video of a screen: one pixel for each point, less when the encoder needs it, and even, as H.264 wants it.
+pub fn film_size(width: f64, height: f64) -> (u64, u64) {
+    let less = std.f64.min(1.0, REEL_SIDE / std.f64.max(std.f64.max(width, height), 1.0))
+    (std.num.max((width * less / 2.0).to_u64() * 2, 2), std.num.max((height * less / 2.0).to_u64() * 2, 2))
+}

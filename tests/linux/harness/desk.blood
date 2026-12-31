@@ -1,0 +1,808 @@
+/// Desktop state reader without any driver: X11, Sway, KDE, GNOME, COSMIC, and plain wlroots (port of `tests/linux/guest/desk.py`).
+namespace linux_harness
+
+/// Which desktop backend `Desk` reads from.
+@derive(Copy, std.Eq)
+pub enum DeskKind {
+    X11
+    Sway
+    Kde
+    Gnome
+    Cosmic
+    Plain
+}
+
+/// Detects the active desktop backend from environment variables.
+pub fn desk_detect_kind(env: Map<str, str>) -> DeskKind {
+    if !lh_env_get(env, "WAYLAND_DISPLAY").is_empty() {
+        if !lh_env_get(env, "SWAYSOCK").is_empty() {
+            return .Sway
+        }
+        match lh_env_get(env, "XDG_CURRENT_DESKTOP") {
+            "KDE" => return .Kde
+            "GNOME" => return .Gnome
+            "COSMIC" => return .Cosmic
+            _ => return .Plain
+        }
+    }
+    .X11
+}
+
+/// One window reported by `Desk.windows()`.
+pub struct DeskWindow {
+    pub id: u64 = 0u64
+    pub sign: str = ""
+    pub pid: i64 = 0
+    pub app: str = ""
+    pub title: str = ""
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub shown: bool = false
+    pub shadow: Vec<i64> = [0, 0, 0, 0]
+    pub focused: bool = false
+    pub above: bool = false
+}
+
+pub fn DeskWindow.to_json(w: DeskWindow) -> std.json.Value {
+    let sh_items: Vec<std.json.Value> = []
+    for v in w.shadow {
+        sh_items.push(std.json.Value.from_i64(v))
+    }
+    let ks: Vec<str> = ["id", "pid", "app", "title", "x", "y", "width", "height", "shown", "shadow", "focused", "above"]
+    let vs: Vec<std.json.Value> = [
+        std.json.Value.from_u64(w.id),
+        std.json.Value.from_i64(w.pid),
+        std.json.Value.Str { value: w.app.clone() },
+        std.json.Value.Str { value: w.title.clone() },
+        std.json.Value.from_i64(w.x),
+        std.json.Value.from_i64(w.y),
+        std.json.Value.from_i64(w.width),
+        std.json.Value.from_i64(w.height),
+        std.json.Value.Bool { value: w.shown },
+        std.json.Value.List { items: sh_items.items },
+        std.json.Value.Bool { value: w.focused },
+        std.json.Value.Bool { value: w.above },
+    ]
+    if !w.sign.is_empty() {
+        ks.push("sign")
+        vs.push(std.json.Value.Str { value: w.sign.clone() })
+    }
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+priv struct PlainTop {
+    title: str = ""
+    app: str = ""
+    sign: str = ""
+    states: Vec<u32> = []
+    closed: bool = false
+}
+
+/// Live desktop reader across X11 and Wayland compositors.
+pub struct Desk {
+    pub kind: DeskKind
+    pub env: Map<str, str>
+    pub x: XDisplay
+    held: Option<Vec<DeskWindow>>
+    // Plain wlroots (labwc) toplevel state
+    plain_wire: LandWire
+    plain_has_wire: bool
+    plain_mgr: u32
+    plain_list: u32
+    plain_tops: Map<u32, PlainTop>
+    plain_signs: Map<u32, PlainTop>
+    // COSMIC persistent connection
+    cosmic_comp: Option<CosmicComp>
+}
+
+pub fn Desk.open(env: Map<str, str>) -> Desk needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    let kind = desk_detect_kind(env)
+    let x = XDisplay.open(lh_env_get(env, "DISPLAY"))?
+    let d = Desk {
+        kind,
+        env: env.clone(),
+        x: move x,
+        held: .None,
+        plain_wire: LandWire {},
+        plain_has_wire: false,
+        plain_mgr: 0u32,
+        plain_list: 0u32,
+        plain_tops: Map.new(),
+        plain_signs: Map.new(),
+        cosmic_comp: .None,
+    }
+    if kind is .Plain {
+        let w = LandWire.open(env)?
+        let mgr = w.bind("zwlr_foreign_toplevel_manager_v1", 3u32)?
+        let lst = w.bind("ext_foreign_toplevel_list_v1", 1u32)?
+        w.sync()?
+        w.sync()?
+        d.plain_wire = move w
+        d.plain_has_wire = true
+        d.plain_mgr = mgr
+        d.plain_list = lst
+        d.drain_plain()
+    } else if kind is .Cosmic {
+        d.cosmic_comp = .Some(CosmicComp.open(env)?)
+    }
+    d
+}
+
+pub fn Desk.close(mut d: Desk) needs { LinuxPosix, LinuxX11 } {
+    if d.plain_has_wire {
+        d.plain_wire.close()
+        d.plain_has_wire = false
+    }
+    match move d.cosmic_comp {
+        .Some(comp) => {
+            comp.close()
+            d.cosmic_comp = .None
+        }
+        .None => {
+            d.cosmic_comp = .None
+        }
+    }
+    d.x.close()
+}
+
+pub fn Desk.once(mut d: Desk) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    d.held = .Some(d.windows()?)
+}
+
+pub fn Desk.all(mut d: Desk) -> Vec<DeskWindow> needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    if d.held is .Some(ws) {
+        return ws.clone()
+    }
+    d.windows()?
+}
+
+pub fn Desk.screen_size(d: Desk) -> (i64, i64) needs { LinuxX11 } {
+    d.x.screen_size()
+}
+
+// --- X11 window enumeration ---
+
+priv fn Desk.x11_outermost(d: Desk, start_id: u64) -> u64 needs { LinuxX11, LinuxPosix } {
+    let cur = start_id
+    for _ in 0..32u64 {
+        let (parent, _) = d.x.query_children(cur)
+        if parent == 0u64 || parent == d.x.root {
+            return cur
+        }
+        cur = parent
+    }
+    cur
+}
+
+priv fn Desk.x11_about(mut d: Desk, id: u64) -> Option<DeskWindow> needs { LinuxX11, LinuxPosix } {
+    let .Some(geom) = d.x.get_geometry(id) else { return .None }
+    let .Some((ax, ay)) = d.x.translate_to_root(id) else { return .None }
+    let .Some(map_state) = d.x.get_map_state(id) else { return .None }
+    let shown = map_state == 2i32 // IsViewable = 2
+    let pids = d.x.get_u64_prop(id, "_NET_WM_PID")
+    let pid = if pids.is_empty() { 0 } else { pids[0].to_i64() }
+    let ext = d.x.get_u64_prop(id, "_GTK_FRAME_EXTENTS")
+    let left = if ext.len() >= 4u64 { ext[0].to_i64() } else { 0 }
+    let right = if ext.len() >= 4u64 { ext[1].to_i64() } else { 0 }
+    let high = if ext.len() >= 4u64 { ext[2].to_i64() } else { 0 }
+    let low = if ext.len() >= 4u64 { ext[3].to_i64() } else { 0 }
+    let cls_raw = d.x.get_text_prop(id, "WM_CLASS")
+    let cls_parts = cls_raw.split("\0")
+    let app = if cls_parts.len() > 1u64 && !cls_parts[1].is_empty() {
+        cls_parts[1].clone()
+    } else if !cls_parts.is_empty() {
+        cls_parts[0].clone()
+    } else {
+        ""
+    }
+    let net_name = d.x.get_text_prop(id, "_NET_WM_NAME")
+    let title = if !net_name.is_empty() { net_name } else { d.x.get_text_prop(id, "WM_NAME") }
+    .Some(DeskWindow {
+        id,
+        sign: "",
+        pid,
+        app,
+        title,
+        x: ax + left,
+        y: ay + high,
+        width: geom.width - left - right,
+        height: geom.height - high - low,
+        shown,
+        shadow: [left, right, high, low],
+        focused: false,
+        above: false,
+    })
+}
+
+pub fn Desk.x11_windows(mut d: Desk) -> Vec<DeskWindow> needs { LinuxX11, LinuxPosix } {
+    let (_, children) = d.x.query_children(d.x.root)
+    let order = Map.new<u64, u64>()
+    for i in 0..children.len() {
+        order.insert(children[i], i)
+    }
+    let clients = d.x.get_u64_prop(d.x.root, "_NET_CLIENT_LIST")
+    let found: Vec<(u64, DeskWindow)> = []
+    for cid in clients {
+        if d.x11_about(cid) is .Some(w) {
+            let outer = d.x11_outermost(cid)
+            let rank = order.lookup(outer) ?? children.len()
+            found.push((rank, w))
+        }
+    }
+    found.sort_by({ a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    })
+    let out: Vec<DeskWindow> = []
+    for pair in found { out.push(pair.1.clone()) }
+    out
+}
+
+// --- Sway i3-ipc tree ---
+
+priv fn sway_walk_node(node: std.json.Value, mut out: Vec<DeskWindow>) {
+    let nodes = match node.get_view("nodes") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    let floating = match node.get_view("floating_nodes") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    for n in nodes { sway_walk_node(n, mut out) }
+    for n in floating { sway_walk_node(n, mut out) }
+    let pid = match node.get_view("pid") {
+        .Some(v) => lh_json_i64(v.to_owned())
+        .None => 0
+    }
+    if pid == 0 || !nodes.is_empty() { return }
+    let at_x = lh_json_field_i64(node, "rect", "x")
+    let at_y = lh_json_field_i64(node, "rect", "y")
+    let at_w = lh_json_field_i64(node, "rect", "width")
+    let at_h = lh_json_field_i64(node, "rect", "height")
+    let in_x = lh_json_field_i64(node, "window_rect", "x")
+    let in_y = lh_json_field_i64(node, "window_rect", "y")
+    let in_w = lh_json_field_i64(node, "window_rect", "width")
+    let in_h = lh_json_field_i64(node, "window_rect", "height")
+    let gx = lh_json_field_i64(node, "geometry", "x")
+    let gy = lh_json_field_i64(node, "geometry", "y")
+    let w_dim = if in_w != 0 { in_w } else { at_w }
+    let h_dim = if in_h != 0 { in_h } else { at_h }
+    let win_id = match node.get_view("window") {
+        .Some(v) => {
+            let n = lh_json_i64(v.to_owned())
+            if n > 0 { n.to_u64() } else { (1u64 << 31u64) | lh_json_i64_field(node, "id").to_u64() }
+        }
+        .None => (1u64 << 31u64) | lh_json_i64_field(node, "id").to_u64()
+    }
+    let app_id = lh_json_str_field(node, "app_id")
+    let app = if !app_id.is_empty() {
+        app_id
+    } else {
+        match node.get_view("window_properties") {
+            .Some(wp) => lh_json_str_field(wp.to_owned(), "class")
+            .None => ""
+        }
+    }
+    let title = lh_json_str_field(node, "name")
+    let shown = lh_json_bool_field(node, "visible")
+    let focused = lh_json_bool_field(node, "focused")
+    out.push(DeskWindow {
+        id: win_id,
+        sign: "",
+        pid,
+        app,
+        title,
+        x: at_x + in_x,
+        y: at_y + in_y,
+        width: w_dim,
+        height: h_dim,
+        shown,
+        shadow: [gx, gx, gy, gy],
+        focused,
+        above: false,
+    })
+}
+
+priv fn sway_query_tree(env: Map<str, str>) -> std.json.Value needs { WireSys } fails { HarnessFault } {
+    let sock = lh_env_get(env, "SWAYSOCK")
+    let p = LhPipe.open(sock, "Sway")?
+    defer { p.close() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("i3-ipc")
+    b.push_u32_le(0u32)
+    b.push_u32_le(4u32)
+    p.send(b.view_of())?
+    p.need(14u64, 3000u64)?
+    let head = p.take(14u64)
+    let size = std.bytes.load_u32_le(head.view_of(), 6u64).to_u64()
+    p.need(size, 3000u64)?
+    let body = p.take(size)
+    let text = std.text.from_utf8_lossy(body.view_of())
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "invalid JSON from Sway GET_TREE" },
+    }
+}
+
+// --- Plain wlroots (labwc) toplevel drain ---
+
+priv fn Desk.drain_plain(mut d: Desk) {
+    if !d.plain_has_wire { return }
+    for ev in d.plain_wire.take_events(d.plain_mgr) {
+        if ev.op == 0u16 && ev.body.len() == 4u64 {
+            d.plain_tops.insert(wl_body_u32(ev.body.view_of(), 0u64), PlainTop {})
+        }
+    }
+    for ev in d.plain_wire.take_events(d.plain_list) {
+        if ev.op == 0u16 && ev.body.len() == 4u64 {
+            d.plain_signs.insert(wl_body_u32(ev.body.view_of(), 0u64), PlainTop {})
+        }
+    }
+    let top_ids: Vec<u32> = []
+    for k in d.plain_tops.keys_view() { top_ids.push(k) }
+    for tid in top_ids {
+        let evs = d.plain_wire.take_events(tid)
+        if evs.is_empty() { continue }
+        let one = d.plain_tops.lookup(tid) ?? PlainTop {}
+        for ev in evs {
+            match ev.op {
+                0u16 => one.title = wl_body_str(ev.body.view_of(), 0u64)
+                1u16 => one.app = wl_body_str(ev.body.view_of(), 0u64)
+                4u16 => {
+                    let nbytes = wl_body_u32(ev.body.view_of(), 0u64).to_u64()
+                    let st: Vec<u32> = []
+                    let off: u64 = 0u64
+                    while off + 4u64 <= nbytes {
+                        st.push(wl_body_u32(ev.body.view_of(), 4u64 + off))
+                        off += 4u64
+                    }
+                    one.states = st
+                }
+                6u16 => one.closed = true
+                _ => {}
+            }
+        }
+        d.plain_tops.insert(tid, one)
+    }
+    let sign_ids: Vec<u32> = []
+    for k in d.plain_signs.keys_view() { sign_ids.push(k) }
+    for sid in sign_ids {
+        let evs = d.plain_wire.take_events(sid)
+        if evs.is_empty() { continue }
+        let one = d.plain_signs.lookup(sid) ?? PlainTop {}
+        for ev in evs {
+            match ev.op {
+                0u16 => one.closed = true
+                2u16 => one.title = wl_body_str(ev.body.view_of(), 0u64)
+                3u16 => one.app = wl_body_str(ev.body.view_of(), 0u64)
+                4u16 => one.sign = wl_body_str(ev.body.view_of(), 0u64)
+                _ => {}
+            }
+        }
+        d.plain_signs.insert(sid, one)
+    }
+}
+
+priv fn Desk.owner_pid(d: Desk, id: u64) -> i64 needs { std.sys.Fs } {
+    let dir = lh_env_get(d.env, "XDG_RUNTIME_DIR")
+    let path = std.path.join(dir, "owners")
+    if !(std.sys.Fs.exists(path) ?? false) { return 0 }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return 0,
+        std.Malformed { .. } => return 0,
+    }
+    let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return 0 }
+    match parsed.get_view("$id") {
+        .Some(v) => lh_json_i64(v.to_owned())
+        .None => 0
+    }
+}
+
+// --- Unified windows / top / active / focus / pointer ---
+
+priv fn teller_windows_merge(own_in: Vec<DeskWindow>, raw_list: std.json.Value) -> Vec<DeskWindow> {
+    let own = own_in.clone()
+    let out: Vec<DeskWindow> = []
+    for one in jc_list_items(raw_list) {
+        let is_x11 = lh_json_bool_field(one, "x11")
+        let shown = lh_json_bool_field(one, "shown")
+        let focused = lh_json_bool_field(one, "focused")
+        let above = lh_json_bool_field(one, "above")
+        if is_x11 {
+            let pid = lh_json_i64_field(one, "pid")
+            let title = lh_json_str_field(one, "title")
+            let has_num = one.get_view("number").is_some()
+            let num_val = if has_num { lh_json_i64_field(one, "number").to_u64() } else { 0u64 }
+            let matched: Option<u64> = .None
+            for i in 0..own.len() {
+                if own[i].pid == pid && own[i].title == title && (!has_num || own[i].id == num_val) {
+                    matched = .Some(i)
+                    break
+                }
+            }
+            if matched is .Some(idx) {
+                let w = own[idx].clone()
+                w.shown = shown
+                w.focused = focused
+                w.above = above
+                out.push(w)
+                let next_own: Vec<DeskWindow> = []
+                for j in 0..own.len() {
+                    if j != idx { next_own.push(own[j].clone()) }
+                }
+                own = next_own
+            }
+            continue
+        }
+        let sign = lh_json_str_field(one, "sign")
+        let place = lh_json_i64_list(one, "place")
+        let drawn = lh_json_i64_list(one, "drawn")
+        let px = if place.len() >= 4u64 { place[0] } else { 0 }
+        let py = if place.len() >= 4u64 { place[1] } else { 0 }
+        let pw = if place.len() >= 4u64 { place[2] } else { 0 }
+        let ph = if place.len() >= 4u64 { place[3] } else { 0 }
+        let dx = if drawn.len() >= 4u64 { drawn[0] } else { px }
+        let dy = if drawn.len() >= 4u64 { drawn[1] } else { py }
+        let dw = if drawn.len() >= 4u64 { drawn[2] } else { pw }
+        let dh = if drawn.len() >= 4u64 { drawn[3] } else { ph }
+        let sh: Vec<i64> = [
+            std.num.max(0, px - dx),
+            std.num.max(0, dx + dw - px - pw),
+            std.num.max(0, py - dy),
+            std.num.max(0, dy + dh - py - ph),
+        ]
+        out.push(DeskWindow {
+            id: fnv1a_window_id(sign),
+            sign,
+            pid: lh_json_i64_field(one, "pid"),
+            app: lh_json_str_field(one, "app"),
+            title: lh_json_str_field(one, "title"),
+            x: px,
+            y: py,
+            width: pw,
+            height: ph,
+            shown,
+            shadow: sh,
+            focused,
+            above,
+        })
+    }
+    out
+}
+
+pub fn Desk.windows(mut d: Desk) -> Vec<DeskWindow> needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    match d.kind {
+        .X11 => d.x11_windows()
+        .Sway => {
+            let tree = sway_query_tree(d.env)?
+            let out: Vec<DeskWindow> = []
+            sway_walk_node(tree, mut out)
+            out
+        }
+        .Kde => {
+            let own = d.x11_windows()
+            let kw = KwinClient.open(d.env)?
+            defer { kw.close() }
+            let raw = kw.windows()?
+            teller_windows_merge(own, raw)
+        }
+        .Gnome => {
+            let own = d.x11_windows()
+            let sh = GnomeShell.open(d.env)?
+            defer { sh.close() }
+            let raw = sh.windows()?
+            teller_windows_merge(own, raw)
+        }
+        .Plain => {
+            d.plain_wire.sync()?
+            d.drain_plain()
+            let own: Vec<DeskWindow> = []
+            for w in d.x11_windows() {
+                if w.shown { own.push(w.clone()) }
+            }
+            let tops: Vec<PlainTop> = []
+            for k in d.plain_tops.keys_view() {
+                if d.plain_tops.lookup(k) is .Some(t) {
+                    if !t.closed { tops.push(t) }
+                }
+            }
+            let signs: Vec<PlainTop> = []
+            for k in d.plain_signs.keys_view() {
+                if d.plain_signs.lookup(k) is .Some(s) {
+                    if !s.closed { signs.push(s) }
+                }
+            }
+            for w in own {
+                let drop_idx: Option<u64> = .None
+                for i in 0..tops.len() {
+                    if tops[i].title == w.title { drop_idx = .Some(i); break }
+                }
+                if drop_idx is .Some(idx) {
+                    let next: Vec<PlainTop> = []
+                    for j in 0..tops.len() { if j != idx { next.push(tops[j].clone()) } }
+                    tops = next
+                }
+            }
+            let way_out: Vec<DeskWindow> = []
+            for one in tops {
+                let match_idx: Option<u64> = .None
+                for i in 0..signs.len() {
+                    if signs[i].title == one.title && signs[i].app == one.app {
+                        match_idx = .Some(i)
+                        break
+                    }
+                }
+                let .Some(sidx) = match_idx else { continue }
+                let s = signs[sidx].clone()
+                let next_s: Vec<PlainTop> = []
+                for j in 0..signs.len() { if j != sidx { next_s.push(signs[j].clone()) } }
+                signs = next_s
+                let wid = fnv1a_window_id(s.sign)
+                let shown = !one.states.contains(1u32)
+                let focused = one.states.contains(2u32)
+                way_out.push(DeskWindow {
+                    id: wid,
+                    sign: s.sign,
+                    pid: d.owner_pid(wid),
+                    app: one.app.clone(),
+                    title: one.title.clone(),
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    shown,
+                    shadow: [0, 0, 0, 0],
+                    focused,
+                    above: false,
+                })
+            }
+            way_out.sort_by({ a, b =>
+                let ai: i64 = if a.focused { 1 } else { 0 }
+                let bi: i64 = if b.focused { 1 } else { 0 }
+                if ai < bi { .Less } else if ai > bi { .Greater } else { .Equal }
+            })
+            let combined = own.clone()
+            for w in way_out { combined.push(w.clone()) }
+            combined
+        }
+        .Cosmic => {
+            let own = d.x11_windows()
+            let tops: Vec<CosmicTop> = match move d.cosmic_comp {
+                .Some(comp) => {
+                    let res = try comp.windows()
+                    d.cosmic_comp = .Some(comp)
+                    res?
+                }
+                .None => {
+                    d.cosmic_comp = .None
+                    []
+                }
+            }
+            let out: Vec<DeskWindow> = []
+            for w in own {
+                let midx: Option<u64> = .None
+                for i in 0..tops.len() {
+                    if tops[i].title == w.title && tops[i].app == w.app {
+                        midx = .Some(i)
+                        break
+                    }
+                }
+                if midx.is_none() {
+                    for i in 0..tops.len() {
+                        if tops[i].title == w.title { midx = .Some(i); break }
+                    }
+                }
+                if midx is .Some(idx) {
+                    let same = tops[idx].clone()
+                    let next: Vec<CosmicTop> = []
+                    for j in 0..tops.len() { if j != idx { next.push(tops[j].clone()) } }
+                    tops = next
+                    let merged = w.clone()
+                    merged.sign = same.sign
+                    merged.shown = w.shown && same.shown
+                    merged.focused = same.focused
+                    out.push(merged)
+                }
+            }
+            for one in tops {
+                let wid = fnv1a_window_id(one.sign)
+                let (px, py, pw, ph) = if one.has_place && one.place.len() >= 4u64 {
+                    (one.place[0], one.place[1], one.place[2], one.place[3])
+                } else {
+                    (0i64, 0i64, 0i64, 0i64)
+                }
+                out.push(DeskWindow {
+                    id: wid,
+                    sign: one.sign.clone(),
+                    pid: d.owner_pid(wid),
+                    app: one.app.clone(),
+                    title: one.title.clone(),
+                    x: px,
+                    y: py,
+                    width: pw,
+                    height: ph,
+                    shown: one.shown,
+                    shadow: [0, 0, 0, 0],
+                    focused: one.focused,
+                    above: false,
+                })
+            }
+            out.sort_by({ a, b =>
+                let ai: i64 = if a.focused { 1 } else { 0 }
+                let bi: i64 = if b.focused { 1 } else { 0 }
+                if ai < bi { .Less } else if ai > bi { .Greater } else { .Equal }
+            })
+            out
+        }
+    }
+}
+
+priv fn Desk.x11_active(mut d: Desk) -> u64 needs { LinuxX11, LinuxPosix } {
+    let ids = d.x.get_u64_prop(d.x.root, "_NET_ACTIVE_WINDOW")
+    if ids.is_empty() { 0u64 } else { ids[0] }
+}
+
+pub fn Desk.active(mut d: Desk) -> u64 needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    match d.kind {
+        .X11 => d.x11_active()
+        .Sway | .Kde | .Gnome => {
+            for w in d.all()? {
+                if w.focused { return w.id }
+            }
+            0u64
+        }
+        .Plain => {
+            for w in d.all()? {
+                if w.focused { return w.id }
+            }
+            d.x11_active()
+        }
+        .Cosmic => {
+            let xa = d.x11_active()
+            if xa != 0u64 { return xa }
+            for w in d.all()? {
+                if w.focused { return w.id }
+            }
+            0u64
+        }
+    }
+}
+
+pub fn Desk.focus(mut d: Desk) -> u64 needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    match d.kind {
+        .X11 => d.x.input_focus()
+        _ => d.active()?
+    }
+}
+
+pub fn Desk.pointer(mut d: Desk) -> (i64, i64) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    match d.kind {
+        .X11 => d.x.query_pointer()
+        .Sway | .Plain => (0, 0)
+        .Kde => {
+            let kw = KwinClient.open(d.env)?
+            defer { kw.close() }
+            kw.pointer()?
+        }
+        .Gnome => {
+            let sh = GnomeShell.open(d.env)?
+            defer { sh.close() }
+            sh.pointer()?
+        }
+        .Cosmic => {
+            match move d.cosmic_comp {
+                .Some(comp) => {
+                    let res = try comp.pointer()
+                    d.cosmic_comp = .Some(comp)
+                    res?
+                }
+                .None => {
+                    d.cosmic_comp = .None
+                    (0, 0)
+                }
+            }
+        }
+    }
+}
+
+pub fn Desk.top(mut d: Desk) -> Option<DeskWindow> needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    match d.kind {
+        .X11 => {
+            let above_atom = d.x.intern("_NET_WM_STATE_ABOVE")
+            let act = d.x11_active()
+            let ws = d.x11_windows()
+            let i = ws.len()
+            while i > 0u64 {
+                i -= 1u64
+                let w = ws[i].clone()
+                if !w.shown { continue }
+                let states = d.x.get_u64_prop(w.id, "_NET_WM_STATE")
+                if w.id == act || !states.contains(above_atom) {
+                    return .Some(w)
+                }
+            }
+            .None
+        }
+        .Sway => {
+            let shown: Vec<DeskWindow> = []
+            for w in d.all()? {
+                if w.shown { shown.push(w.clone()) }
+            }
+            let mine: Option<DeskWindow> = .None
+            for w in shown {
+                if w.focused { mine = .Some(w.clone()); break }
+            }
+            let .Some(m) = mine else {
+                return if shown.is_empty() { .None } else { .Some(shown[shown.len() - 1u64].clone()) }
+            }
+            let i = shown.len()
+            while i > 0u64 {
+                i -= 1u64
+                let w = shown[i].clone()
+                if w.x < m.x + m.width && m.x < w.x + w.width && w.y < m.y + m.height && m.y < w.y + w.height {
+                    return .Some(w)
+                }
+            }
+            .Some(m)
+        }
+        .Kde | .Gnome => {
+            let shown: Vec<DeskWindow> = []
+            for w in d.all()? { if w.shown { shown.push(w.clone()) } }
+            let i = shown.len()
+            while i > 0u64 {
+                i -= 1u64
+                let w = shown[i].clone()
+                if w.focused || !w.above { return .Some(w) }
+            }
+            .None
+        }
+        .Plain | .Cosmic => {
+            let mine = d.active()?
+            for w in d.all()? {
+                if w.id == mine { return .Some(w.clone()) }
+            }
+            .None
+        }
+    }
+}
+
+// --- Small JSON field helpers ---
+
+priv fn lh_json_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn lh_json_i64_field(v: std.json.Value, key: str) -> i64 {
+    match v.get_view(key) {
+        .Some(fv) => lh_json_i64(fv.to_owned())
+        .None => 0
+    }
+}
+
+priv fn lh_json_bool_field(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn lh_json_field_i64(v: std.json.Value, obj_key: str, num_key: str) -> i64 {
+    match v.get_view(obj_key) {
+        .Some(ov) => lh_json_i64_field(ov.to_owned(), num_key)
+        .None => 0
+    }
+}
+
+priv fn lh_json_i64_list(v: std.json.Value, key: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if v.get_view(key) is .Some(lv) {
+        for it in jc_list_items(lv.to_owned()) {
+            out.push(lh_json_i64(it))
+        }
+    }
+    out
+}

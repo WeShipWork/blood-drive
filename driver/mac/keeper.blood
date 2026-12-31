@@ -1,0 +1,83 @@
+namespace drive
+
+// The keeper: a small process between Blood Drive and the vision add-on. macOS does not end a program when the one that started
+// it dies, and an add-on that hangs does not see that its input closed. macOS also gives a program the permissions of the app that
+// starts it. The keeper starts the add-on as a program that answers for itself, so it has no permission of Blood Drive, and it
+// ends the add-on as soon as Blood Drive is gone.
+
+shareable extern service Keeper {
+    fn parent() -> i32 = "getppid"
+    fn queue() -> i32 = "kqueue"
+    fn news(queue: i32, @ptr wish: [u64], wishes: i32, @ptr mut out: [u64], room: i32, limit: u64) -> i32 = "kevent"
+    fn end(pid: i32, signal: i32) -> i32 = "kill"
+    fn reap(pid: i32, mut how: i32, wait: i32) -> i32 = "waitpid"
+    fn on_signal(signal: i32, what: u64) -> u64 = "signal"
+    fn rules(mut out: u64) -> i32 = "posix_spawnattr_init"
+    @indirect fn alone(fp: u64, mut rules: u64, yes: i32) -> i32
+    fn start(mut pid: i32, path: u64, files: u64, mut rules: u64, words: u64, around: u64) -> i32 = "posix_spawn"
+}
+
+/// Starts the add-on under a keeper. It gets the home folder, where macOS keeps what it prepared, and nothing else of our environment.
+pub fn start_addon_on_mac(program: str, word: str, home: str) -> std.sys.IoChild needs { Mac, std.sys.Process } fails { std.sys.IoError } {
+    let work = std.sys.command(program_of(Mac.pid()))
+    work.args = ["keep-addon", program.clone(), word.clone()]
+    work.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin"])
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    // The end of this process group ends the add-on too.
+    how.own_group = true
+    std.sys.spawn_io(work, how)?
+}
+
+/// A text as macOS wants it. It stays for the life of the keeper.
+priv fn keeper_text(s: str) -> u64 needs { Mac } {
+    let bytes = std.bytes.of_str(s)
+    let words: Vec<u64> = std.Vec.filled(bytes.len() / 8 + 1, 0u64)
+    for i in 0..bytes.len() { words[i / 8] |= bytes[i].to_u64() << (i % 8 * 8) }
+    keeper_list(words)
+}
+
+/// Words in memory that macOS can read, with a 0 after them.
+priv fn keeper_list(words: Vec<u64>) -> u64 needs { Mac } {
+    let at = Mac.cell(words.len() + 1, 8)
+    let _ = Mac.store(at, words, words.len() * 8)
+    at
+}
+
+const KEEPER_PROCESS: u64 = 0xFFFB
+const KEEPER_SIGNAL: u64 = 0xFFFA
+
+/// Asks a queue to tell about one thing: the end of a process, or a signal. The three words are a `struct kevent`: what, then the kind,
+/// `EV_ADD` and the `NOTE_EXIT` of a process, then nothing. False when there is no such process any more.
+priv fn keeper_asks(queue: i32, what: u64, kind: u64) -> bool needs { Keeper } {
+    let note: u64 = if kind == KEEPER_PROCESS { 0x80000000 } else { 0 }
+    let none: Vec<u64> = std.Vec.filled(4, 0u64)
+    let wish: Vec<u64> = [what, kind | (1 << 16) | (note << 32), 0, 0]
+    Keeper.news(queue, wish, 1, mut none, 0, 0) == 0
+}
+
+/// The work of the keeper, in a process of its own: `blood-drive keep-addon PROGRAM WORD`. The add-on uses the same input and
+/// output. The status is 0 when the add-on ended by itself.
+pub fn keep_addon(program: str, word: str) -> u8 needs { Mac, Keeper, std.sys.Env } {
+    let app = Keeper.parent()
+    let queue = Keeper.queue()
+    if app <= 1 || queue < 0 || !keeper_asks(queue, app.to_u64(), KEEPER_PROCESS) { return 1 }
+    let alone = Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"responsibility_spawnattrs_setdisclaim")
+    let rules: u64 = 0
+    // Without this call the add-on would have the permissions of the person for Blood Drive, so it does not start then.
+    if Keeper.rules(mut rules) != 0 || alone == 0 || Keeper.alone(alone, mut rules, 1) != 0 { return 1 }
+    let around = [keeper_text("$name=${std.sys.Env.var(name) ?? ""}") for name in ["HOME", "PATH"]]
+    let addon: i32 = 0
+    if Keeper.start(mut addon, keeper_text(program), 0, mut rules, keeper_list([keeper_text(program), keeper_text(word)]), keeper_list(around)) != 0 { return 1 }
+    // SIGTERM must end both. The add-on started before, so it does not inherit that the signal is ignored here.
+    let _ = Keeper.on_signal(15, 1)
+    let _ = keeper_asks(queue, 15, KEEPER_SIGNAL)
+    if keeper_asks(queue, addon.to_u64(), KEEPER_PROCESS) {
+        let news: Vec<u64> = std.Vec.filled(4, 0u64)
+        // A wait can end early without news, for example after a stop and a continue.
+        for _ in 0..1000u64 { if Keeper.news(queue, [], 0, mut news, 1, 0) > 0 { break } }
+        if news[0] == addon.to_u64() { return 0 }
+    }
+    let _ = Keeper.end(addon, 9)
+    1
+}

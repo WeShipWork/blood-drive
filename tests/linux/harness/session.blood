@@ -1,0 +1,602 @@
+/// Headless desktop session manager: Xvfb/Xorg/Sway/labwc/KWin/GNOME/COSMIC + D-Bus + WM (port of `tests/linux/guest/session.py`).
+namespace linux_harness
+
+pub fn session_is_wayland(manager: str) -> bool {
+    match manager {
+        "labwc" | "sway" | "cosmic" | "gnome" | "kde" => true
+        _ => false
+    }
+}
+
+pub struct SessionConfig {
+    pub manager: str = "xfwm4"
+    pub server: str = "xvfb"
+    pub glass: bool = false
+    pub scale: i64 = 1
+    pub locks: bool = false
+    pub run_before_grant: bool = false
+}
+
+/// A live headless Linux desktop session and its spawned child processes.
+pub struct Session {
+    pub manager: str
+    pub server: str
+    pub glass: bool
+    pub scale: i64
+    pub locks: bool
+    pub home: str
+    pub self_exe: str
+    pub folder: str
+    pub log_path: str
+    pub env: Map<str, str>
+    pub running_pids: Vec<i32>
+    pub boss_pid: i32
+    pub card_lock_fd: i32
+    pub cosmic_sock_fd: i32
+}
+
+pub fn Session.start(cfg: SessionConfig) -> Session needs { HarnessSys, std.sys.Env } fails { HarnessFault } {
+    Session.start_with_env(cfg, lh_env_map(), lh_drive_home(), lh_self_exe())?
+}
+
+pub fn Session.start_with_env(
+    cfg: SessionConfig,
+    base_env: Map<str, str>,
+    home: str,
+    self_exe: str,
+) -> Session needs { HarnessSys } fails { HarnessFault } {
+    let folder = lh_mkdtemp("/tmp", "desktop-")?
+    let log_path = std.path.join(folder, "log")
+    std.sys.write_text(log_path, "") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "log_create", message: "could not create $log_path" },
+    }
+    let env = base_env.clone()
+    env.insert("XDG_RUNTIME_DIR", folder.clone())
+    env.insert("XDG_CONFIG_HOME", folder.clone())
+    env.insert("XDG_CACHE_HOME", folder.clone())
+    env.insert("XDG_SESSION_TYPE", "x11")
+    env.insert("GTK_THEME", "Adwaita")
+    env.insert("GDK_BACKEND", "x11")
+    env.insert("QT_QPA_PLATFORM", "xcb")
+    env.insert("NO_COLOR", "1")
+    env.insert("LIBGL_ALWAYS_SOFTWARE", "1")
+    for k in ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "SWAYSOCK", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS"] {
+        let _ = env.remove(k)
+    }
+    if cfg.manager == "gnome" {
+        env.insert("XDG_CURRENT_DESKTOP", "GNOME")
+        env.insert("XDG_DATA_HOME", "$folder/.local/share")
+        env.insert("XDG_CONFIG_HOME", "$folder/.config")
+    }
+    let s = Session {
+        manager: cfg.manager.clone(),
+        server: cfg.server.clone(),
+        glass: cfg.glass,
+        scale: cfg.scale,
+        locks: cfg.locks,
+        home: home.clone(),
+        self_exe: self_exe.clone(),
+        folder,
+        log_path,
+        env,
+        running_pids: [],
+        boss_pid: 0i32,
+        card_lock_fd: -1i32,
+        cosmic_sock_fd: -1i32,
+    }
+    let started = try { s.boot(cfg.run_before_grant)? }
+    if started is .Err(e) {
+        s.close()
+        fail e
+    }
+    s
+}
+
+priv fn Session.boot(mut s: Session, run_before_grant: bool) needs { HarnessSys } fails { HarnessFault } {
+    let bus_path = "${s.folder}/bus"
+    s.env.insert("DBUS_SESSION_BUS_ADDRESS", "unix:path=$bus_path")
+    let _ = s.spawn_detached("dbus-daemon", ["--session", "--nofork", "--nopidfile", "--address=unix:path=$bus_path"], s.env)?
+    session_wait_file("session bus", bus_path, 20u64)?
+    if session_is_wayland(s.manager) {
+        s.boot_wayland(run_before_grant)?
+        return
+    }
+    let (r_fd, w_fd) = lh_pipe_inheritable_write()?
+    let home = s.home.clone()
+    let prog = ""
+    let base_args: Vec<str> = []
+    if s.server == "xorg" {
+        prog = "/usr/lib/xorg/Xorg"
+        base_args = [
+            "-config",
+            std.path.join(home, "tests/linux/guest/dummy.conf"),
+            "-noreset",
+            "-novtswitch",
+            "-sharevts",
+            "-logfile",
+            "${s.folder}/xorg.log",
+        ]
+    } else {
+        prog = "Xvfb"
+        base_args = ["-screen", "0", "1440x900x24", "-noreset"]
+    }
+    let args = base_args.clone()
+    args.push("-nolisten")
+    args.push("tcp")
+    args.push("-displayfd")
+    args.push("$w_fd")
+    let _ = s.spawn_detached(prog, args, s.env)?
+    lh_close_raw(w_fd)
+    let raw_num = lh_read_fd_all(r_fd)
+    lh_close_raw(r_fd)
+    let number = std.text.from_utf8_lossy(raw_num.view_of()).trim()
+    if number.is_empty() {
+        let log_tail = lh_read_text_lossy(s.log_path)
+        fail HarnessFault { code: "x_start_failed", message: "the X server did not start: $log_tail" }
+    }
+    s.env.insert("DISPLAY", ":$number")
+    let wm_words: Vec<str> = match s.manager {
+        "xfwm4" => ["xfwm4", if s.glass { "--compositor=on" } else { "--compositor=off" }]
+        "openbox" => ["openbox"]
+        "mutter" => ["mutter", "--x11"]
+        "kwin" => ["kwin_x11"]
+        _ => []
+    }
+    if !wm_words.is_empty() {
+        let wm_args = wm_words.slice(1u64, wm_words.len())
+        s.boss_pid = s.spawn_detached(wm_words[0], wm_args, s.env)?
+        let end = std.sys.Clock.now() + 20_000_000_000u64
+        let ok = false
+        while std.sys.Clock.now() < end {
+            let cmd = std.sys.command("xprop")
+            cmd.args = ["-root", "_NET_SUPPORTING_WM_CHECK"]
+            cmd.env = .Some(lh_env_vec(s.env))
+            let out = std.sys.Process.run(cmd) catch {
+                std.sys.IoError { .. } => { lh_sleep_ms(50u64); continue }
+                std.sys.Nonzero { .. } => { lh_sleep_ms(50u64); continue }
+            }
+            if out.stdout.contains("window id") { ok = true; break }
+            lh_sleep_ms(50u64)
+        }
+        if !ok {
+            fail HarnessFault { code: "wm_timeout", message: "no window manager ${s.manager} after 20 seconds" }
+        }
+    }
+}
+
+priv fn Session.boot_wayland(mut s: Session, run_before_grant: bool) needs { HarnessSys } fails { HarnessFault } {
+    let folder = s.folder.clone()
+    let wide = 1440 * s.scale
+    let high = 900 * s.scale
+    std.sys.write_text("$folder/names", "echo \"$$DISPLAY $$WAYLAND_DISPLAY\" > $folder/told; mv $folder/told $folder/displays") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $folder/names" },
+    }
+    let sway_cfg = "for_window [title=\".*\"] floating enable\ndefault_border none\noutput HEADLESS-1 resolution ${wide}x$high position 0 0 scale ${s.scale}\nxwayland force\nexec sh $folder/names\n"
+    std.sys.write_text("$folder/sway", sway_cfg) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $folder/sway" },
+    }
+    s.env.insert("WLR_BACKENDS", "headless")
+    s.env.insert("WLR_LIBINPUT_NO_DEVICES", "1")
+    s.env.insert("WLR_RENDERER", "pixman")
+
+    if s.manager == "gnome" {
+        s.boot_gnome(wide, high, run_before_grant)?
+        return
+    }
+    if s.manager == "cosmic" {
+        s.boot_cosmic(wide, high)?
+        return
+    }
+    if s.manager == "kde" {
+        s.env.insert("XDG_CURRENT_DESKTOP", "KDE")
+        s.env.insert("XDG_DATA_HOME", "$folder/.local/share")
+        s.env.insert("KWIN_COMPOSE", "O2")
+        s.env.insert("LD_LIBRARY_PATH", "/opt/libdrm/lib")
+        if s.server == "xorg" {
+            s.take_kde_card()?
+        }
+        kde_let_in(s.env, s.self_exe)?
+    }
+
+    let prog = ""
+    let w_args: Vec<str> = []
+    match s.manager {
+        "labwc" => {
+            prog = "labwc"
+            w_args = ["-s", "sh $folder/names"]
+        }
+        "sway" => {
+            prog = "sway"
+            w_args = ["-c", "$folder/sway"]
+        }
+        "kde" => {
+            prog = "kwin_wayland"
+            if lh_env_has(s.env, "KWIN_DRM_DEVICES") {
+                w_args.push("--drm")
+                w_args.push("--xwayland")
+                if !s.locks { w_args.push("--no-lockscreen") }
+                w_args.push("--no-global-shortcuts")
+                w_args.push("--exit-with-session")
+                w_args.push("sh -c 'sh $folder/names; exec sleep infinity'")
+            } else {
+                w_args.push("--virtual")
+                w_args.push("--width")
+                w_args.push("$wide")
+                w_args.push("--height")
+                w_args.push("$high")
+                w_args.push("--xwayland")
+                if !s.locks { w_args.push("--no-lockscreen") }
+                w_args.push("--no-global-shortcuts")
+                w_args.push("--exit-with-session")
+                w_args.push("sh -c 'sh $folder/names; exec sleep infinity'")
+            }
+        }
+        _ => fail HarnessFault { code: "unknown_wm", message: "unknown Wayland manager ${s.manager}" }
+    }
+    s.boss_pid = s.spawn_detached(prog, w_args, s.env)?
+    session_wait_file("compositor ${s.manager}", "$folder/displays", 20u64)?
+    let disp_txt = std.sys.Fs.read_text("$folder/displays") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "read_failed", message: "could not read $folder/displays" },
+        std.Malformed { .. } => fail HarnessFault { code: "read_failed", message: "invalid UTF-8 in $folder/displays" },
+    }
+    let parts = disp_txt.trim().split(" ")
+    if parts.len() >= 2u64 {
+        s.env.insert("DISPLAY", parts[0].clone())
+        s.env.insert("WAYLAND_DISPLAY", parts[1].clone())
+    }
+    if s.manager == "sway" {
+        let entries = std.sys.Fs.list(folder) ?? []
+        for e in entries {
+            if e.name.starts_with("sway-ipc") {
+                s.env.insert("SWAYSOCK", std.path.join(folder, e.name))
+                break
+            }
+        }
+    }
+    if s.manager == "labwc" {
+        s.env.insert("XDG_CURRENT_DESKTOP", "labwc:wlroots")
+        land_screen(s.env, wide, high, s.scale)?
+    }
+    if lh_env_has(s.env, "KWIN_DRM_DEVICES") || (s.manager == "kde" && s.scale != 1) {
+        kde_size(s.env, wide, high, s.scale)?
+    }
+    s.wait_for_x()?
+    s.plug_in()?
+}
+
+priv fn Session.take_kde_card(mut s: Session) needs { HarnessSys } fails { HarnessFault } {
+    let .Some(path) = kde_card() else {
+        fail HarnessFault { code: "no_vkms", message: "KWin makes a display only on a graphics card (vkms)." }
+    }
+    let fd = std.sys.Fs.open("/tmp/blood-drive-card.lock", .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "card_lock", message: "could not open card lock" },
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    let _ = lh_flock_ex(raw_fd)
+    s.card_lock_fd = raw_fd
+    s.start_login()?
+    s.env.insert("KWIN_DRM_DEVICES", path)
+    let _ = s.spawn_detached("pipewire", [], s.env)?
+    session_wait_file("pipewire", "${s.folder}/pipewire-0", 20u64)?
+    let _ = s.spawn_detached("wireplumber", [], s.env)?
+}
+
+priv fn Session.boot_cosmic(mut s: Session, wide: i64, high: i64) needs { HarnessSys } fails { HarnessFault } {
+    let host = std.path.join(s.folder, "host")
+    std.sys.Fs.make_dir_all(host) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $host" },
+    }
+    std.sys.write_text("$host/sway", "output HEADLESS-1 mode --custom ${wide}x$high@240Hz position 0 0\ndefault_border none\nxwayland disable\n") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write $host/sway" },
+    }
+    let sway_env = s.env.clone()
+    sway_env.insert("XDG_RUNTIME_DIR", host.clone())
+    sway_env.insert("WLR_BACKENDS", "headless")
+    sway_env.insert("WLR_LIBINPUT_NO_DEVICES", "1")
+    sway_env.insert("WLR_RENDERER", "pixman")
+    let _ = s.spawn_detached("sway", ["-c", "$host/sway"], sway_env)?
+    session_wait_file("Sway", "$host/wayland-1", 20u64)?
+    s.env.insert("XDG_CURRENT_DESKTOP", "COSMIC")
+    s.env.insert("DRIVE_HOST", host.clone())
+    let (ours, theirs) = lh_socketpair_unix(true)?
+    let cenv = s.env.clone()
+    cenv.insert("WAYLAND_DISPLAY", "$host/wayland-1")
+    cenv.insert("COSMIC_BACKEND", "winit")
+    cenv.insert("COSMIC_SESSION_SOCK", "$theirs")
+    cenv.insert("RUST_LOG", "warn")
+    let egl_c = std.path.join(s.home, "tests/linux/guest/egl.c")
+    cenv.insert("LD_LIBRARY_PATH", cosmic_keep_window(egl_c)?)
+    s.boss_pid = s.spawn_detached("cosmic-comp", [], cenv)?
+    lh_close_raw(theirs)
+    s.cosmic_sock_fd = ours
+    let len_bytes = lh_read_fd_exact(ours, 2u64)?
+    let msg_len = std.bytes.load_u16_le(len_bytes.view_of(), 0u64).to_u64()
+    let payload = lh_read_fd_exact(ours, msg_len)?
+    let parsed = std.json.Value.parse(std.text.from_utf8_lossy(payload.view_of())) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_cosmic_env", message: "COSMIC session socket returned invalid JSON" },
+    }
+    if parsed.get_view("variables") is .Some(vv) {
+        let vm = jc_obj_map(vv.to_owned())
+        for k in vm.keys_view() {
+            if vm.get_view(k) is .Some(val) {
+                if val.as_str() is .Some(sv) { s.env.insert(k.clone(), sv) }
+            }
+        }
+    }
+    let upd = std.sys.command("dbus-update-activation-environment")
+    upd.args = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_CURRENT_DESKTOP"]
+    upd.env = .Some(lh_env_vec(s.env))
+    let _ = std.sys.Process.run(upd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "dbus_update", message: "dbus-update-activation-environment failed" },
+        std.sys.Nonzero { .. } => fail HarnessFault { code: "dbus_update", message: "dbus-update-activation-environment nonzero" },
+    }
+    if s.scale != 1 {
+        land_screen(s.env, 0, 0, s.scale)?
+    }
+    s.wait_for_x()?
+    s.plug_in()?
+}
+
+priv fn Session.boot_gnome(mut s: Session, wide: i64, high: i64, run_before_grant: bool) needs { HarnessSys } fails { HarnessFault } {
+    s.start_login()?
+    gnome_let_in(s.env)?
+    if run_before_grant {
+        let grant_env = s.env.clone()
+        grant_env.insert("WAYLAND_DISPLAY", "wayland-0")
+        grant_env.insert("HOME", s.folder.clone())
+        let cmd = std.sys.command(std.path.join(s.home, "out/blood-drive"))
+        cmd.args = ["permissions", "grant"]
+        cmd.env = .Some(lh_env_vec(grant_env))
+        let _ = std.sys.Process.run(cmd) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "grant_failed", message: "blood-drive permissions grant failed" },
+            std.sys.Nonzero { .. } => fail HarnessFault { code: "grant_failed", message: "blood-drive permissions grant exited nonzero" },
+        }
+    }
+    let _ = s.spawn_detached("pipewire", [], s.env)?
+    session_wait_file("pipewire", "${s.folder}/pipewire-0", 20u64)?
+    let _ = s.spawn_detached("wireplumber", [], s.env)?
+    s.boss_pid = s.spawn_detached("gnome-shell", ["--headless", "--wayland", "--virtual-monitor", "${wide}x$high"], s.env)?
+    let got_env = for _ in 0..600u64 {
+        lh_sleep_ms(50u64)
+        let sh = GnomeShell.open(s.env) catch { HarnessFault { .. } => continue }
+        let res = try { sh.ask("return ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY'].map(n => GLib.getenv(n));")? }
+        sh.close()
+        if res is .Ok(v) {
+            let items = jc_list_items(v)
+            let keys: Vec<str> = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]
+            for i in 0..std.num.min(items.len(), 3u64) {
+                if items[i].as_str() is .Some(sv) {
+                    if !sv.is_empty() { s.env.insert(keys[i].clone(), sv) }
+                }
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !got_env {
+        fail HarnessFault { code: "gnome_timeout", message: "the shell of GNOME did not answer" }
+    }
+    let upd_args: Vec<str> = []
+    for k in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+        if lh_env_has(s.env, k) { upd_args.push(k.clone()) }
+    }
+    let upd = std.sys.command("dbus-update-activation-environment")
+    upd.args = upd_args
+    upd.env = .Some(lh_env_vec(s.env))
+    let _ = std.sys.Process.run(upd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "dbus_update", message: "dbus-update-activation-environment failed" },
+        std.sys.Nonzero { .. } => fail HarnessFault { code: "dbus_update", message: "dbus-update-activation-environment nonzero" },
+    }
+    let sh = GnomeShell.open(s.env)?
+    defer { sh.close() }
+    let _ = sh.ask("if (Main.layoutManager._startingUp) await new Promise(yes => Main.layoutManager.connect('startup-complete', yes));")?
+    let _ = sh.ask("if (Main.overview.visible) await new Promise(yes => { Main.overview.connect('hidden', yes); Main.overview.hide(); });")?
+    if s.scale != 1 {
+        gnome_size(s.env, wide, high, s.scale)?
+    }
+    s.wait_for_x()?
+    sh.plug()?
+}
+
+pub fn Session.start_login(mut s: Session) needs { HarnessSys } fails { HarnessFault } {
+    let sys_bus = "unix:path=${s.folder}/system-bus"
+    let _ = s.spawn_detached("dbus-daemon", ["--session", "--nofork", "--nopidfile", "--address=$sys_bus"], s.env)?
+    session_wait_file("system bus", "${s.folder}/system-bus", 20u64)?
+    let login_bin = if !s.self_exe.is_empty() { s.self_exe.clone() } else { std.path.join(s.home, "bin/linux-harness") }
+    let _ = s.spawn_wait_ready(login_bin, ["login", sys_bus.clone()], s.env)?
+    s.env.insert("DBUS_SYSTEM_BUS_ADDRESS", sys_bus)
+}
+
+pub fn Session.wait_for_x(s: Session) needs { HarnessSys } fails { HarnessFault } {
+    let end = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < end {
+        let cmd = std.sys.command("xprop")
+        cmd.args = ["-root", "_NET_SUPPORTING_WM_CHECK"]
+        cmd.env = .Some(lh_env_vec(s.env))
+        cmd.timeout_ns = 20_000_000_000u64
+        let ok = try {
+            let _ = std.sys.Process.run(cmd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+            std.sys.Nonzero { .. } => false,
+        }
+        if ok { return }
+        lh_sleep_ms(50u64)
+    }
+    fail HarnessFault { code: "xwayland_timeout", message: "no Xwayland after 20 seconds" }
+}
+
+pub fn Session.plug_in(mut s: Session) needs { HarnessSys } fails { HarnessFault } {
+    let _ = s.spawn_wait_ready(s.self_exe, ["land", "plug-in"], s.env)?
+}
+
+/// Writes `labwc/rc.xml` window placement rules and sends `SIGHUP` to labwc.
+pub fn Session.rules(s: Session, places: Map<str, (i64, i64, Option<(i64, i64)>)>) needs { HarnessSys } fails { HarnessFault } {
+    let dir = std.path.join(s.folder, "labwc")
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $dir" },
+    }
+    let xml = "<labwc_config><windowRules>"
+    for title in places.keys_view() {
+        if places.lookup(title) is .Some((x, y, size_opt)) {
+            let sz = match size_opt {
+                .Some((w, h)) => "<action name=\"ResizeTo\" width=\"$w\" height=\"$h\"/>"
+                .None => ""
+            }
+            xml.push("<windowRule title=\"$title\" serverDecoration=\"no\">$sz<action name=\"MoveTo\" x=\"$x\" y=\"$y\"/></windowRule>")
+        }
+    }
+    xml.push("</windowRules></labwc_config>")
+    std.sys.write_text(std.path.join(dir, "rc.xml"), xml) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write_failed", message: "could not write labwc/rc.xml" },
+    }
+    // SIGHUP = 1
+    lh_kill_proc(s.boss_pid, 1i32)
+    lh_sleep_ms(200u64)
+}
+
+/// Spawns a background process in its own process group, logging stdout/stderr to `session.log_path`, and tracks its PID.
+pub fn Session.spawn_detached(mut s: Session, program: str, args: Vec<str>, env: Map<str, str>) -> i32 needs { HarnessSys } fails { HarnessFault } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(lh_env_vec(env))
+    let log_stream = std.sys.Stream.File { path: s.log_path.clone(), append: true }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: log_stream.clone(),
+        stderr: log_stream,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn_failed", message: "could not spawn $program" },
+    }
+    let pid = child.pid().to_i32()
+    let det = child.detach()
+    match move det {
+        .Ok { .. } => {}
+        .Err { error } => {
+            let std.sys.IoDetachError { child: ch, error: _ } = move error
+            ch.abort()
+        }
+    }
+    s.running_pids.push(pid)
+    pid
+}
+
+/// Spawns a background process with piped stdout, waits for its first line (e.g. "ready"), then detaches and tracks its PID.
+pub fn Session.spawn_wait_ready(mut s: Session, program: str, args: Vec<str>, env: Map<str, str>) -> i32 needs { HarnessSys } fails { HarnessFault } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(lh_env_vec(env))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .File { path: s.log_path.clone(), append: true },
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn_failed", message: "could not spawn $program" },
+    }
+    let pid = child.pid().to_i32()
+    let buf = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < until {
+        let got = child.read_stdout_within(mut buf, 200_000_000u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        let has_nl = for b in buf.view_of() {
+            if b == 10u8 { break true }
+        } else {
+            false
+        }
+        if has_nl { break }
+        let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if got == 0u64 && exited.is_some() { break }
+    }
+    let det = child.detach()
+    match move det {
+        .Ok { .. } => {}
+        .Err { error } => {
+            let std.sys.IoDetachError { child: ch, error: _ } = move error
+            ch.abort()
+        }
+    }
+    s.running_pids.push(pid)
+    pid
+}
+
+pub fn Session.end_pid(s: Session, pid: i32) needs { LinuxPosix } {
+    lh_kill_group(pid, 9i32)
+    let _ = lh_waitpid_block(pid)
+}
+
+/// Terminates all spawned process groups in reverse order, closes fds, and deletes the temporary folder.
+pub fn Session.close(mut s: Session) needs { std.sys.Fs, LinuxPosix } {
+    let i = s.running_pids.len()
+    while i > 0u64 {
+        i -= 1u64
+        s.end_pid(s.running_pids[i])
+    }
+    s.running_pids.clear()
+    lh_close_raw(s.card_lock_fd)
+    s.card_lock_fd = -1i32
+    lh_close_raw(s.cosmic_sock_fd)
+    s.cosmic_sock_fd = -1i32
+    lh_remove_tree(s.folder)
+}
+
+pub fn session_wait_file(what: str, path: str, seconds: u64) needs { std.sys.Fs, std.sys.Clock } fails { HarnessFault } {
+    let end = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < end {
+        if std.sys.Fs.exists(path) ?? false { return }
+        lh_sleep_ms(50u64)
+    }
+    fail HarnessFault { code: "wait_timeout", message: "no $what after $seconds seconds" }
+}
+
+/// CLI entrypoint for `linux-harness session [--wm NAME] COMMAND [ARGS...]`.
+pub fn run_session(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
+    let manager = "xfwm4"
+    let idx: u64 = 0u64
+    if args.len() >= 2u64 && args[0] == "--wm" {
+        manager = args[1].clone()
+        idx = 2u64
+    }
+    if idx >= args.len() {
+        lh_eprintln("usage: linux-harness session [--wm NAME] COMMAND [ARGS...]")
+        return 2u8
+    }
+    let s = Session.start(SessionConfig { manager }) catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("session failed: $message")
+            return 1u8
+        }
+    }
+    defer { s.close() }
+    let cmd = std.sys.command(args[idx])
+    cmd.args = args[idx + 1u64..args.len()].to_vec()
+    cmd.env = .Some(lh_env_vec(s.env))
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return 127u8,
+        std.sys.Nonzero { output, .. } => {
+            return match output.status {
+                .Code { code } => code
+                .Signal { number } => 128u8 + number
+                .Unknown => 1u8
+            }
+        }
+    }
+    match res.status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 0u8
+    }
+}

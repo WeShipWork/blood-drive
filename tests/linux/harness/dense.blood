@@ -1,0 +1,293 @@
+/// Dense-display (HiDPI) proofs for Linux (port of `tests/linux/guest/dense.py`).
+///
+/// Proves that element tokens, screenshot frames, and coordinate clicks agree
+/// across GTK3, GTK4, Qt (2x and 1.5x), WebKit, and Chromium on X11 and Wayland.
+namespace linux_harness
+
+/// Parsed CLI arguments for `linux-harness dense`.
+pub struct DnArgs {
+    pub managers: Vec<str>
+    pub parts: Vec<str>
+}
+
+/// Specification for one dense-display app part.
+pub struct DnPartSpec {
+    pub name: str
+    pub app: str
+    pub env_key: str
+    pub env_val: str
+    pub default_grain: f64
+}
+
+/// All 6 dense-display part names in canonical order.
+pub fn dn_all_part_names() -> Vec<str> {
+    ["gtk3", "gtk4", "qt", "qt_and_a_half", "webkit", "chromium"]
+}
+
+/// Looks up the spec for one dense-display part.
+pub fn dn_part_spec(part: str) -> Option<DnPartSpec> {
+    match part {
+        "gtk3" => .Some(DnPartSpec { name: "gtk3", app: "donor", env_key: "GDK_SCALE", env_val: "2", default_grain: 2.0 })
+        "gtk4" => .Some(DnPartSpec { name: "gtk4", app: "donor_gtk4", env_key: "GDK_SCALE", env_val: "2", default_grain: 2.0 })
+        "qt" => .Some(DnPartSpec { name: "qt", app: "donor_qt", env_key: "QT_SCALE_FACTOR", env_val: "2", default_grain: 2.0 })
+        "qt_and_a_half" => .Some(DnPartSpec { name: "qt_and_a_half", app: "donor_qt", env_key: "QT_SCALE_FACTOR", env_val: "1.5", default_grain: 1.5 })
+        "webkit" => .Some(DnPartSpec { name: "webkit", app: "webkit", env_key: "GDK_SCALE", env_val: "2", default_grain: 2.0 })
+        "chromium" => .Some(DnPartSpec { name: "chromium", app: "chromium", env_key: "GDK_SCALE", env_val: "2", default_grain: 2.0 })
+        _ => .None
+    }
+}
+
+/// Parses `--wm NAME,..` and optional part names for `dense`.
+pub fn dn_parse_args(args: Vec<str>) -> Result<DnArgs, str> {
+    let managers: Vec<str> = ["xfwm4", "kde", "gnome"]
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--wm" {
+            if i + 1u64 >= args.len() { return .Err("--wm requires a value") }
+            managers = []
+            for m in args[i + 1u64].split(",") {
+                if !m.is_empty() { managers.push(m.clone()) }
+            }
+            i += 2u64
+        } else {
+            parts.push(a)
+            i += 1u64
+        }
+    }
+    pf_known_check(parts, dn_all_part_names())?
+    .Ok(DnArgs { managers: managers, parts: parts })
+}
+
+/// Builds the ordered `(part, manager, native)` job matrix for `dense`.
+pub fn dn_select_jobs(cfg: DnArgs) -> Vec<(str, str, bool)> {
+    let jobs: Vec<(str, str, bool)> = []
+    for part in dn_all_part_names() {
+        if !cfg.parts.is_empty() && !cfg.parts.contains(part) { continue }
+        for mgr in cfg.managers {
+            if pf_is_teller(mgr) && part == "qt_and_a_half" { continue }
+            if pf_is_teller(mgr) {
+                jobs.push((part.clone(), mgr.clone(), true))
+                jobs.push((part.clone(), mgr.clone(), false))
+            } else {
+                jobs.push((part.clone(), mgr.clone(), false))
+            }
+        }
+    }
+    jobs
+}
+
+/// Computes the effective pixel density (`grain`) and whether `spec`'s scale env var is applied.
+pub fn dn_effective_grain(spec: DnPartSpec, manager: str, native: bool) -> (f64, bool) {
+    if manager == "gnome" {
+        return (if native { 2.0 } else { 1.0 }, false)
+    }
+    if manager == "cosmic" {
+        return (if native { 1.0 } else { 2.0 }, false)
+    }
+    if manager == "kde" {
+        let g: f64 = if spec.app.starts_with("donor") && spec.name != "qt" && !native { 1.0 } else { 2.0 }
+        return (g, false)
+    }
+    (spec.default_grain, true)
+}
+
+fn dn_build_script(pid: i64, wid: i64, wide: i64, high: i64, manager: str) -> str {
+    let move_line = if manager == "cosmic" {
+        ""
+    } else {
+        "await drive.call('set_window_frame', {pid: $pid, window_id: $wid, x: 160, y: 90, width: $wide, height: $high});\n"
+    }
+    "const app = await drive.getApp({pid: $pid, windowId: $wid}), said = {};\nconst look = async () => { const seen = await app.getState({tree_format: 'elements'}); said.wide = seen.screenshot_width; return seen.elements.find(e => e.label === 'Donate').screenshot_frame; };\nsaid.first = await look();\n${move_line}await app.click({role: 'button', name: 'Donate'});\nconst box = said.box = await look();\nawait app.click([box.x + box.w - 6, box.y + box.h / 2]);\nreturn said;"
+}
+
+fn dn_num_field(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(x) => jc_num_f64(x.to_owned()) ?? 0.0
+        .None => 0.0
+    }
+}
+
+fn dn_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+fn dn_play(
+    home: str,
+    base_env: Map<str, str>,
+    self_exe: str,
+    part: str,
+    manager: str,
+    native: bool,
+) -> str needs { HarnessSys } {
+    let began = lh_now_ms()
+    let spec = match dn_part_spec(part) {
+        .Some(s) => s
+        .None => return "FAIL  $part on $manager: unknown part"
+    }
+    let suffix = if native { " as an app of Wayland" } else { "" }
+    let label = "$part on $manager$suffix"
+    let cfg = SessionConfig {
+        manager: manager.clone(),
+        server: "xvfb",
+        scale: if pf_is_teller(manager) { 2 } else { 1 },
+        run_before_grant: true,
+    }
+    let desk_r = try Session.start_with_env(cfg, base_env, home, self_exe)
+    let desk = match desk_r {
+        .Ok(d) => d
+        .Err(e) => return "FAIL  $label: ${e.code}: ${e.message}"
+    }
+    let r = try {
+        pf_install_desktop_files(home, mut desk)?
+        if native {
+            pf_apply_wayland_env(mut desk.env)
+        }
+        let (grain, apply_more) = dn_effective_grain(spec, manager, native)
+        if apply_more {
+            desk.env.insert(spec.env_key.clone(), spec.env_val.clone())
+        }
+        let agent = McpAgent.start(mut desk, home, "Blood Drive", false)?
+        let run_r = try {
+            let _ = pf_mcp_tool(mut agent, "list_windows", jc_obj_from_map(Map.new()))?
+            let case_m: Map<str, std.json.Value> = Map.new()
+            if native {
+                case_m.insert("wayland", jc_obj_from_map(Map.new()))
+            }
+            let donor_m: Map<str, std.json.Value> = Map.new()
+            donor_m.insert("name", wp_j_str("Donor"))
+            donor_m.insert("app", wp_j_str(spec.app))
+            donor_m.insert("at", wp_j_list(move [wp_j_i64(100), wp_j_i64(60)]))
+            donor_m.insert("size", wp_j_list(move [wp_j_i64(560), wp_j_i64(400)]))
+            let cover_m: Map<str, std.json.Value> = Map.new()
+            cover_m.insert("name", wp_j_str("Cover"))
+            cover_m.insert("app", wp_j_str("cover"))
+            cover_m.insert("at", wp_j_list(move [wp_j_i64(200), wp_j_i64(100)]))
+            cover_m.insert("size", wp_j_list(move [wp_j_i64(300), wp_j_i64(200)]))
+            case_m.insert("apps", wp_j_list(move [jc_obj_from_map(donor_m), jc_obj_from_map(cover_m)]))
+
+            let stage = Scene.start(home, mut desk, jc_obj_from_map(case_m), Map.new())?
+            let pid = wp_name_i64(stage, "Donor.pid")
+            let wid = wp_name_i64(stage, "Donor.window")
+            let wide = wp_round_i64(560.0 * grain)
+            let high = wp_round_i64(400.0 * grain)
+            let script = dn_build_script(pid, wid, wide, high, manager)
+            let rs_args: Map<str, std.json.Value> = Map.new()
+            rs_args.insert("script", wp_j_str(script))
+            rs_args.insert("timeout_ms", wp_j_i64(40000))
+            let reply = pf_mcp_tool(mut agent, "run_script", jc_obj_from_map(rs_args))?
+            if wp_json_is_error(reply) {
+                let dump = jc_py_json_dumps_utf8(reply)
+                let cut = wp_clip_str(dump, 700u64)
+                fail HarnessFault { code: "script", message: cut }
+            }
+            let told = jc_told(reply)
+            let said = match told.get_view("value") {
+                .Some(v) => v.to_owned()
+                .None => std.json.Value.Null
+            }
+            lh_sleep_ms(500u64)
+            let all = stage.lines()
+            let presses: Vec<str> = []
+            let i = stage.mark
+            while i < all.len() {
+                if wp_json_str_field(all[i], "app") == "Donor" && wp_json_str_field(all[i], "event") == "press" {
+                    presses.push(wp_json_str_field(all[i], "control"))
+                }
+                i += 1u64
+            }
+            if presses.len() != 2u64 || presses[0] != "donate" || presses[1] != "donate" {
+                fail HarnessFault {
+                    code: "presses",
+                    message: "expected [donate, donate], got [${std.text.join(presses, ", ")}]",
+                }
+            }
+            let got_wide = dn_num_field(said, "wide")
+            if got_wide < 560.0 * grain * 0.99 {
+                fail HarnessFault {
+                    code: "wide",
+                    message: "screenshot_width $got_wide < ${560.0 * grain * 0.99}",
+                }
+            }
+            let own_x = wp_fill_f64(mut stage, "$$Donor.donate.x")
+            let own_y = wp_fill_f64(mut stage, "$$Donor.donate.y")
+            let own_w = wp_fill_f64(mut stage, "$$Donor.donate.width")
+            let own_h = wp_fill_f64(mut stage, "$$Donor.donate.height")
+            let by = got_wide / 560.0
+            let first = match said.get_view("first") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            let fx = dn_num_field(first, "x")
+            let fy = dn_num_field(first, "y")
+            let fw = dn_num_field(first, "w")
+            let fh = dn_num_field(first, "h")
+            let ok = dn_abs_f64(fw / by - own_w) <= 3.0 && dn_abs_f64(fh / by - own_h) <= 3.0
+            if !jc_is_web_app(spec.app) {
+                if dn_abs_f64((fx + fw / 2.0) / by - own_x) > 3.0 { ok = false }
+                if !(manager == "gnome" && native && part == "qt") {
+                    if dn_abs_f64((fy + fh / 2.0) / by - own_y) > 3.0 { ok = false }
+                }
+            }
+            if !ok {
+                fail HarnessFault {
+                    code: "geometry",
+                    message: "driver frame ($fx,$fy,$fw,$fh) by=$by disagreed with app ($own_x,$own_y,$own_w,$own_h)",
+                }
+            }
+        }
+        agent.close()
+        run_r?
+    }
+    pf_stop_driver(home, desk)
+    desk.close()
+    match r {
+        .Ok(_) => {
+            let secs = (lh_now_ms() - began) / 1000u64
+            "pass  $label in $secs s"
+        }
+        .Err(e) => {
+            let msg = wp_clip_str(e.message, 1500u64)
+            "FAIL  $label: ${e.code}: $msg"
+        }
+    }
+}
+
+/// CLI entrypoint for `linux-harness dense [--wm NAME,..] [PART..]`.
+pub fn cmd_dense(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let cfg = match dn_parse_args(args) {
+        .Ok(c) => c
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let _ = pf_build_blood_drive(home, base_env) catch {
+        HarnessFault { code, message } => {
+            lh_eprintln("$code: $message")
+            return 1u8
+        }
+    }
+    let jobs = dn_select_jobs(cfg)
+    let all_lines: Vec<str> = []
+    // One desktop kind after the other: two of them that start at once can take the same X server display number.
+    for one in cfg.managers {
+        let mgr_jobs: Vec<(str, str, bool)> = []
+        for job in jobs {
+            if job.1 == one { mgr_jobs.push((job.0.clone(), job.1.clone(), job.2)) }
+        }
+        if mgr_jobs.is_empty() { continue }
+        let res = std.tasks.for_n_bounded(mgr_jobs.len(), 3u64, { idx =>
+            let (part, mgr, nat) = mgr_jobs[idx].clone()
+            dn_play(home, base_env, self_exe, part, mgr, nat)
+        })
+        for s in res { all_lines.push(s.clone()) }
+    }
+    let all_ok = true
+    for line in all_lines {
+        lh_println(line)
+        if !line.starts_with("pass") { all_ok = false }
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,88 @@
+namespace drive
+
+// What a recording gets from macOS: the look at the clipboard, the field with the keyboard, and pictures with black parts. The recording
+// itself is in base/ (tape_keeper.blood, tape_turn.blood, tape_view.blood).
+
+/// How often somebody looks whether the clipboard changed. A clipboard manager pastes right after it copied, and the next picture of a
+/// video shows that.
+const CLIP_STEP_MS: i64 = 5
+
+/// Watches the clipboard for all recordings until the app ends, because a person can paste a password without any call. It sleeps while
+/// nobody records.
+pub fn watch_clips(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    let bell = System.new_bell()
+    d.with { mut st => st.tapes.clip_bell = bell }
+    while true {
+        if d.with({ mut st => st.tapes.live.is_empty() }) { System.sleep_on(bell, 3_600_000); continue }
+        let pool = Mac.pool()
+        let _ = d.watch_clip()
+        Mac.drain(pool)
+        std.sys.Clock.sleep(std.time.millis(CLIP_STEP_MS))
+    }
+    d.close()
+}
+
+/// How often the clipboard changed, and whether its content has the mark of a secret now. The types open no dialog, and `d.copying` keeps
+/// other threads away.
+pub fn clip_look_on_mac() -> (u64, bool) needs { Mac } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let board = clip_board()
+    if board == 0 { (1, false) } else { (Mac.send(board, Mac.sel(c"changeCount")) + 1, is_secret(clip_types(board))) }
+}
+
+/// The control with the keyboard in an app, for the caller to release, or 0. The app 0 is the one in front.
+pub fn focused_on_mac(pid: i32) -> u64 needs { Mac } {
+    let app = if pid == 0 { Mac.ax_system() } else { Mac.ax_app(pid) }
+    defer { Mac.release(app) }
+    let el = attribute(app, "AXFocusedUIElement")
+    if el == 0 || Mac.kind(el) == Mac.ax_kind() { return el }
+    Mac.release(el)
+    0
+}
+
+priv fn is_password_field(el: u64) -> bool needs { Mac } { attribute_text(el, "AXSubrole") == "AXSecureTextField" }
+
+pub fn knows_password(el: u64) -> Option<bool> needs { Mac } {
+    if is_password_field(el) { return .Some(true) }
+    if attribute_text(el, "AXRole").is_empty() { .None } else { .Some(false) }
+}
+
+pub fn spellings_on_mac(value: str) -> Vec<str> needs { Mac } {
+    let text = cf(value)
+    defer { Mac.release(text) }
+    [text_of(Mac.send(text, Mac.sel(way))) for way in [c"precomposedStringWithCanonicalMapping", c"decomposedStringWithCanonicalMapping"]]
+}
+
+/// Takes an image over, or gives nothing when macOS made none.
+pub fn still_of(image: u64, scale: f64, frame: Rect) -> Option<Still> needs { Mac, Shot } {
+    if image == 0 { .None } else { .Some(Still { image, wide: Shot.width(image), high: Shot.height(image), scale, frame }) }
+}
+
+/// A black picture with some parts of `image`, or `image` with some parts in black. The parts are in points. The caller releases it.
+pub fn blackened(image: u64, scale: f64, parts: Vec<Rect>, keep: bool) -> u64 needs { Mac, Shot } {
+    let (w, h) = (Shot.width(image), Shot.height(image))
+    let colors = Shot.colors()
+    let page = Shot.page(0, w, h, 8, 0, colors, 8194)
+    Mac.release(colors)
+    if page == 0 { return 0 }
+    defer { Mac.release(page) }
+    Shot.ink(page, 0.0, 0.0, 0.0, 1.0)
+    if keep { Shot.fill(page, 0.0, 0.0, w.to_f64(), h.to_f64()) } else { Shot.draw(page, 0.0, 0.0, w.to_f64(), h.to_f64(), image) }
+    for r in parts {
+        // Whole pixels: outwards for a black box, inwards for a part that shows.
+        let grow = if keep { -0.5 } else { 1.0 }
+        let left = std.f64.max((r.x * scale - grow).round(), 0.0)
+        let top = std.f64.max((r.y * scale - grow).round(), 0.0)
+        let right = std.f64.min(((r.x + r.width) * scale + grow).round(), w.to_f64())
+        let bottom = std.f64.min(((r.y + r.height) * scale + grow).round(), h.to_f64())
+        if right - left < 1.0 || bottom - top < 1.0 { continue }
+        if !keep { Shot.fill(page, left, h.to_f64() - bottom, right - left, bottom - top); continue }
+        let part = Shot.crop(image, left, top, right - left, bottom - top)
+        if part == 0 { continue }
+        Shot.draw(page, left, h.to_f64() - bottom, right - left, bottom - top, part)
+        Mac.release(part)
+    }
+    Shot.image_of(page)
+}

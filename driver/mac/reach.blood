@@ -1,0 +1,190 @@
+namespace drive
+
+// Whether an action can reach its target at all. `aim` asks before it looks for the place, and `Desk.deliver` asks again,
+// because everything here can change while an action waits for its turn. The reasons and their codes follow Cua Driver 0.85
+// (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/background_input.rs and platform-macos/src/ax: exact_target.rs,
+// responsiveness.rs, snapshot.rs).
+
+/// An app that is only starting refuses a question at once. One that hangs lets it wait until the limit of two seconds.
+const SILENT_AFTER: u64 = 1_500_000_000
+
+/// What stands between an action and its target in a window that answers: the control is gone, or a sheet covers the window.
+pub fn Aim.obstacle(t: Aim, w: Window) -> Option<Reply> needs { Mac, Space } {
+    if Mac.trusted() == 0 { return .None }
+    let app = Mac.ax_app(t.pid)
+    defer { Mac.release(app) }
+    match t.row { .Some(row) => lost_row(app, t, row), .None => if t.menus { .None } else { covered_by_sheet(app, w) } }
+}
+
+/// Whether the lock screen or the screen saver has the screen. Then macOS hides the controls of all apps, and the keys and
+/// the pointer go to the lock screen.
+pub fn screen_is_locked() -> bool needs { Mac } { lock_on_mac() == .Locked }
+
+/// What the login session says about the lock. A process without a session at a screen, as one of a remote login, gets no facts: macOS
+/// tells nothing there. In a session, the fact is there exactly while the screen is locked.
+pub fn lock_on_mac() -> Lock needs { Mac } {
+    let about = Mac.session()
+    if about == 0 { return .Unavailable }
+    defer { Mac.release(about) }
+    let key = cf("CGSSessionScreenIsLocked")
+    defer { Mac.release(key) }
+    let said = plain(Mac.get(about, key))
+    if said == "true" || said == "1" { .Locked } else { .Unlocked }
+}
+
+/// How long the app in front may take to name its document. An app that hangs costs this once.
+const DOCUMENT_LIMIT: f32 = 0.25
+
+/// The file or the address that a window shows: `AXDocument` of the window, when it is the one with the keyboard. Only that window is
+/// asked, so no list of windows and no control is read. The attribute and the rule for the window follow Cua Driver 0.90 (MIT,
+/// Copyright (c) 2026 Cua AI, Inc.; platform-macos/src/os/windows.rs, `document`).
+pub fn document_on_mac(pid: i32, window: u32) -> str needs { Mac } {
+    if Mac.trusted() == 0 || pid <= 0 || window == 0 { return "" }
+    let app = Mac.ax_app(pid)
+    if app == 0 { return "" }
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, DOCUMENT_LIMIT)
+    let el = attribute(app, "AXFocusedWindow")
+    if el == 0 { return "" }
+    defer { Mac.release(el) }
+    let _ = Mac.ax_timeout(el, DOCUMENT_LIMIT)
+    if window_id_of(el) != window { return "" }
+    attribute_text(el, "AXDocument")
+}
+
+/// Whether an app hangs: it lets a small question wait until the limit.
+pub fn is_silent(app: u64) -> bool needs { Mac, std.sys.Clock } {
+    let key = cf("AXWindows")
+    defer { Mac.release(key) }
+    let began = std.sys.Clock.now()
+    let n: i64 = 0
+    Mac.ax_count(app, key, mut n) == CANNOT_COMPLETE && std.sys.Clock.now() - began > SILENT_AFTER
+}
+
+/// Whether an app lets a small question wait longer than `ms`. One that is only starting refuses it at once.
+pub fn hangs_for(pid: i32, ms: u64) -> bool needs { Mac, std.sys.Clock } {
+    // The limit counts for this element alone, and nobody else uses it.
+    let app = Mac.ax_app(pid)
+    let key = cf("AXWindows")
+    defer { Mac.release(key); Mac.release(app) }
+    let _ = Mac.ax_timeout(app, (ms.to_f64() / 1000.0).to_f32())
+    let began = std.sys.Clock.now()
+    let n: i64 = 0
+    Mac.ax_count(app, key, mut n) == CANNOT_COMPLETE && std.sys.Clock.now() - began > ms * 750_000
+}
+
+/// Sends an accessibility action, and gives the code of macOS back. A dialog that runs inside the action keeps the answer back
+/// until somebody closes it, but the app answers other questions meanwhile. It takes them in their order, so the answer to a
+/// later question proves that the action arrived.
+pub fn act_and_ask(pid: i32, el: u64, action: u64) -> i32 needs { Mac } {
+    let _ = Mac.ax_timeout(el, 0.4)
+    let code = Mac.ax_act(el, action)
+    let _ = Mac.ax_timeout(el, 0.0)
+    if code != CANNOT_COMPLETE { return code }
+    let app = Mac.ax_app(pid)
+    let key = cf("AXWindows")
+    defer { Mac.release(key); Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 1.6)
+    let n: i64 = 0
+    if Mac.ax_count(app, key, mut n) == 0 { 0 } else { code }
+}
+
+/// Whether a window is closed although WindowServer still knows its number: many apps keep a closed window for the next time.
+/// Such a window is on no screen, and the app itself does not name it. An app does not name its windows in other Spaces
+/// either, so a window that only another Space holds counts as open.
+pub fn is_closed(app: u64, w: Window) -> bool needs { Mac, Space } {
+    if w.visible { return false }
+    if Spaces.find() is .Some(s) {
+        let on = s.holding(w.id)
+        if !on.is_empty() && !on.contains(s.current) && !on.contains(s.shown_at(w.id)) { return false }
+    }
+    let parts = window_parts(app, w.id)
+    for p in parts { Mac.release(p) }
+    parts.is_empty()
+}
+
+/// The refusal for a control that is gone or changed into another one (`stale_element_token`), or that an open sheet blocks
+/// (`target_occluded`).
+priv fn lost_row(app: u64, t: Aim, row: Row) -> Option<Reply> needs { Mac, Space } {
+    let again = "Read the window again and use a new token."
+    let who = "${row.role} \"${row.name}\""
+    if attribute_text(row.el, "AXRole").is_empty() { return .Some(refuse("stale_element_token", "$who is gone. Nothing was sent.", again)) }
+    // Lists use the same element again for another row when they scroll.
+    if !row.mark.is_empty() && !is_same_mark(row.mark, mark_of(row.el)) { return .Some(refuse("stale_element_token", "$who is another control now. Nothing was sent.", again)) }
+    let own = window_id_of(row.el)
+    if own != 0 && own != t.id {
+        let there = match window(own) { .Some(w) => !is_closed(app, w) || panel_shows(row.el, w), .None => false }
+        if !there { return .Some(refuse("stale_element_token", "The dialog with $who is closed. Nothing was sent.", again)) }
+    }
+    let .Some(sheet) = sheet_over(row.el) else { return .None }
+    // The token is good, and the sheet is the cause. The code and its reason follow Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.;
+    // platform-macos/src/os/click/element.rs).
+    .Some(refuse("target_occluded", "An open sheet lies over the window of $who and blocks it. Nothing was sent.", sheet_next(sheet)).because("behind_sheet").with("sheet_window_id", "$sheet"))
+}
+
+/// What names a control: its title, its label and its identifier. `mark_in` takes the same three from a read.
+pub fn mark_of(el: u64) -> str needs { Mac } {
+    let parts: Vec<str> = []
+    for name in ["AXTitle", "AXDescription", "AXIdentifier"] {
+        let v = attribute(el, name)
+        parts.push(text_of(v).trim())
+        if v != 0 { Mac.release(v) }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// The refusal for a point of a window that a sheet blocks. The app would throw the click away without a word.
+priv fn covered_by_sheet(app: u64, w: Window) -> Option<Reply> needs { Mac } {
+    let sheet: Option<u32> = .None
+    for part in window_parts(app, w.id) {
+        if sheet.is_none() && window_id_of(part) == w.id { sheet = sheet_over(part) }
+        Mac.release(part)
+    }
+    let .Some(id) = sheet else { return .None }
+    .Some(refuse("target_occluded", "An open sheet blocks window ${w.id} of ${w.app}. Nothing was sent.", sheet_next(id)).because("behind_sheet").with("sheet_window_id", "$id"))
+}
+
+priv fn sheet_next(sheet: u32) -> str { "Read ${if sheet == 0 { "the window again" } else { "window $sheet" }}, and answer the sheet first." }
+
+/// The window number of a sheet that is attached to the window of an element and does not hold the element.
+/// It is 0 for a sheet without a number.
+priv fn sheet_over(el: u64) -> Option<u32> needs { Mac } {
+    let found: Option<u32> = .None
+    let at = Mac.retain(el)
+    // The sheet that the way up came through.
+    let inside: u64 = 0
+    let steps: u64 = 0
+    while at != 0 && steps < 200 {
+        let role = attribute_text(at, "AXRole")
+        if role == "AXWindow" || role == "AXSheet" {
+            for one in children(at, "AXChildren") {
+                if found.is_none() && attribute_text(one, "AXRole") == "AXSheet" && (inside == 0 || Mac.same(one, inside) == 0) { found = .Some(window_id_of(one)) }
+                Mac.release(one)
+            }
+        }
+        if found.is_some() || role.is_empty() || role == "AXWindow" || role == "AXApplication" { break }
+        let up = attribute(at, "AXParent")
+        if role == "AXSheet" {
+            if inside != 0 { Mac.release(inside) }
+            inside = at
+        } else { Mac.release(at) }
+        at = up
+        steps += 1
+    }
+    if at != 0 { Mac.release(at) }
+    if inside != 0 { Mac.release(inside) }
+    found
+}
+
+/// Whether the person minimized this window or hid its app. A click by position then goes nowhere.
+pub fn is_put_away(w: Window) -> bool needs { Mac } {
+    if w.visible || Mac.trusted() == 0 { return false }
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    let away = attribute_text(app, "AXHidden") == "true"
+    for part in window_parts(app, w.id) {
+        if window_id_of(part) == w.id && attribute_text(part, "AXMinimized") == "true" { away = true }
+        Mac.release(part)
+    }
+    away
+}

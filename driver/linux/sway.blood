@@ -1,0 +1,183 @@
+namespace drive
+
+// Sway answers questions about its windows over a socket of its own, which `SWAYSOCK` names, and takes orders there. The layout is that
+// of the manual page sway-ipc(7). Wayland itself tells no program where a window lies or which process it belongs to.
+
+const SWAY_ORDER: u32 = 0
+const SWAY_SCREENS: u32 = 3
+const SWAY_TREE: u32 = 4
+const SWAY_SEATS: u32 = 101
+const SWAY_WAIT: u64 = 3000
+
+/// One window in the tree of Sway.
+pub struct SwayWindow {
+    pub id: u64
+    pub title: str = ""
+    /// What the app calls itself. An X11 window has a class in its place.
+    pub app: str = ""
+    pub pid: i64 = 0
+    /// The number that the X server knows it by, or 0 for a window of Wayland.
+    pub x11: u32 = 0
+    /// Where it lies on the screen, without the frame that Sway draws around it.
+    pub place: Rect = Rect.zero()
+    /// The frame that Sway draws: left, upper, right and lower edge. The upper one holds the title bar.
+    pub edges: Vec<i64> = []
+    /// Where the window begins in the picture that the app draws. An app that draws its own shadow begins further in.
+    pub inset_x: i64 = 0
+    pub inset_y: i64 = 0
+    /// The place of its workspace in the list, from 0. Below 0 on the scratchpad.
+    pub desktop: i64 = -1
+    pub visible: bool = false
+    pub focused: bool = false
+    pub floats: bool = false
+    pub full: bool = false
+}
+
+/// What Sway shows: the windows from the back to the front, and the names of the workspaces.
+pub struct SwayDesk { pub windows: Vec<SwayWindow> = [], pub desktops: Vec<str> = [], pub now: Option<u64> = .None }
+
+/// The answers of Sway, with the members that count here. Sway writes `null` where a window has nothing to say.
+@derive(std.Json)
+priv struct SwayNode {
+    id: u64 = 0
+    name: Option<str> = .None
+    r#type: str = ""
+    app_id: Option<str> = .None
+    pid: Option<i64> = .None
+    window: Option<u32> = .None
+    window_properties: Option<SwayClass> = .None
+    rect: SwayRect = SwayRect {}
+    window_rect: SwayRect = SwayRect {}
+    deco_rect: SwayRect = SwayRect {}
+    geometry: SwayRect = SwayRect {}
+    current_workspace: Option<str> = .None
+    visible: Option<bool> = .None
+    focused: bool = false
+    fullscreen_mode: Option<i64> = .None
+    nodes: Vec<SwayNode> = []
+    floating_nodes: Vec<SwayNode> = []
+}
+
+@derive(std.Json)
+priv struct SwayClass { class: Option<str> = .None }
+
+@derive(std.Json, Copy)
+priv struct SwayRect { x: i64 = 0, y: i64 = 0, width: i64 = 0, height: i64 = 0 }
+
+@derive(std.Json)
+priv struct SwayWord { success: bool = false, error: Option<str> = .None }
+
+priv fn SwayRect.told(r: SwayRect) -> Rect { Rect { x: r.x.to_f64(), y: r.y.to_f64(), width: r.width.to_f64(), height: r.height.to_f64() } }
+
+/// Asks one thing, and gives the answer as JSON.
+priv fn sway_ask(path: str, kind: u32, text: str) -> str needs { Wires } fails { WireFault } {
+    let p = WirePipe.open(path, "Sway")?
+    let said = try {
+        let b = std.bytes.Bytes.new()
+        b.push_str("i3-ipc")
+        b.push_u32_le(text.len().to_u32())
+        b.push_u32_le(kind)
+        b.push_str(text)
+        p.send(b)?
+        p.need(14, SWAY_WAIT)?
+        let n = std.bytes.load_u32_le(p.take(14), 6).to_u64()
+        p.need(n, SWAY_WAIT)?
+        std.text.from_utf8_lossy(p.take(n))
+    }
+    p.close()
+    said?
+}
+
+const SWAY_ODD: str = "Sway gave an answer that this version of Blood Drive cannot read."
+
+/// Gives Sway an order, such as `[con_id=5] focus`.
+pub fn sway_order(path: str, order: str) needs { Wires } fails { WireFault } {
+    let said = sway_ask(path, SWAY_ORDER, order)?
+    let all = std.json.decode<Vec<SwayWord>>(said) catch { std.json.Bad { .. } => fail WireFault { code: "bad_answer", message: SWAY_ODD } }
+    if all.find({ one => !one.success }) is .Some(no) { fail WireFault { code: "compositor_refused", message: "Sway refused \"$order\": ${no.error ?? "it gave no reason"}" } }
+}
+
+pub fn sway_desk(path: str) -> SwayDesk needs { Wires } fails { WireFault } {
+    let said = sway_ask(path, SWAY_TREE, "")?
+    sway_read(said) catch { std.json.Bad { .. } => fail WireFault { code: "bad_answer", message: SWAY_ODD } }
+}
+
+/// Reads the tree. Windows side by side lie behind those that float, and one that fills the screen lies in front of its workspace. The
+/// workspace in which the person works comes last, because nothing on another one lies over it.
+pub fn sway_read(json: str) -> SwayDesk fails { std.json.Bad } {
+    let out = SwayDesk {}
+    let last: Vec<SwayWindow> = []
+    for output in std.json.decode<SwayNode>(json)?.nodes {
+        for space in output.nodes {
+            if space.r#type != "workspace" { continue }
+            let name = space.name ?? ""
+            let at: i64 = -1
+            if name != "__i3_scratch" { at = out.desktops.len().to_i64(); out.desktops.push(name.clone()) }
+            let mine: Vec<SwayWindow> = []
+            for one in space.nodes { one.gather(at, false, mut mine) }
+            for one in space.floating_nodes { one.gather(at, true, mut mine) }
+            let works = space.focused || mine.any({ w => w.focused })
+            if at >= 0 && (works || (out.now.is_none() && name == (output.current_workspace ?? ""))) { out.now = .Some(at.to_u64()) }
+            let order = [w.clone() for w in mine if !w.full]
+            for w in mine { if w.full { order.push(w.clone()) } }
+            if works { last = move order } else { for w in order { out.windows.push(w.clone()) } }
+        }
+    }
+    for w in last { out.windows.push(w.clone()) }
+    out
+}
+
+/// The workspaces of these windows, counted from 1. Each display shows one, so a window that shows is on the current one of its display.
+pub fn SwayDesk.spaces(d: SwayDesk, some: Vec<Window>) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    for w in some {
+        let one = d.windows.find({ s => s.number() == w.id })
+        let spaces: Vec<u64> = match one { .Some(s) => if s.desktop >= 0 { [s.desktop.to_u64() + 1] } else { [] }, .None => [] }
+        let shows = match one { .Some(s) => s.visible, .None => false }
+        let current: u64 = if shows && !spaces.is_empty() { spaces[0] } else { match d.now { .Some(n) => n + 1, .None => 0 } }
+        out.push(Listed { window: w.clone(), spaces, current })
+    }
+    out
+}
+
+priv fn SwayNode.gather(n: SwayNode, desktop: i64, floats: bool, mut out: Vec<SwayWindow>) {
+    for one in n.nodes { one.gather(desktop, floats, mut out) }
+    for one in n.floating_nodes { one.gather(desktop, true, mut out) }
+    let pid = n.pid ?? 0
+    if !n.nodes.is_empty() || pid == 0 { return }
+    let (all, inside) = (n.rect, n.window_rect)
+    let known = inside.width > 0 && inside.height > 0
+    let class = match n.window_properties { .Some(p) => (p.class ?? "").clone(), .None => "" }
+    out.push(SwayWindow {
+        id: n.id, title: (n.name ?? "").clone(), app: if class.is_empty() { (n.app_id ?? "").clone() } else { class }, pid, x11: n.window ?? 0
+        place: if known { SwayRect { x: all.x + inside.x, y: all.y + inside.y, ..inside }.told() } else { all.told() }
+        // The title bar lies above the rest, and orders count it in.
+        edges: if known { [inside.x, inside.y + n.deco_rect.height, all.width - inside.x - inside.width, all.height - inside.y - inside.height] } else { [0, 0, 0, 0] }
+        inset_x: n.geometry.x, inset_y: n.geometry.y, desktop, visible: n.visible ?? false, focused: n.focused, floats, full: (n.fullscreen_mode ?? 0) != 0
+    })
+}
+
+@derive(std.Json)
+priv struct SwaySeat { name: str = "", focus: u64 = 0 }
+
+/// Whether something that is no window has the keyboard of the person: a prompt over the desktop, a launcher, or a lock screen. Sway gives
+/// it the keyboards of all seats. Then no window has the focus, and an empty workspace would have it itself. The menu of an app of X11
+/// looks the same.
+pub fn sway_is_held(path: str) -> bool needs { Wires } fails { WireFault } {
+    let said = sway_ask(path, SWAY_SEATS, "")?
+    let all = std.json.decode<Vec<SwaySeat>>(said) catch { std.json.Bad { .. } => fail WireFault { code: "bad_answer", message: SWAY_ODD } }
+    all.any({ s => s.name == "seat0" && s.focus == 0 })
+}
+
+/// One display, with the workspace that it shows.
+pub struct SwayScreen { pub id: u32, pub name: str, pub space: str, pub place: Rect }
+
+@derive(std.Json)
+priv struct SwayOutput { id: u64 = 0, name: str = "", active: bool = false, current_workspace: Option<str> = .None, rect: SwayRect = SwayRect {} }
+
+/// The displays that are on.
+pub fn sway_screens(path: str) -> Vec<SwayScreen> needs { Wires } fails { WireFault } {
+    let said = sway_ask(path, SWAY_SCREENS, "")?
+    let all = std.json.decode<Vec<SwayOutput>>(said) catch { std.json.Bad { .. } => fail WireFault { code: "bad_answer", message: SWAY_ODD } }
+    [SwayScreen { id: o.id.to_u32(), name: o.name.clone(), space: (o.current_workspace ?? "").clone(), place: o.rect.told() } for o in all if o.active]
+}

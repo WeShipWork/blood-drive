@@ -1,0 +1,339 @@
+namespace drive
+
+// Displays for the agents on X11. A graphics card has more parts that can feed a picture to an output than there are screens at it (X calls
+// such a part a CRTC). So a new display is an output without a screen, which gets such a part and a mode of ours. For the X server and
+// the window manager it is a display like any other one: windows go there, and each pointer reaches it. A monitor without an output, which
+// RandR 1.5 also has, is not enough: the server holds every pointer inside of the parts that feed something.
+//
+// The server keeps all this when our connection ends, and also when Blood Drive does. So the name of the mode says that it is ours, and
+// whoever comes next takes it away.
+
+/// The names of our modes begin so. The number of the output follows, because a name can be there only once, and then the name that the
+/// agent chose. A person reads it in the settings of the displays.
+const X_DISPLAY: str = "Blood Drive "
+
+/// How long the layout must stay as it is, and how long it may take until then. A desktop such as GNOME sets a new display up once more.
+const X_CALM: u64 = 6
+const X_CALM_STEP_MS: i64 = 50
+const X_LAYOUT_NS: u64 = 3_000_000_000
+/// How long the window manager gets to use a new display.
+const X_SEEN_NS: u64 = 500_000_000
+
+/// One part of the graphics card that feeds a picture to outputs. `mode` is 0 while it is off. `may` are the outputs that it can feed.
+@derive(std.Eq)
+pub struct XFeed { pub id: u32, pub x: i64, pub y: i64, pub width: i64, pub height: i64, pub mode: u32, pub turn: u16, pub outputs: Vec<u32>, pub may: Vec<u32> }
+
+/// What the server says about the displays. `modes` are ours, each with its name.
+pub struct XLayout { pub config: u32, pub feeds: Vec<XFeed>, pub outputs: Vec<u32>, pub modes: Vec<(u32, str)> }
+
+/// An output: the part that feeds it or 0, whether a screen is at it, and the modes that it knows.
+pub struct XOutput { pub feed: u32, pub empty: bool, pub modes: Vec<u32> }
+
+/// The first byte of the requests of RandR. The server answers a program as the version that the program speaks.
+pub fn XWire.randr(mut x: XWire) -> u8 needs { Wires } fails { WireFault } {
+    if x.ops.lookup("RANDR") is .Some(known) { return known }
+    let op = x.extension("RANDR")?
+    let version = x_word(1)
+    version.push_u32_le(5)
+    let _ = x.ask(op, 0, version)?
+    op
+}
+
+/// Reads the layout. With `search`, the server asks the graphics card first which outputs have a screen, and that can take a second.
+pub fn XWire.layout(mut x: XWire, search: bool) -> XLayout needs { Wires } fails { WireFault } {
+    let op = x.randr()?
+    let root = x.root
+    let out = x_layout(x.ask(op, if search { 8 } else { 25 }, x_word(root))?)
+    let asked = [(f.id, x.put(op, 20, x_pair_of(f.id, out.config))) for f in out.feeds]
+    out.feeds.clear()
+    for (id, n) in asked { out.feeds.push(x_feed(id, x.reply(n)?)) }
+    out
+}
+
+priv fn x_pair_of(a: u32, b: u32) -> std.bytes.Bytes { let out = x_word(a); out.push_u32_le(b); out }
+
+/// The answer to the question for the layout. The parts have only their number here.
+pub fn x_layout(r: [u8]) -> XLayout {
+    let out = XLayout { config: 0, feeds: [], outputs: [], modes: [] }
+    if r.len() < 32 { return out }
+    out.config = std.bytes.load_u32_le(r, 12)
+    let (feeds, outputs, modes) = (std.bytes.load_u16_le(r, 16).to_u64(), std.bytes.load_u16_le(r, 18).to_u64(), std.bytes.load_u16_le(r, 20).to_u64())
+    let first = 32 + (feeds + outputs) * 4
+    let name = first + modes * 32
+    if name > r.len() { return out }
+    for i in 0..feeds { out.feeds.push(XFeed { id: std.bytes.load_u32_le(r, 32 + i * 4), x: 0, y: 0, width: 0, height: 0, mode: 0, turn: 1, outputs: [], may: [] }) }
+    for i in feeds..feeds + outputs { out.outputs.push(std.bytes.load_u32_le(r, 32 + i * 4)) }
+    for i in 0..modes {
+        let long = std.bytes.load_u16_le(r, first + i * 32 + 26).to_u64()
+        if name + long > r.len() { break }
+        let words = x_text(r[name..name + long])
+        if words.starts_with(X_DISPLAY) { out.modes.push((std.bytes.load_u32_le(r, first + i * 32), words)) }
+        name += long
+    }
+    out
+}
+
+/// The answer to the question for one part.
+pub fn x_feed(id: u32, r: [u8]) -> XFeed {
+    let out = XFeed { id, x: 0, y: 0, width: 0, height: 0, mode: 0, turn: 1, outputs: [], may: [] }
+    let (now, may) = (std.bytes.load_u16_le(r, 28).to_u64(), std.bytes.load_u16_le(r, 30).to_u64())
+    if 32 + (now + may) * 4 > r.len() { return out }
+    for i in 0..may { out.may.push(std.bytes.load_u32_le(r, 32 + (now + i) * 4)) }
+    let mode = std.bytes.load_u32_le(r, 20)
+    // One that is off can still tell its last place.
+    if mode == 0 { return out }
+    for i in 0..now { out.outputs.push(std.bytes.load_u32_le(r, 32 + i * 4)) }
+    XFeed { x: x_short(r, 12), y: x_short(r, 14), width: std.bytes.load_u16_le(r, 16).to_i64(), height: std.bytes.load_u16_le(r, 18).to_i64(), mode, turn: std.bytes.load_u16_le(r, 24), ..out }
+}
+
+priv fn XWire.output(mut x: XWire, op: u8, id: u32, config: u32) -> XOutput needs { Wires } fails { WireFault } { x_output(x.ask(op, 9, x_pair_of(id, config))?) }
+
+pub fn x_output(r: [u8]) -> XOutput {
+    let (feeds, modes) = (std.bytes.load_u16_le(r, 26).to_u64(), std.bytes.load_u16_le(r, 28).to_u64())
+    let out = XOutput { feed: std.bytes.load_u32_le(r, 12), empty: r[24] == 1, modes: [] }
+    if 36 + (feeds + modes) * 4 <= r.len() { for i in 0..modes { out.modes.push(std.bytes.load_u32_le(r, 36 + (feeds + i) * 4)) } }
+    out
+}
+
+pub fn XFeed.frame(f: XFeed) -> Rect { Rect { x: f.x.to_f64(), y: f.y.to_f64(), width: f.width.to_f64(), height: f.height.to_f64() } }
+
+/// The displays of ours that are on, each with its output, which is its number for the agents.
+pub fn XLayout.ours(l: XLayout) -> Vec<(u32, Rect)> { [(f.outputs[0], f.frame()) for f in l.feeds if !f.outputs.is_empty() && l.modes.any({ m => m.0 == f.mode })] }
+
+/// The right and the lower edge of all displays together.
+pub fn x_extent(feeds: Vec<XFeed>) -> (i64, i64) {
+    let (wide, high) = (0i64, 0i64)
+    for f in feeds { if f.mode != 0 { wide = std.num.max(wide, f.x + f.width); high = std.num.max(high, f.y + f.height) } }
+    (wide, high)
+}
+
+/// The parts that are off and can feed an output, those behind the last one that is on first. A window manager counts the displays in the order
+/// of these parts, and its first one has to stay the display of the person.
+pub fn x_free_feeds(feeds: Vec<XFeed>, output: u32) -> Vec<u32> {
+    let (behind, before) = (Vec.new<u32>(), Vec.new<u32>())
+    for f in feeds { if f.mode != 0 { before.append_cloned(behind); behind = [] } else if f.may.contains(output) { behind.push(f.id) } }
+    behind.append_cloned(before)
+    behind
+}
+
+/// A mode of this size with 60 pictures a second and the short pauses between them that flat screens use (VESA CVT, reduced blanking).
+pub fn x_mode(width: u32, height: u32, name: str) -> std.bytes.Bytes {
+    let total = width + 160
+    // The pause after a picture lasts at least 460 of its 16667 microseconds.
+    let rows = height + std.num.max(height * 460 / (16_667 - 460) + 1, 15)
+    let b = x_word(0)
+    b.push_u16_le(width.to_u16())
+    b.push_u16_le(height.to_u16())
+    b.push_u32_le(total * rows * 60)
+    for v in [width + 48, width + 80, total, 0u32, height + 3, height + 9, rows, name.len().to_u32()] { b.push_u16_le(v.to_u16()) }
+    // The lines have a positive signal and the pictures a negative one, which is the mark of this kind of mode.
+    b.push_u32_le(1 | 8)
+    b.push_str(name)
+    b
+}
+
+/// Makes a display at the right of all others, and gives its number and its frame. The displays of the person stay as they are.
+pub fn XWire.add_display(mut x: XWire, width: u32, height: u32, name: str) -> (u32, Rect) needs { Wires } fails { WireFault } {
+    let op = x.randr()?
+    let last: Option<WireFault> = .None
+    // The server knows most of it already. Only a search finds an output again that lost its screen a moment ago.
+    for search in [false, true] {
+        let was = x.layout(search)?
+        let (left, low) = x_extent(was.feeds)
+        let (wide, high) = (left + width.to_i64(), std.num.max(low, height.to_i64()))
+        let root = x.root
+        let most = x.ask(op, 6, x_word(root))?
+        let (most_wide, most_high) = (std.bytes.load_u16_le(most, 12).to_i64(), std.bytes.load_u16_le(most, 14).to_i64())
+        if wide > most_wide || high > most_high { fail WireFault { code: "screen_full", message: "the X server takes a screen of at most $most_wide by $most_high pixels, and this one would need $wide by $high" } }
+        for output in was.outputs {
+            let o = x.output(op, output, was.config)?
+            // A screen that the person switched off is not ours to use.
+            if o.feed != 0 || (!o.empty && !o.modes.is_empty()) { continue }
+            for feed in x_free_feeds(was.feeds, output) {
+                let one = try { x.light(op, was, feed, output, Rect { x: left.to_f64(), y: 0.0, width: width.to_f64(), height: height.to_f64() }, name)? }
+                match one { .Ok { value } => return (output, value), .Err { error } => { if error.code != "x_error" { fail error }; last = .Some(error); break } }
+            }
+        }
+    }
+    fail last ?? WireFault { code: "no_output", message: "the graphics card has no unused output" }
+}
+
+/// Switches one output on. After a failure, all is as before.
+priv fn XWire.light(mut x: XWire, op: u8, was: XLayout, feed: u32, output: u32, at: Rect, name: str) -> Rect needs { Wires } fails { WireFault } {
+    let b = x_word(x.root)
+    b.push_bytes(x_mode(at.width.to_u32(), at.height.to_u32(), "$X_DISPLAY$output: $name"))
+    let mode = std.bytes.load_u32_le(x.ask(op, 16, b)?, 8)
+    let _ = x.put(op, 18, x_pair_of(output, mode))
+    let want = was.feeds.clone()
+    for i in 0..want.len() { if want[i].id == feed { want[i] = XFeed { x: at.x.to_i64(), y: at.y.to_i64(), width: at.width.to_i64(), height: at.height.to_i64(), mode, outputs: [output], ..want[i].clone() } } }
+    let done = try {
+        x.settle()?
+        let held = x.hold_layout(want)?
+        if held && !x.is_managed(at, X_SEEN_NS)? {
+            // GTK, and with it the window manager of Xfce, uses no output that had no screen when the server looked last. A virtual
+            // output has one from the moment when it is on, and the server tells so after the next look.
+            let _ = x.layout(true)?
+            held = x.hold_layout(want)?
+            if !x.is_managed(at, X_SEEN_NS * 4)? { fail WireFault { code: "not_managed", message: "the window manager uses no output without a screen" } }
+        }
+        held
+    }
+    if done == .Ok(true) { return at }
+    let back = try { let _ = x.hold_layout(was.feeds)?; x.drop_mode(op, output, mode)? }
+    let _ = back
+    done?
+    fail WireFault { code: "layout_changed", message: "the desktop did not keep the new display and those of the person as they were, so it is gone again" }
+}
+
+/// Whether the window manager counts a place as a part of its desktop. Without a window manager, each place is one.
+priv fn XWire.is_managed(mut x: XWire, at: Rect, ns: u64) -> bool needs { Wires } fails { WireFault } {
+    let (root, name) = (x.root, x.atom("_NET_DESKTOP_GEOMETRY")?)
+    let until = std.sys.Clock.now() + ns
+    while true {
+        let asked = x.ask_property(root, name)
+        let size = x_numbers(x_property(x.reply(asked)?))
+        if size.is_empty() || size[0].to_f64() >= at.x + at.width { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn XWire.drop_mode(mut x: XWire, op: u8, output: u32, mode: u32) needs { Wires } fails { WireFault } {
+    let _ = x.put(op, 19, x_pair_of(output, mode))
+    let _ = x.put(op, 17, x_word(mode))
+    x.settle()?
+}
+
+/// Takes a display of ours away, and says whether the others stayed as they are. The number of one that is not ours changes nothing.
+pub fn XWire.end_display(mut x: XWire, output: u32) -> bool needs { Wires } fails { WireFault } {
+    let op = x.randr()?
+    let was = x.layout(false)?
+    let want = was.feeds.clone()
+    let mode: u32 = 0
+    for i in 0..want.len() {
+        if !want[i].outputs.is_empty() && want[i].outputs[0] == output && was.modes.any({ m => m.0 == want[i].mode }) {
+            mode = want[i].mode
+            want[i] = XFeed { x: 0, y: 0, width: 0, height: 0, mode: 0, turn: 1, outputs: [], ..want[i].clone() }
+        }
+    }
+    if mode == 0 { return true }
+    let same = x.hold_layout(want)?
+    x.drop_mode(op, output, mode)?
+    same
+}
+
+/// Takes away what a Blood Drive left that ended without its end, for example after a crash.
+pub fn XWire.end_left_displays(mut x: XWire) needs { Wires } fails { WireFault } {
+    if x.has_sway() { return end_left_on_sway(x.seat.sway)? }
+    let was = x.layout(false)?
+    if was.modes.is_empty() { return }
+    for (output, _) in was.ours() { let _ = x.end_display(output)? }
+    let op = x.randr()?
+    // One that was just on its way has only its mode.
+    let left = x.layout(false)?
+    for output in left.outputs { for mode in x.output(op, output, left.config)?.modes { if left.modes.any({ m => m.0 == mode }) { x.drop_mode(op, output, mode)? } } }
+    for (mode, _) in x.layout(false)?.modes { let _ = x.put(op, 17, x_word(mode)) }
+    x.settle()?
+}
+
+/// Sets the layout until nobody changes it any more. False when somebody still does after some seconds.
+priv fn XWire.hold_layout(mut x: XWire, want: Vec<XFeed>) -> bool needs { Wires } fails { WireFault } {
+    let until = std.sys.Clock.now() + X_LAYOUT_NS
+    let calm: u64 = 0
+    while calm < X_CALM {
+        calm = if x.set_layout(want)? { 0 } else { calm + 1 }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(X_CALM_STEP_MS))
+    }
+    true
+}
+
+/// Sets what differs, and says whether anything did. No other program sees the time between the first step and the last one.
+priv fn XWire.set_layout(mut x: XWire, want: Vec<XFeed>) -> bool needs { Wires } fails { WireFault } {
+    let op = x.randr()?
+    let now = x.layout(false)?
+    x.measure()?
+    let (wide, high) = x_extent(want)
+    // A part that is gone, for example with its graphics card, cannot come back.
+    let changed = want.filter({ f => now.feeds.any({ n => n.id == f.id && !n.shows_as(f) }) })
+    if changed.is_empty() && x.width == wide && x.height == high { return false }
+    let _ = x.put(36, 0, [])
+    let done = try {
+        // The screen has to hold each display at every moment.
+        for f in changed { if now.feeds.any({ n => n.id == f.id && n.mode != 0 }) { x.feed(op, now.config, XFeed { x: 0, y: 0, mode: 0, turn: 1, outputs: [], ..f.clone() })? } }
+        if x.width != wide || x.height != high {
+            let size = x_word(x.root)
+            size.push_u16_le(wide.to_u16())
+            size.push_u16_le(high.to_u16())
+            // The same number of pixels for each inch, or the letters of new apps would change.
+            size.push_u32_le((x.wide_mm * wide / std.num.max(x.width, 1)).to_u32())
+            size.push_u32_le((x.high_mm * high / std.num.max(x.height, 1)).to_u32())
+            let (old_wide, old_high) = (x.width, x.height)
+            let _ = x.put(op, 7, size)
+            x.wide_mm = x.wide_mm * wide / std.num.max(old_wide, 1)
+            x.high_mm = x.high_mm * high / std.num.max(old_high, 1)
+        }
+        for f in changed { if f.mode != 0 { x.feed(op, now.config, f)? } }
+    }
+    let _ = x.put(37, 0, [])
+    x.settle()?
+    done?
+    true
+}
+
+priv fn XFeed.shows_as(f: XFeed, o: XFeed) -> bool { f.mode == o.mode && (f.mode == 0 || (f.x == o.x && f.y == o.y && f.turn == o.turn && f.outputs == o.outputs)) }
+
+/// Sets one part of the graphics card.
+priv fn XWire.feed(mut x: XWire, op: u8, config: u32, f: XFeed) needs { Wires } fails { WireFault } {
+    let b = x_word(f.id)
+    b.push_u32_le(0)
+    b.push_u32_le(config)
+    b.push_u16_le(f.x.to_u16())
+    b.push_u16_le(f.y.to_u16())
+    b.push_u32_le(f.mode)
+    b.push_u16_le(f.turn)
+    b.push_u16_le(0)
+    for o in f.outputs { b.push_u32_le(o) }
+    let status = x.ask(op, 21, b)?[1]
+    // 1 and 2 say that somebody else changed the displays meanwhile, and then the next round begins with what is there now.
+    if status == 3 { fail WireFault { code: "x_error", message: "the graphics card does not show this mode at an output without a screen" } }
+}
+
+/// What keeps the person's pointer out of the displays of the agents: the left edges of those displays, and the fences in the server.
+/// `next` is when a desktop without events for that gets the next look.
+pub struct XFences { edges: Vec<i64> = [], ids: Vec<u32> = [], pub next: u64 = 0 }
+
+/// Sets the fences for displays with these left edges. Nobody would see the pointer there. The fences last as long as this connection. A
+/// pointer that a program sets to a place goes through them, and so does a pointer on its way back.
+pub fn XWire.fence(mut x: XWire, mut fences: XFences, edges: Vec<i64>) needs { Wires } fails { WireFault } {
+    if fences.edges == edges { return }
+    let op = x.extension("XFIXES")?
+    let version = x_word(5)
+    version.push_u32_le(0)
+    let _ = x.ask(op, 0, version)?
+    for id in fences.ids { let _ = x.put(op, 32, x_word(id)) }
+    fences.ids.clear()
+    fences.edges = edges.clone()
+    if edges.is_empty() { x.settle()?; return }
+    let person = x.person_device()?
+    // A display that ended can leave a gap before the next one, and the pointer has to stop before that too.
+    let all = x.layout(false)?
+    let (own, _) = x_extent(all.feeds.filter({ f => !all.modes.any({ m => m.0 == f.mode }) }))
+    let lines = edges.clone()
+    if !lines.contains(own) { lines.push(own) }
+    for edge in lines {
+        let id = x.new_id()
+        let b = x_word(id)
+        b.push_u32_le(x.root)
+        for v in [edge, 0i64, edge, 32767] { b.push_u16_le(v.to_u16()) }
+        // The way to the left stays open.
+        b.push_u32_le(4)
+        b.push_u16_le(0)
+        b.push_u16_le(1)
+        b.push_u16_le(person)
+        let _ = x.put(op, 31, b)
+        fences.ids.push(id)
+    }
+    x.settle()?
+}

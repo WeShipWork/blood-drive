@@ -1,0 +1,176 @@
+namespace drive
+
+// What launch_app and kill_app do on every system: who owns a process, what an agent may pass to an app, and the answer. The
+// rules for names and URLs follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/tools/launch_app.rs).
+
+/// What the agent asked for, after the checks that need no app. `port` is that of an inspector of WebKit, or 0.
+pub struct LaunchAsk { pub id: str, pub name: str, pub urls: Vec<str>, pub arguments: Vec<str>, pub port: i64, pub fresh: bool, pub session: str, pub home: str }
+
+/// Whether the arguments or the environment matter, which only a new process gets.
+pub fn LaunchAsk.needs_new(q: LaunchAsk) -> bool { q.port > 0 || !q.arguments.is_empty() }
+
+/// The environment that the inspector of WebKit needs.
+pub fn LaunchAsk.inspector(q: LaunchAsk) -> Vec<str> { if q.port > 0 { ["WEBKIT_INSPECTOR_SERVER=127.0.0.1:${q.port}", "TAURI_WEBVIEW_AUTOMATION=1"] } else { [] } }
+
+/// The files and addresses that the app gets.
+pub fn LaunchAsk.targets(q: LaunchAsk) -> Vec<str> needs { std.sys.Fs } fails { Refused } {
+    let out: Vec<str> = []
+    for one in q.urls {
+        let target = local_target(one, q.home)
+        // `#end` and `?a=b` behind a file address are for the app, so the address stays whole.
+        let page = local_target(one.split("#")[0].split("?")[0], q.home)
+        if is_full_path(target) && target != one.trim() && page != target && !(std.sys.Fs.exists(target) ?? false) && (std.sys.Fs.exists(page) ?? false) { target = one.trim() }
+        if is_full_path(target) {
+            if !(std.sys.Fs.exists(target) ?? false) { fail Refused { reply: no_start("file_not_found", "There is nothing at $target.", "Correct the path. Nothing was started.", false) } }
+        } else if !has_scheme(target) { fail Refused { reply: no_start("file_not_found", "\"$one\" is not a full path and not an address.", "Give a ${full_path_words()}, or an address with its scheme, such as https://example.com. Nothing was started.", false) } }
+        out.push(move target)
+    }
+    out
+}
+
+/// An app that runs after a start. `before` is the app that was in front, `pushes` how often the new one took the front, and `out`
+/// says that it still has it.
+pub struct Up { pub pid: i32, pub id: str, pub name: str, pub owner: Owner, pub port: i64 = 0, pub before: i32 = 0, pub pushes: u64 = 0, pub out: bool = false, pub shown: Vec<Listed> = [] }
+
+pub fn Up.answer(u: Up) -> Reply needs { System } {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", u.pid.to_i64())
+    o.put("bundle_id", u.id)
+    o.put("name", u.name)
+    let text = match u.owner {
+        .New => "Started ${u.name} (pid ${u.pid}) in the background.\n"
+        .Mine => "Asked ${u.name} (pid ${u.pid}), which this session started before, in the background.\n"
+        .Another | .Nobody => "Asked ${u.name} (pid ${u.pid}) in the background: it ran already. This session did not start it, so kill_app does not end it.\n"
+    }
+    if u.port > 0 { text.push("WebKit answers inspectors at 127.0.0.1:${u.port}, when the app allows it.\n") }
+    if u.pushes > 0 { text.push("The app came to the front by itself${if u.pushes == 1 { "" } else { " ${u.pushes} times" }}, and Blood Drive put the person's window back.\n") }
+    o.list("windows")
+    for one in u.shown {
+        o.object("")
+        put_window(mut o, one.window, one.spaces, one.current)
+        o.end_object()
+        text.push("window ${one.window.id} · ${if one.window.title.is_empty() { "(no title)" } else { flat_text(one.window.title) }}\n")
+    }
+    o.end_list()
+    o.raw("launch_state", launch_state(true, true, !u.shown.is_empty()))
+    if u.before != 0 && u.before != u.pid { o.flag("self_activation_suppressed", System.front() != u.pid && !u.out) }
+    o.end_object()
+    text.push(if u.shown.is_empty() { "Next: it has no window yet. Call list_windows with this pid." } else { "Next: read a window with get_window_state." })
+    Reply.of(text, o)
+}
+
+/// One process that Blood Drive started, and the session that asked for it. `born` tells it from a later process with
+/// the same number.
+pub struct Launched { pub session: str, pub pid: i32, pub born: u64, pub program: str }
+
+/// Forgets what a session started, when the session ends. The apps go on.
+pub fn State.disown(mut st: State, session: str) { st.launched.retain({ one => one.session != session }) }
+
+pub fn State.owned(st: State, pid: i32, session: str) -> Option<Launched> { st.launched.find({ one => one.pid == pid && one.session == session }) }
+
+pub fn State.gone(mut st: State, pid: i32) { st.launched.retain({ one => one.pid != pid }) }
+
+/// Who a process belongs to after a start.
+@derive(Copy, Eq)
+pub enum Owner { New, Mine, Another, Nobody }
+
+/// Writes down the owner of a process that the system gave back. The first session that started it keeps it, whoever asks for
+/// the app later. `began` says that the process did not run before the start.
+pub fn State.claim(mut st: State, one: Launched, began: bool) -> Owner {
+    if one.born == 0 { return .Nobody }
+    // An older process had the same number.
+    st.launched.retain({ o => o.pid != one.pid || o.born == one.born })
+    if st.launched.find({ o => o.pid == one.pid }) is .Some(o) { return if o.session == one.session { .Mine } else { .Another } }
+    if !began { return .Nobody }
+    st.launched.push(one.clone())
+    .New
+}
+
+pub fn runs_already(name: str, pid: i32, asked: bool) -> Reply {
+    let why = "$name runs already (pid $pid), and only a new process gets additional_arguments and webkit_inspector_port."
+    let hint = "Set creates_new_application_instance to true for one more process. Or call launch_app without these inputs to use the one that runs."
+    // Cua Driver has no refusal here: it answers that it launched the app, and the inputs are lost. So this code is ours.
+    refuse("APP_ALREADY_RUNNING", why, hint).with("launch_state", launch_state(asked, true, false))
+}
+
+pub const CRASH_HINT: str = "It crashed or refused its arguments. Check additional_arguments, or start it without them."
+
+/// Whether a path names each folder from the start of the disk.
+pub fn is_full_path(path: str) -> bool { if std.os.target() is .Windows { is_windows_path(path) } else { path.starts_with("/") } }
+
+/// The same on Windows, where such a path begins with a disk, as `C:\Users`, or with another computer, as `\\server\share`.
+pub fn is_windows_path(path: str) -> bool { std.path.is_fully_qualified_win(path) }
+
+/// How a full path begins, for a hint.
+priv fn full_path_words() -> str { if std.os.target() is .Windows { "full path, such as C:\\Users\\Public\\a.txt, a path that starts with ~" } else { "path that starts with / or ~" } }
+
+/// A target of `urls`: a path without `~` and `%20`, or the text itself.
+pub fn local_target(raw: str, home: str) -> str { if std.os.target() is .Windows { windows_target(raw, home) } else { plain_target(raw, home) } }
+
+/// The same on Windows: `file:///C:/a%20b` is `C:\a b`, and `file://server/share` is `\\server\share`.
+pub fn windows_target(raw: str, home: str) -> str {
+    let one = raw.trim()
+    if one == "~" { return home.clone() }
+    if one.starts_with("~/") || one.starts_with("~\\") { return "$home${one[1..one.len()]}".replace("/", "\\") }
+    if is_windows_path(one) { return one.replace("/", "\\") }
+    if !std.text.lower(one).starts_with("file:") { return one }
+    let rest = one[5..one.len()].clone()
+    if std.text.lower(rest).starts_with("//localhost/") { rest = rest[11..rest.len()].clone() }
+    while rest.starts_with("///") { rest = rest[1..rest.len()].clone() }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, if rest.starts_with("//") && !is_windows_path(rest[2..rest.len()].clone()) { rest } else { rest.replace("//", "/") })
+    // The disk stands behind one slash in an address.
+    if path.starts_with("/") && is_windows_path(path[1..path.len()].clone()) { path = path[1..path.len()].clone() }
+    path = path.replace("/", "\\")
+    if is_windows_path(path) { path } else { one }
+}
+
+priv fn plain_target(raw: str, home: str) -> str {
+    let one = raw.trim()
+    if one == "~" { return home.clone() }
+    if one.starts_with("~/") { return "$home${one[1..one.len()]}" }
+    if !std.text.lower(one).starts_with("file:") { return one }
+    let rest = one[5..one.len()].clone()
+    if rest.starts_with("//") { rest = rest[2..rest.len()].clone() }
+    if std.text.lower(rest).starts_with("localhost/") { rest = rest[9..rest.len()].clone() }
+    if !rest.starts_with("/") { return one }
+    let path = ""
+    std.enc.push_percent_decode_lossy(mut path, rest)
+    path
+}
+
+/// Whether a text begins with the scheme of an address, such as `https:`. A file address must name a full path.
+pub fn has_scheme(target: str) -> bool {
+    let colon = target.find(":") ?? return false
+    let name = std.bytes.of_str(std.text.lower(target[0..colon]))
+    // One letter is a disk of Windows.
+    if name.len() < 2 || name[0] < 'a' || name[0] > 'z' || name.any({ b => !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.') }) { return false }
+    if std.text.lower(target).starts_with("file:") { return target[5..target.len()].starts_with("/") }
+    true
+}
+
+/// Whether an argument opens the debugging door of Chromium, in any spelling. Chromium takes one dash and two.
+pub fn opens_devtools(argument: str) -> bool {
+    let low = std.text.lower(argument)
+    low.contains("-remote-debugging-port") || low.contains("-remote-debugging-pipe")
+}
+
+/// Whether an argument opens the inspector of Node, which runs any code that a program sends to it. The apps that are made from the code
+/// of VS Code have one more switch for each of their processes, such as `--inspect-extensions`, and old names for some of them.
+pub fn opens_inspector(argument: str) -> bool {
+    let word = std.text.lower(argument.split("=")[0].trim()).replace("_", "-")
+    while word.starts_with("-") { word = word[1..word.len()].clone() }
+    if word.starts_with("inspect-") { return true }
+    match word { "inspect" | "debug-port" | "debugpluginhost" | "debugbrkpluginhost" | "debugsearch" | "debugbrksearch" => true, _ => false }
+}
+
+/// A start that did not happen. `reason` is the exact cause, such as `app_not_installed`.
+/// The code is the general one, and `reason` names the cause: the members and their words follow Cua Driver 0.90 (MIT, Copyright (c)
+/// 2026 Cua AI, Inc.; platform-macos/src/os/launch.rs and cua-driver-core/src/engine/launch.rs).
+pub fn no_start(reason: str, why: str, hint: str, asked: bool) -> Reply {
+    let code = if reason == "file_not_found" { "invalid_arguments" } else { "operation_failed" }
+    refuse(code, why, hint).because(reason).with("launch_state", launch_state(asked, false, false))
+}
+
+pub fn launch_state(asked: bool, runs: bool, window: bool) -> str { "{\"requested\":$asked,\"process_running\":$runs,\"window_ready\":$window}" }

@@ -1,0 +1,314 @@
+namespace drive
+
+// Reads the controls of a window through AT-SPI and turns them into the rows that every system has. The roles are the words of
+// AT-SPI, and the rules for what becomes a row follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-linux/src/atspi/native.rs).
+
+/// The controls that rows and snapshots hold. `System` hands out a number, and this knows which element on the bus it is. The last
+/// owner that lets go takes it away.
+///
+/// It also keeps the installed apps for a moment, because each list of windows needs their names.
+pub struct LinuxHeld { next: u64 = 1, all: std.Map<u64, HeldControl> = std.Map.new(), pub apps: Vec<DesktopApp> = [], pub apps_until: u64 = 0, films: std.Map<u64, i32> = std.Map.new() }
+
+pub struct HeldControl { pub node: A11yNode, pub window: u32, pub owners: u32 = 1 }
+
+pub fn LinuxHeld.take(mut h: LinuxHeld, node: A11yNode, window: u32) -> u64 {
+    let id = h.next
+    h.next += 1
+    h.all.insert(id, HeldControl { node: node.clone(), window })
+    id
+}
+
+/// Whether somebody still holds a control of this window. Then its app is not starting any more.
+pub fn LinuxHeld.knows(h: LinuxHeld, window: u32) -> bool { h.all.values_view().any({ one => one.window == window }) }
+
+pub fn LinuxHeld.hold(mut h: LinuxHeld, id: u64) {
+    if h.all.remove(id) is .Some(one) { h.all.insert(id, HeldControl { owners: one.owners + 1, ..one.clone() }) }
+}
+
+pub fn LinuxHeld.let_go(mut h: LinuxHeld, id: u64) {
+    if h.all.remove(id) is .Some(one) { if one.owners > 1 { h.all.insert(id, HeldControl { owners: one.owners - 1, ..one.clone() }) } }
+}
+
+/// Counts who holds a video, by the process of its encoder. True while anybody does.
+pub fn LinuxHeld.hold_film(mut h: LinuxHeld, process: u64, on: bool) -> bool {
+    let n = std.num.max((h.films.get_cloned(process) ?? 0) + (if on { 1i32 } else { -1i32 }), 0)
+    h.films.insert(process, n)
+    n > 0
+}
+
+/// How long a window may take to say that it is there, in milliseconds.
+pub const PING_MS: u64 = 500
+
+/// How many elements a read asks for, for one line that it may show. Most elements of a page or of GTK are boxes without a name.
+const LINUX_LOOKS: u64 = 12
+
+/// Reads the controls of a window. The caller has counted nothing yet: `held` gets one owner for each row.
+pub fn read_on_linux(seat: LinuxSeat, held: Shared<Mutex<LinuxHeld>>, w: Window, walk: Walk, time_ms: u64) -> WindowRead needs { Wires } {
+    let out = walk.clone()
+    out.until = std.sys.Clock.now() + time_ms * 1_000_000
+    let known = Shared.with_mutex(held, { mut h => h.knows(w.id) })
+    let all = linux_nodes(seat, w, walk, out.until, !known, mut out) catch { why => {
+        let lost = linux_lost(w, why, answers_ping(seat, w.id, PING_MS), if known { std.u64.MAX } else { linux_age(w.pid) })
+        out.stop = if is_shut(lost.code) { "app_lookup_timeout" } else { "" }
+        return WindowRead { walk: out, lost }
+    } }
+    let focused = ""
+    let rows = Shared.with_mutex(held, { mut h => out.fill(all, w, mut h) })
+    if walk.finds_focus { for (row, n) in rows { if all[n].states.contains("focused") { focused = out.named_row(row) } } }
+    let lost = if out.rows.is_empty() && out.stop.is_empty() { Lost { code: "ax_tree_empty", what: "The window shows no control to accessibility. It can draw everything itself, or its page is not ready.", way: "px", next: "Read again when the app has just started. Else act with x and y from the picture." } } else { Lost {} }
+    WindowRead { walk: out, lost, focused }
+}
+
+/// The control of a window that a click on a point of the screen would press. The caller owns the row.
+pub fn control_at_on_linux(seat: LinuxSeat, held: Shared<Mutex<LinuxHeld>>, w: Window, at: Point) -> Option<Row> needs { Wires } {
+    let walk = Walk { limit: 2000, waits: false }
+    let all = linux_nodes(seat, w, walk, std.sys.Clock.now() + UNDER_MS * 1_000_000, false, mut walk) catch { WireFault { .. } => return .None }
+    if !walk.stop.is_empty() { return .None }
+    let i = node_under(all, (at.x - w.frame.x).to_i64(), (at.y - w.frame.y).to_i64()) ?? return .None
+    let node = all[i].told(w, false)
+    .Some(Row { el: Shared.with_mutex(held, { mut h => h.take(all[i], w.id) }), role: node.role.clone(), name: node.title.clone(), frame: node.frame })
+}
+
+/// How long the look for the control under a point may take, in milliseconds.
+const UNDER_MS: u64 = 2000
+
+/// The place of the control that has this point of the window. The app draws a later element over an earlier one, and each one only inside
+/// those around it. A click on something without an action goes to what is around it.
+pub fn node_under(all: Vec<A11yNode>, x: i64, y: i64) -> Option<u64> {
+    // Whether each element above lets the point through, and the usable control that it belongs to.
+    let above: Vec<(bool, Option<u64>)> = []
+    let out: Option<u64> = .None
+    for i in 0..all.len() {
+        let n = all[i].clone()
+        while above.len() > n.depth { let _ = above.pop() ?? break }
+        let (open, around): (bool, Option<u64>) = if above.is_empty() { (true, .None) } else { above[above.len() - 1] }
+        let bare = n.place.len() != 4 || n.place[2] <= 0 || n.place[3] <= 0
+        let here = open && !bare && x >= n.place[0] && y >= n.place[1] && x < n.place[0] + n.place[2] && y < n.place[1] + n.place[3]
+        // WebKit does not say of the boxes around its page that they show. What is on a closed tab does not show itself either.
+        let seen = here && n.states.contains("showing")
+        let mine: Option<u64> = if seen && n.is_usable() { .Some(i) } else { around }
+        if seen && !n.is_box() { out = mine }
+        above.push((here || (open && bare), mine))
+    }
+    out
+}
+
+/// The elements of a window with the facts of those that can become a row.
+priv fn linux_nodes(seat: LinuxSeat, w: Window, walk: Walk, until: u64, new: bool, mut out: Walk) -> Vec<A11yNode> needs { Wires } fails { WireFault } {
+    let x = XWire.open(seat)?
+    let pane = x.window_at(w.id) catch { why => { x.close(); fail why } }
+    let others = if pane.layer() == MENU_LAYER { x.windows() ?? [] } else { [] }
+    x.close()
+    let bus = a11y_open(seat)?
+    defer { bus.close() }
+    let start = bus.window_node(pane) catch { why => return bus.items_in(pane, others, until) catch { WireFault { .. } => fail why } }
+    let most = if walk.query.is_empty() { std.num.min(walk.limit * LINUX_LOOKS + 200, 12_000) } else { 12_000 }
+    let tree = bus.read_window(start, pane, A11yWish { most, until, menus: false }, if walk.waits { 4000 } else { 0 })?
+    bus.add_menus(mut tree, pane, A11yWish { most, until, menus: true })?
+    let all = tree.nodes.clone()
+    out.stop = tree.stop.clone()
+    out.seen = all.len()
+    let further = out_of_sight(all)
+    let some = [i for i in 0..all.len() if all[i].shows() || further[i]]
+    // Also when the time is over: a field without its text would read as empty, and the elements above are only as many as fit in it.
+    bus.read_facts(mut all, some)?
+    // An app that just started can show its controls before it names them, and a dialog that just opened fills its fields one by one.
+    let dialog = !all.is_empty() && (all[0].role == "dialog" || all[0].role == "file chooser")
+    let looks: u64 = if !new { 0 } else if dialog { 5 } else if some.any({ i => a11y_is_control(all[i].role) && all[i].name.trim().is_empty() }) { 1 } else { 0 }
+    while looks > 0 && std.sys.Clock.now() < until {
+        looks -= 1
+        let before = said_by(all, some)
+        std.sys.Clock.sleep(std.time.millis(100))
+        bus.read_facts(mut all, some)?
+        if said_by(all, some) == before { break }
+    }
+    name_from_beside(mut all)
+    all
+}
+
+/// What some elements say, to see whether they still change.
+priv fn said_by(all: Vec<A11yNode>, some: Vec<u64>) -> Vec<str> { ["${all[i].name}\n${all[i].value}" for i in some] }
+
+/// Gives each field without a name the words of the label at its left, as a person reads it. Many apps never tie the two together, and the
+/// file chooser of GTK does it some time after it opened.
+pub fn name_from_beside(mut all: Vec<A11yNode>) {
+    let labels = all.filter({ o => (o.role == "label" || o.role == "static") && !o.name.trim().is_empty() && o.place.len() == 4 && o.shows() })
+    for i in 0..all.len() {
+        let n = all[i].clone()
+        if !n.name.trim().is_empty() || n.place.len() != 4 || !n.shows() || !(n.states.contains("editable") || n.faces.contains("EditableText") || n.faces.contains("Value")) { continue }
+        let middle = n.place[1] + n.place[3] / 2
+        let best: i64 = LABEL_GAP
+        for o in labels {
+            let gap = n.place[0] - o.place[0] - o.place[2]
+            if gap >= -2 && gap < best && middle >= o.place[1] && middle < o.place[1] + o.place[3] { best = gap; all[i].name = o.name.clone() }
+        }
+    }
+}
+
+/// How far a label may stand from its field.
+const LABEL_GAP: i64 = 40
+
+/// The items of a menu whose window accessibility does not show, as for the menu of a button in GTK 3. They stand in the tree of the
+/// window that opened it, with their places.
+priv fn BusWire.items_in(mut b: BusWire, menu: XWindow, others: Vec<XWindow>, until: u64) -> Vec<A11yNode> needs { Wires } fails { WireFault } {
+    for o in others {
+        if o.pid != menu.pid || !o.shown { continue }
+        let start = b.window_node(o) catch { WireFault { .. } => continue }
+        let out: Vec<A11yNode> = []
+        for n in b.read_window(start, o, A11yWish { most: 12_000, until, menus: true }, 0)?.nodes {
+            if n.place.len() != 4 || !n.role.contains("menu") || !n.states.contains("showing") { continue }
+            // GTK counts the place of an item from the corner of its menu, whatever window stands above it in the tree.
+            let on_screen = b.on_screen(n)?
+            if on_screen.len() != 4 { continue }
+            let (left, top) = (on_screen[0] - menu.x, on_screen[1] - menu.y)
+            if left < 0 || top < 0 || left + n.place[2] > menu.width || top + n.place[3] > menu.height { continue }
+            out.push(A11yNode { depth: 0, place: [left, top, n.place[2], n.place[3]], shade_x: n.place[0] + n.shade_x - left, shade_y: n.place[1] + n.shade_y - top, ..n.clone() })
+        }
+        if !out.is_empty() { b.read_facts(mut out, [i for i in 0..out.len()])?; return out }
+    }
+    fail WireFault { code: "no_accessibility_tree", message: "" }
+}
+
+/// Whether a person can see the element. GTK 2 never says so of the items of a menu, and calls them only "visible".
+priv fn A11yNode.shows(n: A11yNode) -> bool {
+    n.states.contains("showing") || (n.states.contains("visible") && (match n.role { "menu" | "menu item" | "check menu item" | "radio menu item" | "tear off menu item" => true, _ => false }))
+}
+
+/// For each element of a tree, whether it is only scrolled out of sight. The actions of such an element work where it is.
+///
+/// What a page hides is not in the tree at all, and the page tells the true place of the rest. GTK gives an element out of sight a place
+/// far away, and the same place to everything on a closed tab. So there it counts inside a scroll pane in sight, but not below such a tab.
+pub fn out_of_sight(all: Vec<A11yNode>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let above: Vec<Around> = [Around {}]
+    for n in all {
+        while above.len() > n.depth + 1 { let _ = above.pop() ?? break }
+        let at = above[above.len() - 1]
+        let shows = n.shows()
+        let closed_tab = n.role == "page tab" && !n.states.contains("selected")
+        let real = n.place.len() == 4 && n.place[2] > 0 && n.place[3] > 0
+        let page = at.page || n.role.starts_with("document")
+        out.push(!shows && real && n.states.contains("visible") && (at.pane || (page && n.place[0] > -1_000_000)))
+        above.push(Around { page, pane: (at.pane && !closed_tab) || (shows && (n.role == "scroll pane" || n.role == "viewport")) })
+    }
+    out
+}
+
+/// What stands above an element: a page, and a scroll pane that is in sight.
+@derive(Copy)
+priv struct Around { page: bool = false, pane: bool = false }
+
+/// Whether an agent can act on an element, so that it gets a number.
+pub fn A11yNode.is_usable(n: A11yNode) -> bool {
+    match n.role { "label" | "static" | "static text" | "separator" | "filler" | "image" | "icon" => return false, _ => () }
+    let button = n.role == "button" || n.role == "push button"
+    let field = (n.role == "entry" || n.role == "password text") && n.states.contains("editable")
+    !n.actions.is_empty() || n.text_of.is_some() || n.faces.contains("EditableText") || n.faces.contains("Value") || n.states.contains("selectable") || (n.faces.contains("Component") && (button || field)) || n.role == "date editor"
+}
+
+/// A box without anything of its own takes no level of `max_depth`, because a page has dozens of them around each control.
+priv fn A11yNode.is_box(n: A11yNode) -> bool {
+    match n.role { "panel" | "section" | "filler" | "grouping" | "scroll pane" | "viewport" => n.name.trim().is_empty() && n.description.trim().is_empty() && !n.is_usable(), _ => false }
+}
+
+/// Puts the elements into the walk and gives, for each row, its place in `all`.
+pub fn Walk.fill(mut w: Walk, all: Vec<A11yNode>, of: Window, mut held: LinuxHeld) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    // For each level of the tree above the element: the depth of the line below it, the level that counts, and whether it is a page.
+    let above: Vec<Place> = [Place {}]
+    // Controls out of sight come along only when everything fits, so that they never push out one in sight. A query asks for them too.
+    let further = out_of_sight(all)
+    let every = !w.query.is_empty() || [i for i in 0..all.len() if (further[i] && all[i].is_usable()) || (all[i].shows() && (all[i].is_usable() || !all[i].name.trim().is_empty()))].len() <= w.limit
+    for i in 0..all.len() {
+        let n = all[i].clone()
+        while above.len() > n.depth + 1 { let _ = above.pop() ?? break }
+        let at = above[above.len() - 1]
+        let page = at.web || n.role.starts_with("document")
+        let below = Place { line: at.line, deep: if n.is_box() { at.deep } else { at.deep + 1 }, web: page }
+        if at.deep > w.depth { w.deeper = true; above.push(at); continue }
+        let usable = n.is_usable()
+        // A reply that leaves them out must say so: a script takes a whole read without a control as proof that the control is gone.
+        if !every && usable && further[i] { w.stop = "node_budget"; w.skipped += 1 }
+        let shown = (n.shows() || (every && usable && further[i])) && (usable || !n.name.trim().is_empty() || i == 0)
+        if shown {
+            if w.query.is_empty() && w.lines.len() >= w.limit + w.blanks { w.stop = "node_budget"; w.skipped += 1; above.push(at); continue }
+            if w.fitting > w.limit { w.stop = "node_budget"; break }
+            let node = n.told(of, at.web)
+            let mark = std.text.join([node.title.trim(), node.label.trim(), node.id.trim()], "\n")
+            let el = if usable { held.take(n, of.id) } else { 0u64 }
+            if usable { rows.push((w.rows.len(), i)) }
+            w.put(move node, at.line, el, mark)
+            below.line += 1
+        }
+        above.push(below)
+    }
+    rows
+}
+
+/// One element in the words that every system has.
+pub fn A11yNode.told(n: A11yNode, of: Window, web: bool) -> Node {
+    let usable = n.is_usable()
+    let out = Node { role: n.role.clone(), id: n.id.clone(), usable, web }
+    let name = n.name.trim()
+    if usable { out.title = name; out.label = n.description.trim(); out.value = n.value.clone() } else { out.value = name; out.help = n.description.trim() }
+    if n.place.len() == 4 && n.place[0] > -1_000_000 { out.frame = Rect { x: of.frame.x + n.place[0].to_f64(), y: of.frame.y + n.place[1].to_f64(), width: n.place[2].to_f64(), height: n.place[3].to_f64() } }
+    out.enabled = n.is("enabled") || n.is("sensitive")
+    out.actions = [a.clone() for a in n.actions if !a.is_empty()]
+    let checked = if !n.is_checkable() { "" } else if n.is("indeterminate") { "mixed" } else if n.is("checked") { "true" } else { "false" }
+    let expanded = if !n.is("expandable") { "" } else { "${n.is("expanded")}" }
+    let selected = n.selection()
+    out.selected = selected == "true"
+    if usable && !checked.is_empty() { out.words.push("checked=$checked"); out.state = match checked { "true" => "on", "false" => "off", other => other.clone() } }
+    if usable && !expanded.is_empty() { out.words.push("expanded=$expanded") }
+    if usable && out.selected { out.words.push("selected=true") }
+    if n.closed > 0 { out.aside = "closed menu, ${n.closed} items; click it to open" }
+    if usable { out.more = .Some(Detail { value: n.value.clone(), enabled: "${out.enabled}", selected, expanded, checked, least: n.least.clone(), most: n.most.clone(), url: n.url.clone(), password: n.role == "password text" }) }
+    out
+}
+
+/// Whether the element is on or off. GTK 3 says it only with "checked", so its role tells of one that is off.
+priv fn A11yNode.is_checkable(n: A11yNode) -> bool {
+    n.is("checkable") || (match n.role { "check box" | "radio button" | "toggle button" | "switch" | "check menu item" | "radio menu item" => true, _ => false })
+}
+
+/// Whether the element has a state of AT-SPI now.
+priv fn A11yNode.is(n: A11yNode, state: str) -> bool { n.states.contains(state) }
+
+/// "true" or "false" for an element that can be chosen, or nothing. A check box is checked and not chosen.
+priv fn A11yNode.selection(n: A11yNode) -> str {
+    let on = n.states.contains("selected")
+    if n.role.contains("check") { return if on { "true" } else if n.states.contains("selectable") { "false" } else { "" } }
+    if n.role.contains("radio") || n.role.contains("list item") || n.role.contains("menu item") || n.role == "page tab" || n.role == "tab" { return "${on || n.states.contains("checked")}" }
+    if n.states.contains("selectable") { "$on" } else { "" }
+}
+
+/// How long an app can take to start, in seconds.
+pub const START_TIME: u64 = 30
+
+/// Why a window gave no controls, for the agent. `alive` says that the app reads its events, and `age` how many seconds ago it started.
+pub fn linux_lost(w: Window, why: WireFault, alive: bool, age: u64) -> Lost {
+    if !alive && age < START_TIME { return Lost { code: "ax_app_launching", what: "${w.app} is still starting and does not describe its windows yet.", way: "wait", next: "Read again in a moment." } }
+    if !alive || why.code == "no_answer" { return Lost { code: "app_unresponsive", what: "${w.app} does not answer: it is busy or it hangs, so no input reaches it.", way: "wait", next: "Wait, then read again. When it stays like this, tell the person that ${w.app} hangs." } }
+    match why.code {
+        "no_accessibility_tree" => Lost { code: "ax_window_unresolved", what: why.message.clone(), way: "px", next: "Act with x and y from the picture. An app that started before Blood Drive can need a new start to show its controls." }
+        _ => Lost { code: why.code.clone(), what: why.message.clone(), way: "px", next: "Read again. When it stays like this, act with x and y from the picture." }
+    }
+}
+
+/// Whether the app of a window reads its events now. An app that knows no ping counts as one that does.
+pub fn answers_ping(seat: LinuxSeat, id: u32, ms: u64) -> bool needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return true }
+    defer { x.close() }
+    x.answers(id, ms) ?? true
+}
+
+/// How many seconds ago a process started. Linux counts its start in hundredths of a second since the computer started.
+priv fn linux_age(pid: i32) -> u64 needs { std.sys.Fs } {
+    let now = std.sys.Fs.read_text("/proc/uptime") ?? ""
+    let s = linux_stat(pid)
+    if s.born == 0 { return std.u64.MAX }
+    let start = s.born / 100
+    let up = std.num.parse_u64(now.split(".")[0]) ?? return std.u64.MAX
+    if up > start { up - start } else { 0 }
+}

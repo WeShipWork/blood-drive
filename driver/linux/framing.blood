@@ -1,0 +1,82 @@
+namespace drive
+
+/// How long the window manager and the app get for a new frame.
+pub const FRAME_WAIT_NS: u64 = 1_500_000_000
+
+/// Moves and resizes a window through the window manager, which leaves the front alone, and reads the place back from the X server.
+pub fn frame_on_linux(d: Desk, w: Window, want: Rect) -> Framed needs { World } fails { Refused } {
+    let x = XWire.open(System.seat()) catch { why => fail why.refused() }
+    defer { x.close() }
+    let now = x.window_at(w.id) catch { why => fail why.refused() }
+    if now.states.contains("fullscreen") { fail Refused { reply: full_screen_stays(w.id) } }
+    if now.over_all() { fail Refused { reply: refuse("window_not_movable", "Window ${w.id} of ${w.app} is a menu, a panel or the desktop, and no window manager moves it.", "Choose a normal window of the app.") } }
+    let before = now.rect()
+    if x.seat.is_plain() && !is_land(w.id) {
+        x.on_land() ?? ()
+        if x.is_cosmic() && !same_corner(before, want) { fail Refused { reply: refuse("window_not_movable", "COSMIC lets no program move a window. Window ${w.id} is at (${number(before.x)}, ${number(before.y)}).", "Give the x and y that the window has now, and only its size changes. To move it, drag its title bar with delivery_mode \"foreground\".") } }
+    }
+    if !same_size(before, want) && (x.has_fixed_size(now) ?? false) { fail Refused { reply: size_is_fixed(w, before) } }
+    // Mutter raises a window that stops being maximized.
+    let got = d.queue("app ${w.pid}") { try { d.stay(mut x, w.pid)?; x.push_window(now, want)? } }
+    if got is .Ok(there) { d.with { mut st => st.note_visitor(w.id, before, there) } }
+    match got { .Ok { value } => Framed { before, now: value, route: .System }, .Err { error } => fail error.refused() }
+}
+
+/// Whether no window manager moves this window: a menu, a panel, or the desktop itself.
+pub fn XWindow.over_all(w: XWindow) -> bool { w.kinds.any({ k => match k { "dock" | "desktop" | "popup_menu" | "dropdown_menu" | "menu" | "combo" | "tooltip" => true, _ => false } }) }
+
+pub fn XWindow.rect(w: XWindow) -> Rect { Rect { x: w.x.to_f64(), y: w.y.to_f64(), width: w.width.to_f64(), height: w.height.to_f64() } }
+
+/// Whether the app gives its window one size alone.
+priv fn XWire.has_fixed_size(mut x: XWire, w: XWindow) -> bool needs { Wires } fails { WireFault } {
+    if is_land(w.id) { return false }
+    let l = x.size_limits(w)?
+    l[0] == l[2] && l[1] == l[3] && l[0] > 0
+}
+
+/// The least width and height that the app of X11 wants, and then the greatest. The hints hold their flags first, then the least size at 5
+/// and the greatest at 7.
+pub fn XWire.size_limits(mut x: XWire, w: XWindow) -> Vec<i64> needs { Wires } fails { WireFault } {
+    let name = x.atom("WM_NORMAL_HINTS")?
+    let n = x.ask_property(w.id, name)
+    let hints = x_numbers(x_property(x.reply(n)?))
+    let known = hints.len() > 8
+    let (least, most) = (known && hints[0] & 0x10 != 0, known && hints[0] & 0x20 != 0)
+    [if least { hints[5].to_i64() } else { 0 }, if least { hints[6].to_i64() } else { 0 }, if most { hints[7].to_i64() } else { 1 << 30 }, if most { hints[8].to_i64() } else { 1 << 30 }]
+}
+
+/// A size inside the limits of an app. An app can name a least size above its greatest one, and then the greatest counts.
+pub fn kept_between(size: i64, least: i64, most: i64) -> i64 { std.num.min(std.num.max(size, least), most) }
+
+test "limits that contradict each other end nothing" { assert kept_between(500, 800, 300) == 300 && kept_between(500, 100, 300) == 300 && kept_between(50, 100, 300) == 100 }
+
+/// Asks until the window has the frame, or keeps another one. The place counts for the inside of the window, as in list_windows.
+pub fn XWire.push_window(mut x: XWire, w: XWindow, want: Rect) -> Rect needs { Wires } fails { WireFault } {
+    if x.has_sway() { return x.push_on_sway(w, want)? }
+    if is_land(w.id) && x.seat.is_told() { return x.push_told(w, want)? }
+    if is_land(w.id) { fail WireFault { code: "window_not_movable", message: "This Wayland desktop lets no program move a window of Wayland or change its size." } }
+    // COSMIC gives a window of X11 any size that a program names, and other window managers keep to the limits of the app.
+    let size = (want.width.round().to_i64(), want.height.round().to_i64())
+    if x.is_cosmic() { let l = x.size_limits(w)?; size = (kept_between(size.0, l[0], l[2]), kept_between(size.1, l[1], l[3])) }
+    let until = std.sys.Clock.now() + FRAME_WAIT_NS
+    let got = w.rect()
+    let same: u64 = 0
+    for round in 0..40u64 {
+        if round % 6 == 0 && round < 18 {
+            let now = x.window_at(w.id)?
+            // A maximized window keeps the size of the screen until it is a normal one again. Mutter maximizes a window that asked for it
+            // at its start only with the first new frame, so each try looks again.
+            for one in ["maximized_vert", "maximized_horz"] { if now.states.contains(one) { let mark = x.atom("_NET_WM_STATE_${std.text.upper(one)}")?; x.tell_manager(w.id, "_NET_WM_STATE", [0, mark, 0, 2, 0])? } }
+            let wide = size.0 + now.full_width - now.width
+            let tall = size.1 + now.full_height - now.height
+            x.place_window(w.id, want.x.round().to_i64() - now.inset_x, want.y.round().to_i64() - now.inset_y, wide, tall)?
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+        let now = x.window_at(w.id)?.rect()
+        if same_frame(now, want) { return now }
+        same = if same_frame(now, got) { same + 1 } else { 0 }
+        got = now
+        if (same >= 12 && round > 12) || std.sys.Clock.now() > until { break }
+    }
+    got
+}

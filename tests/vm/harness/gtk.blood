@@ -1,0 +1,298 @@
+/// Port of tests/vm/gtk.py: clicks and keys in the menus of a GTK 3 app (GnuCash)
+/// behind the app of the person, installed into an ephemeral RAM disk.
+namespace vm_harness
+
+priv const GTK_NAME: str = "Gnucash-Arm-5.18-1.dmg"
+priv const GTK_PLACE: str = "https://github.com/Gnucash/gnucash/releases/download/5.18/Gnucash-Arm-5.18-1.dmg"
+priv const GTK_SIGNER: str = "=anchor apple generic and certificate leaf[subject.OU] = \"Y9EHT5WMK7\""
+priv const GTK_SECTORS: u64 = 400 * 1024 * 2
+
+priv fn gtk_guid(number: u64) -> str {
+    let hex = std.text.show(number)
+    let out = ""
+    let pad = if hex.len() < 32 { 32 - hex.len() } else { 0 }
+    for _ in 0..pad { out.push("0") }
+    out.push(hex)
+    out
+}
+
+priv fn gtk_write_book(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let spaces = "xmlns:gnc=\"http://www.gnucash.org/XML/gnc\" xmlns:act=\"http://www.gnucash.org/XML/act\" xmlns:book=\"http://www.gnucash.org/XML/book\" xmlns:cmdty=\"http://www.gnucash.org/XML/cmdty\""
+    let dollar = "<cmdty:space>CURRENCY</cmdty:space><cmdty:id>USD</cmdty:id>"
+    let root_acc = "<gnc:account version=\"2.0.0\"><act:name>Root Account</act:name><act:id type=\"guid\">${gtk_guid(2)}</act:id><act:type>ROOT</act:type></gnc:account>"
+    let bags_more = "<act:commodity>$dollar</act:commodity><act:commodity-scu>100</act:commodity-scu><act:parent type=\"guid\">${gtk_guid(2)}</act:parent>"
+    let bags_acc = "<gnc:account version=\"2.0.0\"><act:name>Bags</act:name><act:id type=\"guid\">${gtk_guid(3)}</act:id><act:type>ASSET</act:type>$bags_more</gnc:account>"
+    let xml = "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<gnc-v2 $spaces><gnc:book version=\"2.0.0\"><book:id type=\"guid\">${gtk_guid(1)}</book:id>$root_acc$bags_acc</gnc:book></gnc-v2>\n"
+    write_text_file(path, xml)?
+    .Ok(path.clone())
+}
+
+priv fn gtk_windows(mut a: Agent, pid: i32) -> Result<Vec<std.json.Value>, str> needs { std.sys.Clock } {
+    let res = a.call_timed("list_windows", json_obj([("pid", json_i64(pid.to_i64()))]))?
+    let out: Vec<std.json.Value> = []
+    if res.sc.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            let on_screen = val_bool(w, "is_on_screen", false)
+            let h = val_f64(reach(w, "bounds.height"), "", 0.0)
+            let bh = match w.get_view("bounds") {
+                .Some(bv) => val_f64(bv.to_owned(), "height", 0.0),
+                .None => 0.0,
+            }
+            if on_screen && bh > 40.0 {
+                let _ = h
+                out.push(w.clone())
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn gtk_find_window(mut a: Agent, pid: i32, part: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Clock } {
+    for w in gtk_windows(mut a, pid)? {
+        if val_str(w, "title").contains(part) { return .Ok(.Some(w.clone())) }
+    }
+    .Ok(.None)
+}
+
+priv fn gtk_wait_window(mut a: Agent, pid: i32, part: str, what: str, timeout_secs: f64) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let end = now_secs() + timeout_secs
+    while now_secs() < end {
+        if gtk_find_window(mut a, pid, part)? is .Some(w) { return .Ok(w) }
+        sleep_ms(100)
+    }
+    .Err("never saw $what")
+}
+
+priv fn gtk_window_ids(mut a: Agent, pid: i32) -> Result<Vec<i64>, str> needs { std.sys.Clock } {
+    let out: Vec<i64> = []
+    for w in gtk_windows(mut a, pid)? {
+        out.push(val_i64(w, "window_id", 0))
+    }
+    .Ok(out)
+}
+
+priv fn gtk_picture(mut a: Agent, pid: i32, wid: i64) -> Result<str, str> needs { std.sys.Clock } {
+    let reply = a.call_reply("get_window_state", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(wid)),
+        ("include_accessibility_tree", json_bool(false)),
+    ]))?
+    match reply_image_b64(reply) {
+        .Some(b64) => .Ok(b64),
+        .None => .Err("no image in get_window_state reply"),
+    }
+}
+
+priv fn gtk_opens(
+    mut a: Agent,
+    pid: i32,
+    wid: i64,
+    x: i64,
+    y: i64,
+    button: Option<str>,
+) -> Result<i64, str> needs { std.sys.Clock } {
+    let old = gtk_window_ids(mut a, pid)?
+    let _ = gtk_picture(mut a, pid, wid)?
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(wid)),
+        ("x", json_i64(x)),
+        ("y", json_i64(y)),
+    ]
+    if button is .Some(b) { pairs.push(("button", json_str(b))) }
+    let said = a.call_timed("click", json_obj(pairs))?
+    let end = now_secs() + 5.0
+    while now_secs() < end {
+        for nid in gtk_window_ids(mut a, pid)? {
+            if !old.contains(nid) { return .Ok(nid) }
+        }
+        sleep_ms(100)
+    }
+    .Err("never saw menu after ${str_prefix(said.text, 200)}")
+}
+
+priv fn gtk_wait_closed(mut a: Agent, pid: i32, wid: i64, what: str, timeout_secs: f64) -> Result<(), str> needs { std.sys.Clock } {
+    let end = now_secs() + timeout_secs
+    while now_secs() < end {
+        let ids = gtk_window_ids(mut a, pid)?
+        if !ids.contains(wid) { return .Ok(()) }
+        sleep_ms(100)
+    }
+    .Err("never saw $what")
+}
+
+priv fn gtk_menus(mut scene: Scene, room: str, disk: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let ghome = std.path.join(room, "home")
+    std.sys.Fs.make_dir_all(ghome) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+    }
+    let book_path = gtk_write_book(std.path.join(room, "bags.gnucash"))?
+    let bin = std.path.join(disk, "Gnucash.app/Contents/MacOS/Gnucash")
+    let pid = scene.spawn(["/usr/bin/env", "HOME=$ghome", bin, book_path])?
+
+    let a = connect_tools()?
+    let res = gtk_menus_body(mut scene, mut a, pid)
+    let _ = a.close()
+    res
+}
+
+priv fn gtk_menus_body(mut scene: Scene, mut a: Agent, pid: i32) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let main_w = gtk_wait_window(mut a, pid, "Accounts - GnuCash", "window of GnuCash", 120.0)?
+    let main_id = val_i64(main_w, "window_id", 0)
+    sleep_secs(3.0)
+    scene.start_app(kb_cover_app())?
+    sleep_secs(1.0)
+    let front = val_str(witness_state()?, "front")
+
+    let menu1 = gtk_opens(mut a, pid, main_id, 60, 165, .Some("right"))?
+    let said1 = a.call_timed("press_key", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(menu1)),
+        ("key", json_str("escape")),
+    ]))?
+    gtk_wait_closed(mut a, pid, menu1, "end of the menu after ${str_prefix(said1.text, 200)}", 5.0)?
+    out_println("pass  a key for an open menu")
+
+    let menu2 = gtk_opens(mut a, pid, main_id, 60, 165, .Some("right"))?
+    sleep_secs(0.6)
+    let _ = gtk_picture(mut a, pid, menu2)?
+    let said2 = a.call_timed("click", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(menu2)),
+        ("x", json_i64(70)),
+        ("y", json_i64(69)),
+    ]))?
+    let _ = gtk_wait_window(mut a, pid, "Bags - GnuCash", "account after ${str_prefix(said2.text, 200)}", 5.0)?
+    out_println("pass  a click in a context menu")
+
+    sleep_secs(1.0)
+    let menu3 = gtk_opens(mut a, pid, main_id, 300, 167, .Some("right"))?
+    sleep_secs(0.6)
+    let before3 = gtk_picture(mut a, pid, menu3)?
+    let said3 = a.call_timed("press_key", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(menu3)),
+        ("key", json_str("down")),
+    ]))?
+    sleep_secs(0.3)
+    let after3 = gtk_picture(mut a, pid, menu3)?
+    if (after3 != before3) != (val_str(said3.sc, "reason") != "window_not_key") {
+        return .Err("register menu arrow mismatch: ${json_dumps(said3.sc)}")
+    }
+    let said4 = a.call_timed("press_key", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(menu3)),
+        ("key", json_str("escape")),
+    ]))?
+    let ids_after = gtk_window_ids(mut a, pid)?
+    if val_str(said4.sc, "effect") != "confirmed" || ids_after.contains(menu3) {
+        return .Err("register menu escape failed: ${json_dumps(said4.sc)}")
+    }
+    out_println("pass  keys for the menu of a register")
+
+    let _ = a.call_timed("invoke_menu", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(main_id)),
+        ("path", json_list([json_str("Edit"), json_str("Find...")])),
+    ]))?
+    let dlg = gtk_wait_window(mut a, pid, "Find Transaction", "dialog", 10.0)?
+    let dlg_id = val_i64(dlg, "window_id", 0)
+    sleep_secs(0.6)
+    let before_dlg = gtk_picture(mut a, pid, dlg_id)?
+    let choices = gtk_opens(mut a, pid, dlg_id, 115, 135, .None)?
+    sleep_secs(0.6)
+    let _ = gtk_picture(mut a, pid, choices)?
+    let said5 = a.call_timed("click", json_obj([
+        ("pid", json_i64(pid.to_i64())),
+        ("window_id", json_i64(choices)),
+        ("x", json_i64(60)),
+        ("y", json_i64(60)),
+    ]))?
+    gtk_wait_closed(mut a, pid, choices, "end of the list after ${str_prefix(said5.text, 200)}", 5.0)?
+    sleep_secs(0.6)
+    let after_dlg = gtk_picture(mut a, pid, dlg_id)?
+    if before_dlg == after_dlg {
+        return .Err("the combo box shows the old choice")
+    }
+    out_println("pass  a click in the list of a combo box")
+
+    let now_front = val_str(witness_state()?, "front")
+    if now_front != front {
+        return .Err("front changed: $front -> $now_front")
+    }
+    let lost: Vec<std.json.Value> = []
+    for line in scene.lines() {
+        let ev = val_str(line, "event")
+        if val_str(line, "app") == "Cover" && (ev == "resign_key" || ev == "inactive") {
+            lost.push(line.clone())
+        }
+    }
+    if !lost.is_empty() {
+        return .Err("Cover lost focus: ${json_dumps(json_list(lost))}")
+    }
+    .Ok(())
+}
+
+pub fn run_gtk() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let disk_out = match run_capture("hdiutil", ["attach", "-nomount", "ram://$GTK_SECTORS"], "", .None) {
+        .Ok(o) => {
+            if !(o.status is .Code { code: 0 }) {
+                err_println("hdiutil ram disk failed: ${o.stderr}")
+                return 1
+            }
+            o.stdout.trim()
+        }
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let image = match make_temp_dir("drive-gtk") {
+        .Ok(d) => d,
+        .Err(e) => {
+            let _ = run_quiet("hdiutil", ["detach", "-force", disk_out])
+            err_println(e)
+            return 1
+        }
+    }
+    defer {
+        blood_driver().stop()
+        let _ = run_quiet("hdiutil", ["detach", "-force", image.clone()])
+        let _ = run_quiet("hdiutil", ["detach", "-force", disk_out.clone()])
+        let _ = try std.sys.Fs.remove_tree(image)
+    }
+
+    let erase = run_capture("diskutil", ["erasevolume", "HFS+", "drive-gtk", disk_out.clone()], "", .None)
+    if erase is .Err(e) { err_println(e); return 1 }
+    let room = "/Volumes/drive-gtk"
+    let dmg = std.path.join(room, GTK_NAME)
+    let dl = run_quiet("curl", ["-fsSL", "--max-time", "400", "-o", dmg.clone(), GTK_PLACE])
+    if dl != 0 {
+        err_println("GnuCash did not come: is the machine on the network?")
+        return 1
+    }
+    let attach = run_with_stdin_capture("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", image.clone(), dmg.clone()], "", .None, "Y\n", 120)
+    match attach {
+        .Err(e) => { err_println("hdiutil attach failed: $e"); return 1 }
+        .Ok(o) => if !(o.status is .Code { code: 0 }) { err_println("hdiutil attach failed: ${o.stderr}"); return 1 }
+    }
+    if run_quiet("codesign", ["--verify", "-R", GTK_SIGNER, std.path.join(image, "Gnucash.app")]) != 0 {
+        err_println("FAIL  menus: another one signed this GnuCash")
+        return 1
+    }
+
+    blood_driver().stop()
+    let scene_res = Scene.open(json_obj([("apps", json_list([]))]), Map.new<str, std.json.Value>(), .None)
+    match scene_res {
+        .Err(e) => { err_println("FAIL  menus: $e"); return 1 }
+        .Ok(scene) => {
+            let res = gtk_menus(mut scene, room, image)
+            scene.close()
+            match res {
+                .Ok(()) => 0,
+                .Err(e) => { out_println("FAIL  menus: ${str_prefix(e, 1500)}"); 1 }
+            }
+        }
+    }
+}

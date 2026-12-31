@@ -1,0 +1,294 @@
+namespace drive
+
+shareable extern service Guard {
+    fn data(alloc: u64, @ptr bytes: [u8], n: i64) -> u64 = "CFDataCreate"
+    fn source(data: u64, options: u64) -> u64 = "CGImageSourceCreateWithData"
+    fn frames(source: u64) -> u64 = "CGImageSourceGetCount"
+    fn facts(source: u64, i: u64, options: u64) -> u64 = "CGImageSourceCopyPropertiesAtIndex"
+    fn frame(source: u64, i: u64, options: u64) -> u64 = "CGImageSourceCreateImageAtIndex"
+    fn turned(source: u64, i: u64, options: u64) -> u64 = "CGImageSourceCreateThumbnailAtIndex"
+    fn standing(source: u64, i: u64) -> i32 = "CGImageSourceGetStatusAtIndex"
+    /// Ends this program after some seconds. What it printed until then stays, and a limit of `run_self` would lose it.
+    fn alarm(seconds: u32) -> u32 = "alarm"
+    /// Private: whether macOS allows something, without a question to the person. Found when the program runs.
+    @indirect fn preflight(fp: u64, service: u64, options: u64) -> i32
+}
+
+// Two threads that read the clipboard at the same time end the program, and an app that promised its text can keep a reader
+// waiting without an end. So each read runs in a short program of its own, which can be stopped. `main` starts it.
+
+/// Whether an app marked the content as a secret. nspasteboard.org names the mark; the second one is the older mark of 1Password.
+pub fn is_secret(types: Vec<str>) -> bool { types.contains("org.nspasteboard.ConcealedType") || types.contains("com.agilebits.onepassword") }
+
+const CLIP_TEXT: str = "public.utf8-plain-text"
+const CLIP_FILE: str = "public.file-url"
+const CLIP_PNG: str = "public.png"
+
+/// An app fills the clipboard in several calls: first it empties it, then come the text and the mark of a secret, and
+/// macOS counts only the first of them. A copy that is this old is complete.
+const CLIP_SETTLE_MS: i64 = 100
+const SIGALRM: u8 = 14
+const CLIP_TRIES: u64 = 10
+/// More text than this goes to no agent.
+const CLIP_ROOM: u64 = 1 << 28
+
+/// The clipboard, or nothing when macOS gives none.
+priv fn clip_board() -> u64 needs { Mac } { Mac.send(Mac.class(c"NSPasteboard"), Mac.sel(c"generalPasteboard")) }
+
+/// The types in alphabetical order, each once.
+priv fn clip_types(board: u64) -> Vec<str> needs { Mac } {
+    let out: Vec<str> = []
+    let all = Mac.send(board, Mac.sel(c"types"))
+    if all == 0 { return out }
+    let i: i64 = 0
+    while i < Mac.count(all) {
+        let name = text_of(Mac.at(all, i))
+        if !name.is_empty() && !out.contains(name) { out.push(name) }
+        i += 1
+    }
+    out.sort()
+    out
+}
+
+/// Whether a read of the content opens a dialog. The list of types never does. macOS 15.4 and newer can tell, and only on the
+/// main thread: on another one AppKit ends the program once macOS protects the clipboard.
+priv fn clip_asks(board: u64) -> bool needs { Mac } {
+    let ask = Mac.sel(c"accessBehavior")
+    if Mac.send1(board, Mac.sel(c"respondsToSelector:"), ask) & 0xFF == 0 { return false }
+    Mac.send(board, ask) != 2
+}
+
+/// Reads the clipboard in a program of its own. With `want`, also its text, unless it is a secret or macOS would ask the
+/// person. Nothing when macOS gives no clipboard, or when other apps change it all the time.
+pub fn clip_of_mac(want: bool) -> Option<Clip> needs { Mac, std.sys.Process } {
+    let got = run_self(["clipboard", if want { "text" } else { "types" }], CLIP_SECONDS + 10, CLIP_ROOM) ?? return .None
+    clip_told(got.stdout, got.status == std.sys.Exit.Signal { number: SIGALRM })
+}
+
+/// What the short program said: one line of JSON for each look at the clipboard. The last one has `done`, and the text
+/// follows it as it is. Without that line and with `late`, the program still waited for the text.
+pub fn clip_told(said: [u8], late: bool) -> Option<Clip> {
+    let out: Option<Clip> = .None
+    let at: u64 = 0
+    while at < said.len() {
+        let end = std.bytes.find_byte(said, at, said.len(), '\n')
+        if end == said.len() { break }
+        let line = Args.parse(std.text.from_utf8_lossy(said[at..end])) catch { std.json.Bad { .. } => return .None }
+        let clip = Clip { types: line.texts("types"), secret: line.flag("secret", false), asks: line.flag("asks", false) }
+        at = end + 1
+        if line.flag("done", false) {
+            if line.flag("text", false) { clip.text = .Some(std.text.from_utf8_lossy(said[at..said.len()])) }
+            return .Some(clip)
+        }
+        clip.late = true
+        out = .Some(clip)
+    }
+    if late { out } else { .None }
+}
+
+/// The short program behind `clip_of_mac`.
+pub fn clip_tell(want: bool) needs { Mac, Guard, std.sys.Clock, std.sys.Stdio } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let board = clip_board()
+    if board == 0 { return }
+    let count = Mac.sel(c"changeCount")
+    for _ in 0..CLIP_TRIES {
+        let now = Mac.send(board, count)
+        std.sys.Clock.sleep(std.time.millis(CLIP_SETTLE_MS))
+        if Mac.send(board, count) != now { continue }
+        let clip = Clip { types: clip_types(board) }
+        clip.secret = is_secret(clip.types)
+        if want && !clip.secret {
+            clip.asks = clip_asks(board)
+            if !clip.asks {
+                std.sys.Stdio.write_out(std.bytes.of_str(clip.line(false))) ?? return
+                let _ = Guard.alarm(CLIP_SECONDS.to_u32())
+                clip.text = clip_text(board)
+                let _ = Guard.alarm(0)
+            }
+        }
+        // The text can take long, and another app can copy a password in that time.
+        if Mac.send(board, count) != now || clip_types(board) != clip.types { continue }
+        std.sys.Stdio.write_out(std.bytes.of_str(clip.line(true))) ?? return
+        if clip.text is .Some(text) { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return }
+        return
+    }
+}
+
+pub fn Clip.line(c: Clip, done: bool) -> str {
+    let o = Out.new()
+    o.object("")
+    o.list("types")
+    for t in c.types { o.put("", t) }
+    o.end_list()
+    o.flag("secret", c.secret)
+    o.flag("asks", c.asks)
+    o.flag("text", c.text.is_some())
+    o.flag("done", done)
+    o.end_object()
+    "${o.done()}\n"
+}
+
+priv fn clip_text(board: u64) -> Option<str> needs { Mac } {
+    let kind = cf(CLIP_TEXT)
+    defer { Mac.release(kind) }
+    let text = Mac.send1(board, Mac.sel(c"stringForType:"), kind)
+    if text == 0 { return .None }
+    // A C string would end at the first zero. The 1 allows half an emoji, which becomes a question mark.
+    let bytes = Mac.send2(text, Mac.sel(c"dataUsingEncoding:allowLossyConversion:"), 4, 1)
+    if bytes == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(bytes_of(bytes).view_of()))
+}
+
+/// Replaces the clipboard and reads back what it holds. `Lost` means that macOS did not take it, or that another app
+/// replaced it at once. Call it inside `d.copying`, so that two agents do not write at the same time.
+pub fn clip_to_mac(what: Copied) -> Written needs { Mac, std.sys.Process } {
+    if what is .Image { path } {
+        let got = run_self(["picture", path.clone()], PICTURE_SECONDS, 1 << 20) ?? return .Lost
+        let said = Args.parse(std.text.from_utf8_lossy(got.stdout)) catch { std.json.Bad { .. } => return .Unreadable }
+        if said.has("types") { return .Types { types: said.texts("types") } }
+        return if said.flag("lost", false) { .Lost } else { .Unreadable }
+    }
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let board = clip_board()
+    if board == 0 { return .Lost }
+    let count = Mac.sel(c"changeCount")
+    let mine = Mac.send(board, Mac.sel(c"clearContents"))
+    let ok = match what {
+        .Text { text } => {
+            let value = cf(text)
+            let kind = cf(CLIP_TEXT)
+            defer { Mac.release(value) }
+            defer { Mac.release(kind) }
+            // While the count is ours, the text comes from macOS and not from an app that could keep us waiting.
+            Mac.send2(board, Mac.sel(c"setString:forType:"), value, kind) & 0xFF != 0 && Mac.send(board, count) == mine && clip_text(board) == Option<str>.Some(text.clone())
+        }
+        .File { path } => {
+            let name = cf(path)
+            defer { Mac.release(name) }
+            let url = Mac.send1(Mac.class(c"NSURL"), Mac.sel(c"fileURLWithPath:"), name)
+            let list = Mac.send1(Mac.class(c"NSArray"), Mac.sel(c"arrayWithObject:"), url)
+            Mac.send1(board, Mac.sel(c"writeObjects:"), list) & 0xFF != 0 && clip_types(board).contains(CLIP_FILE)
+        }
+        .Image { .. } => false
+    }
+    if ok { .Types { types: clip_types(board) } } else { .Lost }
+}
+
+/// A picture with 120 million pixels takes less than a second.
+const PICTURE_SECONDS: u64 = 60
+
+/// The short program that puts a picture on the clipboard: a picture can need much memory, and a damaged one can end the
+/// program that reads it. It prints the types that the clipboard then holds, or why it holds nothing new.
+pub fn clip_picture(path: str) -> str needs { Mac, Guard, Shot, std.sys.Fs } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let raw = std.sys.Fs.read_regular_bounded(path, 1 << 30) ?? return "{}"
+    let png = as_png(raw.view_of())
+    if png.is_empty() { return "{}" }
+    let board = clip_board()
+    if board == 0 { return "{\"lost\":true}" }
+    let _ = Mac.send(board, Mac.sel(c"clearContents"))
+    let data = Guard.data(0, png.view_of(), png.len().to_i64())
+    let kind = cf(CLIP_PNG)
+    defer { Mac.release(data) }
+    defer { Mac.release(kind) }
+    let took = Mac.send2(board, Mac.sel(c"setData:forType:"), data, kind) & 0xFF != 0
+    let types = clip_types(board)
+    if !took || !types.contains(CLIP_PNG) { return "{\"lost\":true}" }
+    Clip { types }.line(true)
+}
+
+/// The picture in a file as PNG, or nothing when it is no whole picture. A PNG file stays as it is.
+priv fn as_png(raw: [u8]) -> std.bytes.Bytes needs { Mac, Guard, Shot } {
+    let none = std.bytes.Bytes.new()
+    let is_png = std.bytes.starts_with(raw, b"\x89PNG\r\n\x1a\n")
+    if is_png && !is_whole_png(raw) { return none }
+    let data = Guard.data(0, raw, raw.len().to_i64())
+    defer { Mac.release(data) }
+    let source = Guard.source(data, 0)
+    let image: u64 = 0
+    if source != 0 && Guard.frames(source) > 0 { image = upright(source) }
+    defer { if source != 0 { Mac.release(source) } }
+    if image == 0 { return drawn(data) }
+    defer { Mac.release(image) }
+    if is_png { none.push_bytes(raw); return none }
+    let out = Mac.data_new(0, 0)
+    let kind = cf(CLIP_PNG)
+    defer { Mac.release(out) }
+    defer { Mac.release(kind) }
+    let file = Shot.file(out, kind, 1, 0)
+    if file == 0 { return none }
+    defer { Mac.release(file) }
+    Shot.add(file, image, 0)
+    // These two say whether the file had all of the picture. macOS knows it only after it read all rows.
+    if Shot.finish(file) == 0 || Guard.standing(source, 0) != 0 { return none }
+    bytes_of(out)
+}
+
+/// The first picture in a file, turned the right way up. A camera writes how it was held beside the pixels, and PNG cannot say it.
+priv fn upright(source: u64) -> u64 needs { Mac, Guard } {
+    let facts = Guard.facts(source, 0, 0)
+    if facts == 0 { return Guard.frame(source, 0, 0) }
+    defer { Mac.release(facts) }
+    if (std.num.parse_i64(fact_of(facts, "Orientation")) ?? 1) <= 1 { return Guard.frame(source, 0, 0) }
+    let wide = std.num.parse_i64(fact_of(facts, "PixelWidth")) ?? 0
+    let high = std.num.parse_i64(fact_of(facts, "PixelHeight")) ?? 0
+    let yes = Mac.send1(Mac.class(c"NSNumber"), Mac.sel(c"numberWithBool:"), 1)
+    let size = Mac.send1(Mac.class(c"NSNumber"), Mac.sel(c"numberWithLongLong:"), std.num.max(wide, high).to_u64())
+    let how = Mac.send(Mac.class(c"NSMutableDictionary"), Mac.sel(c"dictionary"))
+    for (name, value) in [("kCGImageSourceCreateThumbnailFromImageAlways", yes), ("kCGImageSourceCreateThumbnailWithTransform", yes), ("kCGImageSourceThumbnailMaxPixelSize", size)] {
+        let key = cf(name)
+        let _ = Mac.send2(how, Mac.sel(c"setObject:forKey:"), value, key)
+        Mac.release(key)
+    }
+    Guard.turned(source, 0, how)
+}
+
+priv fn fact_of(facts: u64, name: str) -> str needs { Mac } {
+    let key = cf(name)
+    defer { Mac.release(key) }
+    plain(Mac.get(facts, key))
+}
+
+/// A PDF has no pixels, so AppKit draws it.
+priv fn drawn(data: u64) -> std.bytes.Bytes needs { Mac } {
+    let none = std.bytes.Bytes.new()
+    let image = Mac.send1(Mac.send(Mac.class(c"NSImage"), Mac.sel(c"alloc")), Mac.sel(c"initWithData:"), data)
+    if image == 0 { return none }
+    defer { Mac.release(image) }
+    let tiff = Mac.send(image, Mac.sel(c"TIFFRepresentation"))
+    if tiff == 0 { return none }
+    let plain = Mac.send1(Mac.class(c"NSBitmapImageRep"), Mac.sel(c"imageRepWithData:"), tiff)
+    if plain == 0 { return none }
+    let png = Mac.send2(plain, Mac.sel(c"representationUsingType:properties:"), 4, Mac.send(Mac.class(c"NSDictionary"), Mac.sel(c"dictionary")))
+    if png == 0 { none } else { bytes_of(png) }
+}
+
+/// The folder that macOS protects and that holds `path`, when macOS has not allowed Blood Drive to read there. A read
+/// would then open a dialog in front of the person. `path` has no links in it.
+pub fn guarded_folder(home: str, path: str) -> Option<str> needs { Mac, Guard } {
+    let service = guarding(home, path) ?? return .None
+    let tcc = Mac.dlopen(c"/System/Library/PrivateFrameworks/TCC.framework/TCC", 1)
+    let ask = if tcc == 0 { 0u64 } else { Mac.dlsym(tcc, c"TCCAccessPreflight") }
+    if ask == 0 { return .None }
+    let name = cf("kTCCServiceSystemPolicy${service}")
+    defer { Mac.release(name) }
+    // 0 means allowed, 1 refused and 2 that macOS will ask.
+    if Guard.preflight(ask, name, 0) == 0 { return .None }
+    .Some(match service { "DesktopFolder" => "Desktop", "DocumentsFolder" => "Documents", "DownloadsFolder" => "Downloads", "RemovableVolumes" => "Removable Volumes", _ => "Data from other apps" })
+}
+
+/// The last part of the name that macOS gives to the permission for the folder that holds `path`.
+pub fn guarding(home: str, path: str) -> Option<str> {
+    let at = std.text.lower(path)
+    let mine = std.text.lower(home)
+    for folder in ["Desktop", "Documents", "Downloads"] {
+        if at.starts_with("$mine/${std.text.lower(folder)}/") { return .Some("${folder}Folder") }
+    }
+    if at.starts_with("/volumes/") { return .Some("RemovableVolumes") }
+    if at.starts_with("$mine/library/containers/") || at.starts_with("$mine/library/group containers/") { return .Some("AppData") }
+    .None
+}

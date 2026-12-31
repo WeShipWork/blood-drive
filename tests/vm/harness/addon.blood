@@ -1,0 +1,1303 @@
+/// Port of tests/vm/addon.py: proves installation, verification, failure recovery, cancellation,
+/// permissions isolation, and lifecycle of the vision add-on (`blood-drive vision`).
+namespace vm_harness
+
+priv const ADDON_WORK: str = "/tmp/blood-drive-addon"
+priv const ADDON_HOME: str = "/tmp/blood-drive-addon/home"
+priv const ADDON_PLACE: str = "/tmp/blood-drive-addon/home/add-ons/perception"
+
+/// Builds the tiny POSIX shell shim that invokes this binary's pure-Blood fake add-on worker.
+pub fn addon_fake_shim(self_exe: str) -> str {
+    let q_exe = self_exe.replace("'", "'\\''")
+    "#!/bin/sh\nhere=$$(CDPATH= cd -- \"$$(dirname -- \"$$0\")\" && pwd)\nexec '$q_exe' addon --fake \"$$here\"\n"
+}
+
+priv fn addon_append_x(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.open(path, std.sys.OpenHow.Append)) is .Ok(fd) {
+        std.sys.Fs.write_all(fd, std.bytes.of_str("x").view_of()) ?? ()
+        std.sys.Fs.close(move fd) ?? ()
+    }
+}
+
+priv fn addon_run_fake(here: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, VmMac } {
+    let kind = read_text_or(std.path.join(here, "kind"), "").trim()
+    if kind == "dead" { return 3u8 }
+    if kind == "mute" {
+        sleep_ms(600_000)
+        return 0u8
+    }
+    if kind == "hello" {
+        out_println("Hello")
+        sleep_ms(600_000)
+        return 0u8
+    }
+    if kind == "sad" {
+        out_println("{\"ready\":false,\"problem\":{\"code\":\"inference_failed\",\"message\":\"No text reader.\",\"hint\":\"Start the Mac again.\"}}")
+        return 1u8
+    }
+    if kind == "rights" {
+        let ax = VmMac.ax_is_process_trusted() != 0u8
+        let cg = VmMac.cg_preflight_screen_capture_access() != 0u8
+        let _ = write_text_file(
+            std.path.join(here, "rights"),
+            json_dumps_compact(json_list([json_bool(ax), json_bool(cg)])),
+        )
+    }
+    out_println("{\"ready\":true,\"warm_ms\":1,\"version\":\"0.1.0\",\"model_version\":\"0.1.0\",\"warnings\":[]}")
+
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let bv = pending.view_of()
+        let nl_pos: Option<u64> = .None
+        for i in 0..bv.len() {
+            if bv[i] == 10u8 { nl_pos = .Some(i); break }
+        }
+        if nl_pos is .Some(pos) {
+            let line = std.text.from_utf8_lossy(bv[0..pos])
+            pending.consume(pos + 1u64)
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let .Ok(ask) = parse_json_strict(trimmed) else { continue }
+            let asked_path = std.path.join(here, "asked")
+            addon_append_x(asked_path)
+            let count = addon_file_size(asked_path)
+            if kind == "crash" || (kind == "crash_once" && count == 1u64) {
+                VmMac.exit_now(9i32)
+                return 9u8
+            }
+            if kind == "silent" {
+                sleep_ms(600_000)
+                return 0u8
+            }
+            if kind == "slow" {
+                sleep_ms(3_000)
+            }
+            if kind == "endless" {
+                let chunk_x = Vec.filled(1_000_000u64, 'x')
+                loop {
+                    std.sys.Stdio.write_out(chunk_x.view_of()) catch {
+                        std.sys.IoError { .. } => return 0u8,
+                    }
+                }
+            }
+            let req_id = match ask.get_view("id") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if kind == "refuses" {
+                out_println(json_dumps_compact(json_obj([
+                    ("code", json_str("resource_limit")),
+                    ("message", json_str("Too large.")),
+                    ("hint", json_str("x")),
+                    ("request_id", req_id),
+                ])))
+                continue
+            }
+            let png_b64 = val_str(ask, "png")
+            let png: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(png_b64).view_of(), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => [],
+            }
+            let width: u32 = if png.len() >= 24u64 { std.bytes.load_u32_be(png.view_of(), 16u64) } else { 0u32 }
+            let height: u32 = if png.len() >= 24u64 { std.bytes.load_u32_be(png.view_of(), 20u64) } else { 0u32 }
+            let box_x: i64 = if kind == "outside" { width.to_i64() - 5 } else { 5 }
+            let box_v = json_obj([
+                ("x", json_i64(box_x)),
+                ("y", json_i64(5)),
+                ("width", json_i64(10)),
+                ("height", json_i64(10)),
+            ])
+            let cap_m = match ask.get_view("capture") {
+                .Some(cv) => obj_map(cv.to_owned()),
+                .None => Map.new<str, std.json.Value>(),
+            }
+            cap_m.insert("screenshot", json_obj([
+                ("reference", json_str("png-sha256:x")),
+                ("mime_type", json_str("image/png")),
+                ("width", json_i64(width.to_i64())),
+                ("height", json_i64(height.to_i64())),
+                ("sha256", json_str(sha256_hex(png.view_of()))),
+            ]))
+            let out_req_id = if kind == "other" { json_str("other") } else { req_id }
+            let answer = json_obj([
+                ("schema", json_str("cua.visual_regions_v1")),
+                ("request_id", out_req_id),
+                ("capture", obj_from_map(cap_m)),
+                ("parser", json_obj([
+                    ("extension_id", json_str("fake")),
+                    ("extension_version", json_str("1")),
+                    ("model_id", json_str("m")),
+                    ("model_version", json_str("1")),
+                ])),
+                ("timing", json_obj([("duration_ms", json_i64(1))])),
+                ("warnings", json_list([])),
+                ("regions", json_list([json_obj([
+                    ("id", json_str("r1")),
+                    ("kind", json_str("text")),
+                    ("text", json_str("Fake")),
+                    ("label", std.json.Value.Null),
+                    ("bounds", box_v),
+                    ("confidence", json_f64(1.0)),
+                    ("interactive", json_bool(false)),
+                    ("parent_id", std.json.Value.Null),
+                    ("group_id", std.json.Value.Null),
+                    ("reading_order", json_i64(0)),
+                ])])),
+            ])
+            if kind == "broken" {
+                out_println("{")
+            } else {
+                out_println(json_dumps_compact(answer))
+            }
+            continue
+        }
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        pending.push_bytes(chunk.view_of())
+    }
+    0u8
+}
+
+priv struct AddonSiteState {
+    pub site_url: str,
+    pub card_name: str,
+    pub card_bytes: Vec<u8>,
+    pub archive_name: str,
+    pub archive_bytes: Vec<u8>,
+    pub asked: Vec<str>,
+    pub stop: bool,
+}
+
+priv fn addon_digest_str(data: [u8]) -> str {
+    "sha256:${sha256_hex(data)}"
+}
+
+priv fn addon_release_json(st: AddonSiteState, kind: str) -> Vec<u8> {
+    let a0 = Map.new<str, std.json.Value>()
+    a0.insert("name", json_str(st.card_name))
+    a0.insert("digest", json_str(addon_digest_str(st.card_bytes.view_of())))
+    a0.insert("browser_download_url", json_str("${st.site_url}/${st.card_name}"))
+
+    let a1 = Map.new<str, std.json.Value>()
+    a1.insert("name", json_str(st.archive_name))
+    a1.insert("digest", json_str(addon_digest_str(st.archive_bytes.view_of())))
+    a1.insert("browser_download_url", json_str("${st.site_url}/${st.archive_name}"))
+
+    let assets: Vec<std.json.Value> = if kind == "bare" {
+        [json_obj([("name", json_str("install.sh"))])]
+    } else {
+        if kind == "nodigest" { let _ = a1.remove("digest") }
+        if kind == "other" { a0.insert("digest", json_str(addon_digest_str(std.bytes.of_str("other")))) }
+        if kind == "half" { a1.insert("browser_download_url", json_str("${st.site_url}/half.zip")) }
+        if kind == "stall" { a1.insert("browser_download_url", json_str("${st.site_url}/stall.zip")) }
+        if kind == "open" { a1.insert("browser_download_url", json_str("http://192.0.2.1/a.zip")) }
+        [obj_from_map(a0), obj_from_map(a1)]
+    }
+    let body = json_dumps_compact(json_obj([("tag_name", json_str("v0.1.0")), ("assets", json_list(assets))]))
+    std.bytes.of_str(body)
+}
+
+priv fn addon_handle_conn(
+    move fd: std.os.Fd,
+    move shared: Shared<Mutex<AddonSiteState>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer {
+        std.sys.Net.close_quiet(move fd)
+        Shared.release_mutex(move shared)
+    }
+    let req = std.bytes.Bytes.new()
+    let _ = try std.sys.Net.recv(fd, mut req)
+    let req_s = req.to_str() catch { std.Malformed { .. } => "" }
+    let first_line = match try req_s.find("\r\n") {
+        .Ok(i) => req_s[0..i].clone(),
+        .Err(_) => req_s.clone(),
+    }
+    let parts = first_line.split(" ")
+    let path = if parts.len() >= 2 { parts[1].clone() } else { "/" }
+    let st = Shared.with_mutex(shared, { mut s =>
+        s.asked.push(path.clone())
+        s.clone()
+    })
+    if path == "/stall.zip" {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${st.archive_bytes.len()}\r\nConnection: close\r\n\r\n"
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+        let chunk_len = if st.archive_bytes.len() > 1000 { 1000 } else { st.archive_bytes.len() }
+        let _ = try std.sys.Net.send(fd, st.archive_bytes.view_of()[0..chunk_len])
+        let end = now_secs() + 120.0
+        while now_secs() < end {
+            if Shared.with_mutex(shared, { mut s => s.stop }) { break }
+            sleep_ms(50)
+        }
+        return
+    }
+    let body_opt: Option<Vec<u8>> = if path == "/${st.card_name}" {
+        .Some(st.card_bytes.clone())
+    } else if path == "/${st.archive_name}" {
+        .Some(st.archive_bytes.clone())
+    } else if path == "/half.zip" {
+        .Some(st.archive_bytes.slice(0, st.archive_bytes.len() / 2))
+    } else if path == "/none" {
+        .None
+    } else if path.len() > 1 {
+        .Some(addon_release_json(st, path[1..path.len()]))
+    } else {
+        .None
+    }
+    match body_opt {
+        .Some(body) => {
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+            let _ = try std.sys.Net.send(fd, body.view_of())
+        }
+        .None => {
+            let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+        }
+    }
+}
+
+priv fn addon_conn_worker(
+    fd_ch: std.sync.Channel<std.os.Fd>,
+    move shared: Shared<Mutex<AddonSiteState>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer { Shared.release_mutex(move shared) }
+    loop {
+        let fd = fd_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        addon_handle_conn(move fd, shared.share())
+    }
+}
+
+priv fn addon_site_serve(
+    move port_tx: std.sync.Sink<u16>,
+    move shared: Shared<Mutex<AddonSiteState>>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer {
+        std.sync.Sink.release(move port_tx)
+        Shared.release_mutex(move shared)
+    }
+    let listen_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+    let listener = std.sys.Net.listen(listen_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) catch {
+        std.sys.IoError { .. } => {
+            let _ = port_tx.send(0u16)
+            return
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let site_port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { .. } => {
+            let _ = port_tx.send(0u16)
+            return
+        }
+    }
+    Shared.with_mutex(shared, { mut s => s.site_url = "http://127.0.0.1:$site_port" })
+    let _ = port_tx.send(site_port)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let fd_ch = std.sync.Channel.new<std.os.Fd>(32)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..4 {
+            let t = fork { addon_conn_worker(fd_ch, shared.share()) }
+            workers.push_linear(move t)
+        }
+        loop {
+            if Shared.with_mutex(shared, { mut s => s.stop }) { break }
+            let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+            match acc {
+                .Ok(fd) => {
+                    if fd_ch.send(move fd) is .Err(se) {
+                        match move se {
+                            .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item),
+                        }
+                    }
+                }
+                .Err(_) => sleep_ms(10),
+            }
+        }
+        fd_ch.close()
+        workers.drain_with({ move t => let () = t.join_ok() })
+    }
+    fd_ch.close_drain({ move fd => std.sys.Net.close_quiet(move fd) })
+}
+
+priv fn addon_home_env(site_url: str, extra: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("BLOOD_DRIVE_HOME", ADDON_HOME),
+        ("BLOOD_DRIVE_RELEASES", "$site_url/none"),
+    ]
+    for p in extra { out.push(p.clone()) }
+    out
+}
+
+priv fn addon_stop() needs { std.sys.Process, std.sys.Clock } {
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    sleep_ms(700)
+}
+
+priv fn addon_running(keepers: bool) -> Vec<str> needs { std.sys.Process } {
+    let .Ok(out) = run_capture("ps", ["-axo", "pid=,command="], "", .None) else { return [] }
+    let res: Vec<str> = []
+    let needle = "$ADDON_HOME/add-ons"
+    for line in splitlines(out.stdout) {
+        if line.contains(needle) && (keepers || !line.contains(" keep-addon ")) {
+            let trimmed = line.trim()
+            if (try trimmed.find(" ")) is .Ok(sp) {
+                res.push(trimmed[0..sp].clone())
+            } else if !trimmed.is_empty() {
+                res.push(trimmed.clone())
+            }
+        }
+    }
+    res
+}
+
+priv fn addon_app_pid() -> str needs { std.sys.Process } {
+    let .Ok(out) = run_capture("ps", ["-axo", "pid=,command="], "", .None) else { return "" }
+    for line in splitlines(out.stdout) {
+        let trimmed = line.trim()
+        if (try trimmed.find(" ")) is .Ok(sp) {
+            let pid = trimmed[0..sp].clone()
+            let cmd = trimmed[sp + 1..trimmed.len()].trim()
+            if cmd == BLOOD_PROGRAM { return pid }
+        }
+    }
+    ""
+}
+
+priv fn addon_stat_inode(path: str) -> str needs { std.sys.Process } {
+    let .Ok(out) = run_capture("/usr/bin/stat", ["-f", "%i", path.clone()], "", .None) else { return "" }
+    out.stdout.trim()
+}
+
+priv fn addon_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+priv fn addon_asks() -> u64 needs { std.sys.Fs } {
+    let p = "$ADDON_PLACE/asked"
+    if !(std.sys.Fs.exists(p) ?? false) { return 0 }
+    addon_file_size(p)
+}
+
+priv linear struct AddonOrder {
+    pub out_path: str,
+    pub err_path: str,
+    priv child: std.sys.IoChild,
+}
+
+priv fn addon_order_start(
+    mut counter: u64,
+    site_url: str,
+    words: Vec<str>,
+    answer: Option<str>,
+    extra: Vec<(str, str)>,
+) -> Result<AddonOrder, str> needs { std.sys.Process, std.sys.Env } {
+    counter += 1
+    let out_p = "$ADDON_WORK/order-$counter.out"
+    let err_p = "$ADDON_WORK/order-$counter.err"
+    // Use `sh -c 'exec "$@"'` with stdout/stderr redirected to files so a full pipe never stalls the command,
+    // and `exec` makes `blood-drive` inherit the PID and stdin pipe directly.
+    let cmd = std.sys.command("/bin/sh")
+    let sh_args: Vec<str> = ["-c", "exec \"$$@\" > \"$$BLOOD_ORDER_OUT\" 2> \"$$BLOOD_ORDER_ERR\"", "--", BLOOD_PROGRAM, "vision"]
+    for w in words { sh_args.push(w.clone()) }
+    cmd.args = sh_args
+    let ev = addon_home_env(site_url, extra)
+    ev.push(("BLOOD_ORDER_OUT", out_p.clone()))
+    ev.push(("BLOOD_ORDER_ERR", err_p.clone()))
+    cmd.env = .Some(env_with(ev))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn vision ($path): ${kind.message()}"),
+    }
+    let order = AddonOrder { out_path: out_p, err_path: err_p, child: move child }
+    if answer is .Some(ans) { order.answer(ans) }
+    .Ok(move order)
+}
+
+priv fn AddonOrder.asks(o: AddonOrder) -> bool needs { std.sys.Fs } {
+    read_text_or(o.err_path, "").contains("Install it? Type yes:")
+}
+
+priv fn AddonOrder.answer(mut o: AddonOrder, text: str) needs { std.sys.Process } {
+    if !text.is_empty() {
+        let _ = try o.child.write_all(std.bytes.of_str(text))
+    }
+    o.child.close_stdin()
+}
+
+/// Parses one or more concatenated JSON objects from `blood-drive vision` stdout and returns the last one.
+pub fn addon_parse_last_json(text: str) -> std.json.Value {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return json_empty_obj() }
+    if parse_json_strict(trimmed) is .Ok(v) { return v }
+    // Walk top-level `{ ... }` boundaries to decode multiple concatenated JSON objects.
+    let last = json_empty_obj()
+    let depth: i64 = 0
+    let in_str = false
+    let esc = false
+    let start: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if in_str {
+            if esc {
+                esc = false
+            } else if b == 92 {
+                esc = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else if b == 34 {
+            in_str = true
+        } else if b == 123 {
+            if depth == 0 { start = .Some(i) }
+            depth += 1
+        } else if b == 125 {
+            depth -= 1
+            if depth == 0 {
+                if start is .Some(s) {
+                    if parse_json_strict(trimmed[s..i + 1]) is .Ok(v) { last = v }
+                }
+                start = .None
+            }
+        }
+    }
+    last
+}
+
+priv fn AddonOrder.end(move o: AddonOrder) -> (u8, std.json.Value) needs { std.sys.Fs, std.sys.Process } {
+    let AddonOrder { out_path, err_path: _, child } = move o
+    let waited = child.wait_within(200_000_000_000) catch { std.sys.IoError { .. } => .None }
+    let status = match waited {
+        .Some(e) => exit_code(e),
+        .None => 1,
+    }
+    child.abort()
+    (status, addon_parse_last_json(read_text_or(out_path, "")))
+}
+
+priv fn AddonOrder.stop(move o: AddonOrder) needs { std.sys.Process, VmMac } {
+    let AddonOrder { out_path: _, err_path: _, child } = move o
+    let pid = child.pid().to_i32()
+    let _ = vm_kill(pid, SIGTERM)
+    let _ = try child.wait_within(5_000_000_000)
+    child.abort()
+}
+
+priv fn addon_vision(
+    mut counter: u64,
+    site_url: str,
+    words: Vec<str>,
+    extra: Vec<(str, str)>,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match addon_order_start(mut counter, site_url, words, .Some("yes\n"), extra) {
+        .Ok(o) => o.end().1,
+        .Err(_) => json_empty_obj(),
+    }
+}
+
+priv fn addon_quick(mut log: CheckLog, site_url: str, what: str) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let began = now_secs()
+    let env = env_with(addon_home_env(site_url, []))
+    let out = match run_capture(BLOOD_PROGRAM, ["call", "get_config"], "", .Some(env)) {
+        .Ok(o) => o,
+        .Err(e) => { log.holds(what, false, e); return }
+    }
+    let took = now_secs() - began
+    let doc = match parse_json_strict(out.stdout) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+    log.holds(what, val_str(doc, "platform") == "macos" && took < 2.5, "platform=${val_str(doc, "platform")} took=$took")
+}
+
+priv fn addon_wait(mut log: CheckLog, what: str, timeout_secs: f64, cond: () -> bool) -> f64 needs { std.sys.Clock, std.sys.Stdio } {
+    let end = now_secs() + timeout_secs
+    while now_secs() < end {
+        if cond() { return now_secs() }
+        sleep_ms(100)
+    }
+    log.holds(what, false, "timed out after $timeout_secs s")
+    now_secs()
+}
+
+priv fn addon_listed(path: str, data: [u8]) -> std.json.Value {
+    json_obj([
+        ("path", json_str(path)),
+        ("size", json_i64(data.len().to_i64())),
+        ("sha256", json_str(sha256_hex(data))),
+    ])
+}
+
+priv fn addon_fake_card(base_card: std.json.Value, fake_shim: str, more: Vec<std.json.Value>) -> std.json.Value {
+    let m = obj_map(base_card)
+    let files: Vec<std.json.Value> = [addon_listed("blood-drive-vision", std.bytes.of_str(fake_shim))]
+    for item in more { files.push(item.clone()) }
+    m.insert("files", json_list(files))
+    obj_from_map(m)
+}
+
+priv fn addon_install_fake(base_card: std.json.Value, fake_shim: str, kind: str) -> Result<(), str> needs { std.sys.Fs, VmMac } {
+    let _ = try std.sys.Fs.remove_tree(ADDON_PLACE)
+    std.sys.Fs.make_dir_all(ADDON_PLACE) catch {
+        std.sys.IoError { kind: k, path } => return .Err("mkdir $path: ${k.message()}"),
+    }
+    write_text_file("$ADDON_PLACE/kind", kind)?
+    write_text_file("$ADDON_PLACE/blood-drive-vision", fake_shim)?
+    let _ = vm_chmod("$ADDON_PLACE/blood-drive-vision", 0o755)
+    write_text_file("$ADDON_PLACE/card.json", json_dumps_compact(addon_fake_card(base_card, fake_shim, [])))?
+    .Ok(())
+}
+
+priv fn addon_packed(base_card: std.json.Value, folder: str, one: std.json.Value) -> Result<(Vec<u8>, std.json.Value), str> needs { std.sys.Fs, std.sys.Process } {
+    let target = "$ADDON_WORK/packed.zip"
+    let _ = try std.sys.Fs.remove(target)
+    let out = run_capture("ditto", ["-c", "-k", "--norsrc", "--noextattr", folder.clone(), target.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("ditto pack failed: ${out.stderr}")
+    }
+    let data = std.sys.Fs.read(target) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}"),
+    }
+    let m = obj_map(one)
+    let arch = match base_card.get_view("archive") {
+        .Some(av) => obj_map(av.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    arch.insert("size", json_i64(data.len().to_i64()))
+    arch.insert("sha256", json_str(sha256_hex(data.view_of())))
+    m.insert("archive", obj_from_map(arch))
+    .Ok((data, obj_from_map(m)))
+}
+
+priv fn addon_call(mut a: Agent, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let id = a.start(tool, args)?
+    let reply = a.end_within(id, 200.0)?
+    a.last_text = reply_text(reply)
+    match reply.get_view("structuredContent") {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Ok(reply),
+    }
+}
+
+priv fn addon_code(mut a: Agent, tool: str, args: std.json.Value) -> str needs { std.sys.Clock } {
+    match addon_call(mut a, tool, args) {
+        .Ok(v) => val_str(v, "code"),
+        .Err(_) => "",
+    }
+}
+
+priv fn addon_look(mut a: Agent, donor_pid: i32, window_id: i64, session: Option<str>) -> Result<str, str> needs { std.sys.Clock } {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("pid", json_i64(donor_pid.to_i64())),
+        ("window_id", json_i64(window_id)),
+        ("include_accessibility_tree", json_bool(false)),
+    ]
+    if session is .Some(s) { pairs.push(("session", json_str(s))) }
+    let res = addon_call(mut a, "get_window_state", json_obj(pairs))?
+    .Ok(val_str(res, "capture_id"))
+}
+
+priv fn addon_events(log_path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let raw = read_text_or(log_path, "")
+    let parts = raw.split("\n")
+    let out: Vec<std.json.Value> = []
+    if parts.len() <= 1 { return out }
+    for i in 0..(parts.len() - 1) {
+        if parse_json_strict(parts[i]) is .Ok(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn addon_inside(reg: std.json.Value, box_v: std.json.Value) -> bool {
+    let items = list_items(box_v)
+    if items.len() < 4 { return false }
+    let bx = val_f64_opt(items[0]) ?? 0.0
+    let by = val_f64_opt(items[1]) ?? 0.0
+    let bw = val_f64_opt(items[2]) ?? 0.0
+    let bh = val_f64_opt(items[3]) ?? 0.0
+    let bnd = match reg.get_view("bounds") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+    let cx = val_f64(bnd, "x", 0.0) + val_f64(bnd, "width", 0.0) / 2.0
+    let cy = val_f64(bnd, "y", 0.0) + val_f64(bnd, "height", 0.0) / 2.0
+    cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh
+}
+
+priv fn addon_count_asked(site_sh: Shared<Mutex<AddonSiteState>>, path: str) -> u64 {
+    Shared.with_mutex(site_sh, { mut s =>
+        let c: u64 = 0
+        for p in s.asked { if p == path { c += 1 } }
+        c
+    })
+}
+
+priv fn addon_dir_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+pub fn run_addon_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VmMac } {
+    if args.len() >= 2u64 && args[0] == "--fake" {
+        return addon_run_fake(args[1])
+    }
+    run_addon()
+}
+
+pub fn run_addon() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let log = CheckLog.new()
+    let drive = drive_home()
+    let self_exe = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => std.path.join(drive, "drive-vm-harness"),
+    }
+    let fake_shim = addon_fake_shim(self_exe)
+    let card_path = vision_card_path()
+    let card_name = path_basename(card_path)
+    let card_dir = std.path.parent(card_path) catch { NotFound => "" }
+    let card_bytes = std.sys.Fs.read(card_path) catch {
+        std.sys.IoError { kind, path } => { log.holds("read vision card $path", false, kind.message()); return log.finish() }
+    }
+    let card_text = std.text.from_utf8(card_bytes.clone()) catch { std.Malformed { .. } => "" }
+    let card = match parse_json_strict(card_text) {
+        .Ok(v) => v,
+        .Err(e) => { log.holds("parse vision card", false, e); return log.finish() }
+    }
+    let archive_name = val_str(reach(card, "archive"), "name")
+    let archive_bytes = std.sys.Fs.read(std.path.join(card_dir, archive_name)) catch {
+        std.sys.IoError { kind, path } => { log.holds("read vision archive $path", false, kind.message()); return log.finish() }
+    }
+
+    let site_sh = Shared.new_mutex<AddonSiteState>(AddonSiteState {
+        site_url: "",
+        card_name: card_name.clone(),
+        card_bytes: card_bytes.clone(),
+        archive_name: archive_name.clone(),
+        archive_bytes: archive_bytes.clone(),
+        asked: [],
+        stop: false,
+    })
+
+    addon_stop()
+    let _ = try std.sys.Fs.remove_tree(ADDON_WORK)
+    let _ = try std.sys.Fs.make_dir_all(ADDON_WORK)
+    let donor_log = "$ADDON_WORK/donor.log"
+    let donor_cmd = std.sys.command(std.path.join(drive, "test-apps/Donor.app/Contents/MacOS/Donor"))
+    donor_cmd.args = ["--log", donor_log.clone(), "--title", "Donor", "--page", "buttons"]
+    let donor_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let donor_child = std.sys.spawn_io(donor_cmd, donor_opts) catch {
+        std.sys.IoError { kind, .. } => {
+            Shared.release_mutex(move site_sh)
+            log.holds("spawn Donor", false, kind.message())
+            return log.finish()
+        }
+    }
+    let donor_pid = match donor_child.detach() {
+        .Ok(p) => p.to_i32(),
+        .Err(de) => {
+            let std.sys.IoDetachError { child: c, error: _ } = move de
+            c.abort()
+            0
+        }
+    }
+    defer {
+        addon_stop()
+        let _ = run_quiet("pkill", ["-9", "-f", ADDON_PLACE])
+        if donor_pid > 0 { let _ = vm_kill(donor_pid, SIGKILL); vm_waitpid_reap(donor_pid) }
+        let _ = try std.sys.Fs.remove_tree(ADDON_WORK)
+    }
+
+    let _ = addon_wait(mut log, "the test app starts", 20.0) {
+        for e in addon_events(donor_log) {
+            if val_str(e, "event") == "places" { return true }
+        }
+        false
+    }
+    sleep_secs(1.0)
+
+    let order_counter: u64 = 0
+    let port_ch = std.sync.Channel.new<u16>(1)
+    scope {
+        let srv_task = fork { addon_site_serve(port_ch.sink(), site_sh.share()) }
+        let site_port = port_ch.recv() catch { std.sync.ChannelClosed { .. } => 0u16 }
+        if site_port == 0 {
+            log.holds("listen site", false, "failed binding local HTTP port")
+        } else {
+            let site_url = "http://127.0.0.1:$site_port"
+            addon_run_body(
+                mut log,
+                mut order_counter,
+                site_url,
+                site_sh.share(),
+                card,
+                card_name,
+                card_dir,
+                archive_name,
+                archive_bytes,
+                donor_pid,
+                donor_log,
+                fake_shim,
+            )
+        }
+
+        Shared.with_mutex(site_sh, { mut s => s.stop = true })
+        let () = srv_task.join_ok()
+    }
+    port_ch.release()
+    Shared.release_mutex(move site_sh)
+    log.finish()
+}
+
+priv fn addon_look_or(mut a: Agent, pid: i32, window: i64, session: Option<str>) -> str needs { std.sys.Clock } {
+    match addon_look(mut a, pid, window, session) { .Ok(v) => v, .Err(_) => "" }
+}
+
+priv fn addon_call_or(mut a: Agent, tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    match addon_call(mut a, tool, args) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+}
+
+priv fn addon_run_body(
+    mut log: CheckLog,
+    mut counter: u64,
+    site_url: str,
+    move site_sh: Shared<Mutex<AddonSiteState>>,
+    card: std.json.Value,
+    card_name: str,
+    card_dir: str,
+    archive_name: str,
+    archive_bytes: Vec<u8>,
+    donor_pid: i32,
+    donor_log: str,
+    fake_shim: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    defer { Shared.release_mutex(move site_sh) }
+
+    // 1. Nothing published
+    let a = match Agent.blood(true, addon_home_env(site_url, [])) {
+        .Ok(ag) => move ag,
+        .Err(e) => { log.holds("connect initial agent", false, e); return }
+    }
+    let window: i64 = 0
+    if addon_call(mut a, "list_windows", json_empty_obj()) is .Ok(lw) {
+        if lw.get_view("windows") is .Some(wv) {
+            for w in list_items(wv.to_owned()) {
+                if val_i64(w, "pid", 0) == donor_pid.to_i64() && val_str(w, "title") == "Donor" {
+                    window = val_i64(w, "window_id", 0)
+                    break
+                }
+            }
+        }
+    }
+    if addon_order_start(mut counter, site_url, [], .Some("yes\n"), []) is .Ok(ord) {
+        let (st, got) = ord.end()
+        log.holds("no release: the look says so, and the command ends with 1", st == 1 && val_str(got, "code") == "no_release", "status=$st got=${json_dumps(got)}")
+    }
+    log.check_str("no release: the installation says so too", val_str(addon_vision(mut counter, site_url, ["install"], []), "code"), "no_release")
+    let cap0 = match addon_look(mut a, donor_pid, window, .None) { .Ok(v) => v, .Err(_) => "" }
+    let p_code = addon_code(mut a, "parse_visual_regions", json_obj([("capture_id", json_str(cap0))]))
+    log.holds("without the add-on a picture is not read, and the agent learns which command the person runs", p_code == "not_installed" && a.last_text.contains("blood-drive vision install"), "code=$p_code text=${a.last_text}")
+    log.check_bool("nothing was written", std.sys.Fs.exists("$ADDON_HOME/add-ons") ?? false, false)
+    let _ = a.close()
+    addon_stop()
+
+    // 2. Bad releases
+    let bad_releases: Vec<(str, str)> = [
+        ("bare", "no_release"),
+        ("nodigest", "no_release"),
+        ("other", "artifact_invalid"),
+        ("half", "artifact_invalid"),
+        ("open", "address_refused"),
+    ]
+    for br in bad_releases {
+        let (kind, code) = br.clone()
+        let got = addon_vision(mut counter, site_url, ["install"], [("BLOOD_DRIVE_RELEASES", "$site_url/$kind")])
+        log.check_str("a release that is wrong ($kind) is refused", val_str(got, "code"), code)
+        let left = list_rglob_names("$ADDON_HOME/add-ons")
+        log.holds("$kind: nothing was installed, and nothing is left over", left.is_empty(), std.text.join(left, ","))
+        addon_stop()
+    }
+
+    // 3. Stalled download + queue + cancellation
+    Shared.with_mutex(site_sh, { mut s => s.asked.clear() })
+    let stall_env: Vec<(str, str)> = [("BLOOD_DRIVE_RELEASES", "$site_url/stall")]
+    if addon_order_start(mut counter, site_url, ["install"], .Some("yes\n"), stall_env.clone()) is .Ok(first) {
+        let _ = addon_wait(mut log, "the download starts", 20.0) { addon_count_asked(site_sh, "/stall.zip") == 1 }
+        let b_look = now_secs()
+        let look_res = addon_vision(mut counter, site_url, [], stall_env.clone())
+        log.holds("a look does not wait for the download of another command", !val_bool(look_res, "installed", true) && (now_secs() - b_look) < 3.0, json_dumps(look_res))
+        if addon_order_start(mut counter, site_url, ["install"], .Some("yes\n"), stall_env.clone()) is .Ok(second) {
+            sleep_secs(1.0)
+            log.check_i64("a second installation waits for its turn", addon_count_asked(site_sh, "/stall.zip").to_i64(), 1)
+            second.stop()
+            addon_quick(mut log, site_url, "the app goes on after a command left the queue")
+        }
+        first.stop()
+        addon_quick(mut log, site_url, "and after a download ended with its command")
+        sleep_secs(1.0)
+        log.check_i64("the command that left the queue starts no download", addon_count_asked(site_sh, "/stall.zip").to_i64(), 1)
+        if addon_order_start(mut counter, site_url, ["install"], .Some("yes\n"), stall_env.clone()) is .Ok(third) {
+            let _ = addon_wait(mut log, "then the next command gets its turn", 4.0) { addon_count_asked(site_sh, "/stall.zip") == 2 }
+            third.stop()
+            addon_quick(mut log, site_url, "and can end too")
+        }
+    }
+    log.holds("a download that ended leaves nothing", list_rglob_names("$ADDON_HOME/add-ons").is_empty(), "")
+    addon_stop()
+
+    // 4. Trial worker cancellation & tampering during trial
+    let trial = "$ADDON_WORK/trial"
+    let trial_in = "$trial/in"
+    let _ = try std.sys.Fs.make_dir_all(trial_in)
+    let _ = write_text_file("$trial_in/kind", "mute")
+    let _ = write_text_file("$trial_in/blood-drive-vision", fake_shim)
+    let _ = vm_chmod("$trial_in/blood-drive-vision", 0o755)
+    if addon_packed(card, trial_in, addon_fake_card(card, fake_shim, [addon_listed("kind", std.bytes.of_str("mute"))])) is .Ok((pdata, pcard)) {
+        let _ = write_bytes_file("$trial/$archive_name", pdata)
+        let _ = write_text_file("$trial/a.json", json_dumps_compact(pcard))
+        if addon_order_start(mut counter, site_url, ["install"], .Some("yes\n"), [("BLOOD_DRIVE_VISION", "$trial/a.json")]) is .Ok(ord_t) {
+            let _ = addon_wait(mut log, "the trial starts", 20.0) { !addon_running(false).is_empty() }
+            ord_t.stop()
+            addon_quick(mut log, site_url, "a trial ends with its command")
+            let _ = addon_wait(mut log, "the trial and its folder go within a second", 1.0) {
+                addon_running(true).is_empty() && list_rglob_names("$ADDON_HOME/add-ons").is_empty()
+            }
+            log.holds("a trial that ended leaves no program and no file", addon_running(true).is_empty() && list_rglob_names("$ADDON_HOME/add-ons").is_empty(), "")
+        }
+    }
+    addon_stop()
+
+    let _ = write_text_file("$trial_in/kind", "rights")
+    if addon_packed(card, trial_in, addon_fake_card(card, fake_shim, [addon_listed("kind", std.bytes.of_str("rights"))])) is .Ok((rdata, rcard)) {
+        let _ = write_bytes_file("$trial/$archive_name", rdata)
+        let _ = write_text_file("$trial/a.json", json_dumps_compact(rcard))
+        let elsewhere = "$ADDON_WORK/elsewhere"
+        let _ = try std.sys.Fs.make_dir_all(elsewhere)
+        let _ = write_text_file("$elsewhere/keep", "keep")
+        let _ = try std.sys.Fs.make_dir_all("$ADDON_HOME/add-ons")
+        let _ = vm_symlink(elsewhere, "$ADDON_HOME/add-ons/.new")
+        let got_r = addon_vision(mut counter, site_url, ["install"], [("BLOOD_DRIVE_VISION", "$trial/a.json")])
+        log.holds(
+            "an add-on that changed while it was on trial is refused",
+            val_str(got_r, "code") == "artifact_invalid" && val_str(got_r, "message").contains("rights is not in the card"),
+            json_dumps(got_r),
+        )
+        let else_names = addon_dir_sorted(elsewhere)
+        log.holds(
+            "nothing of it stays, and the driver wrote nothing through the link",
+            list_rglob_names("$ADDON_HOME/add-ons").is_empty() && else_names == ["keep"],
+            std.text.join(else_names, ","),
+        )
+    }
+    addon_stop()
+
+    // 5. Good release look, declined confirmations, and confirmed install
+    Shared.with_mutex(site_sh, { mut s => s.asked.clear() })
+    let good_env: Vec<(str, str)> = [("BLOOD_DRIVE_RELEASES", "$site_url/good")]
+    if addon_order_start(mut counter, site_url, [], .Some("yes\n"), good_env.clone()) is .Ok(ord_g) {
+        let (st, seen) = ord_g.end()
+        let asked_now = Shared.with_mutex(site_sh, { mut s => s.asked.clone() })
+        let arch_sha = val_str(reach(card, "archive"), "sha256")
+        log.holds(
+            "a look reads the card and not the archive",
+            st == 0 && val_str(seen, "archive_sha256") == arch_sha && !val_bool(seen, "installed", true) && !val_bool(seen, "mutation_performed", true) && asked_now == ["/good", "/$card_name"],
+            "st=$st seen=${json_dumps(seen)} asked=${std.text.join(asked_now, ",")}",
+        )
+    }
+    log.check_bool("the look changes nothing", std.sys.Fs.exists(ADDON_PLACE) ?? false, false)
+    for ans in ["no\n", "\n", "yes please\n", ""] {
+        if addon_order_start(mut counter, site_url, ["install"], .Some(ans.clone()), good_env.clone()) is .Ok(ord_n) {
+            let (st, got) = ord_n.end()
+            log.holds("the answer '$ans' installs nothing, and the command ends with 1", st == 1 && !val_bool(got, "installed", true) && !(std.sys.Fs.exists(ADDON_PLACE) ?? false), "st=$st got=${json_dumps(got)}")
+        }
+    }
+    if addon_order_start(mut counter, site_url, ["install"], .Some("yes\n"), good_env.clone()) is .Ok(ord_y) {
+        let (st, got) = ord_y.end()
+        log.holds("the release installs after a yes", st == 0 && val_bool(got, "installed", false) && val_bool(got, "mutation_performed", false) && val_str(got, "destination") == ADDON_PLACE, "st=$st got=${json_dumps(got)}")
+    }
+    log.holds("only the add-on is there", addon_dir_sorted("$ADDON_HOME/add-ons") == ["perception"], "")
+    let all_sha_ok = true
+    if card.get_view("files") is .Some(fv) {
+        for f in list_items(fv.to_owned()) {
+            let fpath = std.path.join(ADDON_PLACE, val_str(f, "path"))
+            let fdata = std.sys.Fs.read(fpath) catch { std.sys.IoError { .. } => { all_sha_ok = false; break } }
+            if sha256_hex(fdata.view_of()) != val_str(f, "sha256") { all_sha_ok = false }
+        }
+    }
+    log.check_bool("each file is as the card says", all_sha_ok, true)
+    addon_stop()
+
+    // 6. Real vision inference from local card, caching, concurrency, idle exit, expiry, repair, tampering
+    let mine = "$ADDON_WORK/mine"
+    let _ = copy_tree(card_dir, mine)
+    let zipped = std.path.join(mine, archive_name)
+    let mycard = std.path.join(mine, card_name)
+    let mine_env: Vec<(str, str)> = [("BLOOD_DRIVE_VISION", mycard.clone())]
+
+    let a2 = match Agent.blood(true, addon_home_env(site_url, mine_env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => { log.holds("connect a2", false, e); return }
+    }
+    let before_ino = addon_stat_inode("$ADDON_PLACE/blood-drive-vision")
+    let dup = addon_vision(mut counter, site_url, ["install"], mine_env.clone())
+    log.holds(
+        "the same add-on is not installed twice",
+        val_bool(dup, "installed", false) && !val_bool(dup, "mutation_performed", true) && addon_stat_inode("$ADDON_PLACE/blood-drive-vision") == before_ino,
+        json_dumps(dup),
+    )
+
+    let page = Map.new<str, std.json.Value>()
+    for ev in addon_events(donor_log) {
+        if val_str(ev, "event") == "places" && ev.get_view("frame").is_none() {
+            if ev.get_view("controls") is .Some(cv) {
+                let cm = obj_map(cv.to_owned())
+                for k in cm.keys_view() {
+                    if cm.get_view(k) is .Some(v) { page.insert(k.clone(), v.to_owned()) }
+                }
+            }
+        }
+    }
+    let picture = addon_look_or(mut a2, donor_pid, window, .None)
+    let b1 = now_secs()
+    let first_r = addon_call_or(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(picture))]))
+    out_println("      the first answer took ${now_secs() - b1} s")
+    let regions = match first_r.get_view("regions") { .Some(rv) => list_items(rv.to_owned()), .None => [] }
+    let controls: Vec<(str, str)> = [
+        ("donate", "Donate"), ("confirm", "Confirm"), ("pin", "Pin"),
+        ("save-1", "Save"), ("save-2", "Save"), ("unit-7", "Unit 7"),
+        ("near", "Near"), ("show-later", "Show later"), ("hang", "Hang"),
+    ]
+    for ctl in controls {
+        let box_v = match page.get_view(ctl.0) { .Some(v) => v.to_owned(), .None => json_list([]) }
+        let matched = false
+        for r in regions {
+            if val_str(r, "text") == ctl.1 && addon_inside(r, box_v) { matched = true; break }
+        }
+        log.check_bool("the text ${ctl.1} lies in ${ctl.0}", matched, true)
+    }
+
+    let unsure_r = addon_call_or(mut a2, "parse_visual_regions", json_obj([
+        ("capture_id", json_str(picture)),
+        ("options", json_obj([("min_confidence", json_f64(0.1))])),
+    ]))
+    let icon_box = match page.get_view("icon") { .Some(v) => v.to_owned(), .None => json_list([]) }
+    let saw_icon = false
+    if unsure_r.get_view("regions") is .Some(rv) {
+        for r in list_items(rv.to_owned()) {
+            if val_str(r, "kind") == "icon" && addon_inside(r, icon_box) { saw_icon = true; break }
+        }
+    }
+    log.check_bool("the button with only a picture has an icon at a lower limit", saw_icon, true)
+
+    let bad_opts_code = addon_code(mut a2, "parse_visual_regions", json_obj([
+        ("capture_id", json_str(picture)),
+        ("options", json_obj([("kinds", json_list([]))])),
+    ]))
+    log.holds("options that say nothing are a mistake in the arguments", bad_opts_code == "invalid_arguments" && a2.last_text.contains("Correct the arguments"), bad_opts_code)
+
+    let proc_before = addon_running(false)
+    let b2 = now_secs()
+    let again_r = addon_call_or(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(picture))]))
+    out_println("      the second answer took ${now_secs() - b2} s")
+    log.holds(
+        "the second question gets the same regions from the same process",
+        json_eq(reach(again_r, "regions"), reach(first_r, "regions")) && addon_running(false) == proc_before && proc_before.len() == 1,
+        "procs=${proc_before.len()}",
+    )
+
+    let u7_bounds = json_empty_obj()
+    for r in regions {
+        if val_str(r, "text") == "Unit 7" {
+            if r.get_view("bounds") is .Some(bv) { u7_bounds = bv.to_owned(); break }
+        }
+    }
+    let u7x = val_i64(u7_bounds, "x", 0) + val_i64(u7_bounds, "width", 0) / 2
+    let u7y = val_i64(u7_bounds, "y", 0) + val_i64(u7_bounds, "height", 0) / 2
+    let _ = addon_call(mut a2, "click", json_obj([
+        ("pid", json_i64(donor_pid.to_i64())),
+        ("window_id", json_i64(window)),
+        ("capture_id", json_str(picture)),
+        ("x", json_i64(u7x)),
+        ("y", json_i64(u7y)),
+    ]))
+    let _ = addon_wait(mut log, "a click on a region reaches the button", 3.0) {
+        let presses: Vec<str> = []
+        for ev in addon_events(donor_log) {
+            if val_str(ev, "event") == "press" { presses.push(val_str(ev, "control")) }
+        }
+        presses == ["unit-7"]
+    }
+    log.check_str("a picture that a click used up is not read", addon_code(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(picture))])), "capture_not_found")
+    let old_cap = addon_look_or(mut a2, donor_pid, window, .Some("old"))
+    log.check_str("another session does not get the picture", addon_code(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(old_cap))])), "capture_not_found")
+
+    // Two agents simultaneously
+    if Agent.blood(true, addon_home_env(site_url, mine_env.clone())) is .Ok(b_ag) {
+        let p_a = addon_look_or(mut a2, donor_pid, window, .None)
+        let p_b = addon_look_or(mut b_ag, donor_pid, window, .None)
+        let n_a = match a2.start("parse_visual_regions", json_obj([("capture_id", json_str(p_a))])) { .Ok(n) => n, .Err(_) => 0 }
+        let n_b = match b_ag.start("parse_visual_regions", json_obj([("capture_id", json_str(p_b))])) { .Ok(n) => n, .Err(_) => 0 }
+        let r_a = match a2.end_within(n_a, 200.0) { .Ok(v) => reach(told(v), "capture.capture_id").as_str() ?? "", .Err(_) => "" }
+        let r_b = match b_ag.end_within(n_b, 200.0) { .Ok(v) => reach(told(v), "capture.capture_id").as_str() ?? "", .Err(_) => "" }
+        log.holds("two agents at the same time get their own picture", r_a == p_a && r_b == p_b, "got $r_a,$r_b wanted $p_a,$p_b")
+        let _ = b_ag.close()
+    }
+
+    let ended = now_secs()
+    let rest = addon_wait(mut log, "the add-on ends after its rest", 50.0) { addon_running(false).is_empty() } - ended
+    log.holds("the rest was half a minute ($rest s)", rest > 25.0 && rest < 40.0, "rest=$rest")
+    let restart_cap = addon_look_or(mut a2, donor_pid, window, .None)
+    let restart_r = addon_call_or(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(restart_cap))]))
+    log.check_bool("and it starts again for the next question", !list_items(reach(restart_r, "regions")).is_empty(), true)
+
+    let rem_exp = 62.0 - (now_secs() - ended)
+    if rem_exp > 0.0 { sleep_secs(rem_exp) }
+    log.check_str("a picture of more than a minute is not read", addon_code(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(old_cap)), ("session", json_str("old"))])), "capture_expired")
+
+    // Repair broken add-on while old worker runs
+    let _ = addon_call_or(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a2, donor_pid, window, .None)))]))
+    let old_procs = addon_running(false)
+    let _ = write_text_file("$ADDON_PLACE/icons/model.json", "{}")
+    log.check_bool("a broken add-on does not count as installed", val_bool(addon_vision(mut counter, site_url, [], mine_env.clone()), "installed", true), false)
+    let rep = addon_vision(mut counter, site_url, ["install"], mine_env.clone())
+    log.holds("the installation repairs it", val_bool(rep, "mutation_performed", false) && addon_file_size("$ADDON_PLACE/icons/model.json") > 10, json_dumps(rep))
+    let after_rep = addon_call_or(mut a2, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a2, donor_pid, window, .None)))]))
+    let new_procs = addon_running(false)
+    log.holds("and the next question goes to the new program", !list_items(reach(after_rep, "regions")).is_empty() && new_procs != old_procs && new_procs.len() == 1, "")
+    let _ = a2.close()
+
+    let stop_env = env_with([("BLOOD_DRIVE_HOME", ADDON_HOME)])
+    let _ = run_capture(BLOOD_PROGRAM, ["stop"], "", .Some(stop_env))
+    let _ = addon_wait(mut log, "blood-drive stop ends the add-on", 5.0) { addon_running(true).is_empty() }
+
+    if Agent.blood(true, addon_home_env(site_url, mine_env.clone())) is .Ok(a3) {
+        let _ = addon_call_or(mut a3, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a3, donor_pid, window, .None)))]))
+        let _ = run_quiet("pkill", ["-9", "-x", "blood-drive"])
+        let _ = addon_wait(mut log, "the add-on does not outlive an app that dies", 5.0) { addon_running(true).is_empty() }
+        a3.kill()
+    }
+
+    // Tampered installed binary & missing card & removed folder
+    let orig_prog = std.sys.Fs.read("$ADDON_PLACE/blood-drive-vision") catch { std.sys.IoError { .. } => [] }
+    let _ = write_text_file("$ADDON_PLACE/blood-drive-vision", "#!/bin/sh\ntouch $ADDON_WORK/ran\n")
+    if Agent.blood(true, addon_home_env(site_url, mine_env.clone())) is .Ok(a4) {
+        let c_tamp = addon_code(mut a4, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a4, donor_pid, window, .None)))]))
+        log.holds(
+            "a program that somebody changed does not run",
+            c_tamp == "artifact_invalid" && a4.last_text.contains("blood-drive-vision has another size") && a4.last_text.contains("blood-drive vision install") && !(std.sys.Fs.exists("$ADDON_WORK/ran") ?? false),
+            "code=$c_tamp text=${a4.last_text}",
+        )
+        let flip = orig_prog.clone()
+        if flip.len() > 5000 { flip[5000] = flip[5000] ^ 1 }
+        let _ = write_bytes_file("$ADDON_PLACE/blood-drive-vision", flip)
+        log.check_str("nor does one with one other byte", addon_code(mut a4, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a4, donor_pid, window, .None)))])), "artifact_invalid")
+        let _ = write_bytes_file("$ADDON_PLACE/blood-drive-vision", orig_prog.clone())
+        let _ = try std.sys.Fs.rename("$ADDON_PLACE/card.json", "$ADDON_WORK/card")
+        log.check_str("nor does one without a card", addon_code(mut a4, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a4, donor_pid, window, .None)))])), "artifact_invalid")
+        let _ = try std.sys.Fs.rename("$ADDON_WORK/card", "$ADDON_PLACE/card.json")
+        let ok_back = addon_call_or(mut a4, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a4, donor_pid, window, .None)))]))
+        log.check_bool("the whole one runs again", !list_items(reach(ok_back, "regions")).is_empty(), true)
+
+        let running_pre = addon_running(false)
+        let _ = try std.sys.Fs.rename(ADDON_PLACE, "$ADDON_WORK/removed")
+        let c_rem = addon_code(mut a4, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a4, donor_pid, window, .None)))]))
+        log.holds("an add-on that the person removed answers no question, also while its program still runs", running_pre.len() == 1 && c_rem == "not_installed" && a4.last_text.contains("blood-drive vision install"), c_rem)
+        let _ = addon_wait(mut log, "the program of the removed add-on ends", 3.0) { addon_running(false).is_empty() }
+        let _ = try std.sys.Fs.rename("$ADDON_WORK/removed", ADDON_PLACE)
+        let ok_rest = addon_call_or(mut a4, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut a4, donor_pid, window, .None)))]))
+        log.holds("and it runs again when its folder is back", !list_items(reach(ok_rest, "regions")).is_empty() && addon_running(false).len() == 1, "")
+        let _ = a4.close()
+    }
+    addon_stop()
+
+    // 7. Offer changed during confirmation + malformed local archives
+    let stay_ino = addon_stat_inode("$ADDON_PLACE/blood-drive-vision")
+    let _ = write_text_file("$ADDON_PLACE/card.json", "{}")
+    if addon_order_start(mut counter, site_url, ["install"], .None, mine_env.clone()) is .Ok(ord_c) {
+        let _ = addon_wait(mut log, "the command shows the add-on and asks", 20.0) { ord_c.asks() }
+        let cm = obj_map(card)
+        cm.insert("license", json_str("another one"))
+        let _ = write_text_file(mycard, json_dumps_compact(obj_from_map(cm)))
+        ord_c.answer("yes\n")
+        let (st, got) = ord_c.end()
+        log.holds("a yes to an add-on that changed after the question installs nothing", st == 1 && val_str(got, "code") == "offer_changed" && addon_stat_inode("$ADDON_PLACE/blood-drive-vision") == stay_ino, json_dumps(got))
+    }
+    addon_stop()
+
+    let tree = "$ADDON_WORK/tree"
+    let _ = run_quiet("ditto", ["-x", "-k", zipped.clone(), tree.clone()])
+    let _ = write_text_file("$tree/icons/more", "more")
+    let extra_pack = addon_packed(card, tree, card)
+    let _ = try std.sys.Fs.remove("$tree/icons/more")
+    let _ = vm_symlink("/etc", "$tree/away")
+    let away_pack = addon_packed(card, tree, card)
+
+    let wrong_files = list_items(reach(card, "files"))
+    if !wrong_files.is_empty() {
+        let f0m = obj_map(wrong_files[0])
+        let z64 = ""
+        for _ in 0..64 { z64.push("0") }
+        f0m.insert("sha256", json_str(z64))
+        wrong_files[0] = obj_from_map(f0m)
+    }
+    let wrong_card_m = obj_map(card)
+    wrong_card_m.insert("files", json_list(wrong_files))
+    let wrong_card = obj_from_map(wrong_card_m)
+
+    let arch_flip = archive_bytes.clone()
+    if arch_flip.len() > 5000 { arch_flip[5000] = arch_flip[5000] ^ 1 }
+    let arch_cut = if archive_bytes.len() > 1000 { archive_bytes.slice(0, archive_bytes.len() - 1000) } else { [] }
+    let linux_card_m = obj_map(card)
+    linux_card_m.insert("target", json_str("linux-x86_64"))
+    let proto_card_m = obj_map(card)
+    proto_card_m.insert("protocol", json_i64(9))
+
+    let bad_archives: Vec<(str, Option<Vec<u8>>, std.json.Value, str)> = []
+    if extra_pack is .Ok((ed, ec)) { bad_archives.push(("an archive with a file that its card does not list", .Some(ed), ec, "artifact_invalid")) }
+    if away_pack is .Ok((ad, ac)) { bad_archives.push(("an archive with a link", .Some(ad), ac, "artifact_invalid")) }
+    bad_archives.push(("half an archive", .Some(arch_cut), card.clone(), "artifact_invalid"))
+    bad_archives.push(("one other byte", .Some(arch_flip), card.clone(), "artifact_invalid"))
+    bad_archives.push(("an archive with another file than its card says", .Some(archive_bytes.clone()), wrong_card, "artifact_invalid"))
+    bad_archives.push(("an add-on for another computer", .Some(archive_bytes.clone()), obj_from_map(linux_card_m), "unsupported_platform"))
+    bad_archives.push(("an add-on for another driver", .Some(archive_bytes.clone()), obj_from_map(proto_card_m), "incompatible_protocol"))
+    bad_archives.push(("no archive", .None, card.clone(), "artifact_missing"))
+
+    for ba in bad_archives {
+        let (what, maybe_data, one_card, code) = ba.clone()
+        let _ = try std.sys.Fs.remove(zipped)
+        if maybe_data is .Some(d) { let _ = write_bytes_file(zipped, d) }
+        let _ = write_text_file(mycard, json_dumps_compact(one_card))
+        let res = addon_vision(mut counter, site_url, ["install"], mine_env.clone())
+        log.check_str("$what is refused", val_str(res, "code"), code)
+        log.holds(
+            "$what: the old add-on stays, and nothing is left over",
+            addon_stat_inode("$ADDON_PLACE/blood-drive-vision") == stay_ino && addon_dir_sorted("$ADDON_HOME/add-ons") == ["perception"],
+            "",
+        )
+        addon_stop()
+    }
+
+    // 8. Fake failing workers
+    let fail_cases: Vec<(str, str, f64, u64)> = [
+        ("dead", "worker_launch_failed", 5.0, 0),
+        ("hello", "incompatible_protocol", 5.0, 0),
+        ("sad", "worker_launch_failed", 5.0, 0),
+        ("crash", "worker_crashed", 8.0, 2),
+        ("broken", "invalid_frame", 8.0, 2),
+        ("other", "invalid_frame", 8.0, 2),
+        ("outside", "invalid_frame", 8.0, 2),
+        ("endless", "invalid_frame", 25.0, 2),
+        ("refuses", "resource_limit_exceeded", 5.0, 1),
+        ("silent", "timeout", 33.0, 1),
+    ]
+    for fc in fail_cases {
+        let (kind, code, most, count) = fc.clone()
+        let _ = addon_install_fake(card, fake_shim, kind)
+        if Agent.blood(true, addon_home_env(site_url, [])) is .Ok(af) {
+            let pic = addon_look_or(mut af, donor_pid, window, .None)
+            let b_f = now_secs()
+            let got_c = addon_code(mut af, "parse_visual_regions", json_obj([("capture_id", json_str(pic))]))
+            let took_f = now_secs() - b_f
+            log.check_str("an add-on that fails ($kind) gives its code", got_c, code)
+            log.holds("$kind: in time ($took_f s), after $count questions", took_f < most && addon_asks() == count, "took=$took_f asks=${addon_asks()}")
+            let lw = addon_call_or(mut af, "list_windows", json_empty_obj())
+            log.check_bool("$kind: the app goes on", !list_items(reach(lw, "windows")).is_empty(), true)
+            if kind != "refuses" {
+                let _ = addon_wait(mut log, "$kind: no process is left", 5.0) { addon_running(true).is_empty() }
+            }
+            let _ = af.close()
+        }
+        addon_stop()
+    }
+
+    let _ = addon_install_fake(card, fake_shim, "crash_once")
+    if Agent.blood(true, addon_home_env(site_url, [])) is .Ok(aco) {
+        let r_co = addon_call_or(mut aco, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut aco, donor_pid, window, .None)))]))
+        let regs = list_items(reach(r_co, "regions"))
+        let txt0 = if regs.is_empty() { "" } else { val_str(regs[0], "text") }
+        log.holds("an add-on that ends once gets a second program, and the agent sees no failure", txt0 == "Fake" && addon_asks() == 2, "txt=$txt0 asks=${addon_asks()}")
+        let _ = aco.close()
+    }
+    addon_stop()
+
+    let _ = addon_install_fake(card, fake_shim, "rights")
+    if Agent.blood(true, addon_home_env(site_url, [])) is .Ok(ar) {
+        let _ = addon_call_or(mut ar, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut ar, donor_pid, window, .None)))]))
+        let cp = addon_call_or(mut ar, "check_permissions", json_empty_obj())
+        let rights = match parse_json_strict(read_text_or("$ADDON_PLACE/rights", "[]")) { .Ok(v) => v, .Err(_) => json_list([]) }
+        log.holds(
+            "the app has both permissions, and the add-on has none",
+            val_bool(cp, "accessibility", false) && val_bool(cp, "screen_recording", false) && json_eq(rights, json_list([json_bool(false), json_bool(false)])),
+            "cp=${json_dumps(cp)} rights=${json_dumps(rights)}",
+        )
+        let _ = ar.close()
+    }
+    addon_stop()
+
+    // 9. Hanging worker exits when app receives TERM, KILL, or stop
+    for kind in ["mute", "silent"] {
+        for way in ["TERM", "KILL", "stop"] {
+            let _ = addon_install_fake(card, fake_shim, kind)
+            if Agent.blood(true, addon_home_env(site_url, [])) is .Ok(ah) {
+                let pic = addon_look_or(mut ah, donor_pid, window, .None)
+                let _ = ah.start("parse_visual_regions", json_obj([("capture_id", json_str(pic))]))
+                let _ = addon_wait(mut log, "$kind: the add-on runs", 20.0) {
+                    if kind == "silent" { addon_asks() == 1 } else { !addon_running(false).is_empty() }
+                }
+                if way == "stop" {
+                    let senv = env_with([("BLOOD_DRIVE_HOME", ADDON_HOME)])
+                    let _ = run_capture(BLOOD_PROGRAM, ["stop"], "", .Some(senv))
+                } else {
+                    let pid_s = addon_app_pid()
+                    if !pid_s.is_empty() { let _ = run_quiet("kill", ["-$way", pid_s]) }
+                }
+                let _ = addon_wait(mut log, "$kind: the add-on ends with the app ($way)", 3.0) { addon_running(true).is_empty() }
+                log.holds("$kind: nothing is left after $way", addon_running(true).is_empty(), "")
+                ah.kill()
+            }
+            addon_stop()
+        }
+    }
+
+    // 10. Cancelled slow request & mute startup timeout
+    let _ = addon_install_fake(card, fake_shim, "slow")
+    if Agent.blood(true, addon_home_env(site_url, [])) is .Ok(aslow) {
+        let pic = addon_look_or(mut aslow, donor_pid, window, .None)
+        let _ = addon_call_or(mut aslow, "parse_visual_regions", json_obj([("capture_id", json_str(pic))]))
+        let num = match aslow.start("parse_visual_regions", json_obj([("capture_id", json_str(pic))])) { .Ok(n) => n, .Err(_) => 0 }
+        sleep_ms(500)
+        let b_c = now_secs()
+        let _ = aslow.cancel(num)
+        let cfg = addon_call_or(mut aslow, "get_config", json_empty_obj())
+        log.holds("a cancelled question frees the agent at once", val_str(cfg, "platform") == "macos" && (now_secs() - b_c) < 1.0, json_dumps(cfg))
+        let next_r = addon_call_or(mut aslow, "parse_visual_regions", json_obj([("capture_id", json_str(addon_look_or(mut aslow, donor_pid, window, .None)))]))
+        let regs = list_items(reach(next_r, "regions"))
+        let t0 = if regs.is_empty() { "" } else { val_str(regs[0], "text") }
+        log.check_str("and the next question gets its own answer", t0, "Fake")
+        let _ = aslow.close()
+    }
+    addon_stop()
+
+    let _ = addon_install_fake(card, fake_shim, "mute")
+    if Agent.blood(true, addon_home_env(site_url, [])) is .Ok(amute) {
+        let pic = addon_look_or(mut amute, donor_pid, window, .None)
+        let b_m = now_secs()
+        let c_m = addon_code(mut amute, "parse_visual_regions", json_obj([("capture_id", json_str(pic))]))
+        let took_m = now_secs() - b_m
+        log.holds("an add-on that never gets ready does not hold the agent for longer than 50 seconds", c_m == "timeout" && took_m > 48.0 && took_m < 54.0, "code=$c_m took=$took_m")
+        let _ = amute.close()
+    }
+}

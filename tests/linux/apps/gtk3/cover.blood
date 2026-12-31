@@ -1,0 +1,656 @@
+namespace gtk3_apps
+
+// Cover for Linux: foreground window holding keyboard focus while polling desktop state
+// (front_app, front_window, pointer, active_window) across X11, Sway, GNOME, and Wayland.
+// Mirrors tests/linux/apps/cover.py and tests/linux/guest/desk.py.
+
+pub struct DeskWin {
+    pub id: u64
+    pub pid: i64
+    pub app: str
+    pub title: str
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    pub shown: bool
+    pub focused: bool
+    pub above: bool
+}
+
+@derive(std.Json, Copy)
+priv struct SwayRect {
+    x: i64 = 0
+    y: i64 = 0
+    width: i64 = 0
+    height: i64 = 0
+}
+
+@derive(std.Json)
+priv struct SwayProps {
+    class: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct SwayNode {
+    id: u64 = 0
+    name: Option<str> = .None
+    app_id: Option<str> = .None
+    pid: Option<i64> = .None
+    window: Option<u64> = .None
+    window_properties: Option<SwayProps> = .None
+    rect: SwayRect = SwayRect {}
+    window_rect: SwayRect = SwayRect {}
+    visible: Option<bool> = .None
+    focused: bool = false
+    nodes: Vec<SwayNode> = []
+    floating_nodes: Vec<SwayNode> = []
+}
+
+@derive(std.Json)
+priv struct TellerWin {
+    sign: str = ""
+    x11: bool = false
+    number: Option<u64> = .None
+    pid: i64 = 0
+    app: Option<str> = .None
+    title: Option<str> = .None
+    place: Vec<i64> = []
+    shown: bool = false
+    focused: bool = false
+    above: bool = false
+}
+
+pub enum DeskKind {
+    X11Only,
+    Sway { sock: str },
+    Gnome { dbus: u64 },
+    PlainWayland,
+}
+
+pub struct DeskState {
+    pub kind: DeskKind
+    pub dpy: u64
+    pub root: u64
+    pub atoms: Map<str, u64>
+    pub runtime_dir: str
+}
+
+/// FNV-1a 32-bit hash with high bit set, matching `desk.py` / `kde.py:number`.
+pub fn wayland_window_id(sign: str) -> u64 {
+    let n: u64 = 0x811C9DC5u64
+    for b in std.bytes.of_str(sign) {
+        n = ((n ^ b.to_u64()) * 0x01000193u64) & 0xFFFFFFFFu64
+    }
+    n | (1u64 << 31)
+}
+
+priv fn desk_new() -> DeskState needs { Posix, Gio, X11, Callbacks } {
+    let _ = X11.set_error_handler(Callbacks.x11_ignore_error_fn().raw())
+    let dpy = X11.open_display(0)
+    let root = if dpy != 0 { X11.default_root_window(dpy) } else { 0 }
+    let wayland = env_get("WAYLAND_DISPLAY") ?? ""
+    let sway = env_get("SWAYSOCK") ?? ""
+    let xdg = env_get("XDG_CURRENT_DESKTOP") ?? ""
+    let rdir = env_get("XDG_RUNTIME_DIR") ?? ""
+    let kind = if !wayland.is_empty() {
+        if !sway.is_empty() {
+            DeskKind.Sway { sock: sway }
+        } else if xdg == "GNOME" {
+            let addr = env_get("DBUS_SESSION_BUS_ADDRESS") ?? ""
+            let err: u64 = 0
+            let bus = if !addr.is_empty() {
+                Gio.dbus_new_for_address_sync(
+                    cbytes(addr),
+                    G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+                    0,
+                    0,
+                    mut err,
+                )
+            } else {
+                0
+            }
+            if bus != 0 { DeskKind.Gnome { dbus: bus } } else { DeskKind.PlainWayland }
+        } else {
+            DeskKind.PlainWayland
+        }
+    } else {
+        DeskKind.X11Only
+    }
+    DeskState { kind: kind, dpy: dpy, root: root, atoms: Map.new(), runtime_dir: rdir }
+}
+
+priv fn desk_atom(mut ds: DeskState, name: str) -> u64 needs { X11 } {
+    if ds.atoms.lookup(name) is .Some(a) { return a }
+    if ds.dpy == 0 { return 0 }
+    let a = X11.intern_atom(ds.dpy, cbytes(name), 0)
+    ds.atoms.insert(name.clone(), a)
+    a
+}
+
+priv fn desk_prop_u32s(mut ds: DeskState, win: u64, name: str) -> Vec<u64> needs { X11, std.Unsafe } {
+    let out: Vec<u64> = []
+    if ds.dpy == 0 { return out }
+    let atom = desk_atom(mut ds, name)
+    let (atype, afmt, nitems, after, prop): (u64, i32, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let rc = X11.get_window_property(ds.dpy, win, atom, 0, 4096, 0, X_ANY_PROPERTY_TYPE, mut atype, mut afmt, mut nitems, mut after, mut prop)
+    if rc == 0 && prop != 0 {
+        if afmt == 32 {
+            // Xlib returns 32-bit properties as arrays of `unsigned long` (8 bytes on 64-bit Linux).
+            for i in 0..nitems {
+                out.push(raw_read_u64(prop, i * 8) & 0xFFFFFFFFu64)
+            }
+        }
+        let _ = X11.xfree(prop)
+    }
+    out
+}
+
+priv fn desk_prop_bytes(mut ds: DeskState, win: u64, name: str) -> Vec<u8> needs { X11, Posix } {
+    let out: Vec<u8> = []
+    if ds.dpy == 0 { return out }
+    let atom = desk_atom(mut ds, name)
+    let (atype, afmt, nitems, after, prop): (u64, i32, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let rc = X11.get_window_property(ds.dpy, win, atom, 0, 4096, 0, X_ANY_PROPERTY_TYPE, mut atype, mut afmt, mut nitems, mut after, mut prop)
+    if rc == 0 && prop != 0 {
+        if afmt == 8 && nitems > 0 {
+            let buf: Vec<u8> = Vec.filled(nitems, 0u8)
+            let _ = Posix.memcpy_out(mut buf, prop, nitems)
+            let _ = X11.xfree(prop)
+            return buf
+        }
+        let _ = X11.xfree(prop)
+    }
+    out
+}
+
+priv fn desk_prop_text(mut ds: DeskState, win: u64, name: str) -> str needs { X11, Posix } {
+    let b = desk_prop_bytes(mut ds, win, name)
+    if b.is_empty() { return "" }
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn desk_x11_outermost(ds: DeskState, win: u64) -> u64 needs { X11 } {
+    if ds.dpy == 0 { return win }
+    let cur = win
+    for _ in 0..32 {
+        let (r, parent, children, n): (u64, u64, u64, u32) = (0, 0, 0, 0)
+        if X11.query_tree(ds.dpy, cur, mut r, mut parent, mut children, mut n) == 0 { return cur }
+        if children != 0 { let _ = X11.xfree(children) }
+        if parent == 0 || parent == ds.root { return cur }
+        cur = parent
+    }
+    cur
+}
+
+priv fn desk_x11_about(mut ds: DeskState, id: u64) -> Option<DeskWin> needs { X11, Posix, std.Unsafe } {
+    if ds.dpy == 0 { return .None }
+    let (r, gx, gy, gw, gh, gbw, gdepth): (u64, i32, i32, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0, 0)
+    if X11.get_geometry(ds.dpy, id, mut r, mut gx, mut gy, mut gw, mut gh, mut gbw, mut gdepth) == 0 { return .None }
+    let (tx, ty, child): (i32, i32, u64) = (0, 0, 0)
+    if X11.translate_coordinates(ds.dpy, id, ds.root, 0, 0, mut tx, mut ty, mut child) == 0 { return .None }
+    let attrs: Vec<u64> = Vec.filled(20, 0u64)
+    if X11.get_window_attributes(ds.dpy, id, mut attrs) == 0 { return .None }
+    // map_state is at byte offset 92 -> attrs[11] high 32 bits
+    let map_state = ((attrs[11] >> 32) & 0xFFFFFFFFu64).to_i32()
+    let shown = map_state == X_IS_VIEWABLE
+    let pids = desk_prop_u32s(mut ds, id, "_NET_WM_PID")
+    let pid: i64 = if !pids.is_empty() { pids[0].to_i64() } else { 0 }
+    let ext = desk_prop_u32s(mut ds, id, "_GTK_FRAME_EXTENTS")
+    let (left, right, high, low): (i64, i64, i64, i64) = if ext.len() >= 4 {
+        (ext[0].to_i64(), ext[1].to_i64(), ext[2].to_i64(), ext[3].to_i64())
+    } else {
+        (0, 0, 0, 0)
+    }
+    let wm_class_bytes = desk_prop_bytes(mut ds, id, "WM_CLASS")
+    let app = ""
+    let parts: Vec<str> = []
+    let cur: Vec<u8> = []
+    for b in wm_class_bytes {
+        if b == 0u8 {
+            parts.push(std.text.from_utf8_lossy(cur))
+            cur = []
+        } else {
+            cur.push(b)
+        }
+    }
+    if !cur.is_empty() { parts.push(std.text.from_utf8_lossy(cur)) }
+    if parts.len() > 1 && !parts[1].is_empty() {
+        app = parts[1].clone()
+    } else if !parts.is_empty() {
+        app = parts[0].clone()
+    }
+    let title = desk_prop_text(mut ds, id, "_NET_WM_NAME")
+    if title.is_empty() { title = desk_prop_text(mut ds, id, "WM_NAME") }
+    .Some(DeskWin {
+        id: id,
+        pid: pid,
+        app: app,
+        title: title,
+        x: tx.to_i64() + left,
+        y: ty.to_i64() + high,
+        width: gw.to_i64() - left - right,
+        height: gh.to_i64() - high - low,
+        shown: shown,
+        focused: false,
+        above: false,
+    })
+}
+
+priv fn desk_x11_windows(mut ds: DeskState) -> Vec<DeskWin> needs { X11, Posix, std.Unsafe } {
+    if ds.dpy == 0 { return [] }
+    let order: Map<u64, u64> = Map.new()
+    let (r, parent, children, n): (u64, u64, u64, u32) = (0, 0, 0, 0)
+    if X11.query_tree(ds.dpy, ds.root, mut r, mut parent, mut children, mut n) != 0 && children != 0 {
+        for i in 0..n.to_u64() {
+            order.insert(raw_read_u64(children, i * 8), i)
+        }
+        let _ = X11.xfree(children)
+    }
+    let max_ord = order.len()
+    let clients = desk_prop_u32s(mut ds, ds.root, "_NET_CLIENT_LIST")
+    let pairs: Vec<(u64, DeskWin)> = []
+    for id in clients {
+        if desk_x11_about(mut ds, id) is .Some(w) {
+            let outer = desk_x11_outermost(ds, id)
+            let ord = order.lookup(outer) ?? max_ord
+            pairs.push((ord, w))
+        }
+    }
+    // Simple insertion sort by stacking order (small list of windows).
+    for i in 1..pairs.len() {
+        let j = i
+        while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+            let tmp = pairs[j - 1].clone()
+            pairs[j - 1] = pairs[j].clone()
+            pairs[j] = tmp
+            j -= 1
+        }
+    }
+    let out: Vec<DeskWin> = []
+    for p in pairs { out.push(p.1.clone()) }
+    out
+}
+
+priv fn desk_x11_active(mut ds: DeskState) -> u64 needs { X11, std.Unsafe } {
+    let ids = desk_prop_u32s(mut ds, ds.root, "_NET_ACTIVE_WINDOW")
+    if !ids.is_empty() { ids[0] } else { 0 }
+}
+
+priv fn desk_x11_pointer(ds: DeskState) -> (i64, i64) needs { X11 } {
+    if ds.dpy == 0 { return (0, 0) }
+    let (rr, cr, rx, ry, wx, wy, mask): (u64, u64, i32, i32, i32, i32, u32) = (0, 0, 0, 0, 0, 0, 0)
+    if X11.query_pointer(ds.dpy, ds.root, mut rr, mut cr, mut rx, mut ry, mut wx, mut wy, mut mask) != 0 {
+        return (rx.to_i64(), ry.to_i64())
+    }
+    (0, 0)
+}
+
+priv fn sway_read_all(fd: i32, need: u64) -> Vec<u8> needs { Posix } {
+    let out: Vec<u8> = Vec.with_capacity(need)
+    let tmp: Vec<u8> = Vec.filled(4096, 0u8)
+    while out.len() < need {
+        let want = std.num.min(need - out.len(), tmp.len())
+        let got = Posix.recv(fd, mut tmp, want, 0)
+        if got <= 0 { break }
+        for i in 0..got.to_u64() { out.push(tmp[i]) }
+    }
+    out
+}
+
+priv fn sway_walk(node: SwayNode, mut out: Vec<DeskWin>) {
+    for c in node.nodes { sway_walk(c, mut out) }
+    for c in node.floating_nodes { sway_walk(c, mut out) }
+    if node.pid is .Some(pid) {
+        if pid > 0 && node.nodes.is_empty() {
+            let at = node.rect
+            let inside = node.window_rect
+            let (w, h) = if inside.width != 0 { (inside.width, inside.height) } else { (at.width, at.height) }
+            let app = if node.app_id is .Some(a) {
+                a.clone()
+            } else if node.window_properties is .Some(wp) {
+                if wp.class is .Some(c) { c.clone() } else { "" }
+            } else {
+                ""
+            }
+            let title = if node.name is .Some(n) { n.clone() } else { "" }
+            let wid = if node.window is .Some(xw) { if xw != 0 { xw } else { (1u64 << 31) | node.id } } else { (1u64 << 31) | node.id }
+            out.push(DeskWin {
+                id: wid,
+                pid: pid,
+                app: app,
+                title: title,
+                x: at.x + inside.x,
+                y: at.y + inside.y,
+                width: w,
+                height: h,
+                shown: node.visible ?? false,
+                focused: node.focused,
+                above: false,
+            })
+        }
+    }
+}
+
+priv fn desk_sway_windows(sock_path: str) -> Vec<DeskWin> needs { Posix } {
+    // AF_UNIX = 1, SOCK_STREAM = 1
+    let fd = Posix.socket(1, 1, 0)
+    if fd < 0 { return [] }
+    let addr = std.bytes.Bytes.new()
+    addr.push_u16_le(1u16)
+    addr.push_str(sock_path)
+    addr.push_byte(0u8)
+    let addr_v = addr.view_of()
+    if Posix.connect(fd, addr_v, addr_v.len().to_u32()) < 0 {
+        let _ = Posix.close(fd)
+        return []
+    }
+    let req = std.bytes.Bytes.new()
+    req.push_str("i3-ipc")
+    req.push_u32_le(0u32)
+    req.push_u32_le(4u32)
+    let rv = req.view_of()
+    let _ = Posix.send(fd, rv, rv.len(), 0)
+    let hdr = sway_read_all(fd, 14)
+    if hdr.len() < 14 {
+        let _ = Posix.close(fd)
+        return []
+    }
+    let sz = hdr[6].to_u64() | (hdr[7].to_u64() << 8) | (hdr[8].to_u64() << 16) | (hdr[9].to_u64() << 24)
+    let body = sway_read_all(fd, sz)
+    let _ = Posix.close(fd)
+    let json = std.text.from_utf8_lossy(body)
+    let root = std.json.decode<SwayNode>(json) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<DeskWin> = []
+    sway_walk(root, mut out)
+    out
+}
+
+priv fn gnome_dbus_ask(bus: u64, js: str) -> str needs { GLib, Gio, Posix } {
+    let s = GLib.variant_new_string(cbytes(js))
+    let tup = GLib.variant_new_tuple([s], 1)
+    let err: u64 = 0
+    let reply = Gio.dbus_call_sync(
+        bus,
+        cbytes("org.gnome.Shell"),
+        cbytes("/test/witness"),
+        cbytes("test.witness"),
+        cbytes("Run"),
+        tup,
+        0,
+        0,
+        8000,
+        0,
+        mut err,
+    )
+    if err != 0 { GLib.error_free(err) }
+    if reply == 0 { return "" }
+    let child = GLib.variant_get_child_value(reply, 0)
+    let out = if child != 0 { cstr_read(GLib.variant_get_string(child, 0)) } else { "" }
+    if child != 0 { GLib.variant_unref(child) }
+    GLib.variant_unref(reply)
+    out
+}
+
+priv fn desk_gnome_windows(mut ds: DeskState, bus: u64) -> Vec<DeskWin> needs { GLib, Gio, X11, Posix, std.Unsafe } {
+    let own = desk_x11_windows(mut ds)
+    let raw = gnome_dbus_ask(bus, "return all();")
+    let told = std.json.decode<Vec<TellerWin>>(raw) catch { std.json.Bad { .. } => return own }
+    let used: Vec<bool> = Vec.filled(own.len(), false)
+    let out: Vec<DeskWin> = []
+    for one in told {
+        if one.x11 {
+            let ttitle = one.title ?? ""
+            for i in 0..own.len() {
+                if used[i] { continue }
+                let w = own[i]
+                let num_ok = if one.number is .Some(n) { n == w.id } else { true }
+                if w.pid == one.pid && w.title == ttitle && num_ok {
+                    used[i] = true
+                    out.push(DeskWin {
+                        id: w.id,
+                        pid: w.pid,
+                        app: w.app.clone(),
+                        title: w.title.clone(),
+                        x: w.x,
+                        y: w.y,
+                        width: w.width,
+                        height: w.height,
+                        shown: one.shown,
+                        focused: one.focused,
+                        above: one.above,
+                    })
+                    break
+                }
+            }
+        } else {
+            let (px, py, pw, ph): (i64, i64, i64, i64) = if one.place.len() >= 4 {
+                (one.place[0], one.place[1], one.place[2], one.place[3])
+            } else {
+                (0, 0, 0, 0)
+            }
+            let app = if one.app is .Some(a) { a.clone() } else { "" }
+            let title = if one.title is .Some(t) { t.clone() } else { "" }
+            out.push(DeskWin {
+                id: wayland_window_id(one.sign),
+                pid: one.pid,
+                app: app,
+                title: title,
+                x: px,
+                y: py,
+                width: pw,
+                height: ph,
+                shown: one.shown,
+                focused: one.focused,
+                above: one.above,
+            })
+        }
+    }
+    out
+}
+
+priv fn desk_gnome_pointer(bus: u64) -> (i64, i64) needs { GLib, Gio, Posix } {
+    let raw = gnome_dbus_ask(bus, "return global.get_pointer().slice(0, 2);")
+    let coords = std.json.decode<Vec<i64>>(raw) catch { std.json.Bad { .. } => return (0, 0) }
+    if coords.len() >= 2 { (coords[0], coords[1]) } else { (0, 0) }
+}
+
+/// Snapshots `(top_window, pointer, active_id)` matching `cover.py:look`.
+priv fn desk_snapshot(mut ds: DeskState) -> (Option<DeskWin>, (i64, i64), u64) needs { GLib, Gio, X11, Posix, std.Unsafe } {
+    match ds.kind {
+        .X11Only => {
+            let wins = desk_x11_windows(mut ds)
+            let active = desk_x11_active(mut ds)
+            let above_atom = desk_atom(mut ds, "_NET_WM_STATE_ABOVE")
+            let top: Option<DeskWin> = .None
+            let i = wins.len()
+            while i > 0 {
+                i -= 1
+                let w = wins[i]
+                if !w.shown { continue }
+                let states = desk_prop_u32s(mut ds, w.id, "_NET_WM_STATE")
+                if w.id == active || !states.contains(above_atom) {
+                    top = .Some(w.clone())
+                    break
+                }
+            }
+            (top, desk_x11_pointer(ds), active)
+        },
+        .Sway { sock } => {
+            let wins = desk_sway_windows(sock)
+            let shown: Vec<DeskWin> = []
+            let mine: Option<DeskWin> = .None
+            let active: u64 = 0
+            for w in wins {
+                if w.focused && active == 0 { active = w.id }
+                if w.shown {
+                    if w.focused && mine.is_none() { mine = .Some(w.clone()) }
+                    shown.push(w.clone())
+                }
+            }
+            let top: Option<DeskWin> = if mine is .Some(m) {
+                let found: Option<DeskWin> = .None
+                let i = shown.len()
+                while i > 0 {
+                    i -= 1
+                    let w = shown[i]
+                    let ox = w.x < m.x + m.width && m.x < w.x + w.width
+                    let oy = w.y < m.y + m.height && m.y < w.y + w.height
+                    if ox && oy {
+                        found = .Some(w.clone())
+                        break
+                    }
+                }
+                found
+            } else if !shown.is_empty() {
+                .Some(shown[shown.len() - 1].clone())
+            } else {
+                .None
+            }
+            (top, (0, 0), active)
+        },
+        .Gnome { dbus } => {
+            let wins = desk_gnome_windows(mut ds, dbus)
+            let active: u64 = 0
+            for w in wins {
+                if w.focused && active == 0 { active = w.id }
+            }
+            let top: Option<DeskWin> = .None
+            let i = wins.len()
+            while i > 0 {
+                i -= 1
+                let w = wins[i]
+                if w.shown && (w.focused || !w.above) {
+                    top = .Some(w.clone())
+                    break
+                }
+            }
+            (top, desk_gnome_pointer(dbus), active)
+        },
+        .PlainWayland => {
+            let wins = desk_x11_windows(mut ds)
+            let active = desk_x11_active(mut ds)
+            let top: Option<DeskWin> = .None
+            for w in wins {
+                if w.id == active { top = .Some(w.clone()); break }
+            }
+            (top, (0, 0), active)
+        },
+    }
+}
+
+@derive(Copy)
+pub struct CoverLast {
+    pub has_last: bool = false
+    pub app_pid: Option<i64> = .None
+    pub win_id: Option<u64> = .None
+    pub ptr_x: i64 = 0
+    pub ptr_y: i64 = 0
+    pub active: u64 = 0
+}
+
+pub struct CoverState {
+    pub kit_box: u64
+    pub desk: DeskState
+    pub last: CoverLast
+}
+
+pub fn run_cover(args: Vec<str>) -> u8 needs { Posix, GLib, Gio, GObject, Atk, Gdk, Gtk, X11, Callbacks, std.Unsafe } {
+    let defaults = common_flags("Cover", 800.0, 640.0, 180.0, 130.0)
+    let parsed = parse_flags(args, defaults, ["quiet"], false) catch {
+        FlagError { message } => {
+            write_stderr("$message\n")
+            return 2
+        }
+    }
+    let title = parsed.get_str("title")
+    let (sw, sh) = parsed.get_pair("size")
+    let (ax, ay) = parsed.get_pair("at")
+    let quiet = parsed.get_bool("quiet")
+
+    Gtk.init(0, 0)
+    let kit_box = kit_new(Log.new(parsed.get_str("log"), title))
+    let desk = desk_new()
+    let w = Gtk.window_new(GTK_WINDOW_TOPLEVEL)
+    Gtk.window_set_title(w, cbytes(title))
+    Gtk.window_set_default_size(w, sw.to_i32(), sh.to_i32())
+    Gtk.window_move(w, ax.to_i32(), ay.to_i32())
+    Gtk.window_set_focus_on_map(w, if !quiet { 1 } else { 0 })
+    let _ = sig_connect(w, "destroy", Callbacks.main_quit_fn().raw(), 0)
+
+    let text = Gtk.text_view_new()
+    let _ = kit_name(kit_box, text, "cover-text", "Cover text")
+    apply_css(text, "textview text { background: #d9e6ff; color: black }")
+    kit_watch(kit_box, text, .TextViewText)
+
+    let area = Gtk.scrolled_window_new(0, 0)
+    Gtk.container_add(area, text)
+    Gtk.container_add(w, area)
+
+    kit_opened(kit_box, w)
+    Gtk.widget_show_all(w)
+    Gtk.widget_grab_focus(text)
+    if !quiet { Gtk.window_present(w) }
+    let disp = Gtk.widget_get_display(w)
+    if disp != 0 { Gdk.display_sync(disp) }
+
+    let ready_fields = kit_window_of(w)
+    ready_fields.push(("frame", .IntList(kit_frame(w))))
+    kit_log_note(kit_box, "app", "ready", ready_fields)
+
+    let st = CoverState { kit_box: kit_box, desk: desk, last: CoverLast {} }
+    let st_box = std.hot.box_new(move st)
+    let xdg = env_get("XDG_CURRENT_DESKTOP") ?? ""
+    let interval: u32 = if xdg == "COSMIC" { 300 } else { 20 }
+    let _ = GLib.timeout_add(interval, Callbacks.cover_look_fn().raw(), st_box)
+    Gtk.main()
+    0
+}
+
+@c_fn("app_cover_look")
+fn app_cover_look(st_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, Gio, X11, Gtk } {
+            let snap = std.hot.try_with_box_mut<CoverState, Option<(u64, Option<DeskWin>, (i64, i64), u64, CoverLast)>>(st_box, { mut st =>
+                let (top, ptr, act) = desk_snapshot(mut st.desk)
+                let old = st.last
+                let new_app_pid: Option<i64> = if top is .Some(t) { Option<i64>.Some(t.pid) } else { Option<i64>.None }
+                let new_win_id: Option<u64> = if top is .Some(t) { Option<u64>.Some(t.id) } else { Option<u64>.None }
+                st.last = CoverLast {
+                    has_last: true,
+                    app_pid: new_app_pid,
+                    win_id: new_win_id,
+                    ptr_x: ptr.0,
+                    ptr_y: ptr.1,
+                    active: act,
+                }
+                .Some((st.kit_box, top, ptr, act, old))
+            }) ?? .None
+            let .Some((kit_box, top, ptr, act, old)) = snap else { return 1 }
+            let now_pid: Option<i64> = if top is .Some(t) { Option<i64>.Some(t.pid) } else { Option<i64>.None }
+            let now_wid: Option<u64> = if top is .Some(t) { Option<u64>.Some(t.id) } else { Option<u64>.None }
+            let app_val = if top is .Some(t) { LogVal.FrontApp { name: t.app.clone(), pid: t.pid } } else { LogVal.Null }
+            let win_val = if top is .Some(t) {
+                LogVal.FrontWindow { window_id: t.id, pid: t.pid, title: t.title.clone(), frame: [t.x, t.y, t.width, t.height] }
+            } else {
+                LogVal.Null
+            }
+            if !old.has_last || now_pid != old.app_pid {
+                kit_log_note(kit_box, "desk", "front_app", [("front_app", app_val)])
+            }
+            if !old.has_last || now_wid != old.win_id {
+                kit_log_note(kit_box, "desk", "front_window", [("front_window", win_val)])
+            }
+            if !old.has_last || ptr.0 != old.ptr_x || ptr.1 != old.ptr_y {
+                kit_log_note(kit_box, "desk", "pointer", [("screen_x", .Int(ptr.0)), ("screen_y", .Int(ptr.1))])
+            }
+            if !old.has_last || act != old.active {
+                kit_log_note(kit_box, "desk", "active_window", [("window_id", .Int(act.to_i64()))])
+            }
+        }
+    }
+    1
+}
+
+@c_fn("app_kde_dbus_filter")
+fn app_kde_dbus_filter(_bus: u64, msg: u64, _incoming: i32, _data: u64) -> u64 { msg }

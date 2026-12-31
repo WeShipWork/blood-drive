@@ -1,0 +1,308 @@
+namespace drive
+
+// How a part of a window scrolls on Linux, and how Blood Drive knows that it did. Lines go out as turns of the wheel from the agent's own
+// pointer, so a covered window scrolls and the person's pointer stays. Which button is which direction follows Cua Driver 0.85 (MIT,
+// Copyright (c) 2025 Cua AI, Inc.; platform-linux/src/input). Pages of GTK go through the scroll bar, which takes the exact place.
+
+/// One part that this scroll can move. `most` and `least` are the ends of its scroll bar.
+struct RollStep { n: A11yNode, bar: Option<A11yNode> = .None, least: f64 = 0.0, most: f64 = 0.0, first: Option<A11yNode> = .None, last: Option<A11yNode> = .None, pin: Option<A11yNode> = .None }
+
+/// How far a part is: the number of its scroll bar, and the points that its content went up or to the left. The number counts rows in
+/// some lists.
+@derive(Copy, Eq)
+struct RollSpot { bar: Option<f64> = .None, points: Option<f64> = .None }
+
+/// The parts around the point, from the inside to the outside, and how far each was before the scroll.
+/// `many` says that more turns went out after the first one, which a busy app works through later than it answers. `late` says that the
+/// app was not through with them when the wait for it ended.
+struct RollTrail { roll: Roll, seat: LinuxSeat, steps: Vec<RollStep> = [], was: Vec<RollSpot> = [], kit: str = "", whole: bool = false, pid: i32 = 0, since: u64 = 0, seen: Option<Rolled> = .None, many: bool = false, late: bool = false }
+
+/// How long nothing may move before the reply says so, and how long the turn itself waits for the first move.
+const ROLL_WAIT_NS: u64 = 400_000_000
+const ROLL_LOOK_NS: u64 = 200_000_000
+/// A smooth scroll goes on for less than this after its turn.
+const ROLL_REST_NS: u64 = 700_000_000
+/// How far one turn of the wheel goes where nothing tells it, in points: three lines of text.
+const ROLL_NOTCH: f64 = 55.0
+/// How many turns go out before Blood Drive looks whether the end is reached.
+const ROLL_GROUP: u64 = 40
+/// How long the way of a group of turns may take. A page on a busy computer stood still in the middle of that way for longer than the
+/// usual rest, and the reply then held a part of the way and no word about the end.
+const ROLL_FOLLOW_NS: u64 = 4_000_000_000
+/// How many looks in a row must agree after such a group, 50 ms apart, before the part counts as at rest.
+const ROLL_MANY_LOOKS: u64 = 6
+
+/// Turns the wheel over a part of a window of Linux, and says what moved.
+pub fn roll_on_linux(d: Desk, c: Caller, mut t: Aim, way: Way, r: Roll, bare: bool) -> Done needs { World } fails { Refused } {
+    let seat = System.seat()
+    // On the desktop, the window under the point tells what moved.
+    let host: Option<Window> = if t.desktop { window_under(t.at) } else { t.window.clone() }
+    let map = RollMap {}
+    let trail = RollTrail { roll: r, seat: seat.clone() }
+    let mine: Option<u64> = .None
+    let size = 0.0f64
+    if host is .Some(w) {
+        let _ = trail.read(w, mut map)
+        let shown = Rect { x: 0.0, y: 0.0, width: w.frame.width, height: w.frame.height }
+        size = r.size(shown)
+        let here = Point { x: t.at.x - w.frame.x, y: t.at.y - w.frame.y }
+        let start: Option<u64> = .None
+        if t.row is .Some(row) {
+            if System.control(row.el) is .Some(one) { start = map.nodes.find_index({ n => n.at == one.node.at }) }
+        } else if bare { if map.main(shown) is .Some(part) { start = .Some(map.parts[part].at) } } else { start = map.at(here) }
+        let around: Vec<u64> = if start is .Some(node) { map.around(node) } else { [] }
+        for part in around { trail.steps.push(map.step(part, trail)) }
+        if !around.is_empty() { size = r.size(trail.steps[0].n.frame().shared(shown)) }
+        if (bare || t.row.is_some()) && !around.is_empty() {
+            mine = .Some(0)
+            let p = map.open_point(around[0], shown, if t.row.is_some() && t.placed { .Some(here) } else { .None })
+            t.at = Point { x: p.x + w.frame.x, y: p.y + w.frame.y }
+        }
+    }
+    if bare && mine.is_none() { fail Refused { reply: refuse("nothing_to_scroll", "Window ${t.id} shows no part that scrolls ${r.word()}.", "Read the window, and scroll at a point with x and y.") } }
+    if t.row is .Some(row) { if mine.is_none() && !t.placed { fail no_spot(t, "${row.role} \"${row.name}\"") } }
+    let done = Done { effect: .Unverifiable, route: if way == .Behind { .Events } else { .Global }, foreground: way == .InFront, summary: "" }
+    if mine is .Some(at) { if trail.steps[at].bar.is_some() && trail.is_out(at) { r.stays(mut done, trail.name(at), trail.steps.len() > 1); return done } }
+    let exact = r.pages && way != .Pointer && !trail.steps.is_empty() && trail.in_points() && trail.steps[0].bar.is_some()
+    if exact { done.route = .Accessibility }
+    let goal = page_of(size) * r.amount.to_f64()
+    d.lead(t, .Scroll, 30.0 * r.amount.to_f64() + 200.0, 15.0)
+    let of_x11 = match host { .Some(w) => !is_land(w.id), .None => false }
+    let sent = d.act_on(seat, t, way, !exact) { mut x => try {
+        if of_x11 { x.notch = 10.0 }
+        trail.begin(d.with({ mut st => st.others_on(t.caller, t.pid, std.sys.Clock.now() - std.num.min(std.sys.Clock.now(), ROLL_REST_NS), std.sys.Clock.now()) }))
+        if exact { trail.pull(goal)? } else if r.pages { trail.pages(mut x, t, way, goal) { d.over(c) }? } else { x.turn(t, way, r.button(), r.amount.to_u64())? }
+        trail.seen = trail.settled(ROLL_LOOK_NS, 8)
+        true
+    } }?
+    let turned = if exact { "Moved the scroll bar of ${trail.name(0)} ${r.word()} by ${r.much(r.amount)}" } else { "Turned the wheel ${r.word()} by ${r.much(r.amount)} over ${t.who()}" }
+    let moved = trail.moved(d, t)
+    let look = RollLook { turned, moved, behind: way == .Behind, inside: trail.steps.len() > 1 }
+    let step: Option<u64> = match moved { .Some(m) => .Some(m.step), .None => if trail.steps.is_empty() { .None } else { .Some(0) } }
+    if step is .Some(at) { look.name = trail.name(at); look.bar = trail.steps[at].bar.is_some(); look.out = moved.is_none() && trail.is_out(at) }
+    r.tell(mut done, look)
+    if trail.late { if moved is .Some(m) { if !m.out && !m.against && !m.shared { done.hint = "${trail.name(m.step)} had not gone the whole way ${ROLL_FOLLOW_NS / 1_000_000_000} seconds after the turns of the wheel, and it is not at its end. It can still move. Read the window before you scroll again." } } }
+    if t.desktop && host.is_none() { done.hint = "Nobody tells what lies under this point, so Blood Drive cannot say whether it moved. Look at a new picture with get_desktop_state." }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// The window that takes a click at a point of the screen.
+priv fn window_under(at: Point) -> Option<Window> needs { System } {
+    for w in System.windows() catch { Refused { .. } => return .None } { if w.visible && w.placed && w.layer >= 0 && w.frame.has(at) { return .Some(w.clone()) } }
+    .None
+}
+
+/// The button of the mouse that is the wheel in this direction.
+pub fn Roll.button(r: Roll) -> u8 { if r.upright { if r.ahead { 5 } else { 4 } } else if r.ahead { 7 } else { 6 } }
+
+priv fn XWire.turn(mut x: XWire, t: Aim, way: Way, button: u8, count: u64) needs { Wires } fails { WireFault } {
+    if way != .Behind { x.wheel_as_person(t.at.x.to_i64(), t.at.y.to_i64(), button, count)?; return }
+    let w = x.window_at(t.id)?
+    let at = t.inside()
+    x.wheel(w, at.x.to_i64(), at.y.to_i64(), button, count)?
+}
+
+/// Reads the window and finds its parts that scroll. An app without elements leaves both empty.
+priv fn RollTrail.read(mut t: RollTrail, w: Window, mut map: RollMap) -> bool needs { Wires } {
+    t.pid = w.pid
+    let (r, seat) = (t.roll, t.seat.clone())
+    let x = XWire.open(seat) catch { WireFault { .. } => return false }
+    defer { x.close() }
+    let pane = x.window_at(w.id) catch { WireFault { .. } => return false }
+    ask_control(seat) { mut b => try {
+        let start = b.window_node(pane)?
+        let nodes = b.read_window(start, pane, A11yWish { most: 8000, until: std.sys.Clock.now() + 2_000_000_000, menus: false }, 500)?.nodes
+        if nodes.is_empty() { return .Ok(false) }
+        t.kit = b.toolkit(nodes[0])?
+        t.whole = t.kit == "GTK" && counts_whole(b.toolkit_version(nodes[0])?)
+        b.read_facts(mut nodes, [i for i in 0..nodes.len() if nodes[i].is_bar(r)])?
+        map = roll_map(nodes, r, t.kit == "Qt")
+        true
+    } } ?? false
+}
+
+/// Whether the greatest number of a scroll bar is the whole length of the content in this version of GTK 4. The bar stops one view before
+/// that. Since 4.22 the number is the place where it stops.
+pub fn counts_whole(version: str) -> bool {
+    let part = version.split(".")
+    part.len() > 1 && part[0] == "4" && (std.num.parse_i64(part[1]) ?? 99) < 22
+}
+
+/// One part with all that tells how far it is.
+priv fn RollMap.step(m: RollMap, part: u64, t: RollTrail) -> RollStep {
+    let p = m.parts[part]
+    let of: Option<u64> = if p.bar.is_some() && t.in_points() { .None } else { m.pin(part, t.roll) }
+    let s = RollStep { n: m.nodes[p.at].clone() }
+    if p.bar is .Some(i) { s.bar = .Some(m.nodes[i].clone()); s.least = std.num.parse_f64(m.nodes[i].least) ?? 0.0; s.most = std.num.parse_f64(m.nodes[i].most) ?? 0.0 }
+    if t.whole { s.most = std.f64.max(s.most - t.roll.size(s.n.frame()), s.least) }
+    if p.first is .Some(i) { s.first = .Some(m.nodes[i].clone()) }
+    if p.last is .Some(i) { s.last = .Some(m.nodes[i].clone()) }
+    if of is .Some(i) { s.pin = .Some(m.nodes[i].clone()) }
+    s
+}
+
+priv fn RollTrail.name(t: RollTrail, at: u64) -> str {
+    let n = t.steps[at].n.clone()
+    if n.name.trim().is_empty() { if n.role == "generic" || n.role == "filler" { "the scroll area" } else { n.role.clone() } } else { "${if n.role == "filler" { "scroll area" } else { n.role }} \"${short_text(n.name)}\"" }
+}
+
+/// Where each part is now.
+priv fn RollTrail.look(t: RollTrail) -> Vec<RollSpot> needs { Wires } {
+    let out: Vec<RollSpot> = []
+    let _ = ask_control(t.seat) { mut b => try {
+        for s in t.steps {
+            let spot = RollSpot {}
+            if s.bar is .Some(bar) { spot.bar = .Some(b.number_of(bar, "CurrentValue")?); if t.in_points() { spot.points = spot.bar } }
+            if s.pin is .Some(pin) {
+                let (now, box) = (b.look_again(pin)?, b.look_again(s.n)?)
+                if now is .Some(n) { if box is .Some(f) { spot.points = .Some(t.roll.start(f.frame()) - t.roll.start(n.frame())) } }
+            }
+            out.push(spot)
+        }
+        true
+    } } ?? false
+    while out.len() < t.steps.len() { out.push(RollSpot {}) }
+    out
+}
+
+/// Whether the scroll bars of this app count in points, as those of GTK do.
+priv fn RollTrail.in_points(t: RollTrail) -> bool { std.text.lower(t.kit) == "gtk" }
+
+/// Reads the state again right before the scroll: another agent can have scrolled here while this call waited for its turn. `busy` says
+/// that one did a moment ago, and then a smooth scroll of it comes to its end first.
+priv fn RollTrail.begin(mut t: RollTrail, busy: bool) needs { Wires } {
+    let now = t.look()
+    t.was = if busy { t.at_rest(now, 10) } else { now }
+    t.since = std.sys.Clock.now()
+}
+
+/// The part that is somewhere else now. One that moved the way of the wheel comes before one that moved against it.
+priv fn RollTrail.change(t: RollTrail, now: Vec<RollSpot>) -> Option<Rolled> {
+    let all: Vec<Rolled> = []
+    for i in 0..t.steps.len() {
+        if i >= t.was.len() || i >= now.len() { break }
+        let (a, b) = (t.was[i], now[i])
+        let by = match (a.points, b.points) { (.Some(from), .Some(to)) => to - from, _ => 0.0 }
+        let went = match (a.bar, b.bar) { (.Some(from), .Some(to)) => to - from, _ => by }
+        if went.abs() >= 0.5 { all.push(Rolled { step: i, by, against: (went > 0.0) != t.roll.ahead }) } else if a.bar.is_none() && a.points.is_some() && b.points.is_none() {
+            // A long list throws the rows away that go out of sight.
+            all.push(Rolled { step: i, by: 0.0 })
+        }
+    }
+    for m in all { if !m.against { return .Some(m) } }
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+/// Looks for a change until `wait` is over, and then until the part rests.
+priv fn RollTrail.settled(t: RollTrail, wait: u64, looks: u64) -> Option<Rolled> needs { Wires } {
+    if t.steps.is_empty() { return .None }
+    let until = std.sys.Clock.now() + wait
+    let now = t.look()
+    loop {
+        let good = match t.change(now) { .Some(m) => !m.against, .None => false }
+        if good || std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+        now = t.look()
+    }
+    if t.change(now).is_none() { return .None }
+    now = t.at_rest(now, looks)
+    let m = t.change(now) ?? return .None
+    .Some(Rolled { out: !m.against && t.is_out(m.step), ..m })
+}
+
+/// Looks again until the parts rest. Chromium tells accessibility about its places only every 150 milliseconds or so.
+priv fn RollTrail.at_rest(t: RollTrail, first: Vec<RollSpot>, looks: u64) -> Vec<RollSpot> needs { Wires } {
+    let last = first.clone()
+    let (still, need) = (0u64, if t.many { ROLL_MANY_LOOKS } else if t.steps.any({ s => s.bar.is_none() }) { 3u64 } else { 1u64 })
+    for _ in 0..looks {
+        std.sys.Clock.sleep(std.time.millis(50))
+        let now = t.look()
+        still = if now == last { still + 1 } else { 0 }
+        last = move now
+        if still >= need { break }
+    }
+    last
+}
+
+/// What this scroll moved. A change that comes only after the turn counts when no other agent had a turn on the app meanwhile.
+priv fn RollTrail.moved(t: RollTrail, d: Desk, aim: Aim) -> Option<Rolled> needs { Wires } {
+    let late = t.settled(ROLL_WAIT_NS, 20)
+    let now = std.sys.Clock.now()
+    if !d.with({ mut st => st.others_on(aim.caller, t.pid, t.since, now) }) { return late }
+    if t.seen is .Some(m) { return .Some(m) }
+    match late { .Some(m) => .Some(Rolled { shared: true, ..m }), .None => .None }
+}
+
+/// Whether a part stands at the end that the direction leads to.
+priv fn RollTrail.is_out(t: RollTrail, at: u64) -> bool needs { Wires } {
+    let (s, r) = (t.steps[at].clone(), t.roll)
+    ask_control(t.seat) { mut b => try {
+        if s.bar is .Some(bar) { let now = b.number_of(bar, "CurrentValue")?; return .Ok(if r.ahead { now >= s.most - 0.5 } else { now <= s.least + 0.5 }) }
+        let box = (b.look_again(s.n)? ?? return .Ok(false)).frame()
+        let end = (if r.ahead { s.last } else { s.first }) ?? return .Ok(false)
+        if b.look_again(end)? is .Some(now) { if !r.is_shown(now.frame(), box) { return .Ok(false) } }
+        // A page can add content when its end comes near, so its elements have the last word.
+        let nodes = b.read_tree(s.n.at, A11yWish { most: 8000, grain: s.n.grain, until: std.sys.Clock.now() + 1_000_000_000 })?.nodes
+        // Inside its own tree a part has no page around it.
+        if !nodes.is_empty() && !nodes[0].role.starts_with("document") { nodes[0].role = "document part" }
+        if s.n.kit == WEBKIT && s.n.role == PAGE_FRAME && s.n.place.len() == 4 && !nodes.is_empty() { nodes[0].place = [s.n.place[0] + s.n.shade_x, s.n.place[1] + s.n.shade_y, s.n.place[2], s.n.place[3]] }
+        let map = roll_map(nodes, r, t.kit == "Qt")
+        let p = map.part_at(0) ?? return .Ok(true)
+        let one = (if r.ahead { map.parts[p].last } else { map.parts[p].first }) ?? return .Ok(true)
+        r.is_shown(map.nodes[one].frame(), map.nodes[0].frame())
+    } } ?? false
+}
+
+/// Whether the end of an element that this direction leads to lies inside a part.
+priv fn Roll.is_shown(r: Roll, f: Rect, box: Rect) -> bool { if r.ahead { r.end(f) <= r.end(box) + ROLL_OVER } else { r.start(f) >= r.start(box) - ROLL_OVER } }
+
+/// Moves the scroll bar of the innermost part by so many points.
+priv fn RollTrail.pull(t: RollTrail, goal: f64) needs { Wires } fails { WireFault } {
+    let s = t.steps[0].clone()
+    let bar = s.bar ?? return
+    let from = t.was[0].bar ?? return
+    let _ = ask_control(t.seat) { mut b => try { b.set_number(bar, std.num.clamp(if t.roll.ahead { from + goal } else { from - goal }, s.least, s.most))?; true } }?
+}
+
+/// Turns the wheel until the content moved by `goal` points. The first turn tells how far one goes. `enough` ends it early.
+priv fn RollTrail.pages(mut t: RollTrail, mut x: XWire, aim: Aim, way: Way, goal: f64, enough: () -> bool from { enough }) needs { Wires } fails { WireFault } {
+    let button = t.roll.button()
+    x.turn(aim, way, button, 1)?
+    let first = t.settled(ROLL_LOOK_NS, 6)
+    let by = match first { .Some(m) => m.by.abs(), .None => 0.0 }
+    if first is .Some(m) { if m.out { return } } else if !t.steps.is_empty() { return }
+    let notch = if by >= 1.0 { by } else { ROLL_NOTCH }
+    let left = std.f64.max(((goal - notch) / notch).round(), 0.0).to_u64()
+    let sent: u64 = 0
+    while left > 0 && !enough() {
+        let some = std.num.min(left, ROLL_GROUP)
+        x.turn(aim, way, button, some)?
+        left -= some
+        sent += some
+        t.many = true
+        if left > 0 && !t.steps.is_empty() { std.sys.Clock.sleep(std.time.millis(60)); if t.is_out(0) { return } }
+    }
+    if t.many && !t.steps.is_empty() { t.follow(if by >= 1.0 { by * (sent + 1).to_f64() - by / 2.0 } else { 0.0 }) }
+}
+
+/// Waits until the app worked through the turns that came after the first one: the content moved by `want` points, or it rests at its
+/// end. Without `want`, where no part tells its way in points, the first move after the turns is the sign. `late` is set when neither
+/// came in time.
+priv fn RollTrail.follow(mut t: RollTrail, want: f64) needs { Wires } {
+    let until = std.sys.Clock.now() + ROLL_FOLLOW_NS
+    let (last, still) = (t.look(), 0u64)
+    let from = last.clone()
+    while std.sys.Clock.now() < until {
+        if t.change(last) is .Some(m) { if !m.against && want > 0.0 && m.by.abs() >= want { return } }
+        if want <= 0.0 && last != from { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let now = t.look()
+        still = if now == last { still + 1 } else { 0 }
+        last = move now
+        if still < ROLL_MANY_LOOKS { continue }
+        still = 0
+        if t.change(last) is .Some(m) { if t.is_out(m.step) { return } }
+    }
+    t.late = want > 0.0
+}

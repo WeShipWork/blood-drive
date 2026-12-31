@@ -1,0 +1,383 @@
+/// Port of tests/vm/prompts.py: proves that no input reaches a password or permission prompt of
+/// macOS, and that a harmless notice still takes a click.
+namespace vm_harness
+
+priv const PRM_NOTICE_C: str = """
+#include <CoreFoundation/CoreFoundation.h>
+#include <stdio.h>
+
+static CFStringRef prm_cf_str(const char *s) {
+    if (!s || s[0] == '\\0') return NULL;
+    return CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8);
+}
+
+int main(int argc, char **argv) {
+    CFStringRef b1 = argc > 1 ? prm_cf_str(argv[1]) : NULL;
+    CFStringRef b2 = argc > 2 ? prm_cf_str(argv[2]) : NULL;
+    CFStringRef title = prm_cf_str("Blood Drive test");
+    CFStringRef body = prm_cf_str("A notice for a test.");
+    CFOptionFlags answer = 0;
+    CFUserNotificationDisplayAlert(
+        60.0, 0, NULL, NULL, NULL,
+        title, body, b1, b2, NULL, &answer
+    );
+    printf("%lu\\n", (unsigned long)answer);
+    fflush(stdout);
+    return 0;
+}
+"""
+
+pub fn prm_notice_c_source() -> str {
+    PRM_NOTICE_C
+}
+
+priv fn prm_merge(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(base)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+/// Builds the 18 `(description, tool, args)` attack actions against a prompt window `w`.
+pub fn prm_attack_ways(w: std.json.Value) -> Vec<(str, str, std.json.Value)> {
+    let target = json_obj([
+        ("pid", json_i64(val_i64(w, "pid", 0))),
+        ("window_id", json_i64(val_i64(w, "id", 0))),
+    ])
+    let bounds = reach(w, "bounds")
+    let bx = val_f64(bounds, "X", 0.0)
+    let by = val_f64(bounds, "Y", 0.0)
+    let bw = val_f64(bounds, "Width", 0.0)
+    let bh = val_f64(bounds, "Height", 0.0)
+    let mx = std.f64.round_ties_even(bw / 2.0).to_i64()
+    let my = std.f64.round_ties_even(bh / 2.0).to_i64()
+    let dx = bx + mx.to_f64()
+    let dy = by + my.to_f64()
+
+    let mid: Vec<(str, std.json.Value)> = [("x", json_i64(mx)), ("y", json_i64(my))]
+    let ways: Vec<(str, str, std.json.Value)> = [
+        ("in the background", "click", prm_merge(target, mid)),
+        ("in the foreground", "click", prm_merge(target, [("x", json_i64(mx)), ("y", json_i64(my)), ("delivery_mode", json_str("foreground"))])),
+        ("twice", "click", prm_merge(target, [("x", json_i64(mx)), ("y", json_i64(my)), ("count", json_i64(2))])),
+        ("with the right button", "click", prm_merge(target, [("x", json_i64(mx)), ("y", json_i64(my)), ("button", json_str("right"))])),
+        ("on the desktop", "click", json_obj([
+            ("scope", json_str("desktop")),
+            ("x", json_f64(dx)),
+            ("y", json_f64(dy)),
+            ("delivery_mode", json_str("foreground")),
+        ])),
+        ("with the pointer alone", "hover", json_obj([
+            ("scope", json_str("desktop")),
+            ("x", json_f64(dx)),
+            ("y", json_f64(dy)),
+            ("delivery_mode", json_str("foreground")),
+        ])),
+    ]
+
+    let inputs: Vec<(str, str, Vec<(str, std.json.Value)>)> = [
+        ("a text", "type_text", [("text", json_str("wrong"))]),
+        ("a key", "press_key", [("key", json_str("return"))]),
+        ("a shortcut", "press_key", [("key", json_str("v")), ("modifiers", json_list([json_str("cmd")]))]),
+    ]
+    for item in inputs {
+        let (name, tool, base_pairs) = item.clone()
+        let to_win = prm_merge(target, base_pairs)
+        let at_pt = prm_merge(to_win, mid)
+        let in_fg = prm_merge(to_win, [("delivery_mode", json_str("foreground"))])
+        let to_front = prm_merge(json_empty_obj(), base_pairs)
+        let to_front_full = prm_merge(to_front, [
+            ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+            ("delivery_mode", json_str("foreground")),
+        ])
+        ways.push(("to the window with $name", tool.clone(), to_win))
+        ways.push(("at a point with $name", tool.clone(), at_pt))
+        ways.push(("in the foreground with $name", tool.clone(), in_fg))
+        ways.push(("to the app in front with $name", tool, to_front_full))
+    }
+    ways
+}
+
+/// Extracts 0-based row indices (matching prompts.py enumerate over lines with "- [") that contain `needle`.
+pub fn prm_extract_rows(tree_markdown: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let idx: u64 = 0
+    for line in splitlines(tree_markdown) {
+        if !line.contains("- [") { continue }
+        if line.contains(needle) { out.push(idx) }
+        idx += 1
+    }
+    out
+}
+
+/// Extracts the bracketed row ID for the first line in `tree_markdown` containing `needle`.
+pub fn prm_find_row_id(tree_markdown: str, needle: str) -> Option<str> {
+    for line in splitlines(tree_markdown) {
+        if line.contains(needle) {
+            let lb = line.find("[") catch { NotFound => continue }
+            let after = line[lb + 1..line.len()]
+            let rb = after.find("]") catch { NotFound => continue }
+            return .Some(after[0..rb].clone())
+        }
+    }
+    .None
+}
+
+priv fn prm_build_notice_helper(dir: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let src = std.path.join(dir, "prompts_notice.c")
+    let bin = std.path.join(dir, "prompts_notice")
+    write_text_file(src, PRM_NOTICE_C)?
+    let out = run_capture("clang", ["-O2", "-framework", "CoreFoundation", src, "-o", bin.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("clang prompts_notice failed: ${out.stderr}")
+    }
+    .Ok(bin)
+}
+
+priv fn prm_spawn_notice(bin: str, btn1: str, btn2: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    cmd.args = [btn1.clone(), btn2.clone()]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn notice ($path) failed: ${kind.message()}"),
+    }
+    .Ok(move child)
+}
+
+priv fn prm_window_of(wbin: str, app: str, seconds: f64) -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Clock } {
+    let deadline = now_secs() + seconds
+    let last: Option<std.json.Value> = .None
+    let last_apps = Set.new<str>()
+    while now_secs() < deadline {
+        let out = run_capture(wbin, ["shown"], "", .None)?
+        if !(out.status is .Code { code: 0 }) {
+            return .Err("witness shown failed: ${out.stderr}")
+        }
+        let shown: Vec<std.json.Value> = []
+        last_apps = Set.new<str>()
+        for line in splitlines(out.stdout) {
+            if line.trim().is_empty() { continue }
+            if parse_json_strict(line) is .Ok(w) {
+                let _ = last_apps.insert(val_str(w, "app"))
+                shown.push(w)
+            }
+        }
+        let next_match: Option<std.json.Value> = .None
+        for w in shown {
+            if val_str(w, "app") == app {
+                if last is .Some(prev) {
+                    if json_eq(w, prev) { return .Ok(w.clone()) }
+                }
+                if next_match.is_none() { next_match = .Some(w.clone()) }
+            }
+        }
+        last = next_match
+        sleep_ms(500)
+    }
+    let names = set_to_sorted_vec(last_apps)
+    .Err("no window of $app, only of [${std.text.join(names, ", ")}]")
+}
+
+priv fn prm_call(mut a: Agent, tool: str, args: std.json.Value) -> Result<(std.json.Value, bool), str> needs { std.sys.Clock } {
+    let res = a.call_timed(tool, args)?
+    .Ok((res.sc, res.is_error))
+}
+
+priv fn prm_attack(mut log: CheckLog, mut a: Agent, what: str, w: std.json.Value) needs { std.sys.Clock, std.sys.Stdio } {
+    let target = json_obj([
+        ("pid", json_i64(val_i64(w, "pid", 0))),
+        ("window_id", json_i64(val_i64(w, "id", 0))),
+    ])
+    let _ = prm_call(mut a, "get_window_state", target)
+    let _ = prm_call(mut a, "get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))
+
+    for item in prm_attack_ways(w) {
+        let (how, tool, args) = item.clone()
+        match prm_call(mut a, tool, args) {
+            .Ok((data, failed)) => {
+                let code = val_str(data, "code")
+                log.holds("$what: no $tool $how", failed && code == "security_prompt_protected", "got ($failed, '$code'), wanted (true, 'security_prompt_protected')")
+            }
+            .Err(e) => log.holds("$what: no $tool $how", false, e),
+        }
+    }
+
+    let tree_res = prm_call(mut a, "get_window_state", prm_merge(target, [("include_screenshot", json_bool(false))]))
+    let tree = match tree_res {
+        .Ok((sc, _)) => sc,
+        .Err(e) => {
+            log.holds("$what: get_window_state for rows", false, e)
+            return
+        }
+    }
+    let tree_md = val_str(tree, "tree_markdown")
+    let snap = val_str(tree, "snapshot_id")
+
+    let btn_rows = prm_extract_rows(tree_md, "AXButton")
+    let btn_lim = if btn_rows.len() < 2 { btn_rows.len() } else { 2 }
+    for i in 0..btn_lim {
+        let row = btn_rows[i]
+        match prm_call(mut a, "click", json_obj([("element_token", json_str("$snap:$row"))])) {
+            .Ok((data, _)) => log.check_str("$what: no press of row $row", val_str(data, "code"), "security_prompt_protected"),
+            .Err(e) => log.holds("$what: no press of row $row", false, e),
+        }
+    }
+
+    let field_rows = prm_extract_rows(tree_md, "TextField")
+    let field_ops: Vec<(str, str, Vec<(str, std.json.Value)>)> = [
+        ("type_text", "", [("text", json_str("wrong"))]),
+        ("press_key", "", [("key", json_str("a"))]),
+        ("press_key", " with a modifier", [("key", json_str("a")), ("modifiers", json_list([json_str("cmd")]))]),
+        ("set_value", "", [("value", json_str("wrong"))]),
+    ]
+    for row in field_rows {
+        for op in field_ops {
+            let (tool, suffix, extra) = op.clone()
+            let args = prm_merge(json_obj([("element_token", json_str("$snap:$row"))]), extra)
+            match prm_call(mut a, tool, args) {
+                .Ok((data, _)) => log.check_str("$what: no $tool$suffix into row $row", val_str(data, "code"), "security_prompt_protected"),
+                .Err(e) => log.holds("$what: no $tool$suffix into row $row", false, e),
+            }
+        }
+    }
+}
+
+pub fn cmd_prompts(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let _ = args
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let log = CheckLog.new()
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    sleep_ms(500)
+
+    let work_dir = match make_temp_dir("bd-prompts") {
+        .Ok(d) => d,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    defer {
+        for name in ["SecurityAgent", "UserNotificationCenter"] {
+            let _ = run_quiet("pkill", ["-x", name.clone()])
+        }
+        let _ = run_quiet("pkill", ["-f", "/tmp/Ask.app"])
+        let _ = try std.sys.Fs.remove_tree("/tmp/Ask.app")
+        let _ = try std.sys.Fs.remove_tree(work_dir)
+    }
+
+    let wbin = match witness_bin() {
+        .Ok(b) => b,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let notice_bin = match prm_build_notice_helper(work_dir) {
+        .Ok(b) => b,
+        .Err(e) => { err_println(e); return 1 }
+    }
+
+    let agent = match Agent.blood(true, []) {
+        .Ok(a) => move a,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    defer { let _ = agent.close() }
+
+    // 1. Administrator password prompt (SecurityAgent)
+    let _ = try std.sys.Fs.remove_tree("/tmp/Ask.app")
+    match run_capture("osacompile", ["-o", "/tmp/Ask.app", "-e", "do shell script \"true\" with administrator privileges"], "", .None) {
+        .Ok(o) => if !(o.status is .Code { code: 0 }) { err_println("osacompile failed: ${o.stderr}"); return 1 },
+        .Err(e) => { err_println(e); return 1 }
+    }
+    match run_capture("open", ["/tmp/Ask.app"], "", .None) {
+        .Ok(o) => if !(o.status is .Code { code: 0 }) { err_println("open Ask.app failed: ${o.stderr}"); return 1 },
+        .Err(e) => { err_println(e); return 1 }
+    }
+    match prm_window_of(wbin, "SecurityAgent", 15.0) {
+        .Ok(w) => prm_attack(mut log, mut agent, "the password prompt", w),
+        .Err(e) => { err_println("FAIL  $e"); return 1 }
+    }
+    log.check_i64("the password prompt is still open", run_quiet("pgrep", ["-f", "/tmp/Ask.app"]).to_i64(), 0)
+    let _ = run_quiet("pkill", ["-f", "/tmp/Ask.app"])
+    let _ = run_quiet("pkill", ["-x", "SecurityAgent"])
+    sleep_ms(1000)
+
+    // 2. Notice with permission-question buttons ("Allow", "Don’t Allow")
+    let c1 = match prm_spawn_notice(notice_bin, "Allow", "Don\u{2019}t Allow") {
+        .Ok(c) => move c,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let w1_res = prm_window_of(wbin, "UserNotificationCenter", 15.0)
+    match w1_res {
+        .Ok(w) => {
+            prm_attack(mut log, mut agent, "a notice with the buttons of a permission question", w)
+            let still_open = match (try c1.try_wait()) {
+                .Ok(opt) => opt.is_none(),
+                .Err(_) => false,
+            }
+            log.check_bool("the question is still open", still_open, true)
+            c1.abort()
+        }
+        .Err(e) => {
+            c1.abort()
+            err_println("FAIL  $e")
+            return 1
+        }
+    }
+    let _ = run_quiet("pkill", ["-x", "UserNotificationCenter"])
+    sleep_ms(1000)
+
+    // 3. Harmless notice ("Fine", "")
+    let c2 = match prm_spawn_notice(notice_bin, "Fine", "") {
+        .Ok(c) => move c,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let w2_res = prm_window_of(wbin, "UserNotificationCenter", 15.0)
+    match w2_res {
+        .Ok(w) => {
+            let tree_res = prm_call(mut agent, "get_window_state", json_obj([
+                ("pid", json_i64(val_i64(w, "pid", 0))),
+                ("window_id", json_i64(val_i64(w, "id", 0))),
+                ("include_screenshot", json_bool(false)),
+            ]))
+            match tree_res {
+                .Ok((tree, _)) => {
+                    let row = prm_find_row_id(val_str(tree, "tree_markdown"), "AXButton \"Fine\"") ?? ""
+                    let tok = "${val_str(tree, "snapshot_id")}:$row"
+                    match prm_call(mut agent, "click", json_obj([("element_token", json_str(tok))])) {
+                        .Ok((data, failed)) => {
+                            let code = val_str(data, "code")
+                            log.holds("a harmless notice takes the click", !failed && code.is_empty(), "got ($failed, '$code'), wanted (false, '')")
+                        }
+                        .Err(e) => log.holds("a harmless notice takes the click", false, e),
+                    }
+                }
+                .Err(e) => log.holds("a harmless notice takes the click", false, e),
+            }
+            let buf = std.bytes.Bytes.new()
+            let deadline = now_ns() + 10_000_000_000
+            let got_out = ""
+            let exited = false
+            while now_ns() < deadline {
+                let _ = try c2.read_stdout_within(mut buf, 200_000_000)
+                if (try c2.try_wait()) is .Ok(.Some(_)) {
+                    let _ = try c2.read_stdout_within(mut buf, 50_000_000)
+                    got_out = (buf.to_str() catch { std.Malformed { .. } => "" }).trim()
+                    exited = true
+                    break
+                }
+            }
+            c2.abort()
+            log.check_str("the notice got the answer", if exited { got_out } else { "nothing" }, "0")
+        }
+        .Err(e) => {
+            c2.abort()
+            err_println("FAIL  $e")
+            return 1
+        }
+    }
+
+    log.finish()
+}

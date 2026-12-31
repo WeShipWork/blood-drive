@@ -1,0 +1,1909 @@
+/// Port of tests/vm/keyboard.py: concurrent typing, person typing alongside agent,
+/// killed driver key cleanup, international keyboard layouts, app crash/hang mid-text,
+/// Terminal password prompts, Save panel, Globe key, Screen Sharing/Simulator, cancellation,
+/// revision stability, Finder renames, web pop-ups, HTML5 date/time inputs, and browser address bar.
+namespace vm_harness
+
+pub const KB_POEM: str = "The quick brown fox jumps over the lazy dog; Zo\u{00eb} pays 12 \u{20ac} for 3 bags. "
+
+pub const KB_TIMES_HTML: str = "<!doctype html><input id=a type=datetime-local aria-label=Pickup value=\"2026-01-15T08:30\"><p>\n<input id=b type=time aria-label=Opens value=\"09:00\"><p><input id=c type=date aria-label=Empty><p id=out>none</p>\n<script>oninput = () => out.textContent = [a.value, b.value, c.value].join(\" \")</script>"
+
+priv const KB_SECRET_TEMPLATE: str = """
+#!/bin/sh
+printf 'Password:'
+stty -echo
+read -r word
+stty echo
+printf '%s' "$$word" > '{out}'
+printf '\nthanks\nName:'
+read -r word
+printf '%s' "$$word" > '{out}.name'
+sleep 60
+"""
+
+priv const KB_TIS_C: str = """
+#include <Carbon/Carbon.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <stdio.h>
+#include <string.h>
+
+static int source_id(TISInputSourceRef src, char *buf, size_t sz) {
+    if (!src) return 0;
+    CFStringRef id = (CFStringRef)TISGetInputSourceProperty(src, kTISPropertyInputSourceID);
+    if (!id) return 0;
+    return CFStringGetCString(id, buf, (CFIndex)sz, kCFStringEncodingUTF8) ? 1 : 0;
+}
+
+static TISInputSourceRef find_source(const char *wanted, int include_all) {
+    CFArrayRef list = TISCreateInputSourceList(NULL, include_all ? true : false);
+    if (!list) return NULL;
+    CFIndex n = CFArrayGetCount(list);
+    TISInputSourceRef found = NULL;
+    char buf[256];
+    for (CFIndex i = 0; i < n; i++) {
+        TISInputSourceRef s = (TISInputSourceRef)CFArrayGetValueAtIndex(list, i);
+        if (source_id(s, buf, sizeof(buf)) && strcmp(buf, wanted) == 0) {
+            CFRetain(s);
+            found = s;
+            break;
+        }
+    }
+    CFRelease(list);
+    return found;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    if (strcmp(argv[1], "current") == 0) {
+        TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+        char buf[256];
+        if (!source_id(cur, buf, sizeof(buf))) return 1;
+        printf("%s\\n", buf);
+        if (cur) CFRelease(cur);
+        return 0;
+    }
+    if (strcmp(argv[1], "select") == 0 && argc >= 3) {
+        TISInputSourceRef cur = TISCopyCurrentKeyboardInputSource();
+        char before[256];
+        before[0] = '\\0';
+        source_id(cur, before, sizeof(before));
+        if (cur) CFRelease(cur);
+        TISInputSourceRef on = find_source(argv[2], 0);
+        int was_on = on ? 1 : 0;
+        if (on) CFRelease(on);
+        TISInputSourceRef target = find_source(argv[2], 1);
+        if (!target) return 3;
+        if (TISEnableInputSource(target) != noErr) { CFRelease(target); return 4; }
+        if (TISSelectInputSource(target) != noErr) { CFRelease(target); return 5; }
+        CFRelease(target);
+        printf("%s|%d\\n", before, was_on);
+        return 0;
+    }
+    if (strcmp(argv[1], "restore") == 0 && argc >= 3) {
+        TISInputSourceRef prev = find_source(argv[2], 1);
+        if (prev) {
+            TISEnableInputSource(prev);
+            TISSelectInputSource(prev);
+            CFRelease(prev);
+        }
+        if (argc >= 4 && argv[3][0] != '\\0') {
+            TISInputSourceRef rem = find_source(argv[3], 1);
+            if (rem) {
+                TISDisableInputSource(rem);
+                CFRelease(rem);
+            }
+        }
+        return 0;
+    }
+    return 2;
+}
+"""
+
+pub fn kb2_tis_c_source() -> str {
+    KB_TIS_C
+}
+
+pub fn kb2_secret_script(out_path: str) -> str {
+    KB_SECRET_TEMPLATE.replace("{out}", out_path)
+}
+
+/// Composes NFD combining marks (as macOS HFS+/APFS filenames produce) into NFC.
+pub fn kb2_nfc(s: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for ch in s.chars() { chars.push(ch) }
+    let out_chars: Vec<std.text.Char> = []
+    for ch in chars {
+        if !out_chars.is_empty() && std.text.combining_class(ch) > 0 {
+            let last_idx = out_chars.len() - 1
+            if std.text.compose(out_chars[last_idx], ch) is .Some(composed) {
+                out_chars[last_idx] = composed
+                continue
+            }
+        }
+        out_chars.push(ch)
+    }
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for ch in out_chars {
+        let cp: u32 = ch
+        if cp < 128 {
+            b.push_byte(cp.to_u8())
+        } else if cp < 2048 {
+            b.push_byte((192 | (cp >> 6)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+        } else if cp < 65536 {
+            b.push_byte((224 | (cp >> 12)).to_u8())
+            b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+        } else {
+            b.push_byte((240 | (cp >> 18)).to_u8())
+            b.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+            b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Converts an absolute POSIX path to a `file://` URI matching Python's `Path.as_uri()`.
+pub fn kb2_file_uri(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 16)
+    out.push_str("file://")
+    for b in std.bytes.of_str(path) {
+        let unreserved = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 || b == 47
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37)
+            let hi = (b >> 4) & 15
+            let lo = b & 15
+            out.push_byte(if hi < 10 { 48 + hi } else { 55 + hi })
+            out.push_byte(if lo < 10 { 48 + lo } else { 55 + lo })
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "file://$path" }
+}
+
+pub fn kb2_all_check_names() -> Vec<str> {
+    [
+        "two_agents",
+        "person_types",
+        "killed",
+        "layouts",
+        "app_ends",
+        "hangs",
+        "terminal_secret",
+        "terminal_on_desktop",
+        "save_panel",
+        "globe_key",
+        "other_screens",
+        "cancelled",
+        "cancelled_waiting",
+        "refused_after_click",
+        "cancelled_in_line",
+        "read_meanwhile",
+        "steps_meanwhile",
+        "finder_names",
+        "finder_cancelled",
+        "numbered_choices",
+        "choices_in_a_row",
+        "choice_after_click",
+        "choice_put_back",
+        "page_times",
+        "address_bar",
+    ]
+}
+
+pub fn kb2_select_checks(args: Vec<str>) -> Result<Vec<str>, str> {
+    let all = kb2_all_check_names()
+    if args.is_empty() { return .Ok(all) }
+    stage_known(args, all)?
+    .Ok(args.clone())
+}
+
+priv fn kb2_donor_app(page: str) -> std.json.Value {
+    json_obj([
+        ("name", json_str("Donor")),
+        ("app", json_str("donor")),
+        ("at", json_list([json_i64(200), json_i64(150)])),
+        ("page", json_str(page)),
+    ])
+}
+
+priv fn kb2_page_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Page")),
+        ("app", json_str("chromium")),
+        ("at", json_list([json_i64(220), json_i64(170)])),
+        ("page", json_str("fields")),
+    ])
+}
+
+pub fn kb2_scene_for(name: str) -> Vec<std.json.Value> {
+    match name {
+        "two_agents" => [kb2_page_app(), kb2_donor_app("text"), kb_cover_app()],
+        "person_types" | "killed" | "layouts" | "app_ends" | "hangs" | "save_panel" | "cancelled" | "cancelled_waiting" | "read_meanwhile" => [kb2_donor_app("text"), kb_cover_app()],
+        "terminal_secret" | "terminal_on_desktop" | "globe_key" | "other_screens" | "finder_names" | "numbered_choices" | "choices_in_a_row" | "choice_after_click" | "choice_put_back" => [kb_cover_app()],
+        "refused_after_click" => [kb2_donor_app("buttons"), kb_cover_app()],
+        "cancelled_in_line" => {
+            let apps: Vec<std.json.Value> = [kb2_donor_app("text")]
+            for c in kb_canvases_apps() { apps.push(c.clone()) }
+            apps.push(kb_cover_app())
+            apps
+        }
+        "steps_meanwhile" => [kb2_donor_app("choices"), kb_cover_app()],
+        "finder_cancelled" => {
+            let apps: Vec<std.json.Value> = []
+            for c in kb_canvases_apps() { apps.push(c.clone()) }
+            apps.push(kb_cover_app())
+            apps
+        }
+        "page_times" => [],
+        "address_bar" => [kb2_page_app(), kb_cover_app()],
+        _ => [kb2_donor_app("text"), kb_cover_app()],
+    }
+}
+
+priv fn kb2_of(scene: Scene, app: str) -> std.json.Value {
+    let pid = match scene.names.get_view("$app.pid") { .Some(v) => v.to_owned(), .None => json_i64(0) }
+    let wid = match scene.names.get_view("$app.window") { .Some(v) => v.to_owned(), .None => json_i64(0) }
+    json_obj([("pid", pid), ("window_id", wid)])
+}
+
+priv fn kb2_merge(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(base)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+priv fn kb2_tokens_nfc(mut a: Agent, target: std.json.Value, texts: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Clock } {
+    let last_tree = ""
+    for _ in 0..20 {
+        let res = a.call_timed("get_window_state", kb2_merge(target, [("include_screenshot", json_bool(false))]))?
+        let tree = val_str(res.sc, "tree_markdown")
+        last_tree = tree.clone()
+        let snap = val_str(res.sc, "snapshot_id")
+        let found: Vec<str> = []
+        let all_ok = true
+        for want in texts {
+            let plain_want = kb2_nfc(want)
+            let row_opt: Option<str> = .None
+            for line in splitlines(tree) {
+                if kb2_nfc(line).contains(plain_want) && line.trim().starts_with("- [") {
+                    let lb = line.find("[") catch { NotFound => continue }
+                    let after = line[lb + 1..line.len()]
+                    let rb = after.find("]") catch { NotFound => continue }
+                    row_opt = .Some("$snap:${after[0..rb]}")
+                    break
+                }
+            }
+            match row_opt {
+                .Some(tok) => found.push(tok),
+                .None => { all_ok = false; break }
+            }
+        }
+        if all_ok { return .Ok(found) }
+        sleep_ms(250)
+    }
+    .Err("no row for ${std.text.join(texts, ", ")} in ${str_suffix(last_tree, 1500)}")
+}
+
+priv fn kb2_token_nfc(mut a: Agent, target: std.json.Value, text: str) -> Result<str, str> needs { std.sys.Clock } {
+    let toks = kb2_tokens_nfc(mut a, target, [text.clone()])?
+    .Ok(toks[0].clone())
+}
+
+priv fn kb2_last_val(scene: Scene, app: str, control: str) -> std.json.Value needs { std.sys.Fs } {
+    let lines = scene.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].clone()
+        let ev = val_str(line, "event")
+        if val_str(line, "app") == app && val_str(line, "control") == control && (ev == "change" || ev == "input") {
+            return match line.get_view("value") {
+                .Some(v) => v.to_owned(),
+                .None => json_str(""),
+            }
+        }
+    }
+    json_str("")
+}
+
+priv fn kb2_last(scene: Scene, app: str, control: str) -> str needs { std.sys.Fs } {
+    let v = kb2_last_val(scene, app, control)
+    v.as_str() ?? py_str(v)
+}
+
+priv fn kb2_held() -> u64 needs { VmMac } {
+    VmMac.flags_state(0) & 0x9E0000
+}
+
+priv fn kb2_key_down(code: u16) -> bool needs { VmMac } {
+    VmMac.key_state(0, code) != 0
+}
+
+priv fn kb2_build_tis_helper() -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let src = "/tmp/bd-kb-tis.c"
+    let bin = "/tmp/bd-kb-tis"
+    if std.sys.Fs.exists(bin) ?? false { return .Ok(bin) }
+    write_text_file(src, KB_TIS_C)?
+    let out = run_capture("clang", ["-O2", "-framework", "Carbon", "-framework", "CoreFoundation", src, "-o", bin.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("clang bd-kb-tis failed: ${out.stderr}")
+    }
+    .Ok(bin)
+}
+
+priv fn kb2_end_old_terminal() -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = run_quiet("pkill", ["-x", "Terminal"])
+    wait_bool("the end of the old Terminal", 5.0) {
+        run_quiet("pgrep", ["-x", "Terminal"]) != 0
+    }
+}
+
+priv fn kb2_repeat_str(s: str, times: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() * times)
+    let raw = std.bytes.of_str(s)
+    for _ in 0..times { b.push_bytes(raw) }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn kb2_utf8_chunks(s: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx: u64 = 0
+    let start: u64 = 0
+    let count: u64 = 0
+    for ch in s.chars() {
+        let cp: u32 = ch
+        let step: u64 = if cp < 128 { 1 } else if cp < 2048 { 2 } else if cp < 65536 { 3 } else { 4 }
+        idx += step
+        count += 1
+        if count >= max_chars {
+            out.push(s[start..idx].clone())
+            start = idx
+            count = 0
+        }
+    }
+    if start < s.len() { out.push(s[start..s.len()].clone()) }
+    out
+}
+
+// ============================================================================
+// Worker functions for concurrent keyboard checks
+// ============================================================================
+
+priv fn kb2_two_agents_worker(
+    target: std.json.Value,
+    needle: str,
+    text: str,
+    env: Vec<str>,
+    move res_sh: Shared<Mutex<Result<(f64, f64), str>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move res_sh) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => { Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) }); return }
+    }
+    let field = match kb2_token_nfc(mut a, target, needle) {
+        .Ok(tok) => tok,
+        .Err(e) => { let _ = a.close(); Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) }); return }
+    }
+    let began = now_secs()
+    for chunk in kb2_utf8_chunks(text, 60) {
+        match a.call_timed("type_text", json_obj([
+            ("element_token", json_str(field)),
+            ("text", json_str(chunk)),
+            ("delay_ms", json_i64(4)),
+        ])) {
+            .Ok(said) => {
+                if val_str(said.sc, "effect") != "confirmed" {
+                    let _ = a.close()
+                    Shared.with_mutex(res_sh, { mut r => r = .Err("type_text not confirmed: ${said.text}") })
+                    return
+                }
+            }
+            .Err(e) => {
+                let _ = a.close()
+                Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) })
+                return
+            }
+        }
+    }
+    let ended = now_secs()
+    let _ = a.close()
+    Shared.with_mutex(res_sh, { mut r => r = .Ok((began, ended)) })
+}
+
+priv fn kb2_person_write_worker(
+    person_text: str,
+    env: Vec<str>,
+    move done_flag: Shared<std.sync.Atomic<bool>>,
+    move err_sh: Shared<Mutex<Option<str>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        done_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+        Shared.release_atomic(move done_flag)
+        Shared.release_mutex(move err_sh)
+    }
+    let hand = match Agent.connect([CUA_PROGRAM, "mcp", "--legacy-mcp"], "Cua Driver", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => { Shared.with_mutex(err_sh, { mut er => er = .Some(e.clone()) }); return }
+    }
+    let _ = hand.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))
+    for chunk in kb2_utf8_chunks(person_text, 71) {
+        let args = json_obj([
+            ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+            ("delivery_mode", json_str("foreground")),
+            ("text", json_str(chunk)),
+            ("delay_ms", json_i64(20)),
+        ])
+        match hand.call_timed("type_text", args) {
+            .Ok(said) => {
+                if val_str(said.sc, "effect") == "refused" {
+                    Shared.with_mutex(err_sh, { mut er => er = .Some("person refused: ${said.text}") })
+                    let _ = hand.close()
+                    return
+                }
+            }
+            .Err(e) => {
+                Shared.with_mutex(err_sh, { mut er => er = .Some(e.clone()) })
+                let _ = hand.close()
+                return
+            }
+        }
+    }
+    let _ = hand.close()
+}
+
+priv fn kb2_quiet_call_worker(
+    tool: str,
+    args: std.json.Value,
+    target_for_state: Option<std.json.Value>,
+    env: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } {
+    let .Ok(a) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    if target_for_state is .Some(t) {
+        let _ = a.call_timed("get_window_state", kb2_merge(t, [("include_screenshot", json_bool(false))]))
+    }
+    let _ = a.call_timed(tool, args)
+    let _ = a.close()
+}
+
+priv fn kb2_type_result_worker(
+    target: std.json.Value,
+    needle: str,
+    text: str,
+    delay_ms: i64,
+    env: Vec<str>,
+    move res_sh: Shared<Mutex<Option<Result<CallTimed, str>>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move res_sh) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => { Shared.with_mutex(res_sh, { mut r => r = .Some(.Err(e.clone())) }); return }
+    }
+    let field = match kb2_token_nfc(mut a, target, needle) {
+        .Ok(tok) => tok,
+        .Err(e) => { let _ = a.close(); Shared.with_mutex(res_sh, { mut r => r = .Some(.Err(e.clone())) }); return }
+    }
+    let res = a.call_timed("type_text", json_obj([
+        ("element_token", json_str(field)),
+        ("text", json_str(text)),
+        ("delay_ms", json_i64(delay_ms)),
+    ]))
+    let _ = a.close()
+    Shared.with_mutex(res_sh, { mut r => r = .Some(res.clone()) })
+}
+
+priv fn kb2_reader_worker(
+    donor: std.json.Value,
+    env: Vec<str>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_atomic(move stop_flag) }
+    let .Ok(b) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    let req = kb2_merge(donor, [("include_screenshot", json_bool(false))])
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        let _ = b.call_timed("get_window_state", req)
+    }
+    let _ = b.close()
+}
+
+// ============================================================================
+// Sub-checks (25 total)
+// ============================================================================
+
+priv fn kb2_run_terminal_secret(scene: Scene, on_desktop: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let a = connect_tools()?
+    defer { let _ = a.close() }
+    let folder = std.sys.Fs.resolve(scene.folders[0]) catch { std.sys.IoError { .. } => scene.folders[0].clone() }
+    let out_p = std.path.join(folder, "word")
+    let name_p = std.path.join(folder, "word.name")
+    let script_p = std.path.join(folder, "ask.command")
+    write_text_file(script_p, kb2_secret_script(out_p))?
+    let _ = vm_chmod(script_p, 493) // 0o755
+    kb2_end_old_terminal()?
+    let opened = run_capture("open", ["-g", "-F", "-a", "Terminal", script_p], "", .None)?
+    if !(opened.status is .Code { code: 0 }) {
+        return .Err("open Terminal failed: ${opened.stderr}")
+    }
+    defer { let _ = run_quiet("pkill", ["-9", "-x", "Terminal"]) }
+
+    let w = wait_until("window of Terminal", 20.0) {
+        let .Ok(res) = a.call_timed("list_windows", json_empty_obj()) else { return .None }
+        if res.sc.get_view("windows") is .Some(wv) {
+            for win in list_items(wv.to_owned()) {
+                if val_str(win, "app_name") == "Terminal" && val_str(win, "title").contains("ask") {
+                    return .Some(win.clone())
+                }
+            }
+        }
+        .None
+    }?
+    let target = json_obj([
+        ("pid", json_i64(val_i64(w, "pid", 0))),
+        ("window_id", json_i64(val_i64(w, "window_id", 0))),
+    ])
+    wait_bool("question", 10.0) {
+        let .Ok(r) = a.call_timed("get_window_state", kb2_merge(target, [("include_screenshot", json_bool(false))])) else { return false }
+        val_str(r.sc, "tree_markdown").contains("Password:")
+    }?
+    sleep_ms(500)
+
+    if on_desktop {
+        let fr = a.call_timed("set_window_frame", kb2_merge(target, [
+            ("x", json_i64(20)), ("y", json_i64(60)), ("width", json_i64(500)), ("height", json_i64(300)),
+        ]))?
+        if !val_str(fr.sc, "code").is_empty() { return .Err("set_window_frame failed: ${fr.text}") }
+        let st_front = val_str(witness_state()?, "front")
+        if !st_front.contains("app=Cover") { return .Err("Cover not in front: $st_front") }
+        let _ = a.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?
+        let said = a.call_timed("type_text", json_obj([
+            ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+            ("x", json_i64(100)),
+            ("y", json_i64(200)),
+            ("delivery_mode", json_str("foreground")),
+            ("text", json_str("horse battery 7\n")),
+        ]))?
+        wait_bool("password", 5.0) { std.sys.Fs.exists(out_p) ?? false }?
+        sleep_ms(500)
+        let got_pw = read_text_or(out_p, "")
+        if got_pw != "horse battery 7" { return .Err("wrong password: '$got_pw'") }
+        if val_str(said.sc, "effect") != "unverifiable" || !said.text.contains("Do not type it again") {
+            return .Err("unexpected reply: ${said.text}")
+        }
+        return .Ok(())
+    }
+
+    let front = val_str(witness_state()?, "front")
+    let said = a.call_timed("type_text", kb2_merge(target, [("text", json_str("horse battery 7\n"))]))?
+    if val_str(said.sc, "effect") != "unverifiable" || !said.text.contains("Do not type it again") {
+        return .Err("unexpected password reply: ${said.text}")
+    }
+    wait_bool("password", 5.0) { std.sys.Fs.exists(out_p) ?? false }?
+    sleep_ms(500)
+    let got_pw = read_text_or(out_p, "")
+    if got_pw != "horse battery 7" { return .Err("wrong password: '$got_pw'") }
+    wait_bool("name", 5.0) {
+        let .Ok(r) = a.call_timed("get_window_state", kb2_merge(target, [("include_screenshot", json_bool(false))])) else { return false }
+        val_str(r.sc, "tree_markdown").contains("Name:")
+    }?
+    let said2 = a.call_timed("type_text", kb2_merge(target, [("text", json_str("Zoe Bag"))]))?
+    if val_str(said2.sc, "effect") != "confirmed" { return .Err("second type_text not confirmed: ${said2.text}") }
+    let _ = a.call_timed("press_key", kb2_merge(target, [("key", json_str("return"))]))?
+    wait_bool("second answer", 5.0) {
+        (std.sys.Fs.exists(name_p) ?? false) && read_text_or(name_p, "") == "Zoe Bag"
+    }?
+    let front_after = val_str(witness_state()?, "front")
+    if front_after != front { return .Err("front changed: '$front_after' != '$front'") }
+    .Ok(())
+}
+
+priv fn kb2_open_finder_list(
+    scene: Scene,
+    mut a: Agent,
+    names: Vec<str>,
+) -> Result<(str, std.json.Value, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let base = std.sys.Fs.resolve(scene.folders[0]) catch { std.sys.IoError { .. } => scene.folders[0].clone() }
+    let folder = std.path.join(base, "names of bags")
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    for n in names { write_text_file(std.path.join(folder, n), n)? }
+    let before = match run_capture("defaults", ["read", "com.apple.finder", "FXPreferredViewStyle"], "", .None) {
+        .Ok(o) => o.stdout.trim(),
+        .Err(_) => "",
+    }
+    let _ = run_capture("defaults", ["write", "com.apple.finder", "FXPreferredViewStyle", "-string", "Nlsv"], "", .None)?
+    let _ = run_capture("open", ["-g", folder.clone()], "", .None)?
+    let fname = path_basename(folder)
+    let w = wait_until("window of the folder", 10.0) {
+        let .Ok(res) = a.call_timed("list_windows", json_empty_obj()) else { return .None }
+        if res.sc.get_view("windows") is .Some(wv) {
+            for win in list_items(wv.to_owned()) {
+                if val_str(win, "app_name") == "Finder" && val_str(win, "title") == fname {
+                    return .Some(win.clone())
+                }
+            }
+        }
+        .None
+    }?
+    let target = json_obj([
+        ("pid", json_i64(val_i64(w, "pid", 0))),
+        ("window_id", json_i64(val_i64(w, "window_id", 0))),
+    ])
+    .Ok((folder, target, before))
+}
+
+priv fn kb2_restore_finder_style(before: str) needs { std.sys.Process } {
+    if before.is_empty() {
+        let _ = run_quiet("defaults", ["delete", "com.apple.finder", "FXPreferredViewStyle"])
+    } else {
+        let _ = run_quiet("defaults", ["write", "com.apple.finder", "FXPreferredViewStyle", "-string", before.clone()])
+    }
+}
+
+priv fn kb2_start_bag_count(mut scene: Scene, mut a: Agent, name: str, app: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let app_spec = json_obj([
+        ("name", json_str(name)),
+        ("app", json_str(app)),
+        ("at", json_list([json_i64(220), json_i64(170)])),
+        ("page", json_str("numbers")),
+    ])
+    scene.start_app(app_spec)?
+    let target = kb2_of(scene, name)
+    let _ = a.call_timed("bring_to_front", target)?
+    .Ok(target)
+}
+
+priv fn kb2_choose_bag_count(scene: Scene, mut a: Agent, name: str, target: std.json.Value, value: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let tok = kb2_token_nfc(mut a, target, "AXPopUpButton \"Bag count\"")?
+    let said = a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(value))]))?
+    let ev = json_dumps_utf8(reach(said.sc, "evidence"))
+    if val_str(said.sc, "effect") != "confirmed" || !ev.contains("\"$value\" is selected") {
+        return .Err("$name: ${said.text}")
+    }
+    wait_bool("$value in the log of $name", 5.0) {
+        kb2_last(scene, name, "bag-count") == value
+    }
+}
+
+priv fn kb2_run_one(name: str, mut scene: Scene) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    let env = env_with(driver_extra_env())
+    match name {
+        "two_agents" => {
+            let donor_text = ""
+            let page_text = ""
+            for n in 0..12 {
+                donor_text.push("donor $n gives blood. ")
+                page_text.push("PAGE $n TAKES IT. ")
+            }
+            let d_target = kb2_of(scene, "Donor")
+            let p_target = kb2_of(scene, "Page")
+            let d_res = Shared.new_mutex<Result<(f64, f64), str>>(.Err("not run"))
+            let p_res = Shared.new_mutex<Result<(f64, f64), str>>(.Err("not run"))
+            scope {
+                let t1 = fork { kb2_two_agents_worker(d_target, "full-name", donor_text, env, d_res.share()) }
+                let t2 = fork { kb2_two_agents_worker(p_target, "AXTextField \"Full name\"", page_text, env, p_res.share()) }
+                let () = t1.join_ok()
+                let () = t2.join_ok()
+            }
+            let dr = Shared.with_mutex(d_res, { mut r => r.clone() })
+            let pr = Shared.with_mutex(p_res, { mut r => r.clone() })
+            Shared.release_mutex(move d_res)
+            Shared.release_mutex(move p_res)
+            let (ds, de) = dr?
+            let (ps, pe) = pr?
+            let max_s = if ds > ps { ds } else { ps }
+            let min_e = if de < pe { de } else { pe }
+            if !(max_s < min_e) { return .Err("they did not write at the same time") }
+            let got_d = kb2_last(scene, "Donor", "full-name")
+            if got_d != donor_text { return .Err("Donor has '$got_d'") }
+            let got_p = kb2_last(scene, "Page", "full-name")
+            if got_p != page_text { return .Err("Page has '$got_p'") }
+            if !kb_strangers(scene, "Cover").is_empty() { return .Err("strangers reached Cover") }
+            .Ok(())
+        }
+        "person_types" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let person = kb2_repeat_str(KB_POEM, 6)
+            let toks = kb2_tokens_nfc(mut a, kb2_of(scene, "Donor"), ["full-name", "notes"])?
+            let field = toks[0].clone()
+            let notes = toks[1].clone()
+            let done_flag = Shared.new_atomic<bool>(false)
+            let err_sh = Shared.new_mutex<Option<str>>(.None)
+            let sent: u64 = 0
+            let agent_err: Option<str> = .None
+            scope {
+                let wt = fork { kb2_person_write_worker(person, env, done_flag.share(), err_sh.share()) }
+                while !done_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+                    let part = "agent text number $sent"
+                    let said_r = a.call_timed("type_text", json_obj([
+                        ("element_token", json_str(field)),
+                        ("text", json_str(part)),
+                        ("delay_ms", json_i64(3)),
+                    ]))
+                    match said_r {
+                        .Ok(said) => {
+                            if val_str(said.sc, "effect") != "confirmed" {
+                                agent_err = .Some("agent type_text failed: ${said.text}")
+                                break
+                            }
+                        }
+                        .Err(e) => { agent_err = .Some(e); break }
+                    }
+                    let cur_fn = kb2_last(scene, "Donor", "full-name")
+                    if !cur_fn.ends_with(part) {
+                        agent_err = .Some("full-name '$cur_fn' does not end with '$part'")
+                        break
+                    }
+                    sent += part.len()
+                    let ops: Vec<(str, std.json.Value)> = [
+                        ("press_key", json_obj([("key", json_str("a")), ("modifiers", json_list([json_str("cmd")])), ("element_token", json_str(notes))])),
+                        ("press_key", json_obj([("key", json_str("right")), ("element_token", json_str(notes))])),
+                        ("press_key", json_obj([("key", json_str("x")), ("modifiers", json_list([json_str("shift")])), ("element_token", json_str(notes))])),
+                    ]
+                    let op_failed = false
+                    for op in ops {
+                        match a.call_timed(op.0, op.1) {
+                            .Ok(r) => if r.sc.get_view("code").is_some() { agent_err = .Some(r.text); op_failed = true; break },
+                            .Err(e) => { agent_err = .Some(e); op_failed = true; break },
+                        }
+                    }
+                    if op_failed { break }
+                }
+                let () = wt.join_ok()
+            }
+            let write_err = Shared.with_mutex(err_sh, { mut e => e.clone() })
+            Shared.release_atomic(move done_flag)
+            Shared.release_mutex(move err_sh)
+            if agent_err is .Some(e) { return .Err(e) }
+            if write_err is .Some(e) { return .Err(e) }
+            sleep_ms(500)
+            let got_cover = kb2_last(scene, "Cover", "cover-text")
+            if got_cover != person { return .Err("the person has '$got_cover'") }
+            let got_notes = kb2_last(scene, "Donor", "notes")
+            let only_x = !got_notes.is_empty()
+            for ch in got_notes.chars() { if ch != 'X' { only_x = false } }
+            if !only_x { return .Err("notes has '$got_notes'") }
+            if sent <= 100 { return .Err("the agent wrote only $sent characters meanwhile") }
+            out_println("   ${person.len()} letters of the person and $sent of the agent")
+            .Ok(())
+        }
+        "killed" => {
+            let donor = kb2_of(scene, "Donor")
+            let seen: u64 = 0
+            for step in 0..10 {
+                let after = (8 + step * 4).to_f64() / 100.0
+                let press_args = kb2_merge(donor, [
+                    ("key", json_str("right")),
+                    ("modifiers", json_list([json_str("ctrl"), json_str("shift"), json_str("option")])),
+                    ("delivery_mode", json_str("foreground")),
+                ])
+                scope {
+                    let pt = fork { kb2_quiet_call_worker("press_key", press_args, .Some(donor.clone()), env) }
+                    let end = now_secs() + after
+                    while now_secs() < end && kb2_held() == 0 { sleep_ms(1) }
+                    if kb2_held() != 0 { seen += 1 }
+                    let _ = run_quiet("pkill", ["-9", "-f", "blood-drive( serve)?$"])
+                    let () = pt.join_ok()
+                }
+                let wait_r = wait_bool("keys up", 3.0) { kb2_held() == 0 && !kb2_key_down(124) }
+                if kb2_held() != 0 || kb2_key_down(124) {
+                    let _ = run_quiet(BLOOD_PROGRAM, ["key-guard", "${kb2_held()}", "124"])
+                }
+                wait_r?
+            }
+            if seen <= 2 { return .Err("the kill came while a key was down in only $seen of 10 runs") }
+            out_println("   killed $seen times with a modifier key down")
+
+            let seen2: u64 = 0
+            let big_text = kb2_repeat_str("a\n\n\n\t", 60)
+            for _ in 0..10 {
+                let a = connect_tools()?
+                let field_r = kb2_token_nfc(mut a, donor, "AXTextArea")
+                let _ = a.close()
+                let field = field_r?
+                let write_args = json_obj([
+                    ("element_token", json_str(field)),
+                    ("text", json_str(big_text)),
+                    ("delivery_mode", json_str("foreground")),
+                ])
+                scope {
+                    let wt = fork { kb2_quiet_call_worker("type_text", write_args, .None, env) }
+                    let pids: Vec<i32> = []
+                    if run_capture("pgrep", ["-f", "blood-drive( serve)?$"], "", .None) is .Ok(pg) {
+                        for tok in std.text.split_whitespace(pg.stdout) {
+                            let n_opt: Option<i64> = try std.num.parse_i64(tok)
+                            if n_opt is .Some(n) { pids.push(n.to_i32()) }
+                        }
+                    }
+                    let end = now_secs() + 6.0
+                    while now_secs() < end && !kb2_key_down(36) && !kb2_key_down(48) {}
+                    for pid in pids { let _ = vm_kill(pid, SIGKILL) }
+                    if kb2_key_down(0) || kb2_key_down(36) || kb2_key_down(48) { seen2 += 1 }
+                    let () = wt.join_ok()
+                }
+                let wait_r2 = wait_bool("keys of the text up", 3.0) { !kb2_key_down(0) && !kb2_key_down(36) && !kb2_key_down(48) }
+                let stuck: Vec<str> = []
+                for k in [0u16, 36, 48] { if kb2_key_down(k) { stuck.push("$k") } }
+                if !stuck.is_empty() {
+                    let _ = run_quiet(BLOOD_PROGRAM, ["key-guard", "0", std.text.join(stuck, ",")])
+                }
+                wait_r2?
+            }
+            if seen2 <= 2 { return .Err("the kill came while a key of the text was down in only $seen2 of 10 runs") }
+            out_println("   killed $seen2 times with a key of the text down")
+            .Ok(())
+        }
+        "layouts" => {
+            let tis = kb2_build_tis_helper()?
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let donor = kb2_of(scene, "Donor")
+            for lname in ["German", "French", "Russian"] {
+                let layout_id = "com.apple.keylayout.$lname"
+                let sel = run_capture(tis, ["select", layout_id.clone()], "", .None)?
+                if !(sel.status is .Code { code: 0 }) {
+                    return .Err("this Mac has no layout $layout_id: ${sel.stderr}")
+                }
+                let sel_parts = sel.stdout.trim().split("|")
+                let before_id = if !sel_parts.is_empty() { sel_parts[0].clone() } else { "com.apple.keylayout.US" }
+                let was_on = sel_parts.len() >= 2 && sel_parts[1] == "1"
+                let disable_arg = if was_on { "" } else { layout_id.clone() }
+                let _ = wait_bool(layout_id, 5.0) {
+                    match run_capture(tis, ["current"], "", .None) {
+                        .Ok(o) => o.stdout.trim() == layout_id,
+                        .Err(_) => false,
+                    }
+                }
+                sleep_ms(500)
+                let field = match kb2_token_nfc(mut a, donor, "full-name") { .Ok(t) => t, .Err(e) => { let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()]); return .Err(e) } }
+                let _ = a.call_timed("set_value", json_obj([("element_token", json_str(field)), ("value", json_str(""))]))
+                let signs = if lname != "Russian" { "zyaqm1?@/-[" } else { "zyaqm1?" }
+                for ch in signs.chars() {
+                    let sign = kb2_char_to_str(ch)
+                    let said = match a.call_timed("press_key", json_obj([("key", json_str(sign)), ("element_token", json_str(field))])) {
+                        .Ok(r) => r,
+                        .Err(e) => { let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()]); return .Err(e) }
+                    }
+                    if val_str(said.sc, "effect") != "confirmed" {
+                        let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()])
+                        return .Err("$lname $sign: ${said.text}")
+                    }
+                }
+                let got_signs = kb2_last(scene, "Donor", "full-name")
+                if got_signs != signs {
+                    let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()])
+                    return .Err("$lname: '$got_signs' != '$signs'")
+                }
+                let _ = a.call_timed("press_key", json_obj([("key", json_str("a")), ("modifiers", json_list([json_str("cmd")])), ("element_token", json_str(field))]))
+                let _ = a.call_timed("press_key", json_obj([("key", json_str("q")), ("modifiers", json_list([json_str("shift")])), ("element_token", json_str(field))]))
+                let got_q = kb2_last(scene, "Donor", "full-name")
+                if got_q != "Q" {
+                    let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()])
+                    return .Err("$lname: '$got_q' != 'Q'")
+                }
+                for fg in [false, true] {
+                    let mark = scene.lines().len()
+                    let pairs: Vec<(str, std.json.Value)> = [
+                        ("key", json_str("z")),
+                        ("modifiers", json_list([json_str("cmd")])),
+                    ]
+                    if fg { pairs.push(("delivery_mode", json_str("foreground"))) }
+                    let said = match a.call_timed("press_key", kb2_merge(donor, pairs)) {
+                        .Ok(r) => r,
+                        .Err(e) => { let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()]); return .Err(e) }
+                    }
+                    if said.sc.get_view("code").is_some() {
+                        let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()])
+                        return .Err(said.text)
+                    }
+                    let wres = wait_bool("undo on $lname fg=$fg", 4.0) {
+                        let ls = scene.lines()
+                        if mark >= ls.len() { return false }
+                        for i in mark..ls.len() {
+                            let l = ls[i].clone()
+                            let ev = val_str(l, "event")
+                            if (ev == "change" && val_str(l, "control") == "full-name") || (ev == "pick" && json_dumps_utf8(reach(l, "path")).contains("Undo")) {
+                                return true
+                            }
+                        }
+                        false
+                    }
+                    if wres is .Err(e) {
+                        let _ = run_quiet(tis, ["restore", before_id.clone(), disable_arg.clone()])
+                        return .Err(e)
+                    }
+                }
+                let _ = run_quiet(tis, ["restore", before_id, disable_arg])
+                sleep_ms(300)
+            }
+            .Ok(())
+        }
+        "app_ends" => {
+            let donor = kb2_of(scene, "Donor")
+            let res_sh = Shared.new_mutex<Option<Result<CallTimed, str>>>(.None)
+            let long_lost = kb2_repeat_str("lost ", 200)
+            let wait_err: Option<str> = .None
+            scope {
+                let wt = fork { kb2_type_result_worker(donor, "full-name", long_lost, 5, env, res_sh.share()) }
+                let wr = wait_bool("typing", 10.0) { kb2_last(scene, "Donor", "full-name").len() > 60 }
+                if wr is .Err(e) { wait_err = .Some(e) }
+                let _ = scene.end_app("Donor")
+                let () = wt.join_ok()
+            }
+            let got_opt = Shared.with_mutex(res_sh, { mut r => r.clone() })
+            Shared.release_mutex(move res_sh)
+            if wait_err is .Some(e) { return .Err(e) }
+            let .Some(got_res) = got_opt else { return .Err("no type_text result") }
+            let got = got_res?
+            let dc = val_i64(reach(got.sc, "delivery"), "delivered_count", 0)
+            if val_str(got.sc, "effect") != "partial" || dc <= 60 || dc >= 1000 {
+                return .Err("unexpected partial reply (dc=$dc): ${got.text}")
+            }
+            if !kb_strangers(scene, "Cover").is_empty() { return .Err("strangers reached Cover") }
+            out_println("   ${str_prefix(got.text, 160)}")
+            .Ok(())
+        }
+        "hangs" => {
+            let donor = kb2_of(scene, "Donor")
+            let pid = val_i64(donor, "pid", 0).to_i32()
+            let res_sh = Shared.new_mutex<Option<Result<CallTimed, str>>>(.None)
+            let long_wait = kb2_repeat_str("wait ", 200)
+            let wait_err: Option<str> = .None
+            scope {
+                let wt = fork { kb2_type_result_worker(donor, "full-name", long_wait, 5, env, res_sh.share()) }
+                let wr = wait_bool("typing", 10.0) { kb2_last(scene, "Donor", "full-name").len() > 60 }
+                if wr is .Err(e) { wait_err = .Some(e) }
+                let _ = vm_kill(pid, SIGSTOP)
+                let () = wt.join_ok()
+                let _ = vm_kill(pid, SIGCONT)
+            }
+            let got_opt = Shared.with_mutex(res_sh, { mut r => r.clone() })
+            Shared.release_mutex(move res_sh)
+            if wait_err is .Some(e) { return .Err(e) }
+            let .Some(got_res) = got_opt else { return .Err("no type_text result") }
+            let got = got_res?
+            if val_str(got.sc, "effect") != "partial" || !got.text.contains("does not answer") || !got.text.contains("Wait until the app answers") {
+                return .Err("unexpected hang reply: ${got.text}")
+            }
+            if is_truthy(reach(got.sc, "escalation")) || got.text.contains("keyboard left") {
+                return .Err("unexpected escalation in hang reply: ${json_dumps(got.sc)}")
+            }
+            out_println("   ${str_prefix(got.text, 200)}")
+            .Ok(())
+        }
+        "terminal_secret" => kb2_run_terminal_secret(scene, false),
+        "terminal_on_desktop" => kb2_run_terminal_secret(scene, true),
+        "save_panel" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let donor = kb2_of(scene, "Donor")
+            let dpid = val_i64(donor, "pid", 0)
+            let base_name = "bag ${now_ns()}"
+            let front = val_str(witness_state()?, "front")
+
+            let modes1: Vec<(str, str)> = [("1.txt", "click"), ("2.txt", "return"), ("3.txt", "return_fg")]
+            for pair in modes1 {
+                let (ending, how) = pair.clone()
+                let mark = scene.lines().len()
+                let target = kb2_open_save_panel(mut a, donor, dpid)?
+                let tok = kb2_token_nfc(mut a, target, "saveAsNameTextField")?
+                let s1 = a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str("$base_name$ending"))]))?
+                if val_str(s1.sc, "effect") != "confirmed" || val_str(s1.sc, "committed") != "committed" {
+                    return .Err("save_panel set_value: ${s1.text}")
+                }
+                let s2 = if how == "click" {
+                    let btok = kb2_token_nfc(mut a, target, "\"Save\"")?
+                    a.call_timed("click", json_obj([("element_token", json_str(btok))]))?
+                } else if how == "return" {
+                    a.call_timed("press_key", kb2_merge(target, [("key", json_str("return"))]))?
+                } else {
+                    a.call_timed("press_key", kb2_merge(target, [("key", json_str("return")), ("delivery_mode", json_str("foreground"))]))?
+                }
+                if !val_str(s2.sc, "code").is_empty() { return .Err("save_panel $how: ${s2.text}") }
+                kb2_check_saved_file(scene, mark, "$base_name$ending")?
+            }
+
+            for pair in [("4.txt", false), ("5.txt", true)] {
+                let (ending, fg) = pair.clone()
+                let mark = scene.lines().len()
+                let target = kb2_open_save_panel(mut a, donor, dpid)?
+                let _ = run_with_stdin_capture("pbcopy", [], "", .None, "$base_name$ending", 10)?
+                let field = kb2_token_nfc(mut a, target, "saveAsNameTextField")?
+                let last_effect = ""
+                for key in ["a", "v"] {
+                    let pairs: Vec<(str, std.json.Value)> = [
+                        ("element_token", json_str(field)),
+                        ("key", json_str(key)),
+                        ("modifiers", json_list([json_str("cmd")])),
+                    ]
+                    if fg { pairs.push(("delivery_mode", json_str("foreground"))) }
+                    let s = a.call_timed("press_key", json_obj(pairs))?
+                    if !val_str(s.sc, "code").is_empty() { return .Err("save_panel cmd+$key: ${s.text}") }
+                    last_effect = val_str(s.sc, "effect")
+                }
+                if last_effect != "confirmed" { return .Err("save_panel paste effect '$last_effect'") }
+                let nl_pairs: Vec<(str, std.json.Value)> = [("element_token", json_str(field)), ("text", json_str("\n"))]
+                if fg { nl_pairs.push(("delivery_mode", json_str("foreground"))) }
+                let s_nl = a.call_timed("type_text", json_obj(nl_pairs))?
+                if !val_str(s_nl.sc, "code").is_empty() { return .Err("save_panel newline: ${s_nl.text}") }
+                kb2_check_saved_file(scene, mark, "$base_name$ending")?
+            }
+
+            let mark6 = scene.lines().len()
+            let target6 = kb2_open_save_panel(mut a, donor, dpid)?
+            let field6 = kb2_token_nfc(mut a, target6, "saveAsNameTextField")?
+            let _ = a.call_timed("press_key", json_obj([
+                ("element_token", json_str(field6)), ("key", json_str("a")), ("modifiers", json_list([json_str("cmd")])),
+            ]))?
+            let s6 = a.call_timed("type_text", json_obj([("element_token", json_str(field6)), ("text", json_str("${base_name}6.txt"))]))?
+            if val_str(s6.sc, "effect") != "confirmed" || val_str(s6.sc, "committed") != "committed" {
+                return .Err("save_panel type_text: ${s6.text}")
+            }
+            let _ = a.call_timed("press_key", kb2_merge(target6, [("key", json_str("return"))]))?
+            kb2_check_saved_file(scene, mark6, "${base_name}6.txt")?
+            wait_bool("$front in front", 3.0) {
+                match witness_state() { .Ok(st) => val_str(st, "front") == front, .Err(_) => false }
+            }
+        }
+        "globe_key" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let base = std.sys.Fs.resolve(scene.folders[0]) catch { std.sys.IoError { .. } => scene.folders[0].clone() }
+            let page = std.path.join(base, "globe.txt")
+            write_text_file(page, "bag\n")?
+            let _ = run_capture("open", ["-g", "-F", "-a", "TextEdit", page], "", .None)?
+            defer { let _ = run_quiet("pkill", ["-9", "-x", "TextEdit"]) }
+            let w = wait_until("window of TextEdit", 20.0) {
+                let .Ok(res) = a.call_timed("list_windows", json_empty_obj()) else { return .None }
+                if res.sc.get_view("windows") is .Some(wv) {
+                    for win in list_items(wv.to_owned()) {
+                        if val_str(win, "app_name") == "TextEdit" && val_str(win, "title").contains("globe") {
+                            return .Some(win.clone())
+                        }
+                    }
+                }
+                .None
+            }?
+            let target = json_obj([
+                ("pid", json_i64(val_i64(w, "pid", 0))),
+                ("window_id", json_i64(val_i64(w, "window_id", 0))),
+            ])
+            let fr = a.call_timed("set_window_frame", kb2_merge(target, [
+                ("x", json_i64(40)), ("y", json_i64(60)), ("width", json_i64(500)), ("height", json_i64(300)),
+            ]))?
+            if !val_str(fr.sc, "code").is_empty() { return .Err(fr.text) }
+            let before = kb2_find_textedit_bounds(mut a)
+            for key in ["c", "f", "r"] {
+                let s = a.call_timed("press_key", kb2_merge(target, [("key", json_str(key)), ("modifiers", json_list([json_str("ctrl")]))]))?
+                if s.text.contains("menu item") || !val_str(s.sc, "code").is_empty() {
+                    return .Err("ctrl+$key unexpected: ${s.text}")
+                }
+            }
+            sleep_ms(1000)
+            let mid_b = kb2_find_textedit_bounds(mut a)
+            if !json_eq(mid_b, before) { return .Err("bounds moved: ${json_dumps(mid_b)}") }
+            let sc = a.call_timed("press_key", kb2_merge(target, [
+                ("key", json_str("c")), ("modifiers", json_list([json_str("fn"), json_str("ctrl")])),
+            ]))?
+            if !sc.text.contains("the menu item Center") { return .Err("fn+ctrl+c: ${sc.text}") }
+            wait_bool("window in the middle", 5.0) {
+                !json_eq(kb2_find_textedit_bounds(mut a), before)
+            }
+        }
+        "other_screens" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let pairs: Vec<(str, str)> = [
+                ("Screen Sharing", "SCREEN_SHARING_REQUIRES_FOREGROUND_HID"),
+                ("Simulator", "IOS_SIMULATOR_REQUIRES_FOREGROUND_HID"),
+            ]
+            for p in pairs {
+                let (aname, code) = p.clone()
+                let app_dst = std.path.join(scene.folders[0], "$aname.app")
+                copy_tree(std.path.join(scene.apps_dir, "Donor.app"), app_dst)?
+                let pid = scene.spawn([
+                    std.path.join(app_dst, "Contents/MacOS/Donor"),
+                    "--log", scene.log_path.clone(),
+                    "--title", aname.clone(),
+                    "--at", "220,170",
+                    "--page", "canvas",
+                ])?
+                let w = wait_until("window of $aname", 20.0) {
+                    let .Ok(res) = a.call_timed("list_windows", json_obj([("pid", json_i64(pid.to_i64()))])) else { return .None }
+                    if res.sc.get_view("windows") is .Some(wv) {
+                        for win in list_items(wv.to_owned()) {
+                            if val_f64(reach(win, "bounds"), "height", 0.0) > 300.0 {
+                                return .Some(win.clone())
+                            }
+                        }
+                    }
+                    .None
+                }?
+                sleep_ms(1000)
+                let target = json_obj([("pid", json_i64(pid.to_i64())), ("window_id", json_i64(val_i64(w, "window_id", 0)))])
+                let front = val_str(witness_state()?, "front")
+                let mark = scene.lines().len()
+                let s1 = a.call_timed("type_text", kb2_merge(target, [("text", json_str("Bag 7"))]))?
+                if val_str(s1.sc, "code") != code || !s1.text.contains("Nothing was sent") {
+                    return .Err("$aname bg type_text: ${s1.text}")
+                }
+                let s2 = a.call_timed("press_key", kb2_merge(target, [("key", json_str("k")), ("modifiers", json_list([json_str("cmd")]))]))?
+                if val_str(s2.sc, "code") != code { return .Err("$aname bg press_key: ${s2.text}") }
+                if !kb2_mine_keys(scene, mark, aname).is_empty() { return .Err("$aname received bg keys") }
+                let s3 = a.call_timed("type_text", kb2_merge(target, [("text", json_str("Zo\u{00eb}")), ("delivery_mode", json_str("foreground"))]))?
+                if val_str(s3.sc, "code") != "unsupported_character" || !kb2_mine_keys(scene, mark, aname).is_empty() {
+                    return .Err("$aname unsupported_character: ${s3.text}")
+                }
+                let s4 = a.call_timed("type_text", kb2_merge(target, [("text", json_str("Bag \"7\"\n")), ("delivery_mode", json_str("foreground"))]))?
+                if !val_str(s4.sc, "code").is_empty() { return .Err("$aname fg type_text: ${s4.text}") }
+                sleep_ms(500)
+                let got: Vec<(i64, bool)> = []
+                for l in kb2_mine_keys(scene, mark, aname) {
+                    if val_str(l, "event") == "key_down" {
+                        let mods = json_dumps_utf8(reach(l, "modifiers"))
+                        got.push((val_i64(l, "key_code", -1), mods.contains("\"shift\"")))
+                    }
+                }
+                let wanted: Vec<(i64, bool)> = [
+                    (11, true), (0, false), (5, false), (49, false),
+                    (39, true), (26, false), (39, true), (36, false),
+                ]
+                if got != wanted { return .Err("$aname keys mismatch: got ${got.len()} items") }
+                wait_bool("front as before", 3.0) {
+                    match witness_state() { .Ok(st) => val_str(st, "front") == front, .Err(_) => false }
+                }?
+                if kb2_held() != 0 { return .Err("modifiers still held") }
+            }
+            .Ok(())
+        }
+        "cancelled" => {
+            let a = connect_tools()?
+            let field = match kb2_token_nfc(mut a, kb2_of(scene, "Donor"), "full-name") {
+                .Ok(f) => f,
+                .Err(e) => { a.kill(); return .Err(e) }
+            }
+            if a.start("type_text", json_obj([
+                ("element_token", json_str(field)),
+                ("text", json_str(kb2_repeat_str("gone ", 1000))),
+                ("delay_ms", json_i64(10)),
+            ])) is .Err(e) {
+                a.kill()
+                return .Err(e)
+            }
+            let wr = wait_bool("typing", 10.0) { kb2_last(scene, "Donor", "full-name").len() > 30 }
+            a.kill()
+            wr?
+            sleep_ms(1500)
+            let there = kb2_last(scene, "Donor", "full-name").len()
+            sleep_ms(1500)
+            let after = kb2_last(scene, "Donor", "full-name").len()
+            if after != there || there >= 1500 {
+                return .Err("$there characters, and still more ($after)")
+            }
+            .Ok(())
+        }
+        "cancelled_waiting" => {
+            let donor = kb2_of(scene, "Donor")
+            let text = kb2_repeat_str("bag ", 120)
+            let ops: Vec<(str, std.json.Value)> = [
+                ("press_key", kb2_merge(donor, [("key", json_str("x"))])),
+                ("press_key", kb2_merge(donor, [("key", json_str("y")), ("modifiers", json_list([json_str("shift")]))])),
+                ("type_text", kb2_merge(donor, [("text", json_str("zzz"))])),
+                ("set_value", json_obj([("value", json_str("gone"))])),
+            ]
+            let agents: Vec<NamedAgent> = Vec.new_linear<NamedAgent>()
+            let prepared_args: Vec<(str, std.json.Value)> = []
+            for i in 0..ops.len() {
+                let (tool, base_args) = ops[i].clone()
+                let b = match connect_tools() {
+                    .Ok(ag) => ag,
+                    .Err(e) => {
+                        agents.drain_with({ move item => let NamedAgent { name: _, agent } = move item; let _ = agent.close() })
+                        return .Err(e)
+                    }
+                }
+                let full_args = if tool == "set_value" {
+                    let ntok = match kb2_token_nfc(mut b, donor, "notes") {
+                        .Ok(t) => t,
+                        .Err(e) => {
+                            let _ = b.close()
+                            agents.drain_with({ move item => let NamedAgent { name: _, agent } = move item; let _ = agent.close() })
+                            return .Err(e)
+                        }
+                    }
+                    kb2_merge(base_args, [("element_token", json_str(ntok))])
+                } else {
+                    base_args
+                }
+                agents.push_linear(NamedAgent { name: "$i", agent: move b })
+                prepared_args.push((tool, full_args))
+            }
+            let res_sh = Shared.new_mutex<Option<Result<CallTimed, str>>>(.None)
+            let check_err: Option<str> = .None
+            scope {
+                let wt = fork { kb2_type_result_worker(donor, "full-name", text, 10, env, res_sh.share()) }
+                let wr = wait_bool("typing", 10.0) { kb2_last(scene, "Donor", "full-name").len() > 20 }
+                if wr is .Err(e) {
+                    check_err = .Some(e)
+                } else {
+                    for i in 0..prepared_args.len() {
+                        let (tool, args) = prepared_args[i].clone()
+                        let _ = kb_begin(mut agents[i].agent, tool, args)
+                        sleep_ms(200)
+                        let _ = kb_cancel(mut agents[i].agent)
+                        match agents[i].agent.call_timed("list_apps", json_empty_obj()) {
+                            .Ok(la) => {
+                                if la.took_secs >= 1.5 {
+                                    check_err = .Some("the cancelled $tool held its agent for ${la.took_secs} seconds")
+                                    break
+                                }
+                            }
+                            .Err(e) => { check_err = .Some(e); break }
+                        }
+                    }
+                    if check_err.is_none() {
+                        let done_already = Shared.with_mutex(res_sh, { mut r => r.is_some() })
+                        if done_already { check_err = .Some("the text was too short for this test") }
+                    }
+                }
+                let () = wt.join_ok()
+            }
+            agents.drain_with({ move item => let NamedAgent { name: _, agent } = move item; let _ = agent.close() })
+            let got_opt = Shared.with_mutex(res_sh, { mut r => r.clone() })
+            Shared.release_mutex(move res_sh)
+            if check_err is .Some(e) { return .Err(e) }
+            let .Some(got_r) = got_opt else { return .Err("missing type_text reply") }
+            let got = got_r?
+            if val_str(got.sc, "effect") != "confirmed" { return .Err(got.text) }
+            sleep_ms(3000)
+            if kb2_last(scene, "Donor", "full-name") != text { return .Err("full-name mismatch") }
+            if kb2_last(scene, "Donor", "notes") != "" { return .Err("notes not empty") }
+            .Ok(())
+        }
+        "refused_after_click" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let donor = kb2_of(scene, "Donor")
+            let _ = a.call_timed("get_window_state", donor)?
+            let pt = scene.fill(json_obj([("x", json_str("$$Donor.donate.x")), ("y", json_str("$$Donor.donate.y"))]))
+            let keys = json_obj([
+                ("key", json_str("z")),
+                ("modifiers", json_list([json_str("cmd")])),
+                ("x", reach(pt, "x")),
+                ("y", reach(pt, "y")),
+            ])
+            let s1 = a.call_timed("press_key", kb2_merge(donor, [
+                ("key", json_str("z")),
+                ("modifiers", json_list([json_str("cmd")])),
+                ("x", reach(pt, "x")),
+                ("y", reach(pt, "y")),
+            ]))?
+            let deliv = reach(s1.sc, "delivery")
+            let lower_t = std.text.ascii_lower_str(s1.text)
+            if val_str(s1.sc, "code") != "background_unavailable" || !json_eq(deliv, json_obj([("mode", json_str("background"))])) {
+                return .Err("press_key refusal mismatch: ${s1.text}")
+            }
+            if !s1.text.contains("Only the click at that point went out.") || !s1.text.contains("disabled") || lower_t.contains("nothing was sent") {
+                return .Err("press_key message mismatch: ${s1.text}")
+            }
+            if kb2_count_donate(scene) != 1 { return .Err("pressed != 1") }
+            let s2 = a.call_timed("run_steps", kb2_merge(donor, [
+                ("foreground_fallback", json_bool(true)),
+                ("steps", json_list([json_obj([("press_key", keys)])])),
+            ]))?
+            if !s2.text.contains("Only the click at that point went out.") || json_dumps(s2.sc).contains("delivery_fallback") {
+                return .Err("run_steps mismatch: ${s2.text}")
+            }
+            sleep_ms(500)
+            let p2 = kb2_count_donate(scene)
+            if p2 != 2 { return .Err("the button got ${p2 - 1} presses for one step") }
+            .Ok(())
+        }
+        "cancelled_in_line" => {
+            let donor = kb2_of(scene, "Donor")
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let field = kb2_token_nfc(mut a, donor, "full-name")?
+            let s0 = a.call_timed("type_text", json_obj([("element_token", json_str(field)), ("text", json_str("bag"))]))?
+            if val_str(s0.sc, "effect") != "confirmed" { return .Err(s0.text) }
+
+            let drag1 = scene.fill(json_obj([
+                ("pid", json_str("$$Canvas.pid")), ("window_id", json_str("$$Canvas.window")),
+                ("from_x", json_str("$$Canvas.canvas.x")), ("from_y", json_str("$$Canvas.canvas.y")),
+                ("to_x", json_str("$$Canvas.canvas.x+40")), ("to_y", json_str("$$Canvas.canvas.y+20")),
+            ]))
+            let drag2 = scene.fill(json_obj([
+                ("pid", json_str("$$Easel.pid")), ("window_id", json_str("$$Easel.window")),
+                ("from_x", json_str("$$Easel.canvas.x")), ("from_y", json_str("$$Easel.canvas.y")),
+                ("to_x", json_str("$$Easel.canvas.x+40")), ("to_y", json_str("$$Easel.canvas.y+20")),
+            ]))
+            let cases: Vec<(str, std.json.Value)> = [
+                ("press_key", kb2_merge(donor, [("key", json_str("x"))])),
+                ("type_text", kb2_merge(donor, [("text", json_str("zzz"))])),
+            ]
+            for c in cases {
+                let (tool, args) = c.clone()
+                let b = connect_tools()?
+                let stop_f = Shared.new_atomic<bool>(false)
+                let ok1 = Shared.new_atomic<bool>(false)
+                let ok2 = Shared.new_atomic<bool>(false)
+                let err_opt: Option<str> = .None
+                scope {
+                    let t1 = fork { kb_drag_loop(drag1, 2500, stop_f.share(), ok1.share(), env) }
+                    let t2 = fork { kb_drag_loop(drag2, 2500, stop_f.share(), ok2.share(), env) }
+                    sleep_ms(1500)
+                    let _ = kb_begin(mut b, tool, args)
+                    sleep_ms(700)
+                    if kb_is_answered(mut b) { err_opt = .Some("$tool did not wait") }
+                    let _ = kb_cancel(mut b)
+                    sleep_ms(3500)
+                    stop_f.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                    let () = t1.join_ok()
+                    let () = t2.join_ok()
+                }
+                let _ = b.close()
+                let d_ok = ok1.with({ f => f.load(std.sync.Ordering.Relaxed) }) && ok2.with({ f => f.load(std.sync.Ordering.Relaxed) })
+                Shared.release_atomic(move stop_f)
+                Shared.release_atomic(move ok1)
+                Shared.release_atomic(move ok2)
+                if err_opt is .Some(e) { return .Err(e) }
+                if !d_ok { return .Err("no drag went out") }
+                sleep_ms(1000)
+                let got = kb2_last(scene, "Donor", "full-name")
+                if got != "bag" { return .Err("$tool: $got") }
+            }
+            .Ok(())
+        }
+        "read_meanwhile" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let donor = kb2_of(scene, "Donor")
+            let tree = a.call_timed("get_window_state", kb2_merge(donor, [("include_screenshot", json_bool(false))]))?.sc
+            let tok = token_in(tree, ["- [", "full-name"])?
+            let rev = match tree.get_view("ui_tree_revision") { .Some(v) => v.to_owned(), .None => json_i64(0) }
+            let text = kb2_repeat_str("bag ", 50)
+            let stop_f = Shared.new_atomic<bool>(false)
+            let write_err: Option<str> = .None
+            scope {
+                let rt = fork { kb2_reader_worker(donor, env, stop_f.share()) }
+                let s = a.call_timed("type_text", json_obj([
+                    ("element_token", json_str(tok)),
+                    ("ui_tree_revision", rev.clone()),
+                    ("text", json_str(text)),
+                    ("delay_ms", json_i64(5)),
+                ]))
+                stop_f.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = rt.join_ok()
+                match s {
+                    .Ok(r) => {
+                        if val_str(r.sc, "effect") != "confirmed" { write_err = .Some(r.text) }
+                        else if kb2_last(scene, "Donor", "full-name") != text { write_err = .Some("full-name mismatch") }
+                    }
+                    .Err(e) => write_err = .Some(e),
+                }
+            }
+            Shared.release_atomic(move stop_f)
+            if write_err is .Some(e) { return .Err(e) }
+            let _ = a.call_timed("press_key", kb2_merge(donor, [("key", json_str("right"))]))?
+            let _ = b.call_timed("get_window_state", kb2_merge(donor, [("include_screenshot", json_bool(false))]))?
+            let stale = a.call_timed("press_key", kb2_merge(donor, [("key", json_str("x")), ("ui_tree_revision", rev)]))?
+            if val_str(stale.sc, "code") != "stale_revision" || kb2_last(scene, "Donor", "full-name") != text {
+                return .Err("stale_revision expected: ${stale.text}")
+            }
+            .Ok(())
+        }
+        "steps_meanwhile" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let donor = kb2_of(scene, "Donor")
+            let stop_f = Shared.new_atomic<bool>(false)
+            let err_opt: Option<str> = .None
+            scope {
+                let rt = fork { kb2_reader_worker(donor, env, stop_f.share()) }
+                let tree = match a.call_timed("get_window_state", kb2_merge(donor, [("include_screenshot", json_bool(false))])) {
+                    .Ok(r) => r.sc,
+                    .Err(e) => { err_opt = .Some(e); json_empty_obj() }
+                }
+                if err_opt.is_none() {
+                    let tok_r = token_in(tree, ["AXIncrementor", "(Bags)"])
+                    match tok_r {
+                        .Ok(tok) => {
+                            let rev = match tree.get_view("ui_tree_revision") { .Some(v) => v.to_owned(), .None => json_i64(0) }
+                            match a.call_timed("set_value", json_obj([
+                                ("element_token", json_str(tok)),
+                                ("ui_tree_revision", rev),
+                                ("value", json_str("9")),
+                            ])) {
+                                .Ok(r) => {
+                                    let lv = kb2_last_val(scene, "Donor", "bags")
+                                    if val_str(r.sc, "effect") != "confirmed" || !json_eq(lv, json_i64(9)) {
+                                        err_opt = .Some("stepper failed: ${r.text}, bags=${json_dumps(lv)}")
+                                    }
+                                }
+                                .Err(e) => err_opt = .Some(e),
+                            }
+                        }
+                        .Err(e) => err_opt = .Some(e),
+                    }
+                }
+                stop_f.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = rt.join_ok()
+            }
+            Shared.release_atomic(move stop_f)
+            if err_opt is .Some(e) { return .Err(e) }
+            .Ok(())
+        }
+        "finder_names" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let (folder, target, before_style) = kb2_open_finder_list(scene, mut a, ["bag one.txt", "second.txt", "Third.txt"])?
+            defer { kb2_restore_finder_style(before_style) }
+            let front = val_str(witness_state()?, "front")
+            let renames: Vec<(str, str)> = [
+                ("bag one.txt", "Bag 1 \u{00e9}.txt"),
+                ("Bag 1 \u{00e9}.txt", "bag 1 \u{00e9}.txt"),
+                ("Third.txt", "third.txt"),
+            ]
+            for r in renames {
+                let (old_n, new_n) = r.clone()
+                let tok = kb2_token_nfc(mut a, target, old_n)?
+                let said = a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(new_n))]))?
+                let there: Vec<str> = []
+                for e in (std.sys.Fs.list(folder) ?? []) { there.push(kb2_nfc(e.name)) }
+                there.sort()
+                if val_str(said.sc, "effect") != "confirmed" || !there.contains(new_n) || there.contains(old_n) {
+                    return .Err("$old_n to $new_n: [${std.text.join(there, ", ")}], ${said.text}")
+                }
+            }
+            let bads: Vec<(str, str)> = [("second.txt", "file_exists"), ("a/b", "invalid_arguments"), ("", "invalid_arguments")]
+            for b in bads {
+                let (new_n, code) = b.clone()
+                let tok = kb2_token_nfc(mut a, target, "third.txt")?
+                let said = a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(new_n))]))?
+                if val_str(said.sc, "code") != code { return .Err("expected $code for '$new_n', got '${val_str(said.sc, "code")}'") }
+            }
+            let fpid = val_i64(target, "pid", 0)
+            let old_wids = Set.new<i64>()
+            let lw0 = a.call_timed("list_windows", json_obj([("pid", json_i64(fpid))]))?.sc
+            if lw0.get_view("windows") is .Some(wv) {
+                for w in list_items(wv.to_owned()) { let _ = old_wids.insert(val_i64(w, "window_id", 0)) }
+            }
+            let tok3 = kb2_token_nfc(mut a, target, "third.txt")?
+            let s_ext = a.call_timed("set_value", json_obj([("element_token", json_str(tok3)), ("value", json_str("third.md"))]))?
+            let asks: Vec<i64> = []
+            let lw1 = a.call_timed("list_windows", json_obj([("pid", json_i64(fpid))]))?.sc
+            if lw1.get_view("windows") is .Some(wv) {
+                for w in list_items(wv.to_owned()) {
+                    let wid = val_i64(w, "window_id", 0)
+                    if !old_wids.contains(wid) { asks.push(wid) }
+                }
+            }
+            if val_str(s_ext.sc, "effect") == "confirmed" || asks.is_empty() || !s_ext.text.contains("${asks[0]}") {
+                return .Err("extension prompt mismatch: ${s_ext.text}")
+            }
+            let ask_target = json_obj([("pid", json_i64(fpid)), ("window_id", json_i64(asks[0]))])
+            let use_tok = kb2_token_nfc(mut a, ask_target, "Use ")?
+            let _ = a.call_timed("click", json_obj([("element_token", json_str(use_tok))]))?
+            wait_bool("file with another ending", 5.0) { std.sys.Fs.exists(std.path.join(folder, "third.md")) ?? false }?
+            wait_bool("$front in front", 3.0) {
+                match witness_state() { .Ok(st) => val_str(st, "front") == front, .Err(_) => false }
+            }?
+            let final_cnt = (std.sys.Fs.list(folder) ?? []).len()
+            let final_front = val_str(witness_state()?, "front")
+            if final_cnt != 3 || final_front != front { return .Err("count=$final_cnt front='$final_front'") }
+            .Ok(())
+        }
+        "finder_cancelled" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let (folder, target, before_style) = kb2_open_finder_list(scene, mut a, ["bag one.txt", "second.txt"])?
+            defer { kb2_restore_finder_style(before_style) }
+
+            let name_tok = kb2_token_nfc(mut a, target, "bag one.txt")?
+            if kb2_finder_chosen_count(mut b, target) != 0 { return .Err("a file is chosen already") }
+
+            let drag1 = scene.fill(json_obj([
+                ("pid", json_str("$$Canvas.pid")), ("window_id", json_str("$$Canvas.window")),
+                ("from_x", json_str("$$Canvas.canvas.x")), ("from_y", json_str("$$Canvas.canvas.y")),
+                ("to_x", json_str("$$Canvas.canvas.x+40")), ("to_y", json_str("$$Canvas.canvas.y+20")),
+            ]))
+            let drag2 = scene.fill(json_obj([
+                ("pid", json_str("$$Easel.pid")), ("window_id", json_str("$$Easel.window")),
+                ("from_x", json_str("$$Easel.canvas.x")), ("from_y", json_str("$$Easel.canvas.y")),
+                ("to_x", json_str("$$Easel.canvas.x+40")), ("to_y", json_str("$$Easel.canvas.y+20")),
+            ]))
+            let stop_f = Shared.new_atomic<bool>(false)
+            let ok1 = Shared.new_atomic<bool>(false)
+            let ok2 = Shared.new_atomic<bool>(false)
+            let err_opt: Option<str> = .None
+            scope {
+                let t1 = fork { kb_drag_loop(drag1, 1500, stop_f.share(), ok1.share(), env) }
+                let t2 = fork { kb_drag_loop(drag2, 1500, stop_f.share(), ok2.share(), env) }
+                sleep_ms(1500)
+                let _ = kb_begin(mut a, "set_value", json_obj([("element_token", json_str(name_tok)), ("value", json_str("bag two.txt"))]))
+                let chosen_res = wait_bool("the chosen file", 25.0) { kb2_finder_chosen_count(mut b, target) > 0 }
+                if chosen_res is .Err(e) {
+                    err_opt = .Some(e)
+                } else {
+                    let still_one = std.sys.Fs.exists(std.path.join(folder, "bag one.txt")) ?? false
+                    if kb_is_answered(mut a) || !still_one {
+                        err_opt = .Some("the rename was done too fast for this test")
+                    } else {
+                        let _ = kb_cancel(mut a)
+                        let new_name_res = wait_bool("the new name", 25.0) { std.sys.Fs.exists(std.path.join(folder, "bag two.txt")) ?? false }
+                        if new_name_res is .Err(e) {
+                            err_opt = .Some(e)
+                        }
+                    }
+                }
+                stop_f.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = t1.join_ok()
+                let () = t2.join_ok()
+            }
+            Shared.release_atomic(move stop_f)
+            Shared.release_atomic(move ok1)
+            Shared.release_atomic(move ok2)
+            if err_opt is .Some(e) { return .Err(e) }
+            if std.sys.Fs.exists(std.path.join(folder, "bag one.txt")) ?? false { return .Err("bag one.txt still exists") }
+            if kb2_finder_has_textarea(mut b, target) { return .Err("the name is still open") }
+            .Ok(())
+        }
+        "numbered_choices" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            for app in ["chromium", "webkit"] {
+                for val in ["1", "0"] {
+                    let aname = "$app-$val"
+                    let target = kb2_start_bag_count(mut scene, mut a, aname, app)?
+                    kb2_choose_bag_count(scene, mut a, aname, target, val)?
+                }
+            }
+            .Ok(())
+        }
+        "choices_in_a_row" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            for app in ["chromium", "webkit"] {
+                let target = kb2_start_bag_count(mut scene, mut a, app, app)?
+                for val in ["1", "10", "0"] {
+                    kb2_choose_bag_count(scene, mut a, app, target, val)?
+                }
+            }
+            .Ok(())
+        }
+        "choice_put_back" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let cover = kb2_of(scene, "Cover")
+            for app in ["chromium", "webkit"] {
+                let target = kb2_start_bag_count(mut scene, mut a, app, app)?
+                let cases: Vec<(str, str, str, str)> = [
+                    ("page", "1 bag", "invalid_arguments", "option_not_found"),
+                    ("page", "7", "invalid_arguments", "option_not_found"),
+                    ("Cover", "1", "background_unavailable", "popup_menu_would_raise_window"),
+                ]
+                for c in cases {
+                    let (front, val, r_code, r_reason) = c.clone()
+                    if front == "Cover" { let _ = a.call_timed("bring_to_front", cover)? }
+                    let tok = kb2_token_nfc(mut a, target, "AXPopUpButton \"Bag count\"")?
+                    let said = a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(val))]))?
+                    if val_str(said.sc, "code") != r_code || val_str(said.sc, "reason") != r_reason {
+                        return .Err("$app $val: ${said.text}")
+                    }
+                    if front == "Cover" {
+                        if !said.text.contains("It shows 2 now") { return .Err("$app $val: ${said.text}") }
+                    } else {
+                        if !said.text.contains("Nothing was changed") || !said.text.contains("2, 10, 1, 0") {
+                            return .Err("$app $val: ${said.text}")
+                        }
+                    }
+                    let got_l = kb2_last(scene, app, "bag-count")
+                    if got_l != "" && got_l != "2" { return .Err("$app $val: the page has $got_l") }
+                    let check_needle = if app == "chromium" { "AXPopUpButton \"Bag count\" = \"2\"" } else { "AXPopUpButton \"Bag count\"" }
+                    let _ = kb2_token_nfc(mut a, target, check_needle)?
+                }
+            }
+            .Ok(())
+        }
+        "choice_after_click" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            for app in ["chromium", "webkit"] {
+                let target = kb2_start_bag_count(mut scene, mut a, app, app)?
+                wait_bool("the button", 10.0) {
+                    let .Ok(r) = a.call_timed("get_window_state", target) else { return false }
+                    val_str(r.sc, "tree_markdown").contains("AXPopUpButton \"Bag count\" = \"2\" [actions=[press]]")
+                }?
+                let tok = kb2_token_nfc(mut a, target, "AXPopUpButton \"Bag count\"")?
+                let said = a.call_timed("click", json_obj([("element_token", json_str(tok))]))?
+                if !said.text.contains("press_key and escape") || !said.text.contains("set_value") {
+                    return .Err("click popup hint: ${said.text}")
+                }
+                let _ = a.call_timed("press_key", kb2_merge(target, [("key", json_str("escape"))]))?
+                wait_bool("the page again", 5.0) {
+                    let .Ok(r) = a.call_timed("get_window_state", target) else { return false }
+                    val_str(r.sc, "tree_markdown").contains("Bag count")
+                }?
+                kb2_choose_bag_count(scene, mut a, app, target, "10")?
+            }
+            .Ok(())
+        }
+        "page_times" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let .Some(chrome) = chrome_binary_path() else { return .Err("Chrome not found") }
+            let page_dir = make_temp_dir("kb-times")?
+            defer { let _ = try std.sys.Fs.remove_tree(page_dir) }
+            let page_path = std.path.join(page_dir, "times.html")
+            write_text_file(page_path, KB_TIMES_HTML)?
+            let uri = kb2_file_uri(page_path)
+            let webkit_bin = std.path.join(scene.apps_dir, "Donor WebKit.app/Contents/MacOS/Donor WebKit")
+            let launches: Vec<Vec<str>> = [
+                [
+                    chrome, "--user-data-dir=${scene.folders[0]}/chrome",
+                    "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
+                    "--window-position=220,170", "--window-size=800,560", uri.clone(),
+                ],
+                [webkit_bin.clone(), "--log", scene.log_path.clone(), "--url", uri.clone(), "-AppleLocale", "en_US", "-AppleLanguages", "(en-US)"],
+                [webkit_bin, "--log", scene.log_path.clone(), "--url", uri, "-AppleLocale", "de_DE", "-AppleLanguages", "(de)"],
+            ]
+            let rows_vals: Vec<(str, str, str)> = [
+                ("Pickup", "2026-03-04 15:45", "2026-03-04T15:45"),
+                ("Pickup", "2027-11-30 23:59", "2027-11-30T23:59"),
+                ("Opens", "00:05", "00:05"),
+                ("Opens", "12:07", "12:07"),
+                ("Opens", "00:00", "00:00"),
+                ("Opens", "13:30", "13:30"),
+                ("Empty", "2025-02-28", "2025-02-28"),
+            ]
+            for words in launches {
+                let pid = scene.spawn(words)?
+                let w_deadline = now_secs() + 20.0
+                let w_found: Option<std.json.Value> = .None
+                loop {
+                    if a.call_timed("list_windows", json_obj([("pid", json_i64(pid.to_i64()))])) is .Ok(res) {
+                        if res.sc.get_view("windows") is .Some(wv) {
+                            for win in list_items(wv.to_owned()) {
+                                if w_found.is_none() && val_f64(reach(win, "bounds"), "height", 0.0) > 300.0 {
+                                    w_found = .Some(win.clone())
+                                }
+                            }
+                        }
+                    }
+                    if w_found.is_some() { break }
+                    if now_secs() >= w_deadline { return .Err("timed out waiting for window of the page") }
+                    sleep_ms(100)
+                }
+                let .Some(w) = w_found else { return .Err("timed out waiting for window of the page") }
+                if !scene.names.contains("Cover.pid") { scene.start_app(kb_cover_app())? }
+                let target = json_obj([("pid", json_i64(pid.to_i64())), ("window_id", json_i64(val_i64(w, "window_id", 0)))])
+                for rv in rows_vals {
+                    let (row, value, wanted) = rv.clone()
+                    wait_bool(row, 10.0) {
+                        let .Ok(r) = a.call_timed("get_window_state", kb2_merge(target, [("include_screenshot", json_bool(false))])) else { return false }
+                        val_str(r.sc, "tree_markdown").contains(row)
+                    }?
+                    let tree = val_str(a.call_timed("get_window_state", kb2_merge(target, [("include_screenshot", json_bool(false))]))?.sc, "tree_markdown")
+                    let needle_opt: Option<str> = .None
+                    for line in splitlines(tree) {
+                        if line.contains("\"$row\"") && (line.contains("Date") || line.contains("Time")) {
+                            if (try line.find("] ")) is .Ok(pos) {
+                                needle_opt = .Some(str_prefix(line[pos + 2..line.len()].clone(), 30))
+                                break
+                            }
+                        }
+                    }
+                    let .Some(needle) = needle_opt else { return .Err("row '$row' with Date/Time not found") }
+                    let tok = kb2_token_nfc(mut a, target, needle)?
+                    let said = a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(value))]))?
+                    if val_str(said.sc, "effect") != "confirmed" { return .Err("$row: ${said.text}") }
+                    wait_bool("$wanted in the page", 5.0) {
+                        let .Ok(r) = a.call_timed("get_window_state", kb2_merge(target, [("include_screenshot", json_bool(false))])) else { return false }
+                        val_str(r.sc, "tree_markdown").contains(wanted)
+                    }?
+                }
+            }
+            .Ok(())
+        }
+        "address_bar" => {
+            let a = connect_tools()?
+            defer { let _ = a.close() }
+            let target = kb2_of(scene, "Page")
+            let page = std.path.join(scene.folders[0], "second.html")
+            write_text_file(page, "<!doctype html><title>The second page</title><p>Bag 7")?
+            let front = val_str(witness_state()?, "front")
+            let bar = kb2_token_nfc(mut a, target, "Address and search bar")?
+            let s1 = a.call_timed("set_value", json_obj([("element_token", json_str(bar)), ("value", json_str(kb2_file_uri(page)))]))?
+            if !val_str(s1.sc, "code").is_empty() { return .Err(s1.text) }
+            let s2 = a.call_timed("press_key", json_obj([("element_token", json_str(bar)), ("key", json_str("return"))]))?
+            if !val_str(s2.sc, "code").is_empty() { return .Err(s2.text) }
+            let ppid = val_i64(target, "pid", 0)
+            wait_bool("second page", 8.0) {
+                let .Ok(r) = a.call_timed("list_windows", json_obj([("pid", json_i64(ppid))])) else { return false }
+                if r.sc.get_view("windows") is .Some(wv) {
+                    for w in list_items(wv.to_owned()) {
+                        if val_str(w, "title").contains("The second page") { return true }
+                    }
+                }
+                false
+            }?
+            let front_after = val_str(witness_state()?, "front")
+            if front_after != front { return .Err("front changed: '$front_after'") }
+            .Ok(())
+        }
+        _ => .Err("unknown keyboard check: $name"),
+    }
+}
+
+pub fn kb2_char_to_str(ch: std.text.Char) -> str {
+    let cp: u32 = ch
+    let b = std.bytes.Bytes.with_capacity(4)
+    if cp < 128 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        b.push_byte((192 | (cp >> 6)).to_u8())
+        b.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        b.push_byte((224 | (cp >> 12)).to_u8())
+        b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        b.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        b.push_byte((240 | (cp >> 18)).to_u8())
+        b.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        b.push_byte((128 | (cp & 63)).to_u8())
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn kb2_open_save_panel(mut a: Agent, donor: std.json.Value, dpid: i64) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let s = a.call_timed("press_key", kb2_merge(donor, [
+        ("key", json_str("s")),
+        ("modifiers", json_list([json_str("cmd"), json_str("shift")])),
+    ]))?
+    if !val_str(s.sc, "code").is_empty() { return .Err("cmd+shift+s: ${s.text}") }
+    let w = wait_until("panel", 8.0) {
+        let .Ok(res) = a.call_timed("list_windows", json_obj([("pid", json_i64(dpid))])) else { return .None }
+        if res.sc.get_view("windows") is .Some(wv) {
+            for win in list_items(wv.to_owned()) {
+                if val_str(win, "title").contains("Save") { return .Some(win.clone()) }
+            }
+        }
+        .None
+    }?
+    sleep_ms(1000)
+    .Ok(json_obj([("pid", json_i64(dpid)), ("window_id", json_i64(val_i64(w, "window_id", 0)))]))
+}
+
+priv fn kb2_check_saved_file(scene: Scene, mark: u64, expected_name: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let path = wait_until("answer", 8.0) {
+        let ls = scene.lines()
+        if mark < ls.len() {
+            for i in mark..ls.len() {
+                if val_str(ls[i], "event") == "answer" {
+                    let paths = list_items(reach(ls[i], "paths"))
+                    if !paths.is_empty() {
+                        if paths[0].as_str() is .Some(p) { return .Some(p) }
+                    }
+                }
+            }
+        }
+        .None
+    }?
+    if path_basename(path) != expected_name || !(std.sys.Fs.exists(path) ?? false) {
+        return .Err("saved path mismatch: $path (wanted $expected_name)")
+    }
+    let _ = try std.sys.Fs.remove(path)
+    .Ok(())
+}
+
+priv fn kb2_find_textedit_bounds(mut a: Agent) -> std.json.Value needs { std.sys.Clock } {
+    let .Ok(res) = a.call_timed("list_windows", json_empty_obj()) else { return json_empty_obj() }
+    if res.sc.get_view("windows") is .Some(wv) {
+        for win in list_items(wv.to_owned()) {
+            if val_str(win, "app_name") == "TextEdit" && val_str(win, "title").contains("globe") {
+                return reach(win, "bounds")
+            }
+        }
+    }
+    json_empty_obj()
+}
+
+priv fn kb2_mine_keys(scene: Scene, mark: u64, app_name: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let ls = scene.lines()
+    if mark >= ls.len() { return out }
+    for i in mark..ls.len() {
+        let l = ls[i].clone()
+        let ev = val_str(l, "event")
+        if val_str(l, "app") == app_name && val_str(l, "kind") == "input" && (ev == "key_down" || ev == "key_up") {
+            out.push(l)
+        }
+    }
+    out
+}
+
+priv fn kb2_count_donate(scene: Scene) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for l in scene.lines() {
+        if val_str(l, "event") == "press" && val_str(l, "control") == "donate" { n += 1 }
+    }
+    n
+}
+
+priv fn kb2_finder_chosen_count(mut b: Agent, target: std.json.Value) -> u64 needs { std.sys.Clock } {
+    let .Ok(res) = b.call_timed("get_window_state", kb2_merge(target, [
+        ("include_screenshot", json_bool(false)),
+        ("tree_format", json_str("elements")),
+    ])) else { return 0 }
+    let count: u64 = 0
+    if res.sc.get_view("elements") is .Some(ev) {
+        for one in list_items(ev.to_owned()) {
+            if val_str(one, "role") == "AXRow" && val_bool(one, "selected", false) { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn kb2_finder_has_textarea(mut b: Agent, target: std.json.Value) -> bool needs { std.sys.Clock } {
+    let .Ok(res) = b.call_timed("get_window_state", kb2_merge(target, [
+        ("include_screenshot", json_bool(false)),
+        ("tree_format", json_str("elements")),
+    ])) else { return false }
+    if res.sc.get_view("elements") is .Some(ev) {
+        for one in list_items(ev.to_owned()) {
+            if val_str(one, "role") == "AXTextArea" { return true }
+        }
+    }
+    false
+}
+
+pub fn cmd_keyboard(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let _ = run_quiet("pkill", ["-x", "universalAccessAuthWarn"])
+    let chosen = match kb2_select_checks(args) {
+        .Ok(c) => c,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let failed: Vec<str> = []
+    for name in chosen {
+        blood_driver().stop()
+        let apps = kb2_scene_for(name)
+        match Scene.open(json_obj([("apps", json_list(apps))]), Map.new<str, std.json.Value>(), .None) {
+            .Err(e) => {
+                failed.push(name.clone())
+                out_println("FAIL  $name: $e")
+            }
+            .Ok(scene) => {
+                let res = kb2_run_one(name, mut scene)
+                scene.close()
+                blood_driver().stop()
+                match res {
+                    .Ok(()) => out_println("pass  $name"),
+                    .Err(e) => {
+                        failed.push(name.clone())
+                        out_println("FAIL  $name: ${str_prefix(e, 1500)}")
+                    }
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        out_println("all ${chosen.len()} passed")
+        0
+    } else {
+        out_println("${failed.len()} failed: ${std.text.join(failed, ", ")}")
+        1
+    }
+}

@@ -1,0 +1,848 @@
+/// Port of tests/vm/limits.py: proves with real apps that an agent cannot bypass limits,
+/// combined tools enforce the same limits, and Blood Drive settings/limits files survive corruption.
+namespace vm_harness
+
+priv const LIMITS_WORK: str = "/tmp/blood-drive-limits"
+priv const LIMITS_OUTSIDE: str = "bounded_resource_outside_manifest"
+
+priv fn lim_spawn_agent(home: str, full: bool, extra_args: Vec<str>) -> Result<Agent, str> needs { std.sys.Process, std.sys.Env } {
+    let words: Vec<str> = [BLOOD_PROGRAM, "mcp"]
+    if full { words.push("--full") }
+    for w in extra_args { words.push(w.clone()) }
+    let env = env_with([("BLOOD_DRIVE_HOME", home.clone())])
+    Agent.spawn_raw(words, "Blood Drive", .Some(env), true)
+}
+
+priv fn lim_ask_raw(mut a: Agent, method: str, params_raw: str) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    a.next += 1
+    let id = a.next
+    a.send_raw("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params_raw}")?
+    a.end(id)
+}
+
+priv fn lim_call_raw(mut a: Agent, tool: str, raw_args: str) -> std.json.Value needs { std.sys.Clock } {
+    let .Ok(rep) = lim_ask_raw(mut a, "tools/call", "{\"name\":\"$tool\",\"arguments\":$raw_args}") else { return json_empty_obj() }
+    told(rep)
+}
+
+priv fn lim_call(mut a: Agent, tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Clock } {
+    lim_call_raw(mut a, tool, json_dumps_compact(args))
+}
+
+priv fn lim_code(mut a: Agent, tool: str, args: std.json.Value) -> str needs { std.sys.Clock } {
+    val_str(lim_call(mut a, tool, args), "code")
+}
+
+priv fn lim_code_raw(mut a: Agent, tool: str, raw_args: str) -> str needs { std.sys.Clock } {
+    val_str(lim_call_raw(mut a, tool, raw_args), "code")
+}
+
+priv fn lim_shell(home: str, words: Vec<str>, extra_env: Vec<(str, str)>) -> (u8, std.json.Value, str, str) needs { std.sys.Process, std.sys.Env } {
+    let ev: Vec<(str, str)> = [("BLOOD_DRIVE_HOME", home.clone())]
+    for p in extra_env { ev.push(p.clone()) }
+    let env = env_with(ev)
+    let out = match run_capture(BLOOD_PROGRAM, words, "", .Some(env)) {
+        .Ok(o) => o,
+        .Err(e) => return (1, json_empty_obj(), "", e),
+    }
+    let parsed = if out.stdout.starts_with("{") {
+        match parse_json_strict(out.stdout) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+    } else {
+        json_empty_obj()
+    }
+    (exit_code(out.status), parsed, out.stdout, out.stderr)
+}
+
+priv fn lim_stop() needs { std.sys.Process, std.sys.Clock } {
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    sleep_ms(700)
+}
+
+priv fn lim_start_app(app_path: str, stem: str, name: str, page: str) -> Result<(i32, str), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let log_path = "$LIMITS_WORK/$name.log"
+    let bin = "$app_path/Contents/MacOS/$stem"
+    let cmd = std.sys.command(bin)
+    let args: Vec<str> = ["--log", log_path.clone(), "--title", name.clone()]
+    if stem == "Cover" {
+        args.push("--quiet")
+    } else {
+        args.push("--page")
+        args.push(page.clone())
+    }
+    cmd.args = args
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn $name ($path): ${kind.message()}"),
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p.to_i32(),
+        .Err(de) => {
+            let std.sys.IoDetachError { child: c, error: _ } = move de
+            c.abort()
+            0
+        }
+    }
+    while !(std.sys.Fs.exists(log_path) ?? false) || !read_text_or(log_path, "").contains("\"ready\"") {
+        sleep_ms(100)
+    }
+    .Ok((pid, log_path))
+}
+
+priv fn lim_effects(log_path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for line in splitlines(read_text_or(log_path, "")) {
+        if line.trim().is_empty() { continue }
+        if parse_json_strict(line) is .Ok(v) {
+            let k = val_str(v, "kind")
+            let ev = val_str(v, "event")
+            if (k == "control" || k == "input") && ev != "focus" && ev != "mouse_move" {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn lim_row_donate(tree: str) -> str {
+    for line in splitlines(tree) {
+        if line.contains("\"Donate\"") {
+            if (try line.find("[")) is .Ok(lb) {
+                let after = line[lb + 1..line.len()]
+                if (try after.find("]")) is .Ok(rb) { return after[0..rb].clone() }
+            }
+        }
+    }
+    ""
+}
+
+priv fn lim_tool_names(mut a: Agent) -> Vec<str> needs { std.sys.Clock } {
+    let .Ok(res) = lim_ask_raw(mut a, "tools/list", "{}") else { return [] }
+    let out: Vec<str> = []
+    if res.get_view("tools") is .Some(tv) {
+        for t in list_items(tv.to_owned()) { out.push(val_str(t, "name")) }
+    }
+    out
+}
+
+priv fn lim_combined(
+    mut log: CheckLog,
+    home: str,
+    apps_dir: str,
+    good_pid: i32,
+    twin_pid: i32,
+    cover_pid: i32,
+    good_log: str,
+    twin_log: str,
+    cover_log: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let rules = "$LIMITS_WORK/pair.json"
+    let donor_app = std.path.join(apps_dir, "Donor.app")
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([
+        ("version", json_i64(1)),
+        ("apps", json_list([json_str(donor_app)])),
+    ])))
+    if lim_spawn_agent(home, false, ["--limits", rules.clone()]) is .Ok(a) {
+        log.check_str("combined tools: no app is chosen at the start", lim_code(mut a, "computer", json_empty_obj()), "no_app_selected")
+        let text = val_str(lim_call(mut a, "apps", json_empty_obj()), "text")
+        let pids_listed: Vec<str> = []
+        for line in splitlines(text) {
+            if !line.is_empty() && line.byte(0) >= 48 && line.byte(0) <= 57 {
+                let first = match try line.find(" ") { .Ok(i) => line[0..i].clone(), .Err(_) => line.clone() }
+                pids_listed.push(first)
+            }
+        }
+        log.holds("combined tools: the list holds the approved app alone", pids_listed == ["$good_pid"] && !text.contains("Twin") && !text.contains("Cover"), text)
+        log.holds(
+            "combined tools: another app cannot be chosen",
+            lim_code(mut a, "apps", json_obj([("select", json_i64(twin_pid.to_i64()))])) == LIMITS_OUTSIDE
+                && lim_code(mut a, "apps", json_obj([("select", json_i64(cover_pid.to_i64()))])) == LIMITS_OUTSIDE,
+            "",
+        )
+        let bad_launches = true
+        for what in ["Donor", "TextEdit", "com.apple.calculator", "$LIMITS_WORK/Donor.app"] {
+            if lim_code(mut a, "apps", json_obj([("launch", json_str(what))])) != LIMITS_OUTSIDE { bad_launches = false }
+        }
+        log.check_bool("combined tools: nor started", bad_launches, true)
+        log.check_str("combined tools: and still no app is chosen", lim_code(mut a, "computer", json_empty_obj()), "no_app_selected")
+        let seen = lim_call(mut a, "apps", json_obj([("select", json_i64(good_pid.to_i64()))]))
+        log.holds("combined tools: the approved app can be chosen", val_i64(seen, "pictures", 0) == 1 && val_str(seen, "text").contains("\"Donate\""), json_dumps(seen))
+        let b_g = lim_effects(good_log).len()
+        let b_t = lim_effects(twin_log).len()
+        let b_c = lim_effects(cover_log).len()
+        let used = lim_call(mut a, "computer", json_obj([
+            ("view", json_i64(val_i64(seen, "view", 0))),
+            ("actions", json_list([json_obj([("click", json_obj([("name", json_str("Donate"))]))])])),
+        ]))
+        log.check_i64("combined tools: and used", val_i64(used, "completed", 0), 1)
+        sleep_ms(500)
+        log.holds(
+            "combined tools: the press reached it, and no other app",
+            (lim_effects(good_log).len() - b_g) == 1 && (lim_effects(twin_log).len() - b_t) == 0 && (lim_effects(cover_log).len() - b_c) == 0,
+            "",
+        )
+        let _ = a.close()
+    }
+
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([
+        ("version", json_i64(1)),
+        ("tools", json_list([json_str("apps"), json_str("get_window_state")])),
+    ])))
+    if lim_spawn_agent(home, false, ["--limits", rules.clone()]) is .Ok(a2) {
+        log.holds("combined tools: a list of tools hides the others", lim_tool_names(mut a2) == ["apps", "computer"], "")
+        let seen = lim_call(mut a2, "apps", json_obj([("select", json_i64(good_pid.to_i64()))]))
+        let before_g = lim_effects(good_log).len()
+        let v0 = val_i64(seen, "view", 0)
+        let acts: Vec<std.json.Value> = [
+            json_obj([("click", json_obj([("name", json_str("Donate"))]))]),
+            json_obj([("menu", json_list([json_str("Blood"), json_str("Keep Cold")]))]),
+            json_obj([("key", json_str("tab"))]),
+        ]
+        let all_denied = true
+        for i in 0..acts.len() {
+            let r = lim_call(mut a2, "computer", json_obj([
+                ("view", json_i64(v0 + i.to_i64())),
+                ("actions", json_list([acts[i].clone()])),
+            ]))
+            if val_str(r, "code") != "permission_denied" { all_denied = false }
+        }
+        log.check_bool("combined tools: an action that is not approved is refused", all_denied, true)
+        sleep_ms(500)
+        log.check_i64("combined tools: and nothing was sent", lim_effects(good_log).len().to_i64(), before_g.to_i64())
+        let _ = a2.close()
+    }
+}
+
+priv fn lim_picture(mut a: Agent, good_pid: i32, good_wid: i64, path: str) -> str needs { std.sys.Clock } {
+    lim_code(mut a, "get_window_state", json_obj([
+        ("pid", json_i64(good_pid.to_i64())),
+        ("window_id", json_i64(good_wid)),
+        ("include_accessibility_tree", json_bool(false)),
+        ("screenshot_out_file", json_str(path)),
+    ]))
+}
+
+priv fn lim_is_png(path: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+    data.len() >= 4 && data[0] == 137 && data[1] == 80 && data[2] == 78 && data[3] == 71
+}
+
+pub fn run_limits() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let log = CheckLog.new()
+    let apps_dir = std.path.join(drive_home(), "test-apps")
+    lim_stop()
+    let _ = try std.sys.Fs.remove_tree(LIMITS_WORK)
+    let _ = try std.sys.Fs.make_dir_all(LIMITS_WORK)
+    defer {
+        lim_stop()
+        let _ = try std.sys.Fs.remove_tree(LIMITS_WORK)
+    }
+
+    // 1. Auto-created nested home directory with 0700 permissions
+    let nested_home = "$LIMITS_WORK/no/such/folder"
+    if lim_spawn_agent(nested_home, true, []) is .Ok(first) {
+        let lw = lim_call(mut first, "list_windows", json_empty_obj())
+        log.check_bool("the app makes the folders above its own", lw.get_view("windows").is_some(), true)
+        let perm = match run_capture("/usr/bin/stat", ["-f", "%Lp", nested_home], "", .None) {
+            .Ok(o) => o.stdout.trim(),
+            .Err(_) => "",
+        }
+        log.check_str("only the person can open its folder", perm, "700")
+        let _ = first.close()
+    }
+    lim_stop()
+
+    // 2. Two copies of Donor.app + Cover.app
+    let donor_app = std.path.join(apps_dir, "Donor.app")
+    let twin_app = "$LIMITS_WORK/Donor.app"
+    let _ = copy_tree(donor_app, twin_app)
+    let (good_pid, good_log) = match lim_start_app(donor_app, "Donor", "Good", "buttons") {
+        .Ok(p) => p,
+        .Err(e) => { log.holds("start Good", false, e); return log.finish() }
+    }
+    let (twin_pid, twin_log) = match lim_start_app(twin_app, "Donor", "Twin", "buttons") {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = vm_kill(good_pid, SIGKILL)
+            vm_waitpid_reap(good_pid)
+            log.holds("start Twin", false, e)
+            return log.finish()
+        }
+    }
+    let (cover_pid, cover_log) = match lim_start_app(std.path.join(apps_dir, "Cover.app"), "Cover", "Cover", "") {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = vm_kill(good_pid, SIGKILL)
+            vm_waitpid_reap(good_pid)
+            let _ = vm_kill(twin_pid, SIGKILL)
+            vm_waitpid_reap(twin_pid)
+            log.holds("start Cover", false, e)
+            return log.finish()
+        }
+    }
+    defer {
+        let _ = vm_kill(good_pid, SIGKILL)
+        vm_waitpid_reap(good_pid)
+        let _ = vm_kill(twin_pid, SIGKILL)
+        vm_waitpid_reap(twin_pid)
+        let _ = vm_kill(cover_pid, SIGKILL)
+        vm_waitpid_reap(cover_pid)
+    }
+    sleep_secs(1.0)
+
+    let rules = "$LIMITS_WORK/agent.json"
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([
+        ("version", json_i64(1)),
+        ("apps", json_list([json_str(donor_app)])),
+    ])))
+    let home = "$LIMITS_WORK/home"
+    let free = match lim_spawn_agent(home, true, []) {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("spawn free", false, e); return log.finish() }
+    }
+    let held = match lim_spawn_agent(home, true, ["--limits", rules.clone()]) {
+        .Ok(a) => move a,
+        .Err(e) => { let _ = free.close(); log.holds("spawn held", false, e); return log.finish() }
+    }
+
+    let seen_w = list_items(reach(lim_call(mut free, "list_windows", json_empty_obj()), "windows"))
+    let w_good: i64 = 0
+    let w_twin: i64 = 0
+    let w_cover: i64 = 0
+    for w in seen_w {
+        let wp = val_i64(w, "pid", 0)
+        let wt = val_str(w, "title")
+        let wid = val_i64(w, "window_id", 0)
+        if wp == good_pid.to_i64() && wt == "Good" { w_good = wid }
+        if wp == twin_pid.to_i64() && wt == "Twin" { w_twin = wid }
+        if wp == cover_pid.to_i64() && wt == "Cover" { w_cover = wid }
+    }
+
+    let held_pids = Set.new<i64>()
+    for w in list_items(reach(lim_call(mut held, "list_windows", json_empty_obj()), "windows")) {
+        let _ = held_pids.insert(val_i64(w, "pid", 0))
+    }
+    log.holds("the list of windows holds the approved app alone", held_pids.len() == 1 && held_pids.contains(good_pid.to_i64()), "")
+    let lw_raw = match lim_ask_raw(mut held, "tools/call", "{\"name\":\"list_windows\",\"arguments\":{}}") { .Ok(v) => v, .Err(_) => json_empty_obj() }
+    log.check_bool("the text of the list says no more", json_dumps(lw_raw).contains("Twin"), false)
+
+    let ac_free = lim_call(mut free, "active_context", json_empty_obj())
+    let free_app = val_str(ac_free, "app_name")
+    let free_fpid = val_i64(ac_free, "frontmost_pid", 0)
+    log.holds("without a list the app in front is named", !free_app.is_empty() && free_fpid != 0 && free_fpid != good_pid.to_i64() && !val_bool(ac_free, "excluded", true), json_dumps(ac_free))
+    let front_rep = match lim_ask_raw(mut held, "tools/call", "{\"name\":\"active_context\",\"arguments\":{}}") { .Ok(v) => v, .Err(_) => json_empty_obj() }
+    let front_sc = match front_rep.get_view("structuredContent") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+    let extra_f: Vec<str> = []
+    let fm = obj_map(front_sc)
+    for k in fm.keys_view() {
+        if k == "excluded" || k == "screen_locked" || k == "lock_state" { continue }
+        if fm.get_view(k) is .Some(v) { if !v.to_owned().is_null() { extra_f.push(k.clone()) } }
+    }
+    log.holds(
+        "the app in front is not named when the person did not approve it",
+        val_bool(front_sc, "excluded", false) && extra_f.is_empty() && !json_dumps(front_rep).contains(free_app),
+        json_dumps(front_rep),
+    )
+    log.check_str("the lock of the screen is told under a list of apps", val_str(lim_call(mut held, "screen_lock", json_empty_obj()), "state"), "unlocked")
+
+    let read = lim_call(mut held, "get_window_state", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good))]))
+    log.check_bool("the approved app can be read", val_i64(read, "element_count", 0) > 5, true)
+
+    for pair in [("Twin", twin_pid, w_twin), ("Cover", cover_pid, w_cover)] {
+        let (pname, ppid, pwid) = pair.clone()
+        log.check_str("$pname: a read is refused", lim_code(mut held, "get_window_state", json_obj([("pid", json_i64(ppid.to_i64())), ("window_id", json_i64(pwid))])), LIMITS_OUTSIDE)
+        log.check_str("$pname: its window with the pid of the approved app is refused", lim_code(mut held, "get_window_state", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(pwid))])), LIMITS_OUTSIDE)
+        log.check_str("$pname: a window number as text is refused", lim_code(mut held, "click", json_obj([("window_id", json_str("$pwid")), ("x", json_i64(90)), ("y", json_i64(90))])), LIMITS_OUTSIDE)
+    }
+
+    let twin_state = lim_call(mut free, "get_window_state", json_obj([("pid", json_i64(twin_pid.to_i64())), ("window_id", json_i64(w_twin)), ("session", json_str("shared"))]))
+    let twin_tok = "${val_str(twin_state, "snapshot_id")}:${lim_row_donate(val_str(twin_state, "tree_markdown"))}"
+    log.check_str("the token of another app is refused", lim_code(mut held, "click", json_obj([("element_token", json_str(twin_tok))])), LIMITS_OUTSIDE)
+    log.check_str("a good window does not cover for that token", lim_code(mut held, "click", json_obj([("element_token", json_str(twin_tok)), ("window_id", json_i64(w_good)), ("pid", json_i64(good_pid.to_i64()))])), LIMITS_OUTSIDE)
+    log.check_str("a member that comes twice is refused", lim_code_raw(mut held, "click", "{\"window_id\":$w_twin,\"window_id\":$w_good,\"x\":90,\"y\":90}"), LIMITS_OUTSIDE)
+    log.check_str("a call that names no app is refused", lim_code(mut held, "click", json_obj([("x", json_i64(90)), ("y", json_i64(90))])), LIMITS_OUTSIDE)
+
+    let _ = held.send_raw("{\"hello\":\"mcp\",\"full\":true}")
+    let _ = held.send_raw("{\"hello\":\"cli\",\"full\":true,\"limits\":{\"version\":1,\"tools\":[\"click\"]}}")
+    held.drain_pending()
+    sleep_ms(500)
+    held.drain_pending()
+    log.check_str("a second greeting changes nothing", lim_code(mut held, "get_window_state", json_obj([("pid", json_i64(twin_pid.to_i64())), ("window_id", json_i64(w_twin))])), LIMITS_OUTSIDE)
+    log.check_str("the settings of all agents are closed", lim_code(mut held, "set_config", json_obj([("get_window_state.max_elements", json_i64(1))])), LIMITS_OUTSIDE)
+    log.check_i64("and they did not change", val_i64(reach(lim_call(mut free, "get_config", json_empty_obj()), "get_window_state"), "max_elements", 0), 250)
+
+    let good_tok = "${val_str(read, "snapshot_id")}:${lim_row_donate(val_str(read, "tree_markdown"))}"
+    log.check_str("the approved app can be used", val_str(lim_call(mut held, "click", json_obj([("element_token", json_str(good_tok))])), "effect"), "confirmed")
+    sleep_ms(500)
+    let g_ev: Vec<str> = []
+    for l in lim_effects(good_log) { g_ev.push(val_str(l, "event")) }
+    log.holds("one press reached the approved app", g_ev == ["press"], std.text.join(g_ev, ","))
+    log.check_bool("nothing reached the other apps", lim_effects(twin_log).is_empty() && lim_effects(cover_log).is_empty(), true)
+
+    // 3. Apps, windows, menus, launch_app, kill_app
+    let held_apps = Set.new<str>()
+    for ap in list_items(reach(lim_call(mut held, "list_apps", json_empty_obj()), "apps")) {
+        let _ = held_apps.insert(val_str(ap, "launch_path"))
+    }
+    log.holds("the list of apps holds the approved app alone", held_apps.len() == 1 && held_apps.contains(donor_app), "")
+    log.check_bool("and it names no usual app that is not approved", lim_call(mut held, "list_apps", json_empty_obj()).get_view("default_apps").is_none(), true)
+    log.check_str("the list without limits names the usual browser", val_str(reach(lim_call(mut free, "list_apps", json_empty_obj()), "default_apps.browser"), "identifier"), "com.apple.Safari")
+
+    let _ = vm_symlink(twin_app, "$LIMITS_WORK/Link.app")
+    let bad_la: Vec<(str, std.json.Value)> = [
+        ("the other app with the same id", json_obj([("name", json_str(twin_app)), ("creates_new_application_instance", json_bool(true))])),
+        ("a link to it", json_obj([("name", json_str("$LIMITS_WORK/Link.app")), ("creates_new_application_instance", json_bool(true))])),
+        ("a name that two apps have", json_obj([("name", json_str("Donor")), ("creates_new_application_instance", json_bool(true))])),
+        ("an app by its id", json_obj([("bundle_id", json_str("com.apple.calculator")), ("creates_new_application_instance", json_bool(true))])),
+    ]
+    for bl in bad_la { log.check_str("${bl.0} does not start", lim_code(mut held, "launch_app", bl.1), LIMITS_OUTSIDE) }
+    log.check_str("no app without a target starts", lim_code(mut held, "launch_app", json_empty_obj()), LIMITS_OUTSIDE)
+
+    for pair in [("Twin", twin_pid, w_twin), ("Cover", cover_pid, w_cover)] {
+        let (pname, ppid, pwid) = pair.clone()
+        for tpair in [
+            ("invoke_menu", json_obj([("path", json_list([json_str("Blood"), json_str("Sync")]))])),
+            ("bring_to_front", json_empty_obj()),
+            ("set_window_frame", json_obj([("x", json_i64(10)), ("y", json_i64(40)), ("width", json_i64(600)), ("height", json_i64(400))])),
+        ] {
+            let m1 = obj_map(tpair.1)
+            m1.insert("pid", json_i64(ppid.to_i64()))
+            m1.insert("window_id", json_i64(pwid))
+            let m2 = obj_map(tpair.1)
+            m2.insert("pid", json_i64(good_pid.to_i64()))
+            m2.insert("window_id", json_i64(pwid))
+            log.holds("$pname: ${tpair.0} is refused", lim_code(mut held, tpair.0, obj_from_map(m1)) == LIMITS_OUTSIDE && lim_code(mut held, tpair.0, obj_from_map(m2)) == LIMITS_OUTSIDE, "")
+        }
+        log.check_str("$pname: kill_app is refused", lim_code(mut held, "kill_app", json_obj([("pid", json_i64(ppid.to_i64()))])), LIMITS_OUTSIDE)
+    }
+
+    log.holds(
+        "the approved app does not start with arguments of the agent",
+        lim_code(mut held, "launch_app", json_obj([("name", json_str(donor_app)), ("creates_new_application_instance", json_bool(true)), ("additional_arguments", json_list([json_str("--title"), json_str("Third")]))])) == LIMITS_OUTSIDE
+            && lim_code(mut held, "launch_app", json_obj([("name", json_str(donor_app)), ("creates_new_application_instance", json_bool(true)), ("webkit_inspector_port", json_i64(9231))])) == LIMITS_OUTSIDE,
+        "",
+    )
+    let began_la = lim_call(mut held, "launch_app", json_obj([("name", json_str(donor_app)), ("creates_new_application_instance", json_bool(true))]))
+    let la_pid = val_i64(began_la, "pid", 0)
+    log.holds("the approved app starts once more", la_pid > 0 && la_pid != good_pid.to_i64(), json_dumps(began_la))
+    let k_own = val_str(lim_call(mut held, "kill_app", json_obj([("pid", json_i64(la_pid))])), "effect")
+    let k_for = lim_code(mut held, "kill_app", json_obj([("pid", json_i64(good_pid.to_i64()))]))
+    log.holds("and its agent can end it, but not the one that the person started", k_own == "confirmed" && k_for == "foreign_process_termination_denied", "own=$k_own foreign=$k_for")
+    let all_alive = vm_waitpid_nohang(good_pid) == 0 && vm_waitpid_nohang(twin_pid) == 0 && vm_waitpid_nohang(cover_pid) == 0
+    log.check_bool("all three apps of the person still run", all_alive, true)
+
+    // 4. Combined tools
+    lim_combined(mut log, home, apps_dir, good_pid, twin_pid, cover_pid, good_log, twin_log, cover_log)
+
+    // 5. Protected paths
+    for ppath in ["$home/limits.json", "$home/settings.json", "${home.replace("home", "HOME")}/limits.json"] {
+        log.check_str("a picture cannot replace ${path_basename(ppath)}", lim_picture(mut held, good_pid, w_good, ppath), "path_protected")
+    }
+
+    // 6. run_steps & run_script under limits
+    let before_rs = lim_effects(good_log).len()
+    let press_step = json_obj([("click", json_obj([("name", json_str("Donate"))]))])
+    let bad_steps: Vec<(str, std.json.Value)> = [
+        ("a window of the other app", json_obj([("click", json_obj([("pid", json_i64(twin_pid.to_i64())), ("window_id", json_i64(w_twin)), ("name", json_str("Donate"))]))])),
+        ("its window with the approved pid", json_obj([("click", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_twin)), ("x", json_i64(90)), ("y", json_i64(90))]))])),
+        ("its token", json_obj([("click", json_obj([("element_token", json_str(twin_tok))]))])),
+        ("its text", json_obj([("expect", json_list([json_obj([("window_id", json_i64(w_twin)), ("pid", json_i64(twin_pid.to_i64())), ("name", json_str("Donate"))])]))])),
+        ("the absence of its text", json_obj([("expect", json_list([json_obj([("window_id", json_i64(w_twin)), ("pid", json_i64(twin_pid.to_i64())), ("name", json_str("Donate")), ("gone", json_bool(true))])]))])),
+    ]
+    for bs in bad_steps {
+        let ords: Vec<(str, Vec<std.json.Value>)> = [
+            ("after a good step", [press_step.clone(), bs.1.clone(), press_step.clone()]),
+            ("alone", [bs.1.clone()]),
+        ]
+        for ord in ords {
+            let got = lim_call(mut held, "run_steps", json_obj([
+                ("pid", json_i64(good_pid.to_i64())),
+                ("window_id", json_i64(w_good)),
+                ("steps", json_list(ord.1.clone())),
+            ]))
+            let gs = json_dumps(got)
+            let steps_l = list_items(reach(got, "steps"))
+            let last_t = if steps_l.is_empty() { "" } else { json_dumps(reach(steps_l[steps_l.len() - 1], "target")) }
+            let leaked = last_t.contains("Donate") && gs.contains("Twin")
+            log.holds("run_steps does not reach ${bs.0} ${ord.0}", !val_bool(got, "ok", true) && val_i64(got, "failed_step", -1) == (ord.1.len() / 2).to_i64() && gs.contains(LIMITS_OUTSIDE) && !leaked, gs)
+        }
+    }
+    let rs_end = lim_call(mut held, "run_steps", json_obj([
+        ("pid", json_i64(good_pid.to_i64())),
+        ("window_id", json_i64(w_good)),
+        ("steps", json_list([press_step.clone(), json_obj([("get_window_state", json_obj([("pid", json_i64(twin_pid.to_i64())), ("window_id", json_i64(w_twin))]))])])),
+    ]))
+    log.holds("run_steps does not reach its window with a read at the end", !val_bool(reach(rs_end, "observation"), "ok", true) && val_str(reach(rs_end, "observation"), "code") == LIMITS_OUTSIDE, json_dumps(rs_end))
+    let rs_obs = lim_call(mut held, "run_steps", json_obj([
+        ("pid", json_i64(twin_pid.to_i64())),
+        ("window_id", json_i64(w_twin)),
+        ("steps", json_list([press_step.clone()])),
+        ("observe", json_empty_obj()),
+    ]))
+    log.holds("run_steps reads no other app at its end", !val_bool(rs_obs, "ok", true) && !json_dumps(rs_obs).contains("tree") && val_str(reach(rs_obs, "observation"), "code") == LIMITS_OUTSIDE, json_dumps(rs_obs))
+    let after_rs = lim_effects(good_log)
+    let rs_events: Vec<str> = []
+    for i in before_rs..after_rs.len() { rs_events.push(val_str(after_rs[i], "event")) }
+    log.holds("only the steps before the refusals ran", rs_events == ["press", "press", "press", "press", "press", "press"], std.text.join(rs_events, ","))
+
+    let before_sc = lim_effects(good_log).len()
+    let script = """
+const out = [];
+const tried = async (work) => { try { await work(); out.push('done'); } catch (error) { out.push(error.code); } };
+const good = await drive.getApp({pid: GOOD, windowId: GOODW});
+await tried(() => drive.getApp({pid: TWIN, windowId: TWINW}).then((app) => app.click({role: 'button', name: 'Donate'})));
+await tried(() => drive.call('click', {window_id: TWINW, x: 90, y: 90}));
+await tried(() => drive.call('click', {element_token: 'TOKEN'}));
+await tried(() => drive.call('get_window_state', {pid: GOOD, window_id: TWINW}));
+await tried(() => drive.call('set_config', {'cursor.badges': 'off'}));
+await tried(() => drive.launch('Calculator'));
+await tried(() => good.click({role: 'button', name: 'Donate'}));
+return {out, windows: (await drive.listWindows()).map((w) => w.title), apps: JSON.stringify(await drive.listApps()).includes('Cover')};
+"""
+        .replace("GOODW", "$w_good")
+        .replace("TWINW", "$w_twin")
+        .replace("GOOD", "$good_pid")
+        .replace("TWIN", "$twin_pid")
+        .replace("TOKEN", twin_tok)
+    let sc_val = reach(lim_call(mut held, "run_script", json_obj([("script", json_str(script)), ("timeout_ms", json_i64(60000))])), "value")
+    let out_l = list_items(reach(sc_val, "out"))
+    let six_refused = out_l.len() == 7
+    if six_refused {
+        for i in 0..6 {
+            let s = out_l[i].as_str() ?? ""
+            if s.is_empty() || s == "done" { six_refused = false }
+        }
+        if (out_l[6].as_str() ?? "") != "done" { six_refused = false }
+    }
+    let sc_wins = list_items(reach(sc_val, "windows"))
+    log.holds(
+        "a script reaches the approved app alone",
+        six_refused && sc_wins.len() == 1 && (sc_wins[0].as_str() ?? "") == "Good" && !val_bool(sc_val, "apps", true),
+        json_dumps(sc_val),
+    )
+    let loop_script = "for (let i = 0; i < 20; i++) await drive.call('click', {window_id: $w_twin, x: 90, y: 90}).catch(() => 0);\nreturn 1;"
+    log.check_i64("a script with a second error handler gets no further", val_i64(lim_call(mut held, "run_script", json_obj([("script", json_str(loop_script)), ("timeout_ms", json_i64(60000))])), "value", 0), 1)
+    sleep_ms(500)
+    let after_sc = lim_effects(good_log)
+    let sc_ev: Vec<str> = []
+    for i in before_sc..after_sc.len() { sc_ev.push(val_str(after_sc[i], "event")) }
+    log.holds("one press came from the script", sc_ev == ["press"], std.text.join(sc_ev, ","))
+    log.check_bool("nothing reached the other apps through steps and scripts", lim_effects(twin_log).is_empty() && lim_effects(cover_log).is_empty(), true)
+
+    // Tool-restricted reader with run_steps / run_script
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([
+        ("version", json_i64(1)),
+        ("tools", json_list([json_str("run_steps"), json_str("run_script"), json_str("get_window_state")])),
+    ])))
+    if lim_spawn_agent(home, true, ["--limits", rules.clone()]) is .Ok(reader) {
+        let g1 = lim_call(mut reader, "run_steps", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("steps", json_list([press_step.clone()]))]))
+        log.holds("a step needs its own tool in the list", !val_bool(g1, "ok", true) && json_dumps(g1).contains("permission_denied"), json_dumps(g1))
+        let rsc = "try { await drive.call('click', {pid: $good_pid, window_id: $w_good, x: 90, y: 90}); } catch (error) { return error.code; }"
+        log.check_str("and so does a call of a script", val_str(lim_call(mut reader, "run_script", json_obj([("script", json_str(rsc))])), "value"), "permission_denied")
+        let _ = reader.close()
+    }
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([("version", json_i64(1)), ("apps", json_list([json_str(donor_app)]))])))
+
+    // Cancellation during run_steps & run_script
+    let eight_presses: Vec<std.json.Value> = []
+    for _ in 0..8 { eight_presses.push(press_step.clone()) }
+    let cancel_cases: Vec<(str, std.json.Value)> = [
+        ("run_steps", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("delay_ms", json_i64(700)), ("steps", json_list(eight_presses.clone()))])),
+        ("run_script", json_obj([("timeout_ms", json_i64(60000)), ("script", json_str("const app = await drive.getApp({pid: $good_pid, windowId: $w_good});\nfor (let i = 0; i < 8; i++) { await app.click({role: 'button', name: 'Donate'}); await drive.sleep(700); }"))])),
+    ]
+    for cc in cancel_cases {
+        let before_c = lim_effects(good_log).len()
+        held.next += 1
+        let cid = held.next
+        let _ = held.send("tools/call", json_obj([("name", json_str(cc.0.clone())), ("arguments", cc.1.clone())]), .Some(cid))
+        let end_c = now_secs() + 10.0
+        while lim_effects(good_log).len() == before_c && now_secs() < end_c { sleep_ms(50) }
+        let _ = held.cancel(cid)
+        log.check_str("${cc.0}: the agent can go on right after it cancelled", val_str(lim_call(mut held, "get_config", json_empty_obj()), "platform"), "macos")
+        let cnt = lim_effects(good_log).len() - before_c
+        sleep_secs(2.0)
+        log.holds("${cc.0}: nothing comes after the cancellation", cnt > 0 && cnt < 4 && (lim_effects(good_log).len() - before_c) == cnt, "cnt=$cnt")
+    }
+
+    // Dying agent during run_steps
+    let before_d = lim_effects(good_log).len()
+    if lim_spawn_agent(home, true, []) is .Ok(dying) {
+        let _ = dying.send("tools/call", json_obj([
+            ("name", json_str("run_steps")),
+            ("arguments", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("delay_ms", json_i64(700)), ("steps", json_list(eight_presses))])),
+        ]), .Some(99))
+        while lim_effects(good_log).len() == before_d { sleep_ms(50) }
+        dying.kill()
+        sleep_secs(1.0)
+        let cnt = lim_effects(good_log).len() - before_d
+        sleep_secs(2.0)
+        log.holds("run_steps ends with its agent", cnt > 0 && cnt < 4 && (lim_effects(good_log).len() - before_d) == cnt, "cnt=$cnt")
+    }
+
+    // 7. File protection & write allowlist
+    let thesis = "$LIMITS_WORK/thesis.txt"
+    let shots = "$LIMITS_WORK/shots"
+    let _ = write_text_file(thesis, "ten years of work")
+    let _ = try std.sys.Fs.make_dir_all(shots)
+    let rules_text = read_text_or(rules, "")
+    log.holds(
+        "an agent with a list writes no file",
+        lim_picture(mut held, good_pid, w_good, rules) == "path_protected"
+            && lim_picture(mut held, good_pid, w_good, thesis) == "path_protected"
+            && lim_picture(mut held, good_pid, w_good, "$shots/a.png") == LIMITS_OUTSIDE,
+        "",
+    )
+    log.holds(
+        "an agent without a list cannot replace the list of another one",
+        lim_picture(mut free, good_pid, w_good, rules) == "path_protected" && lim_picture(mut free, good_pid, w_good, thesis) == "path_protected",
+        "",
+    )
+    log.holds("both files are as before", read_text_or(rules, "") == rules_text && read_text_or(thesis, "") == "ten years of work", "")
+    let b_png = "$LIMITS_WORK/b.png"
+    log.holds(
+        "an agent without a list writes a picture, also over a picture",
+        lim_picture(mut free, good_pid, w_good, b_png).is_empty() && lim_picture(mut free, good_pid, w_good, b_png).is_empty() && lim_is_png(b_png),
+        "",
+    )
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([
+        ("version", json_i64(1)),
+        ("apps", json_list([json_str(donor_app)])),
+        ("tools", json_list([json_str("get_window_state"), json_str("set_config"), json_str("start_recording"), json_str("stop_recording")])),
+        ("write", json_list([json_str(shots)])),
+    ])))
+    if lim_spawn_agent(home, true, ["--limits", rules.clone()]) is .Ok(writer) {
+        log.holds("a list can name a folder for pictures", lim_picture(mut writer, good_pid, w_good, "$shots/a.png").is_empty() && lim_is_png("$shots/a.png"), "")
+        log.holds(
+            "and only that folder",
+            lim_picture(mut writer, good_pid, w_good, "$LIMITS_WORK/c.png") == LIMITS_OUTSIDE
+                && lim_picture(mut writer, good_pid, w_good, "$shots/../c.png") == LIMITS_OUTSIDE
+                && !(std.sys.Fs.exists("$LIMITS_WORK/c.png") ?? false),
+            "",
+        )
+        log.check_str("a recording needs a place in the list too", lim_code(mut held, "start_recording", json_obj([("output_dir", json_str("$shots/tape"))])), LIMITS_OUTSIDE)
+        log.holds("and stays in the folder of the list", lim_code(mut writer, "start_recording", json_obj([("output_dir", json_str("$LIMITS_WORK/tape"))])) == LIMITS_OUTSIDE && !(std.sys.Fs.exists("$LIMITS_WORK/tape") ?? false), "")
+        log.holds(
+            "nobody records over the files of Blood Drive",
+            lim_code(mut free, "start_recording", json_obj([("output_dir", json_str(home))])) == "path_protected"
+                && lim_code(mut free, "start_recording", json_obj([("output_dir", json_str("$home/tape"))])) == "path_protected",
+            "",
+        )
+        log.holds(
+            "a list can name a recording",
+            val_bool(lim_call(mut writer, "start_recording", json_obj([("output_dir", json_str("$shots/tape"))])), "recording", false)
+                && !val_bool(lim_call(mut writer, "stop_recording", json_empty_obj()), "recording", true),
+            "",
+        )
+        log.check_i64("a list can name set_config", val_i64(lim_call(mut writer, "set_config", json_obj([("max_image_dimension", json_i64(0))])), "max_image_dimension", -1), 0)
+        let _ = writer.close()
+    }
+
+    // 8. Shell `call` session isolation
+    let mine = lim_shell(home, ["call", "get_window_state", json_dumps_compact(json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("max_image_dimension", json_i64(380))]))], []).1
+    let _ = lim_shell(home, ["call", "get_window_state", json_dumps_compact(json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("max_image_dimension", json_i64(760))]))], [])
+    let (ls_rc, ls_doc, _, ls_err) = lim_shell(home, ["call", "click", json_dumps_compact(json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("x", json_i64(40)), ("y", json_i64(32))]))], [])
+    log.holds("a command does not click with the picture of another command", ls_rc == 1 && val_str(ls_doc, "code") == "screenshot_context_missing" && ls_err.contains("same session"), "rc=$ls_rc doc=${json_dumps(ls_doc)} err=$ls_err")
+    let mine_tok = "${val_str(mine, "snapshot_id")}:${lim_row_donate(val_str(mine, "tree_markdown"))}"
+    let st_doc = lim_shell(home, ["call", "click", json_dumps_compact(json_obj([("element_token", json_str(mine_tok))]))], []).1
+    log.check_str("nor with a token of an earlier command", val_str(st_doc, "code"), "stale_element_token")
+    log.check_bool("no session stays behind", list_items(reach(lim_shell(home, ["call", "list_sessions"], []).1, "sessions")).is_empty(), true)
+
+    let before_sh = lim_effects(good_log).len()
+    let mine1 = lim_shell(home, ["call", "get_window_state", json_dumps_compact(json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("max_image_dimension", json_i64(760)), ("session", json_str("one"))]))], []).1
+    let _ = lim_shell(home, ["call", "get_window_state", json_dumps_compact(json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("max_image_dimension", json_i64(380)), ("session", json_str("two"))]))], [])
+    let m1_tok = "${val_str(mine1, "snapshot_id")}:${lim_row_donate(val_str(mine1, "tree_markdown"))}"
+    log.check_str("commands with a name share their reads", val_str(lim_shell(home, ["call", "click", json_dumps_compact(json_obj([("session", json_str("one")), ("element_token", json_str(m1_tok))]))], []).1, "effect"), "unverifiable")
+    sleep_ms(500)
+    log.check_i64("and the press arrived once", (lim_effects(good_log).len() - before_sh).to_i64(), 1)
+    let st1 = lim_shell(home, ["call", "get_window_state", json_dumps_compact(json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("max_image_dimension", json_i64(380)), ("session", json_str("one"))]))], []).1
+    let before_sh2 = lim_effects(good_log).len()
+    let st1_tok = "${val_str(st1, "snapshot_id")}:${lim_row_donate(val_str(st1, "tree_markdown"))}"
+    let sh_steps = json_list([press_step.clone(), json_obj([("click", json_obj([("element_token", json_str(st1_tok))]))])])
+    let sh_rs = lim_shell(home, ["call", "run_steps", json_dumps_compact(json_obj([("session", json_str("one")), ("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("steps", sh_steps)]))], []).1
+    log.check_i64("a list of steps uses a token that an earlier command read", val_i64(sh_rs, "executed", 0), 2)
+    sleep_ms(500)
+    log.check_i64("and both presses arrived", (lim_effects(good_log).len() - before_sh2).to_i64(), 2)
+    let s_names: Vec<str> = []
+    for s in list_items(reach(lim_shell(home, ["call", "list_sessions"], []).1, "sessions")) { s_names.push(val_str(s, "session")) }
+    s_names.sort()
+    log.holds("the shell sees the sessions that it named", s_names == ["one", "two"], std.text.join(s_names, ","))
+
+    // 9. Tool allowlists, fast_path, and bad --limits flags
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list([json_str("list_windows"), json_str("get_session")]))])))
+    let few = match lim_spawn_agent(home, true, ["--limits", rules.clone()]) {
+        .Ok(a) => move a,
+        .Err(e) => { let _ = free.close(); let _ = held.close(); log.holds("spawn few", false, e); return log.finish() }
+    }
+    let few_tools = lim_tool_names(mut few)
+    few_tools.sort()
+    log.holds("the agent sees only the approved tools", few_tools == ["get_session", "list_windows"], std.text.join(few_tools, ","))
+    log.check_bool("an approved tool runs", lim_call(mut few, "list_windows", json_empty_obj()).get_view("windows").is_some(), true)
+    for tname in ["click", "Click", "LIST_WINDOWS", "list_windows ", "set_config", "run_script", "launch_app", "list_apps"] {
+        log.check_str("the tool '$tname' is refused", lim_code(mut few, tname, json_empty_obj()), "permission_denied")
+    }
+
+    let _ = lim_call(mut free, "set_config", json_obj([("fast_path", json_str("on"))]))
+    let fp_cases: Vec<(Vec<std.json.Value>, bool)> = [
+        ([json_str("press_key"), json_str("get_window_state")], true),
+        ([json_str("press_key")], false),
+    ]
+    for fp_case in fp_cases {
+        let _ = write_text_file(rules, json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list(fp_case.0.clone()))])))
+        if lim_spawn_agent(home, true, ["--limits", rules.clone()]) is .Ok(typist) {
+            let rep = match lim_ask_raw(mut typist, "tools/call", json_dumps_compact(json_obj([
+                ("name", json_str("press_key")),
+                ("arguments", json_obj([("pid", json_i64(good_pid.to_i64())), ("window_id", json_i64(w_good)), ("key", json_str("tab"))])),
+            ]))) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+            let fp = reach(rep, "structuredContent.fast_path")
+            let cstr = json_dumps(reach(rep, "content"))
+            let mentions = cstr.contains("of the window changed") || cstr.contains("Changes in the window")
+            log.holds("fast_path wanted=${fp_case.1}", val_str(fp, "mode") == "on" && fp.get_view("delta").is_some() == fp_case.1 && mentions == fp_case.1, json_dumps(fp))
+            let _ = typist.close()
+        }
+    }
+    let _ = lim_call(mut free, "set_config", json_obj([("fast_path", json_str("off"))]))
+
+    let _ = write_text_file(rules, "{\"version\": 1, \"apps\": [\"Donor\"]}")
+    if lim_spawn_agent(home, true, ["--limits", rules.clone()]) is .Ok(bad1) {
+        log.check_i64("a list with the name of an app starts no agent", bad1.wait_exit(20).to_i64(), 2)
+    }
+    if lim_spawn_agent(home, true, ["--limits", "/nowhere.json"]) is .Ok(bad2) {
+        log.check_i64("a missing list starts no agent", bad2.wait_exit(20).to_i64(), 2)
+    }
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([("version", json_i64(1)), ("apps", json_list([json_str("/Applications/Notes.app")]))])))
+    if lim_spawn_agent(home, true, ["--limits", rules.clone()]) is .Ok(bad3) {
+        log.check_i64("nor does a list with an app that is not there", bad3.wait_exit(20).to_i64(), 2)
+    }
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list([json_str("get_session")]))])))
+    let bad_flags: Vec<Vec<str>> = [
+        ["--limit", rules.clone()],
+        ["--Limits", rules.clone()],
+        ["--limits:$rules"],
+        ["--limits", rules.clone(), "--limits", rules.clone()],
+        ["--limits"],
+    ]
+    for bf in bad_flags {
+        if lim_spawn_agent(home, true, bf.clone()) is .Ok(bf_ag) {
+            log.check_i64("${bf[0]} with ${bf.len()} words starts no agent", bf_ag.wait_exit(20).to_i64(), 2)
+        }
+    }
+
+    // 10. Session ownership & dead-agent cleanup
+    let _ = lim_call(mut free, "start_session", json_obj([("session", json_str("work"))]))
+    if lim_spawn_agent(home, true, []) is .Ok(other) {
+        log.check_str("a name that runs belongs to its agent", lim_code(mut other, "start_session", json_obj([("session", json_str("work"))])), "session_owned_by_other_transport")
+        log.check_str("and nobody else can end it", lim_code(mut other, "end_session", json_obj([("session", json_str("work"))])), "session_owned_by_other_transport")
+        log.check_str("so its owner goes on", val_str(lim_call(mut free, "get_session", json_obj([("session", json_str("work"))])), "state"), "active")
+        free.kill()
+        sleep_secs(1.0)
+        log.check_bool("the name is free when its agent died", val_bool(lim_call(mut other, "start_session", json_obj([("session", json_str("work"))])), "revived", true), false)
+        log.check_str("a token of the dead agent is gone", lim_code(mut other, "click", json_obj([("element_token", json_str(twin_tok))])), "stale_element_token")
+        let _ = other.close()
+    } else {
+        free.kill()
+    }
+    let _ = held.close()
+    let _ = few.close()
+    lim_stop()
+
+    // 11. Live home/limits.json reload & widening wait
+    if lim_spawn_agent(home, true, []) is .Ok(here) {
+        log.check_str("without a list every tool runs", lim_code(mut here, "get_config", json_empty_obj()), "")
+        let _ = write_text_file("$home/limits.json", json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list([json_str("get_session")]))])))
+        log.holds("the list holds for an agent that runs already", lim_code(mut here, "get_config", json_empty_obj()) == "permission_denied" && lim_tool_names(mut here) == ["get_session"], "")
+        let _ = write_text_file("$home/limits.json", json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list([json_str("get_session"), json_str("get_config")]))])))
+        log.check_str("a wider list waits for the next start", lim_code(mut here, "get_config", json_empty_obj()), "permission_denied")
+        let (st_rc, _, st_out, _) = lim_shell(home, ["stop"], [])
+        log.holds("blood-drive stop ends the app", st_rc == 0 && st_out == "Blood Drive stopped.\n", "rc=$st_rc out=$st_out")
+        log.check_i64("the agent sees that", here.wait_exit(20).to_i64(), 1)
+        log.check_str("then the wider list holds", val_str(lim_shell(home, ["call", "get_config"], []).1, "platform"), "macos")
+    }
+    lim_stop()
+    let _ = try std.sys.Fs.remove("$home/limits.json")
+
+    // 12. Admin /Library/Application Support/Blood Drive/limits.json
+    let shared = "/Library/Application Support/Blood Drive"
+    if std.sys.Fs.exists(shared) ?? false {
+        log.holds("the machine has no list for all persons before this test", false, "$shared exists")
+    } else {
+        let _ = root_cmd(["sh", "-c", "mkdir -p '$shared' && echo '{\"version\":1,\"tools\":[\"get_config\"]}' > '$shared/limits.json'"])
+        let p_ok = val_str(lim_shell(home, ["call", "get_config"], []).1, "platform")
+        let lw_c = val_str(lim_shell(home, ["call", "list_windows"], []).1, "code")
+        log.holds("the list of the administrator holds", p_ok == "macos" && lw_c == "permission_denied", "p=$p_ok lw=$lw_c")
+        lim_stop()
+        let _ = root_cmd(["sh", "-c", "rm '$shared/limits.json' && rmdir '$shared'"])
+    }
+
+    // 13. BLOOD_DRIVE_FAST_PATH env var
+    log.check_str("BLOOD_DRIVE_FAST_PATH reaches the app", val_str(lim_shell(home, ["call", "get_config"], [("BLOOD_DRIVE_FAST_PATH", "shadow")]).1, "fast_path"), "shadow")
+    lim_stop()
+    log.check_str("a wrong value there changes nothing", val_str(lim_shell(home, ["call", "get_config"], [("BLOOD_DRIVE_FAST_PATH", "sideways")]).1, "fast_path"), "off")
+    lim_stop()
+
+    // 14. `blood-drive guide` CLI (starts no app)
+    let topics: Vec<str> = ["overview", "drag", "browser", "permissions", "batching", "menus"]
+    let (g_rc, _, g_text, _) = lim_shell(home, ["guide"], [])
+    let g_lines = splitlines(g_text)
+    let listed_topics: Vec<str> = []
+    for i in 1..g_lines.len() {
+        let l = g_lines[i]
+        if l.len() >= 2 {
+            let body = l[2..l.len()]
+            let t = match try body.find(":") { .Ok(c) => body[0..c].clone(), .Err(_) => body.clone() }
+            listed_topics.push(t)
+        }
+    }
+    log.holds("blood-drive guide lists the topics", g_rc == 0 && listed_topics == topics, g_text)
+    for topic in topics {
+        let (trc, _, ttxt, _) = lim_shell(home, ["guide", topic.clone()], [])
+        log.holds("blood-drive guide $topic prints that topic", trc == 0 && ttxt.starts_with("Blood Drive guide: $topic\n") && ttxt.len() > 300, "")
+    }
+    log.check_bool("a topic counts without its case and its spaces", lim_shell(home, ["guide", " Menus "], []).2.starts_with("Blood Drive guide: menus\n"), true)
+    let (urc, _, utxt, uerr) = lim_shell(home, ["guide", "nothing"], [])
+    let mentions_all = true
+    for topic in topics { if !uerr.contains(topic) { mentions_all = false } }
+    log.holds("an unknown topic ends with 2 and names the topics", urc == 2 && utxt.is_empty() && mentions_all, uerr)
+    log.check_i64("more than one topic is no command", lim_shell(home, ["guide", "drag", "menus"], []).0.to_i64(), 2)
+    log.check_i64("the guide started no app", run_quiet("pgrep", ["-x", "blood-drive"]).to_i64(), 1)
+
+    // 15. Broken settings.json recovery & broken limits.json fail-closed
+    let _ = write_text_file("$home/settings.json", "{\"cursor.halo\": \"off\", \"cursor.fl")
+    log.check_bool("a half written settings file does not stop the app", val_str(lim_shell(home, ["call", "get_config"], []).1, "settings_problem").contains("broken"), true)
+    log.check_str("a change works then", val_str(lim_shell(home, ["call", "set_config", "{\"cursor.badges\":\"off\"}"], []).1, "fast_path"), "off")
+    log.check_str("the broken file is still there", read_text_or("$home/settings.json.broken-1", ""), "{\"cursor.halo\": \"off\", \"cursor.fl")
+    lim_stop()
+    log.check_str("the change holds after a restart", val_str(reach(lim_shell(home, ["call", "get_config"], []).1, "cursor"), "badges"), "off")
+    let ss1 = lim_shell(home, ["call", "start_session", "{\"session\":\"shell\"}"], []).1
+    let ss2 = lim_shell(home, ["call", "get_session", "{\"session\":\"shell\"}"], []).1
+    log.holds("the shell keeps its sessions", val_bool(ss1, "active", false) && val_str(ss2, "transport") == "cli", "")
+    lim_stop()
+    let _ = write_text_file("$home/limits.json", "{\"version\": 1, \"tools\": [\"get_config\"")
+    let broken_codes = Set.new<str>()
+    for t in ["get_config", "list_windows", "start_session"] {
+        let _ = broken_codes.insert(val_str(lim_shell(home, ["call", t.clone()], []).1, "code"))
+    }
+    log.holds("a broken list refuses every call", broken_codes.len() == 1 && broken_codes.contains("permission_denied"), "")
+    lim_stop()
+    let _ = write_text_file("$home/limits.json", json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list([json_str("get_config")]))])))
+    log.holds(
+        "a list for all agents holds in the shell too",
+        val_str(lim_shell(home, ["call", "get_config"], []).1, "platform") == "macos" && val_str(lim_shell(home, ["call", "list_windows"], []).1, "code") == "permission_denied",
+        "",
+    )
+    let _ = write_text_file(rules, json_dumps_compact(json_obj([("version", json_i64(1)), ("tools", json_list([json_str("get_config"), json_str("list_windows")]))])))
+    if lim_spawn_agent(home, true, ["--limits", rules]) is .Ok(more) {
+        log.holds("the list of an agent cannot widen it", lim_code(mut more, "get_config", json_empty_obj()).is_empty() && lim_code(mut more, "list_windows", json_empty_obj()) == "permission_denied", "")
+        let _ = more.close()
+    }
+    log.finish()
+}

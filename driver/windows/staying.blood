@@ -1,0 +1,180 @@
+namespace drive
+
+// Keeps the person's window in front while an app starts or an agent works behind it. Blood Drive asks Windows to refuse the front to every
+// program for that time. An app that got input of its own passes that lock, and so do one that UI Automation asks and one that the system
+// starts for us. So a thread also looks at the front during that time and gives it back. The idea is that of linux/stay.blood.
+
+/// How long after an action, and how long after a start, an app is watched.
+const WIN_STAY_NS: u64 = 2_000_000_000
+const WIN_START_STAY_NS: u64 = 12_000_000_000
+/// How often an app that starts can lose the front before it counts as the wish of the person.
+const WIN_PUSHES: u64 = 5
+/// What comes within this time after a push is still the same one.
+const WIN_PUSH_NS: u64 = 300_000_000
+/// How long the thread sleeps between two looks at the front, in milliseconds.
+const WIN_LOOK_MS: i64 = 4
+
+/// One app that must stay behind `front`. A start knows its app by the id and the program too, because its window can belong to a process
+/// that ran before. `known` are the windows from before the start.
+pub struct WinStay { pub number: u64, pub front: u64, pub pids: Vec<i32>, pub app: str = "", pub program: str = "", pub known: Vec<u64> = [], pub until: u64, pub start: bool = false, pub pushes: u64 = 0, pushed: u64 = 0 }
+
+/// The programs that hold the window of a program for the console.
+priv fn holds_consoles(program: str) -> bool { match std.text.lower(file_stem(program)) { "windowsterminal" | "conhost" | "openconsole" => true, _ => false } }
+
+/// Whether a process is `pid`, or was started by it, or by one of its children.
+pub fn is_child_of(all: Vec<WinProcess>, one: i32, pids: Vec<i32>) -> bool {
+    let at = one
+    for _ in 0..12u64 {
+        if pids.contains(at) { return true }
+        at = (all.find({ p => p.pid == at }) ?? return false).parent
+    }
+    false
+}
+
+/// Whether a window belongs to the app that must stay behind.
+pub fn WinStay.holds(s: WinStay, w: u64) -> bool needs { Win, WinCore } {
+    let pid = pane_app(w)
+    if s.pids.contains(pid) { return true }
+    if !s.start { return false }
+    let program = windows_program(pid)
+    if same_path(program, s.program) || (!s.app.is_empty() && package_app_of(pid) == s.app) { return true }
+    if s.known.contains(w) { return false }
+    is_child_of(windows_processes(), pid, s.pids) || holds_consoles(program)
+}
+
+/// Begins before an action in an app behind. Nothing to keep when the app has the front itself.
+pub fn Desk.stay_behind(d: Desk, pid: i32) needs { Panes, System, std.sys.Clock } {
+    let front = Win.front()
+    if front == 0 || pane_app(front) == pid { return }
+    let now = std.sys.Clock.now()
+    d.watch_front(WinStay { number: now, front, pids: [pid], until: now + WIN_STAY_NS })
+}
+
+/// Locks the front, notes what has to stay behind, and wakes the thread. A further action takes the place of the one before in the same app.
+priv fn Desk.watch_front(d: Desk, one: WinStay) needs { Win, System } {
+    nudge()
+    let _ = Win.lock_front(1)
+    // Forgets the clicks of the person before this.
+    let _ = person_moves(0)
+    let bell = d.with { mut st =>
+        if !one.start { st.win_stays.retain({ s => s.start || !s.pids.contains(one.pids[0]) }) }
+        st.win_stays.push(one.clone())
+        st.win_locked = true
+        st.win_bell
+    }
+    System.wake(bell)
+}
+
+/// Whether the person did something since the last question that can bring another window forward: a click outside of the window in front,
+/// the Windows key, or Alt with Tab. All other keys and clicks are their work in that window.
+priv fn person_moves(front: u64) -> bool needs { Win } {
+    let clicked = false
+    for code in [1i32, 2, 4] { if Win.key(code) != 0 { clicked = true } }
+    let moved = false
+    for code in [0x5Bi32, 0x5C] { if Win.key(code) != 0 { moved = true } }
+    // Windows changes the window when Alt goes up, so a press since the last question counts too.
+    let (tab, alt) = (Win.key(9) != 0, Win.key(0x12) != 0)
+    if tab && alt { moved = true }
+    if !clicked || moved { return moved }
+    let at: Vec<i32> = [0, 0]
+    let _ = Win.pointer(mut at)
+    Win.above(pane_at(Point { x: at[0].to_f64(), y: at[1].to_f64() }), 2) != front
+}
+
+/// Begins before a start. The result is the number of the watch, or 0 when nothing is in front.
+pub fn Desk.stay_for_app(d: Desk, app: WinApp, known: Vec<u64>) -> u64 needs { Panes, System, std.sys.Clock } {
+    let front = Win.front()
+    if front == 0 { return 0 }
+    let now = std.sys.Clock.now()
+    let one = WinStay { number: now, front, pids: [], app: app.id.clone(), program: app.program.clone(), known: known.clone(), until: now + 2 * WIN_START_STAY_NS, start: true }
+    d.watch_front(one)
+    now
+}
+
+/// Tells the watch another process of the start, and lets it end some time after `now`.
+pub fn State.stay_with_app(mut st: State, number: u64, pid: i32, now: u64) {
+    for s in mut st.win_stays { if s.number == number { if pid > 0 && !s.pids.contains(pid) { s.pids.push(pid) }; s.until = now + WIN_START_STAY_NS } }
+}
+
+pub fn State.app_stay(st: State, number: u64) -> Option<WinStay> { st.win_stays.find({ s => s.number == number }) }
+pub fn State.end_app_stay(mut st: State, number: u64) { st.win_stays.retain({ s => s.number != number }) }
+
+/// The app of an agent may come to the front now, because the agent or the person wants it.
+pub fn Desk.free_front_on_windows(d: Desk) needs { Win } {
+    if d.with({ mut st => { let was = st.win_locked; st.win_stays = []; st.win_locked = false; was } }) { nudge(); let _ = Win.lock_front(2) }
+}
+
+/// The thread that watches the front. The app runs it until it ends. It sleeps while nothing has to stay behind.
+pub fn hold_front_on_windows(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World } {
+    let d = Desk { state: move state, locks: move locks }
+    let bell = System.new_bell()
+    d.with { mut st => st.win_bell = bell }
+    make_awake_window()
+    while !d.with({ mut st => st.ending }) {
+        let_pages_sleep()
+        if d.with({ mut st => st.win_stays.is_empty() }) { d.free_front_on_windows(); System.sleep_on(bell, 5000); continue }
+        d.give_front_back()
+        std.sys.Clock.sleep(std.time.millis(WIN_LOOK_MS))
+    }
+    d.close()
+}
+
+/// Looks once whether an app took the front that has to stay behind.
+priv fn Desk.give_front_back(d: Desk) needs { Panes, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let stays = d.with { mut st => st.win_stays.retain({ s => s.until > now }); st.win_stays.clone() }
+    let front = Win.front()
+    if stays.is_empty() { return }
+    lower_held(stays.filter({ s => s.front == front }), front)
+    if stays.all({ s => s.front == front }) { return }
+    // When the window in front closes, Windows brings the next one forward, but the lock kept it from that.
+    if front == 0 && stays.all({ s => Win.lives(s.front) == 0 }) { d.free_front_on_windows(); bring_next(); return }
+    // While the front changes, nobody has it, or a window of Windows itself for some milliseconds.
+    if front == 0 || pane_class(front) == "ForegroundStaging" { return }
+    let held = [s.holds(front) for s in stays]
+    let theirs = held.any({ one => one })
+    let wish = person_moves(stays[0].front)
+    for i in 0..stays.len() {
+        let s = stays[i].clone()
+        if s.front == front { continue }
+        let alive = Win.lives(s.front) != 0 && Win.seen(s.front) != 0 && Win.is_small(s.front) == 0
+        // An agent can start two apps one after the other. The second one in front is no wish of the person for the first one either.
+        if alive && !held[i] && theirs { continue }
+        // The person closed that window or went to another one, or wants the app itself.
+        if !alive || !held[i] || wish || (s.start && s.pushes >= WIN_PUSHES) { d.with { mut st => st.end_app_stay(s.number) }; continue }
+        // An action in the foreground can have begun since the question.
+        if !d.with({ mut st => st.app_stay(s.number).is_some() }) { continue }
+        nudge()
+        let _ = Win.lock_front(2)
+        let _ = Win.to_front(s.front)
+        nudge()
+        let _ = Win.lock_front(1)
+        d.with { mut st => for one in mut st.win_stays { if one.number == s.number && now >= one.pushed + WIN_PUSH_NS { one.pushes += 1; one.pushed = now } } }
+    }
+}
+
+/// Puts the windows of the apps that must stay behind below the window in front. A window that comes up lies over all others, also when the
+/// lock kept the front from it. Menus and hints lie above on purpose.
+priv fn lower_held(stays: Vec<WinStay>, front: u64) needs { Win, WinCore } {
+    if stays.is_empty() { return }
+    let w = Win.beside(front, 3)
+    let looks: u32 = 0
+    while w != 0 && looks < 500 {
+        looks += 1
+        let above = Win.beside(w, 3)
+        if Win.seen(w) != 0 && Win.long(w, -20) & 8 == 0 && stays.any({ s => s.holds(w) }) { let _ = Win.put_frame(w, front, 0, 0, 0, 0, 0x4213) }
+        w = above
+    }
+}
+
+/// Brings the window forward that lies over all others.
+priv fn bring_next() needs { Win, WinCore } {
+    let some = windows_windows().filter({ w => w.visible && w.layer == 0 })
+    let all = some.clone()
+    if some.find({ w => all.all({ o => o.order <= w.order }) }) is .Some(top) { nudge(); let _ = Win.to_front(top.id.to_u64()) }
+}
+
+/// Sends one action to a window that is no click and no key, when its turn comes and everything still holds.
+pub fn Desk.quiet_turn(d: Desk, t: Aim, front: bool, f: () -> bool) -> Sent<bool> needs { Panes, Ground } fails { Refused } {
+    d.act_on_windows(t, if front { .InFront } else { .Behind }, false) { .Ok(f()) }?
+}

@@ -1,0 +1,361 @@
+namespace drive
+
+// The fast path of set_config: an agent acts on what it read before, and Blood Drive looks again at the target right before the
+// action. The four modes, the reasons and the idea of two pictures 50 ms apart follow Cua Driver 0.85 (MIT, Copyright (c) 2026
+// Cua AI, Inc.; cua-driver-core/src/fast_path). The design is new: one check around every tool, in `call`.
+
+/// What a session saw of a window while the checks were on. `scale` is picture pixels per point. `tree` is empty after a read with
+/// a query or a limit of its own, because no other tree can be compared with a part.
+pub struct Seen { pub session: str, pub window: u32, pub picture: Picture, pub width: f64, pub height: f64, pub scale: f64, pub tree: Tree = Tree {} }
+
+/// The tree of one read. `reach` names the limits of the read: two trees with other limits show other parts of a window.
+@derive(Eq)
+pub struct Tree { pub text: str = "", pub reach: str = "", pub cut: bool = false }
+
+const SEEN_KEPT: u64 = 16
+const GUARD_READ_MS: u64 = 5000
+
+/// The side of the square around a point that must look the same, in points.
+const LOOK_AROUND: f64 = 80.0
+
+/// Why nobody should act on a target. `code` is `target_changed` or `window_changed` when it is not what the agent read, and
+/// `app_unresponsive` when nobody can know, because the app does not answer.
+pub struct Moved { pub code: str, pub reason: str, pub detail: str }
+
+/// What the check before an action found out.
+pub struct Checked { pub verified: str, pub wrong: Option<Moved> = .None, pub ms: f64 = 0.0 }
+
+/// Tools that act on a control or a point which the agent read before.
+pub fn acts_on_target(tool: str) -> bool { match tool { "click" | "drag" | "scroll" | "type_text" | "press_key" | "set_value" => true, _ => false } }
+
+pub fn State.seen_at(st: State, session: str, window: u32) -> Option<u64> { st.seen.find_index({ l => l.window == window && l.session == session }) }
+pub fn State.last_seen(st: State, session: str, window: u32) -> Option<Seen> { match st.seen_at(session, window) { .Some(i) => .Some(st.seen[i].clone()), .None => .None } }
+pub fn State.drop_seen(mut st: State, session: str) { st.seen = st.seen.filter({ l => l.session != session }) }
+
+/// Whether the session has read many controls of a window.
+pub fn State.knows_many(st: State, session: str, window: u32) -> bool { st.snapshots.any({ s => s.session == session && s.window == window && s.rows.len() >= 10 }) }
+
+/// Runs a tool with the checks that `fast_path` asks for.
+pub fn guarded(name: str, a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let mode = d.with { mut st => st.fast_path.clone() }
+    if mode == "off" {
+        let r = run_tool(name, a, d, c)
+        if acts_on_target(name) { d.acted_now() }
+        return r
+    }
+    if name == "get_window_state" { return d.read_again(a, c, mode) }
+    if !acts_on_target(name) { return run_tool(name, a, d, c) }
+    let began = std.sys.Clock.now()
+    let seen = d.check_target(a, c)
+    seen.ms = (std.sys.Clock.now() - began).to_f64() / 1_000_000.0
+    if seen.wrong is .Some(w) { if mode != "shadow" {
+        let r = if w.code == "app_unresponsive" { refuse(w.code, "${w.detail}. Nothing was sent.", "Wait, then send the same call again. The tokens stay good.") } else { refuse(w.code, "The target changed since you read it: ${w.detail}. Nothing was sent.", "Read the window again with get_window_state, then act on what it shows now.") }
+        return r.with("reason", std.json.encode<str>(w.reason)).noted(mode, seen, "")
+    } }
+    let old: Option<Tree> = if mode == "on" { d.tree_before(a, c) } else { .None }
+    let r = run_tool(name, a, d, c)
+    d.acted_now()
+    if old is .Some(tree) { if !r.failed { if d.what_changed(a, c, tree) is .Some(delta) {
+        let (text, data) = delta
+        r.text = "${r.text}\n$text"
+        return r.noted(mode, seen, data)
+    } } }
+    r.noted(mode, seen, "")
+}
+
+/// Keeps the moment when an action ended, for the check before the next one.
+priv fn Desk.acted_now(d: Desk) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    d.with { mut st => st.acted = now }
+}
+
+/// Adds the member `fast_path` to a reply.
+priv fn Reply.noted(r: Reply, mode: str, seen: Checked, delta: str) -> Reply {
+    let o = Out.new()
+    o.object("")
+    o.put("mode", mode)
+    o.put("verified", seen.verified)
+    o.real("check_ms", (seen.ms * 10.0).round() / 10.0)
+    if seen.wrong is .Some(w) { if mode == "shadow" { o.put("would_refuse", w.reason); o.put("detail", w.detail) } }
+    if !delta.is_empty() { o.raw("delta", delta) }
+    o.end_object()
+    r.with("fast_path", o.done())
+}
+
+/// Looks at the target of a call again.
+priv fn Desk.check_target(d: Desk, a: Args, c: Caller) -> Checked needs { Ground } {
+    let session = c.session_of(a)
+    if a.has("element_token") {
+        let f = d.find(a.text("element_token"), session, c.wire) ?? return Checked { verified: "nothing", wrong: .Some(Moved { code: "target_changed", reason: "gone", detail: "the token is not known any more" }) }
+        defer { System.let_go(f.row.el) }
+        let wrong = System.changed(f.row, f.pid)
+        return Checked { verified: if wrong is .Some(w) { if w.code == "app_unresponsive" { "nothing" } else { "element" } } else { "element" }, wrong }
+    }
+    let id = window_in(a)
+    if id == 0 { return Checked { verified: "nothing" } }
+    let w = System.window(id) ?? return Checked { verified: "window", wrong: .Some(Moved { code: "window_changed", reason: "window_changed", detail: "the window is closed" }) }
+    let out = Checked { verified: "window" }
+    // Such a window has no picture that a point could come from, and the tool itself says so.
+    if !w.placed { return out }
+    // A drag has two places, and the drop can hit the wrong thing as well as the press.
+    for (x, y) in [("x", "y"), ("from_x", "from_y"), ("to_x", "to_y")] {
+        let at = Point { x: a.real(x) ?? continue, y: a.real(y) ?? continue }
+        let look = d.with({ mut st => st.last_seen(session, w.id) }) ?? return Checked { verified: "window", wrong: .Some(Moved { code: "target_changed", reason: "not_read", detail: "this session has no picture of the whole window since the checks are on" }) }
+        // The tool itself refuses a point that comes from no picture, and says why.
+        let place = d.place_in(a, session, w.id, look, at) ?? return Checked { verified: "window" }
+        out = Checked { verified: "region", wrong: changed_place(d, w, look, place) }
+        if out.wrong.is_some() { break }
+    }
+    out
+}
+
+/// The window that the inputs name: by its id, inside `target`, or as the only one of a pid. 0 for the desktop, and when the
+/// tool refuses the inputs itself.
+pub fn window_in(a: Args) -> u32 needs { System } {
+    let goal = Goal.of(a) catch { Refused { .. } => return 0 }
+    if goal.window is .Some(id) { return id }
+    let pid = goal.pid ?? return 0
+    (only_window(pid) catch { Refused { .. } => return 0 }).id
+}
+
+/// Where a point lies in the picture of the whole window that the agent saw, in pixels. x and y can come from that picture, from
+/// an image of another size, from a later picture of a part (`region`) or from the picture of a capture_id. Nothing when there
+/// is no such picture.
+pub fn Desk.place_in(d: Desk, a: Args, session: str, window: u32, look: Seen, at: Point) -> Option<Point> needs { std.sys.Clock } {
+    let space = space_of(a) catch { Refused { .. } => return .None }
+    if a.has("capture_id") {
+        let (name, now) = (a.text("capture_id"), std.sys.Clock.now())
+        let .Good(s) = d.with({ mut st => st.pictures.redeem(name, session, window, now) }) else { return .None }
+        let p = s.point_of(at.x, at.y, space)
+        return .Some(Point { x: p.x * look.scale, y: p.y * look.scale })
+    }
+    // The last picture of the window can show a part of it. Its corner and its scale say where the point lies in the window.
+    let s = d.sight(session, window) ?? return .None
+    let p = s.point_of(at.x, at.y, space)
+    .Some(Point { x: p.x * look.scale, y: p.y * look.scale })
+}
+
+/// The answer to `System.changed` when the app is busy, because that says nothing about the control.
+pub fn cannot_check(row: Row, pid: i32) -> Moved { Moved { code: "app_unresponsive", reason: "app_unresponsive", detail: "The app with pid $pid does not answer now, so Blood Drive cannot check the ${row.role} \"${row.name}\"" } }
+
+/// Compares a control with its row. `kept` says that `name` is no name of its own but the value, which can change.
+pub fn row_moved(row: Row, role: str, name: str, kept: bool) -> Option<Moved> {
+    if role != row.role { return .Some(Moved { code: "target_changed", reason: "role_changed", detail: "it was a ${row.role} and is now a $role" }) }
+    if name == row.name || kept { return .None }
+    .Some(Moved { code: "target_changed", reason: "relabelled", detail: "its name was \"${row.name}\" and is now \"$name\"" })
+}
+
+pub fn row_gone(row: Row) -> Moved { Moved { code: "target_changed", reason: "gone", detail: "the ${row.role} \"${row.name}\" is gone or takes no action now" } }
+
+/// What one more picture of a place tells: it looks as the agent saw it, it changed and stands still now, or it still moves.
+@derive(Copy, Eq) pub enum PlaceNews { Same, Changed, Moving }
+
+/// `old` is what the agent saw, and `before` the last look, or nothing before the second one.
+pub fn PlaceNews.of(old: Vec<u8>, before: Vec<u8>, now: Vec<u8>) -> PlaceNews {
+    if alike(now, old) { .Same } else if alike(now, before) { .Changed } else { .Moving }
+}
+
+/// How long an app can go on drawing what an action changed, counted from the reply to that action, in ns. A toolkit shows a new
+/// state through a transition of 200 to 250 ms. Its first frames look like the old state, and the reply comes 100 ms after the
+/// app got the action at the soonest.
+const DRAWS: u64 = 300_000_000
+
+/// How long after an action one picture that looks the same is not enough, in ns.
+const RECENT: u64 = 1_000_000_000
+
+/// How the guard looks at a place: how long it waits first, and how many pictures in a row must look as the agent saw the place.
+/// `same` counts them.
+@derive(Eq)
+pub struct Looks { pub wait_ms: u64, pub needed: u64, pub same: u64 = 0 }
+
+/// `acted` is the end of the last action of Blood Drive, 0 when it did none, and `now` the moment of the check. A picture from
+/// the time in which the app still draws the action tells nothing about the place, so the guard waits that time out. The first
+/// picture after it can still show an older frame, because an app draws one frame for each turn of the compositor, and a
+/// compositor that draws in software turns when somebody asks for a picture. So a second picture has to agree.
+pub fn Looks.after(acted: u64, now: u64) -> Looks {
+    if acted == 0 || now >= acted + RECENT { return Looks { wait_ms: 0, needed: 1 } }
+    Looks { wait_ms: if now >= acted + DRAWS { 0 } else { (acted + DRAWS - now + 999_999) / 1_000_000 }, needed: 2 }
+}
+
+/// What the guard does after one more picture: the action can go, the place changed, or it looks again.
+@derive(Copy, Eq) pub enum PlaceVerdict { Unchanged, Changed, Again }
+
+pub fn Looks.take(mut l: Looks, news: PlaceNews) -> PlaceVerdict {
+    match news {
+        .Same => { l.same += 1; if l.same >= l.needed { .Unchanged } else { .Again } }
+        .Changed => .Changed
+        .Moving => { l.same = 0; .Again }
+    }
+}
+
+/// Compares the place around a point with the picture that the agent saw. Two pictures 50 ms apart tell a change from a movement.
+/// Each picture is asked for after the app had the time to draw the last action (`Looks.after`).
+priv fn changed_place(d: Desk, w: Window, look: Seen, at: Point) -> Option<Moved> needs { Ground } {
+    let side = LOOK_AROUND * look.scale
+    let old = patch_of(look.picture, at, side)
+    let quality: i64 = if look.picture.mime == "image/jpeg" { 90 } else { 0 }
+    let limit = std.num.max(look.width, look.height).to_u64()
+    let acted = d.with { mut st => st.acted }
+    let looks = Looks.after(acted, std.sys.Clock.now())
+    if looks.wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(looks.wait_ms.to_i64())) }
+    let before: Vec<u8> = []
+    for _ in 0..6 {
+        let photo = d.photo(w, Shape { limit, quality }) ?? return .Some(Moved { code: "window_changed", reason: "not_visible", detail: "${system_name()} gives no picture of the window now" })
+        if photo.width.to_f64() != look.width || photo.height.to_f64() != look.height { return .Some(Moved { code: "window_changed", reason: "window_changed", detail: "the window has another size" }) }
+        let now = patch_of(photo.picture, at, side)
+        let news = PlaceNews.of(old, before, now)
+        match looks.take(news) {
+            .Unchanged => return .None
+            .Changed => return .Some(Moved { code: "target_changed", reason: "region_changed", detail: "the place around the point looks different" })
+            .Again => { if news == .Moving { before = move now } }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .Some(Moved { code: "target_changed", reason: "animating", detail: "the place around the point keeps moving" })
+}
+
+/// Reads a window and keeps what the agent saw. With `on`, a second read that asks with `since` and names no picture brings the
+/// tree alone, unless the first read found almost no controls: then only the picture tells something.
+priv fn Desk.read_again(d: Desk, a: Args, c: Caller, mode: str) -> Reply needs { World } {
+    let (session, id) = (c.session_of(a), a.window())
+    let enough = d.with { mut st => st.knows_many(session, id) }
+    let given = if mode == "on" && enough && a.has("since") && !a.has("include_screenshot") && a.text("screenshot_out_file").is_empty() { Args { value: with_member(a.value, "include_screenshot", .Some(.Bool { value: false })) } } else { a.clone() }
+    let r = run_tool("get_window_state", given, d, c)
+    if r.failed { return r }
+    let data = Args.parse(r.data) ?? return r
+    // A picture of a part (`region`) cannot be compared with the whole window, so the picture of the whole window stays.
+    let part = a.has("region")
+    let picture: Option<Picture> = if part { .None } else { match r.picture {
+        .Some(p) => .Some(p.clone())
+        .None => {
+            let bytes = std.sys.Fs.read(data.text("screenshot_file_path")) ?? []
+            if bytes.is_empty() { .None } else { let all = std.bytes.Bytes.new(); all.push_bytes(bytes); .Some(Picture { bytes: move all, mime: data.text("screenshot_mime_type") }) }
+        }
+    } }
+    let wide = data.real("screenshot_width") ?? 0.0
+    let tree = if ["query", "max_elements", "max_depth", "full_output", "since"].any({ key => a.has(key) }) || ran_out(data) { Tree {} } else { d.tree_of(data) }
+    let look = Seen { session, window: id, picture: Picture { bytes: std.bytes.Bytes.new(), mime: "" }, width: wide, height: data.real("screenshot_height") ?? 0.0, scale: wide / std.num.max(data.part("window_bounds").real("width") ?? 1.0, 1.0) }
+    d.with { mut st =>
+        let had = st.seen_at(look.session, id)
+        if part && had.is_none() { return }
+        if had is .Some(i) {
+            // A read without a picture keeps the older picture, and a read without a tree keeps the older tree.
+            if picture.is_none() { look = st.seen[i].clone() }
+            look.tree = st.seen[i].tree.clone()
+            let _ = st.seen.remove(i) catch { NotFound { .. } => return }
+        }
+        if picture is .Some(p) { look.picture = p.clone() }
+        if a.flag("include_accessibility_tree", true) { look.tree = tree.clone() }
+        if st.seen.len() >= SEEN_KEPT { let _ = st.seen.remove(0) catch { NotFound { .. } => return } }
+        st.seen.push(look.clone())
+    }
+    r
+}
+
+/// The window that an action goes to.
+priv fn Desk.window_of(d: Desk, a: Args, c: Caller) -> u32 needs { System } {
+    if !a.has("element_token") { return window_in(a) }
+    let f = d.find(a.text("element_token"), c.session_of(a), c.wire) ?? return 0
+    System.let_go(f.row.el)
+    f.window
+}
+
+priv fn Desk.tree_of(d: Desk, data: Args) -> Tree {
+    let r = d.reading("")
+    Tree { text: data.text("tree_markdown"), reach: "${r.elements ?? READ_ELEMENTS} ${r.depth ?? READ_DEPTH}", cut: data.flag("truncated", false) }
+}
+
+/// Whether a read stopped at a moment that the next read does not repeat.
+priv fn ran_out(data: Args) -> bool { match data.text("truncation_reason") { "timeout" | "app_unresponsive" => true, _ => false } }
+
+/// Reads the whole tree of a window for a comparison. The read belongs to a session of its own, so the tokens that the agent
+/// holds stay good, and those of the new lines are good too.
+pub fn Desk.whole_tree(d: Desk, id: u32, c: Caller, session: str, most_ms: u64) -> Option<(str, Tree)> needs { World } {
+    let w = System.window(id) ?? return .None
+    let ask = Args.parse("{\"pid\":${w.pid},\"window_id\":$id,\"include_screenshot\":false,\"timeout_ms\":$most_ms}") ?? return .None
+    let r = read_aside(ask, d, Caller { session: session.clone(), ..c.clone() })
+    if r.failed { return .None }
+    let data = Args.parse(r.data) ?? return .None
+    if ran_out(data) { return .None }
+    .Some((data.text("snapshot_id"), d.tree_of(data)))
+}
+
+/// What a window shows before an action. That is what the agent read, when it read the whole window. Otherwise Blood Drive reads
+/// it now: a comparison with a part would call each line new that the agent did not ask for.
+priv fn Desk.tree_before(d: Desk, a: Args, c: Caller) -> Option<Tree> needs { World } {
+    let (session, id) = (c.session_of(a), d.window_of(a, c))
+    if d.with({ mut st => st.last_seen(session, id) }) is .Some(look) { if !look.tree.text.is_empty() && look.tree.reach == d.tree_of(Args { value: .Null }).reach { return .Some(look.tree.clone()) } }
+    match d.whole_tree(id, c, session, GUARD_READ_MS) { .Some(read) => { let (_, tree) = read; .Some(tree) }, .None => .None }
+}
+
+/// What an action changed in its window: a short text, and the JSON of `delta`.
+priv fn Desk.what_changed(d: Desk, a: Args, c: Caller, old: Tree) -> Option<(str, str)> needs { World } {
+    let (session, id) = (c.session_of(a), d.window_of(a, c))
+    if System.window(id).is_none() { return .Some(("The window is closed now.", "{\"window_closed\":true}")) }
+    std.sys.Clock.sleep(std.time.millis(100))
+    let (name, now) = d.whole_tree(id, c, session, GUARD_READ_MS) ?? return .None
+    let (gone, new) = tree_changes(old.text, now.text)
+    d.with { mut st => if st.seen_at(session, id) is .Some(i) { st.seen[i].tree = now.clone() } }
+    let o = Out.new()
+    o.object("")
+    o.put("snapshot_id", name)
+    o.put("since_status", if gone.is_empty() && new.is_empty() { "no_change" } else { "diff" })
+    o.int("added", new.len().to_i64())
+    o.int("removed", gone.len().to_i64())
+    if old.cut || now.cut { o.flag("partial", true) }
+    o.end_object()
+    let text = if gone.is_empty() && new.is_empty() { "No control of the window changed." } else { "Changes in the window. A new row N has the token $name:N." }
+    if old.cut || now.cut { text.push(" The window holds more controls than a read shows, so a line can also come or go at the end of the tree.") }
+    for (sign, lines) in [("-", gone), ("+", new)] {
+        for i in 0..std.num.min(lines.len(), 20) { text.push("\n$sign ${lines[i].trim()}") }
+        if lines.len() > 20 { text.push("\n$sign ${lines.len() - 20} more") }
+    }
+    .Some((text, o.done()))
+}
+
+/// The key under which the reads after actions of a session are kept.
+pub fn after_action(session: str) -> str { "+$session" }
+
+/// The lines that one tree has and the other has not. The number of a row does not count, because it moves with the rows above it.
+pub fn tree_changes(old: str, new: str) -> (Vec<str>, Vec<str>) {
+    (only_in(rows_in(old), rows_in(new)), only_in(rows_in(new), rows_in(old)))
+}
+
+/// The lines of a tree without the note at its end about the limits.
+priv fn rows_in(tree: str) -> Vec<str> { tree.lines().filter { line => !line.trim().is_empty() && !line.starts_with("PARTIAL TREE") } }
+
+priv fn only_in(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+    let count: std.Map<str, i64> = std.Map.new()
+    for line in b { let key = TreeRow.of(line).key(); count.insert(key.clone(), (count.lookup(key) ?? 0) + 1) }
+    let out: Vec<str> = []
+    for line in a {
+        let key = TreeRow.of(line).key()
+        let left = count.lookup(key) ?? 0
+        if left > 0 { count.insert(key, left - 1) } else { out.push(line.clone()) }
+    }
+    out
+}
+
+/// A row without its number. Whether it has one counts: a control that loses it takes no action any more.
+priv fn TreeRow.key(r: TreeRow) -> str { "${r.indent} ${r.index.is_some()} ${r.text}" }
+
+/// How many cells one side of a patch has.
+const PATCH_SIDE: u64 = 40
+
+/// The brightness of the square around a point of an encoded picture.
+priv fn patch_of(p: Picture, at: Point, side: f64) -> Vec<u8> needs { System } { System.cells(p, at, side, PATCH_SIDE) }
+
+/// Whether two patches show the same thing. A blinking text caret and the noise of JPEG change less than this lets pass.
+pub fn alike(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() || a.is_empty() { return false }
+    let (changed, tinted) = (0u64, 0u64)
+    let sum: u64 = 0
+    for i in 0..a.len() {
+        let d = if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }
+        sum += d.to_u64()
+        if d > 40 { changed += 1 }
+        // A button that is on can differ from one that is off by a light shade alone, but then all over.
+        if d > 12 { tinted += 1 }
+    }
+    changed * 100 <= a.len() * 3 && tinted * 100 <= a.len() * 15 && sum * 100 <= a.len() * 255 * 3
+}

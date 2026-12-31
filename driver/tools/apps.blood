@@ -1,0 +1,120 @@
+namespace drive
+
+/// Lists the apps with windows, and selects the one that `computer` works in. The three forms of the call follow Cua Driver 0.85
+/// (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver/src/live/apps.rs). Here a selection also returns the first view, because an
+/// agent looks next.
+pub fn apps(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    if a.has("select") && a.has("launch") { return refuse("invalid_arguments", "Nothing was done: select and launch are two ways to choose one app.", "Send one of them. launch also selects.") }
+    if a.flag("focus", false) && !a.has("select") && !a.has("launch") { return refuse("invalid_arguments", "Nothing was done: focus brings the chosen app to the front, and this call chooses none.", "Send focus together with select or launch.") }
+    if a.has("launch") { return chosen_in_front(launch_combined(a.text("launch").trim(), d, c), a, d, c) }
+    let running = combined_apps(d, c) catch { Refused { reply } => return combined_refusal(reply) }
+    if a.int("select") is .Some(pid) {
+        let app = running.find({ one => one.pid.to_i64() == pid }) ?? return not_selected(pid, d, c)
+        return chosen_in_front(select_combined(app.pid, app.name, "Selected ${app.name}.", d, c), a, d, c)
+    }
+    let chosen = d.with({ mut st => st.combined_of(c.session_of(a)) }).pid
+    let front = System.front()
+    let lines: Vec<str> = []
+    for i in 0..std.num.min(running.len(), 50) {
+        let app = running[i].clone()
+        let marks = "${if app.pid == front { ", in front" } else { "" }}${if app.pid == chosen { ", selected" } else { "" }}${if app.browser { ", browser" } else { "" }}${if app.shown { "" } else { ", not on the screen" }}"
+        lines.push("${app.pid} ${app.name}$marks: ${std.text.join(app.windows, ", ")}")
+    }
+    let text = if lines.is_empty() { "No app that you may use shows a window." } else { "PID app: window ID and title\n${std.text.join(lines, "\n")}" }
+    if running.len() > 50 { text.push("\nand ${running.len() - 50} more apps. launch with a name selects any app.") }
+    text.push("\nSelect an app with {\"select\":PID}, or start and select one with {\"launch\":\"Name\"}.")
+    Reply { text, data: "{\"apps\":${running.len()}}", prose: true }
+}
+
+/// Brings the app that a call chose to the front, when `focus` asks for it, and says in the first line whether the desktop shows it
+/// there. Cua Driver 0.90 has the same input (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-live/src/apps.rs).
+priv fn chosen_in_front(r: Reply, a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    if !a.flag("focus", false) || r.failed { return r.clone() }
+    let pid = d.with({ mut st => st.combined_of(c.session.clone()) }).pid
+    let front = call("bring_to_front", Args.parse("{\"pid\":$pid}") ?? Args { value: .Null }, d, c)
+    let cut = r.text.find("\n") ?? r.text.len()
+    Reply { text: "${r.text[0..cut]} ${front_note(!front.failed, front.facts().text("code"))}${r.text[cut..r.text.len()]}", ..r.clone() }
+}
+
+/// What the first line says about the front.
+priv fn front_note(came: bool, code: str) -> str {
+    if came { "It is in front now." } else if code == "permission_denied" { "It did not come to the front: the person who runs Blood Drive did not approve that. Go on in the background." } else { "It did not come to the front: another app or a dialog of the system holds it. Send the call again, or ask the person." }
+}
+
+/// One app in the list: its windows are in words.
+struct CombinedApp { pid: i32, name: str, windows: Vec<str> = [], shown: bool, browser: bool }
+
+/// The apps with a window, the front one first. An app whose windows are all minimized or in another Space comes last.
+priv fn combined_apps(d: Desk, c: Caller) -> Vec<CombinedApp> needs { World } fails { Refused } {
+    let r = call("list_windows", Args { value: .Null }, d, c)
+    if r.failed { fail Refused { reply: r } }
+    let out: Vec<CombinedApp> = []
+    let all = r.facts().items("windows")
+    for shown in [true, false] { for one in all {
+        let frame = one.part("bounds")
+        let title = one.text("title").trim()
+        if one.flag("is_on_screen", false) != shown || one.has("kind") || (frame.real("width") ?? 0.0) < 40.0 || (frame.real("height") ?? 0.0) < 40.0 { continue }
+        // An app keeps hidden windows that no person ever sees. One in a Space with a title is a real one.
+        if !shown && (title.is_empty() || !one.has("space_ids")) { continue }
+        let pid = (one.int("pid") ?? continue).to_i32()
+        let words = "${one.window()}${if title.is_empty() { "" } else { " \"${one_line(title, 80)}\"" }}"
+        match out.find_index({ app => app.pid == pid }) {
+            .Some(at) => if out[at].shown == shown { out[at].windows.push(words) }
+            .None => out.push(CombinedApp { pid, name: one_line(one.text("app_name"), 80), windows: [words], shown, browser: is_browser(System.program(pid)) })
+        }
+    } }
+    out
+}
+
+/// Whether a program shows web pages for a person.
+pub fn is_browser(program: str) -> bool {
+    is_chromium(program) || std.text.lower(program).ends_with("\\firefox.exe") || ["/firefox", "/epiphany", "/konqueror"].any({ name => program.ends_with(name) }) || ["/Safari.app/", "/Safari Technology Preview.app/", "/Firefox.app/", "/Firefox Developer Edition.app/", "/Orion.app/", "/Zen.app/"].any({ part => program.contains(part) })
+}
+
+priv fn not_selected(pid: i64, d: Desk, c: Caller) -> Reply needs { World } {
+    if d.barred("get_window_state", Args.parse("{\"pid\":$pid}") ?? Args { value: .Null }, c) is .Some(no) { return combined_refusal(no) }
+    refuse("app_not_found", "No app with the pid $pid has a window.", "Call apps with {} for the apps that have one, or use launch with the name of the app.")
+}
+
+/// Starts an app, or asks one that runs to open its window, and selects it.
+priv fn launch_combined(name: str, d: Desk, c: Caller) -> Reply needs { World } {
+    if name.is_empty() { return refuse("invalid_arguments", "launch is empty.", "Give the name of an app, such as \"${match std.os.target() { .MacOs => "TextEdit", .Windows => "Notepad", _ => "Text Editor" }}\".") }
+    // Two apps can share a name, so a person who limits the apps names them by their bundle ids, and the agent must do so too.
+    // An id of Windows can look like a name, so it is tried as both.
+    let id = if std.os.target() is .Windows { !is_full_path(name) && is_windows_id(name) } else { name.contains(".") && !name.contains(" ") && !name.contains("/") && !std.text.lower(name).ends_with(".app") }
+    let r = call("launch_app", one_member(if id { "bundle_id" } else { "name" }, name), d, c)
+    if r.failed && id && r.facts().text("reason") == "app_not_installed" { r = call("launch_app", one_member("name", name), d, c) }
+    if r.failed && r.facts().text("reason") == "app_not_installed" {
+        // An app that runs from a folder outside of the usual ones is in the list under this name, so an agent asks for it so.
+        let running = combined_apps(d, c) catch { Refused { .. } => return combined_refusal(r) }
+        let wanted = std.text.lower(name)
+        let same = running.filter({ one => std.text.lower(one.name) == wanted })
+        if same.len() == 1 { return select_combined(same[0].pid, same[0].name, "${same[0].name} runs already. Selected it.", d, c) }
+    }
+    if r.failed { return combined_refusal(r) }
+    let data = r.facts()
+    let pid = (data.int("pid") ?? 0).to_i32()
+    select_combined(pid, data.text("name"), r.text.split("\n")[0].clone(), d, c)
+}
+
+priv fn one_member(key: str, value: str) -> Args {
+    let o = Out.new()
+    o.object("")
+    o.put(key, value)
+    o.end_object()
+    Args.parse(o.done()) ?? Args { value: .Null }
+}
+
+/// Selects an app and looks at it.
+priv fn select_combined(pid: i32, name: str, lead: str, d: Desk, c: Caller) -> Reply needs { World } {
+    let key = c.session.clone()
+    let born = System.born(pid)
+    d.with { mut st =>
+        let old = st.combined_of(key)
+        st.keep_combined(Combined { key: key.clone(), pid, born, app: one_line(name, 80), view: old.view })
+    }
+    let r = call("computer", Args.parse("{}") ?? Args { value: .Null }, d, c)
+    if r.failed && !r.prose { let no = combined_refusal(r); return Reply { text: "$lead\n${no.text}", ..no } }
+    r.text = "$lead\n${r.text}"
+    r
+}

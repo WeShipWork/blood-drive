@@ -1,0 +1,629 @@
+namespace drive
+
+const A11Y: str = "org.a11y.atspi"
+const A11Y_ROOT: str = "/org/a11y/atspi/accessible/root"
+const A11Y_BUS: BusSpot = BusSpot { name: "org.a11y.Bus", path: "/org/a11y/bus" }
+pub const BUS_PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// One element of an app as AT-SPI, the accessibility of Linux, shows it.
+pub struct A11yNode {
+    pub at: BusSpot
+    pub depth: u64
+    pub role: str
+    pub name: str
+    /// The id that the app gave the element. Empty in an app that gives none.
+    pub id: str
+    pub description: str
+    /// Left, top, width and height inside the window.
+    pub place: Vec<i64>
+    pub states: Vec<str>
+    pub actions: Vec<str>
+    pub faces: Vec<str>
+    /// The text of a field, or the number of a slider, and the ends of that.
+    pub value: str = ""
+    pub least: str = ""
+    pub most: str = ""
+    /// The address of a page.
+    pub url: str = ""
+    /// The toolkit of an element of a page that lives in a process of its own (webkit.blood), and else nothing.
+    pub kit: str = ""
+    /// How many items a closed menu has. A read leaves them out.
+    pub closed: u64 = 0
+    /// What `place` leaves out of the place that the app gave, because the app counts from the corner of its shadow.
+    pub shade_x: i64 = 0
+    pub shade_y: i64 = 0
+    /// The label that holds a link of GTK 3, and the letters of the link in it. Such a link has no name and no place of its own.
+    pub text_of: Option<BusSpot> = .None
+    pub from: i32 = 0
+    pub to: i32 = 0
+    /// How many pixels of the window one of the app's own points has. Its places come in here as pixels already.
+    pub grain: f64 = 1.0
+    /// The window that a page of Chromium counts from, when that one has larger points.
+    pub page_of: Option<PageOf> = .None
+}
+
+/// Chromium tells the places of its window in its own points, and those in a page already in pixels, but from the corner of the window in
+/// points. `off` is how far that corner is from the real one.
+pub struct PageOf { pub top: BusSpot, pub grain: f64, pub off_x: i64 = 0, pub off_y: i64 = 0 }
+
+/// How far a read goes: at most `most` elements, until the time `until`. With `menus`, the items of closed menus come too. A read that
+/// begins at an element and not at a window takes the `grain` of that element along.
+@derive(Copy) pub struct A11yWish { pub most: u64, pub until: u64 = std.u64.MAX, pub menus: bool = true, pub grain: f64 = 0.0 }
+
+/// How many elements one round of questions is about. A folder with a thousand files is one level, and a busy app needs a millisecond
+/// for each answer, so the clock has to have a say within a level too.
+const A11Y_ROUND: u64 = 100
+
+/// The elements, each parent before its children, and what cut the read short: `node_budget`, `timeout` or nothing.
+pub struct A11yTree { pub nodes: Vec<A11yNode> = [], pub stop: str = "" }
+
+/// The accessibility bus. The session bus knows its address, and starts it when nobody used it yet.
+pub fn a11y_open(seat: LinuxSeat) -> BusWire needs { Wires } fails { WireFault } {
+    if !seat.a11y.is_empty() { return BusWire.open(seat.a11y)? }
+    let b = BusWire.open(seat.bus)?
+    defer { b.close() }
+    // Chromium and Qt build their elements only while somebody says that accessibility is on.
+    let on = b.put(A11Y_BUS, BUS_PROPERTIES, "Set", [.Text { s: "org.a11y.Status" }, .Text { s: "IsEnabled" }, .Wrapped { on: true }])
+    let r = b.ask(A11Y_BUS, "org.a11y.Bus", "GetAddress", [])?
+    let _ = b.reply(on) catch { WireFault { .. } => [] }
+    if r.is_empty() { fail WireFault { code: "no_accessibility", message: "The desktop has no accessibility bus." } }
+    BusWire.open(r[0].text())?
+}
+
+/// Whether the desktop says that accessibility is on. Apps that start now show their elements then.
+pub fn a11y_is_on(seat: LinuxSeat) -> bool needs { Wires } fails { WireFault } {
+    let b = BusWire.open(seat.bus)?
+    defer { b.close() }
+    b.property(A11Y_BUS, "org.a11y.Status", "IsEnabled")?.num() == 1
+}
+
+pub fn BusWire.children_of(mut b: BusWire, of: BusSpot) -> Vec<BusSpot> needs { Wires } fails { WireFault } {
+    a11y_addresses(b.ask(of, "$A11Y.Accessible", "GetChildren", [])?)
+}
+
+/// How many children an element has, when its app tells that within `ms`. Nothing when the app does not answer in that time, and when
+/// it has no such element.
+pub fn BusWire.children_within(mut b: BusWire, of: BusSpot, ms: u64) -> Option<u64> needs { Wires } fails { WireFault } {
+    let n = b.put(of, "$A11Y.Accessible", "GetChildren", [])
+    let said = b.reply_until(n, std.sys.Clock.now() + ms * 1_000_000)?
+    if said.is_empty() { .None } else { .Some(a11y_addresses(said).len()) }
+}
+
+/// One address, or nothing for "no element".
+pub fn a11y_address(v: BusValue) -> Option<BusSpot> {
+    let pair = v.list()
+    if pair.len() == 2 && pair[1].text() != "/org/a11y/atspi/null" { .Some(BusSpot { name: pair[0].text(), path: pair[1].text() }) } else { .None }
+}
+
+pub fn a11y_addresses(r: Vec<BusValue>) -> Vec<BusSpot> {
+    let out: Vec<BusSpot> = []
+    if r.is_empty() { return out }
+    for one in r[0].list() { if a11y_address(one) is .Some(spot) { out.push(spot.clone()) } }
+    out
+}
+
+/// One window of an app as accessibility shows it: its title, and left, top, width and height on the screen.
+pub struct A11yPane { at: BusSpot, title: str, place: Vec<i64> }
+
+/// The elements that stand for a process. An app that takes in another toolkit can have two.
+pub fn BusWire.apps_of(mut b: BusWire, pid: i64) -> Vec<BusSpot> needs { Wires } fails { WireFault } {
+    let apps = b.children_of(BusSpot { name: "$A11Y.Registry", path: A11Y_ROOT.clone() })?
+    let asked: Vec<u32> = []
+    for one in apps { asked.push(b.put(BUS_DAEMON, "org.freedesktop.DBus", "GetConnectionUnixProcessID", [.Text { s: one.name.clone() }])) }
+    let out: Vec<BusSpot> = []
+    for i in 0..apps.len() {
+        let r = b.reply(asked[i]) catch { WireFault { .. } => continue }
+        if !r.is_empty() && r[0].num() == pid { out.push(apps[i].clone()) }
+    }
+    out
+}
+
+/// The element that stands for a window. A window of X has no address on the bus, so what both sides say about it has to agree.
+/// For an app that the X server does not know, `w` has only the process and sometimes a title.
+pub fn BusWire.window_node(mut b: BusWire, w: XWindow) -> BusSpot needs { Wires } fails { WireFault } {
+    if w.spot is .Some(at) { b.grains.insert(at.name.clone(), w.grain); return at.clone() }
+    let panes: Vec<A11yPane> = []
+    for app in b.apps_of(w.pid)? {
+        for one in b.children_of(app)? {
+            let name = b.put(one, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "Name" }])
+            let size = b.put(one, "$A11Y.Component", "GetExtents", [.Count { n: 0 }])
+            let title = b.reply_or_none(name)?
+            let place: Vec<i64> = []
+            let r = b.reply_or_none(size)?
+            if !r.is_empty() { for v in r[0].list() { place.push(v.num()) } }
+            // A window can close between the questions.
+            if !title.is_empty() { panes.push(A11yPane { at: one.clone(), title: a11y_said(title), place }) }
+        }
+    }
+    let grain = a11y_grain(panes, w)
+    if grain != 1.0 { for p in mut panes { p.place = a11y_pixels(p.place, grain) } }
+    let at = a11y_match(panes, w)?
+    b.grains.insert(at.name.clone(), grain)
+    at
+}
+
+/// The sizes that a toolkit can give a point on a dense display, in pixels. GTK has whole numbers alone, and Qt has the others too.
+const A11Y_GRAINS: Vec<f64> = [2.0, 1.5, 1.25, 1.75, 3.0, 2.5, 2.25, 4.0]
+
+/// How many pixels a point of the app has. An app of X11 can draw everything larger on a dense display, and tells accessibility of its
+/// own points then. The X server knows only pixels, so one window that both sides describe gives the answer.
+pub fn a11y_grain(panes: Vec<A11yPane>, w: XWindow) -> f64 {
+    if w.id == 0 || is_land(w.id) { return w.grain }
+    let frames = w.frames()
+    for whole in [true, false] {
+        if panes.any({ p => (whole || p.title == w.title) && a11y_fits(p.place, frames, 1, whole) }) { return 1.0 }
+        for k in A11Y_GRAINS { if panes.any({ p => (whole || p.title == w.title) && a11y_fits(a11y_pixels(p.place, k), frames, k.to_i64() + 1, whole) }) { return k } }
+    }
+    1.0
+}
+
+/// Whether a place is one of the frames, or with `whole` false, whether it has the size of one.
+priv fn a11y_fits(place: Vec<i64>, frames: Vec<Vec<i64>>, off: i64, whole: bool) -> bool {
+    place.len() == 4 && place[2] > 1 && frames.any({ f => (!whole || ((place[0] - f[0]).abs() <= off && (place[1] - f[1]).abs() <= off)) && (place[2] - f[2]).abs() <= off && (place[3] - f[3]).abs() <= off })
+}
+
+/// A place of the app in pixels. The far away place of an element out of sight stays.
+pub fn a11y_pixels(place: Vec<i64>, grain: f64) -> Vec<i64> {
+    if grain == 1.0 { return place.clone() }
+    [if v > -1_000_000 { (v.to_f64() * grain).round().to_i64() } else { v } for v in place]
+}
+
+/// Which of the windows of an app is `w`. The title and the place on the screen have to agree. An app can be late with a new place, and
+/// a toolkit can change a title, so one of the two is enough when no other window has the other one. Two windows that agree in
+/// both are a refusal, because an action in the wrong window is worse than none.
+pub fn a11y_match(panes: Vec<A11yPane>, w: XWindow) -> BusSpot fails { WireFault } {
+    if panes.is_empty() { fail WireFault { code: "no_accessibility_tree", message: "The app with the process ${w.pid} shows nothing to accessibility." } }
+    let named = panes.filter { p => p.title == w.title }
+    let placed: Vec<A11yPane> = []
+    if w.id == 0 {
+        // Nothing but accessibility knows these windows. One without a title is a hint or a list that belongs to another one.
+        if w.title.is_empty() { named = panes.filter { p => !p.title.is_empty() } }
+    } else {
+        for p in panes { if (if is_land(w.id) { a11y_same_size(p.place, w) } else { a11y_same_place(p.place, w.frames()) }) { placed.push(p.clone()) } }
+    }
+    let both = placed.filter { p => p.title == w.title }
+    if both.is_empty() { for p in named { placed.push(p.clone()) } }
+    let hits = if both.is_empty() { placed } else { both }
+    if hits.len() == 1 { return hits[0].at.clone() }
+    if hits.is_empty() { fail WireFault { code: "no_accessibility_tree", message: "No window that the process ${w.pid} shows to accessibility has the title or the place of \"${w.title}\". Take a picture and click at a point." } }
+    fail WireFault { code: "ambiguous_window", message: "${hits.len()} windows of the process ${w.pid} can be \"${w.title}\", and accessibility does not tell them apart. Move one of them to another place, or take a picture and click at a point." }
+}
+
+/// Whether a place is one of the frames. One pixel more or less can come from rounding.
+priv fn a11y_same_place(place: Vec<i64>, frames: Vec<Vec<i64>>) -> bool {
+    for f in frames {
+        let off: i64 = if place.len() == 4 { 0 } else { 9 }
+        for i in 0..place.len() { if i < 4 { off = std.num.max(off, (place[i] - f[i]).abs()) } }
+        if off <= 1 { return true }
+    }
+    false
+}
+
+/// The border at the side and at the top of a window of Wayland whose title bar the app draws itself. Qt does so on GNOME, and leaves both
+/// out of what it tells accessibility. The border at the bottom is like those at the sides.
+pub fn own_bar(place: Vec<i64>, w: XWindow) -> Option<(i64, i64)> {
+    if place.len() != 4 || !is_land(w.id) { return .None }
+    let side = (w.width - place[2]) / 2
+    let top = w.height - place[3] - side
+    if side < 0 || side > (12.0 * w.grain).to_i64() || top <= side || top > (64.0 * w.grain).to_i64() { .None } else { .Some((side, top)) }
+}
+
+/// Whether an element has the size of a window of Wayland. Its app knows no place on the screen, and it counts the shadow of the window,
+/// which the compositor leaves out.
+priv fn a11y_same_size(place: Vec<i64>, w: XWindow) -> bool {
+    if place.len() != 4 { return false }
+    if own_bar(place, w).is_some() { return true }
+    let (wide, tall) = (place[2] - w.width, place[3] - w.height)
+    wide >= -1 && tall >= -1 && wide <= A11Y_SHADOW && tall <= A11Y_SHADOW
+}
+
+/// The most pixels that the shadow of a window has on two sides together.
+const A11Y_SHADOW: i64 = 80
+
+/// The answer, or nothing when the app refused the question. An error of the bus itself stays one.
+pub fn BusWire.reply_or_none(mut b: BusWire, n: u32) -> Vec<BusValue> needs { Wires } fails { WireFault } {
+    b.reply(n) catch { WireFault { code, message } => { if code != "bus_error" { fail WireFault { code, message } }; [] } }
+}
+
+/// Chromium shows only its window until somebody asks its application element for the attributes, and builds the rest after that.
+/// Cua Driver found the question that does it (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-linux/src/atspi/native.rs, `wake_once`). The
+/// answer says whether the app is one that builds pages.
+priv fn BusWire.wake(mut b: BusWire, app: str) -> bool needs { Wires } fails { WireFault } {
+    let whole = BusSpot { name: app.clone(), path: A11Y_ROOT.clone() }
+    if b.property(whole, "$A11Y.Application", "ToolkitName")?.text() != "Chromium" { return false }
+    let _ = b.ask(whole, "$A11Y.Accessible", "GetAttributes", [])?
+    true
+}
+
+/// Reads the elements of a window. GTK 3 and Chromium count the places from the corner of the shadow, and we count from the
+/// corner of the window. A page that a browser is still building is not there or is empty, so this waits up to `ms` for it.
+pub fn BusWire.read_window(mut b: BusWire, start: BusSpot, w: XWindow, wish: A11yWish, ms: u64) -> A11yTree needs { Wires } fails { WireFault } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    let pages = b.wake(start.name)?
+    loop {
+        let tree = b.read_tree(start, wish)?
+        let all = tree.nodes.clone()
+        let built = !pages
+        for i in 0..all.len() { if all[i].role == "document web" { built = i + 1 < all.len() && all[i + 1].depth > all[i].depth } }
+        if built || std.sys.Clock.now() > end || !tree.stop.is_empty() {
+            b.name_links(mut all)?
+            if pages { b.clear_boxes(mut all)?; b.keep_pixels(mut all)? }
+            let corner: (i64, i64) = (0, 0)
+            if !all.is_empty() && all[0].place.len() == 4 && all[0].place[2] > w.width {
+                let told: (i64, i64) = (w.inset_x, w.inset_y)
+                let (left, high) = if told == (0i64, 0i64) { inner_corner([n.place.clone() for n in all if n.kit.is_empty()], w) ?? told } else { told }
+                corner = (left, high)
+                for n in mut all { if n.place.len() == 4 && n.kit.is_empty() { n.shade_x = left; n.shade_y = high; n.place[0] -= left; n.place[1] -= high } }
+            }
+            if !all.is_empty() && own_bar(all[0].place, w) is .Some((side, top)) {
+                if b.toolkit(all[0])? == "Qt" { for n in mut all { if n.place.len() == 4 { n.shade_x = -side; n.shade_y = -top; n.place[0] += side; n.place[1] += top } } }
+            }
+            if all.any({ n => n.kit == WEBKIT }) { b.place_pages(mut all, w, corner)? }
+            return A11yTree { nodes: all, stop: tree.stop.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Where a window begins inside of what its app draws, when the desktop does not tell it. Sway says nothing about the shadow of Chromium.
+/// The boxes that are as wide as the window reach from its top to its bottom, so together they have its height.
+pub fn inner_corner(places: Vec<Vec<i64>>, w: XWindow) -> Option<(i64, i64)> {
+    let wide = places.filter { p => p.len() == 4 && p[2] == w.width && p[3] > 0 }
+    if wide.is_empty() { return .None }
+    let (left, high, low) = (wide[0][0], wide[0][1], 0i64)
+    for p in wide { if p[0] != left { return .None }; high = std.num.min(high, p[1]); low = std.num.max(low, p[1] + p[3]) }
+    if low - high == w.height { .Some((left, high)) } else { .None }
+}
+
+/// Takes the actions away from the boxes of a page that have none of their own. Chromium gives each box two: one that clicks where a
+/// click would go anyway, and one for the context menu. With them every box would count as a control, and a page has dozens.
+priv fn BusWire.clear_boxes(mut b: BusWire, mut all: Vec<A11yNode>) needs { Wires } fails { WireFault } {
+    let asked: Vec<(u64, u32)> = []
+    for i in 0..all.len() {
+        let n = all[i].clone()
+        let box = match n.role { "panel" | "section" | "paragraph" | "grouping" | "filler" | "generic" => n.name.trim().is_empty() && !n.actions.is_empty(), _ => false }
+        if box { asked.push((i, b.put(n.at, "$A11Y.Action", "GetName", [.Whole { n: 0 }]))) }
+    }
+    for (i, n) in asked { match a11y_said(b.reply_or_none(n)?) { "doDefault" | "clickAncestor" => all[i].actions = [], _ => () } }
+}
+
+/// Takes the places in a page of Chromium as they are, when only its window has larger points.
+priv fn BusWire.keep_pixels(mut b: BusWire, mut all: Vec<A11yNode>) needs { Wires } fails { WireFault } {
+    if all.is_empty() || all[0].grain == 1.0 { return }
+    let grain = all[0].grain
+    let of = b.page_off(PageOf { top: all[0].at.clone(), grain })?
+    let page = std.u64.MAX
+    for n in mut all {
+        if page != std.u64.MAX && n.depth <= page { page = std.u64.MAX }
+        if page == std.u64.MAX && n.role.starts_with("document") { page = n.depth }
+        if page == std.u64.MAX || n.place.len() != 4 { continue }
+        n.place = a11y_pixels(n.place, 1.0 / grain)
+        n.place[0] -= of.off_x
+        n.place[1] -= of.off_y
+        n.grain = 1.0
+        n.page_of = .Some(of.clone())
+    }
+}
+
+/// How far the corner that a page counts from is from the real one now.
+priv fn BusWire.page_off(mut b: BusWire, of: PageOf) -> PageOf needs { Wires } fails { WireFault } {
+    let r = b.reply_or_none(b.put(of.top, "$A11Y.Component", "GetExtents", [.Count { n: 0 }]))?
+    if r.is_empty() { return of.clone() }
+    let raw = [v.num() for v in r[0].list()]
+    let real = a11y_pixels(raw, of.grain)
+    PageOf { off_x: real[0] - raw[0], off_y: real[1] - raw[1], ..of.clone() }
+}
+
+/// Where an element lies on the screen, in pixels. Empty when it does not say.
+pub fn BusWire.on_screen(mut b: BusWire, n: A11yNode) -> Vec<i64> needs { Wires } fails { WireFault } {
+    let r = b.reply_or_none(b.put(n.at, "$A11Y.Component", "GetExtents", [.Count { n: 0 }]))?
+    if r.is_empty() { [] } else { a11y_pixels([v.num() for v in r[0].list()], n.grain) }
+}
+
+pub fn BusWire.property(mut b: BusWire, of: BusSpot, face: str, name: str) -> BusValue needs { Wires } fails { WireFault } {
+    let r = b.ask(of, BUS_PROPERTIES, "Get", [.Text { s: face.clone() }, .Text { s: name.clone() }])?
+    if r.is_empty() { .Text { s: "" } } else { r[0].clone() }
+}
+
+/// All elements below `start`, each parent before its children. The questions for many elements of a level go out together.
+///
+/// Each property has its own question. "GetAll" would be shorter, and it ends an app with Qt 6.8.2: the app reads a name that this
+/// call does not have.
+pub fn BusWire.read_tree(mut b: BusWire, start: BusSpot, wish: A11yWish) -> A11yTree needs { Wires } fails { WireFault } {
+    let out: Vec<A11yNode> = []
+    let parents: Vec<u64> = []
+    let level: Vec<(BusSpot, u64)> = [(start.clone(), std.u64.MAX)]
+    let next: Vec<(BusSpot, u64)> = []
+    let first: u64 = 0
+    let depth: u64 = 0
+    let stop = ""
+    let kits: Map<str, str> = Map.new()
+    let grain = if wish.grain > 0.0 { wish.grain } else { b.grains.get_cloned(start.name) ?? 1.0 }
+    while !level.is_empty() && depth < 64 {
+        if out.len() >= wish.most { stop = "node_budget"; break }
+        if std.sys.Clock.now() > wish.until { stop = "timeout"; break }
+        let round = [level[i].clone() for i in first..std.num.min(first + A11Y_ROUND, level.len())]
+        let asked: Vec<Vec<u32>> = []
+        for (one, _) in round {
+            asked.push([
+                b.put(one, "$A11Y.Accessible", "GetRoleName", []),
+                b.put(one, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "Name" }]),
+                b.put(one, "$A11Y.Component", "GetExtents", [.Count { n: 1 }]),
+                b.put(one, "$A11Y.Accessible", "GetState", []),
+                b.put(one, "$A11Y.Accessible", "GetInterfaces", []),
+                b.put(one, "$A11Y.Accessible", "GetChildren", []),
+                b.put(one, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "Description" }]),
+                b.put(one, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "AccessibleId" }]),
+            ])
+        }
+        let acting: Vec<(u64, u32)> = []
+        let web: Vec<u64> = []
+        for i in 0..round.len() {
+            let r: Vec<Vec<BusValue>> = []
+            // An element that went away between two questions has no answers.
+            for n in asked[i] { r.push(b.reply_or_none(n)?) }
+            if r[0].is_empty() { continue }
+            if out.len() >= wish.most { stop = "node_budget"; continue }
+            let node = A11yNode { at: round[i].0.clone(), depth, role: a11y_said(r[0]), name: a11y_said(r[1]), id: a11y_said(r[7]), description: a11y_said(r[6]), place: [], states: [], actions: [], faces: [], grain }
+            if !r[2].is_empty() { node.place = a11y_pixels([v.num() for v in r[2][0].list()], grain) }
+            if !r[3].is_empty() { node.states = a11y_states(r[3][0].list()) }
+            if !r[4].is_empty() { for v in r[4][0].list() { node.faces.push(v.text().replace("$A11Y.", "")) } }
+            if !kits.contains_str(node.at.name) { let kit = b.page_kit(node.at)?; kits.insert(node.at.name.clone(), kit) }
+            node.kit = kits.get_cloned(node.at.name) ?? ""
+            if !node.kit.is_empty() { web.push(out.len()) } else if node.faces.contains("Action") { acting.push((out.len(), b.put(node.at, "$A11Y.Action", "GetActions", []))) }
+            let kids = a11y_addresses(r[5])
+            if !wish.menus && node.role == "menu" && !kids.is_empty() && b.is_closed(node, if parents.is_empty() || round[i].1 == std.u64.MAX { "" } else { out[round[i].1].role.clone() }, kids)? { node.closed = kids.len(); kids.clear() }
+            for one in kids { next.push((one.clone(), out.len())) }
+            parents.push(round[i].1)
+            out.push(move node)
+        }
+        for (i, n) in acting {
+            let r = b.reply_or_none(n)?
+            if !r.is_empty() { for one in r[0].list() { let words = one.list(); if !words.is_empty() { out[i].actions.push(words[0].text()) } } }
+        }
+        if !web.is_empty() { b.read_webkit(mut out, web)? }
+        first += round.len()
+        if first == level.len() { level = move next; next = []; first = 0; depth += 1 }
+    }
+    A11yTree { nodes: a11y_in_order(out, parents), stop }
+}
+
+/// Whether a menu shows no items now. A menu of a menu bar shows its own title, so only its state or its first items tell. LibreOffice
+/// never says "expanded", and then an item in view tells it (from Cua Driver, platform-linux/src/atspi/native.rs).
+priv fn BusWire.is_closed(mut b: BusWire, menu: A11yNode, above: str, kids: Vec<BusSpot>) -> bool needs { Wires } fails { WireFault } {
+    if !menu.states.contains("showing") { return true }
+    if above != "menu bar" || menu.states.contains("expanded") || menu.states.contains("focused") { return false }
+    let asked: Vec<u32> = []
+    for one in kids { if asked.len() < 3 { asked.push(b.put(one, "$A11Y.Accessible", "GetState", [])) } }
+    let open = false
+    for n in asked { let r = b.reply_or_none(n)?; if !r.is_empty() && a11y_states(r[0].list()).contains("showing") { open = true } }
+    !open
+}
+
+/// Asks for what `read_tree` leaves out, for the elements whose place in the list `some` holds: the text of fields, the numbers of
+/// sliders, the addresses of pages, and the names that a label gives to its field.
+pub fn BusWire.read_facts(mut b: BusWire, mut all: Vec<A11yNode>, some: Vec<u64>) needs { Wires } fails { WireFault } {
+    let numbers: Vec<(u64, u32)> = []
+    let counts: Vec<(u64, u32)> = []
+    let pages: Vec<(u64, u32)> = []
+    let ties: Vec<(u64, u32)> = []
+    for i in some {
+        let n = all[i].clone()
+        if n.faces.contains("Value") { for name in ["CurrentValue", "MinimumValue", "MaximumValue"] { numbers.push((i, b.put(n.at, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Value" }, .Text { s: name.clone() }]))) } }
+        if n.faces.contains("Text") && a11y_holds_text(n) { counts.push((i, b.put(n.at, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Text" }, .Text { s: "CharacterCount" }]))) }
+        if n.faces.contains("Document") && n.role.starts_with("document") { pages.push((i, b.put(n.at, "$A11Y.Document", "GetAttributeValue", [.Text { s: "URI" }]))) }
+        if n.name.trim().is_empty() && (n.faces.contains("Value") || n.faces.contains("EditableText") || n.states.contains("editable") || a11y_is_control(n.role)) { ties.push((i, b.put(n.at, "$A11Y.Accessible", "GetRelationSet", []))) }
+    }
+    for k in 0..numbers.len() {
+        let (i, n) = numbers[k]
+        let r = b.reply_or_none(n)?
+        let said = if r.is_empty() { "" } else { a11y_number(r[0]) }
+        match k % 3 { 0 => all[i].value = said, 1 => all[i].least = said, _ => all[i].most = said }
+    }
+    for (i, n) in pages { all[i].url = a11y_said(b.reply_or_none(n)?) }
+    let texts: Vec<(u64, u32)> = []
+    for (i, n) in counts {
+        let r = b.reply_or_none(n)?
+        let count = if r.is_empty() { 0i64 } else { r[0].num() }
+        // A terminal keeps all that ever stood in it.
+        let from = if all[i].role == "terminal" { std.num.max(count - TERMINAL_TAIL, 0) } else { 0 }
+        if count > 0 { texts.push((i, b.put(all[i].at, "$A11Y.Text", "GetText", [.Whole { n: from.to_i32() }, .Whole { n: count.to_i32() }]))) }
+    }
+    let names: Vec<(u64, u32)> = []
+    for (i, n) in ties {
+        let r = b.reply_or_none(n)?
+        if r.is_empty() { continue }
+        for one in r[0].list() {
+            let pair = one.list()
+            // 2 is "labelled by" in the list of relations of AT-SPI.
+            if pair.len() != 2 || pair[0].num() != 2 { continue }
+            for label in a11y_addresses([pair[1].clone()]) { names.push((i, b.put(label, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "Name" }]))); break }
+        }
+    }
+    for (i, n) in texts { all[i].value = a11y_said(b.reply_or_none(n)?) }
+    for (i, n) in names { all[i].name = a11y_said(b.reply_or_none(n)?) }
+}
+
+const TERMINAL_TAIL: i64 = 20_000
+
+/// Whether the text of an element is its value. In a page every paragraph has a text, and its parts say the same.
+pub fn a11y_holds_text(n: A11yNode) -> bool {
+    n.faces.contains("EditableText") || n.states.contains("editable") || (match n.role { "entry" | "text" | "password text" | "terminal" | "spin button" => true, _ => false })
+}
+
+/// Controls whose name often stands in a label beside them.
+pub fn a11y_is_control(role: str) -> bool {
+    match role { "spin button" | "slider" | "scroll bar" | "progress bar" | "combo box" | "entry" | "text" | "password text" | "switch" | "check box" => true, _ => false }
+}
+
+/// A number of the bus as text: whole numbers without a point.
+priv fn a11y_number(v: BusValue) -> str {
+    let n = v.real()
+    if n == n.round() && n.abs() < 1.0e15 { "${n.to_i64()}" } else { "$n" }
+}
+
+pub fn a11y_said(r: Vec<BusValue>) -> str { if r.is_empty() { "" } else { r[0].text() } }
+
+/// Puts each element behind its parent and before the next sister of the parent.
+priv fn a11y_in_order(all: Vec<A11yNode>, parents: Vec<u64>) -> Vec<A11yNode> {
+    let below: Vec<Vec<u64>> = []
+    for _ in all { below.push([]) }
+    let open: Vec<u64> = []
+    for i in 0..all.len() { if parents[i] == std.u64.MAX { open.push(i) } else { below[parents[i]].push(i) } }
+    let out: Vec<A11yNode> = []
+    while !open.is_empty() {
+        let i = open.pop() ?? 0
+        out.push(all[i].clone())
+        for k in 0..below[i].len() { open.push(below[i][below[i].len() - 1 - k]) }
+    }
+    out
+}
+
+/// The names of the states that an agent can use, from the two numbers that hold one bit for each state.
+pub fn a11y_states(two: Vec<BusValue>) -> Vec<str> {
+    let bits: u64 = 0
+    for i in 0..two.len() { if i < 2 { bits |= (two[i].num().to_u64() & 0xffff_ffff) << (i * 32) } }
+    let out: Vec<str> = []
+    for (bit, name) in [(1u64, "active"), (4u64, "checked"), (6u64, "defunct"), (7u64, "editable"), (8u64, "enabled"), (9u64, "expandable"), (10u64, "expanded"), (12u64, "focused"), (14u64, "horizontal"), (16u64, "modal"), (17u64, "multi line"), (20u64, "pressed"), (22u64, "selectable"), (23u64, "selected"), (24u64, "sensitive"), (25u64, "showing"), (29u64, "vertical"), (30u64, "visible"), (32u64, "indeterminate"), (41u64, "checkable"), (42u64, "has popup"), (43u64, "read only")] {
+        if bits >> bit & 1 == 1 { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Gives each link inside a label its words, its place and its address.
+pub fn BusWire.name_links(mut b: BusWire, mut all: Vec<A11yNode>) needs { Wires } fails { WireFault } {
+    for i in 0..all.len() {
+        if all[i].role != "link" || !all[i].place.is_empty() || !all[i].faces.contains("Hyperlink") { continue }
+        let up = i
+        while up > 0 && all[up].depth >= all[i].depth { up -= 1 }
+        let ends: Vec<i32> = []
+        for name in ["StartIndex", "EndIndex"] { ends.push(b.property(all[i].at, "$A11Y.Hyperlink", name)?.num().to_i32()) }
+        all[i].text_of = .Some(all[up].at.clone())
+        all[i].from = ends[0]
+        all[i].to = ends[1]
+        all[i].states = all[up].states.clone()
+        all[i].url = a11y_said(b.ask(all[i].at, "$A11Y.Hyperlink", "GetURI", [.Whole { n: 0 }])?)
+        let (name, place) = b.letters(all[up].at, ends[0], ends[1], all[i].grain)?
+        all[i].name = name
+        all[i].place = place
+    }
+}
+
+/// Some letters of a text, and their place in the window.
+priv fn BusWire.letters(mut b: BusWire, at: BusSpot, from: i32, to: i32, grain: f64) -> (str, Vec<i64>) needs { Wires } fails { WireFault } {
+    let words = a11y_said(b.ask(at, "$A11Y.Text", "GetText", [.Whole { n: from }, .Whole { n: to }])?)
+    let place = [v.num() for v in b.ask(at, "$A11Y.Text", "GetRangeExtents", [.Whole { n: from }, .Whole { n: to }, .Count { n: 1 }])?]
+    (words, if place.len() == 4 { a11y_pixels(place, grain) } else { [] })
+}
+
+/// The element as it is now: its name, its states and its place. Nothing when it is gone.
+pub fn BusWire.look_again(mut b: BusWire, n: A11yNode) -> Option<A11yNode> needs { Wires } fails { WireFault } {
+    if n.text_of is .Some(label) {
+        let up = b.look_again(A11yNode { at: label.clone(), text_of: .None, ..n.clone() })? ?? return .None
+        let (name, place) = b.letters(label, n.from, n.to, n.grain)?
+        if place.len() == 4 { place[0] -= n.shade_x; place[1] -= n.shade_y }
+        return .Some(A11yNode { name, place, states: up.states.clone(), ..n.clone() })
+    }
+    let role = b.put(n.at, "$A11Y.Accessible", "GetRoleName", [])
+    let name = b.put(n.at, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "Name" }])
+    let states = b.put(n.at, "$A11Y.Accessible", "GetState", [])
+    let place = b.put(n.at, "$A11Y.Component", "GetExtents", [.Count { n: 1 }])
+    let r = [b.reply_or_none(role)?, b.reply_or_none(name)?, b.reply_or_none(states)?, b.reply_or_none(place)?]
+    if r[0].is_empty() || r[2].is_empty() { return .None }
+    let role = a11y_said(r[0])
+    let now = A11yNode { role: if role.is_empty() { n.role.clone() } else { role }, name: a11y_said(r[1]), states: a11y_states(r[2][0].list()), place: [], ..n.clone() }
+    if now.states.contains("defunct") { return .None }
+    if !r[3].is_empty() { now.place = a11y_pixels([v.num() for v in r[3][0].list()], n.grain) }
+    if now.place.len() == 4 { now.place[0] -= n.shade_x; now.place[1] -= n.shade_y }
+    if n.page_of is .Some(old) {
+        let of = b.page_off(old)?
+        if now.place.len() == 4 { now.place[0] -= of.off_x; now.place[1] -= of.off_y }
+    }
+    if n.kit == WEBKIT && n.role == PAGE_FRAME { now.place = n.place.clone() }
+    .Some(now)
+}
+
+/// Gives an element the keyboard of its window. The app says whether it took the call.
+pub fn BusWire.give_keys(mut b: BusWire, n: A11yNode) -> bool needs { Wires } fails { WireFault } {
+    let r = b.ask(n.at, "$A11Y.Component", "GrabFocus", [])?
+    !r.is_empty() && r[0].num() == 1
+}
+
+/// Fills in the names of actions. Chromium leaves them empty in its list, and tells each one when somebody asks for it.
+pub fn BusWire.name_actions(mut b: BusWire, mut all: Vec<A11yNode>) needs { Wires } fails { WireFault } {
+    let asked: Vec<(u64, u64, u32)> = []
+    for i in 0..all.len() { for k in 0..all[i].actions.len() { if all[i].actions[k].is_empty() { asked.push((i, k, b.put(all[i].at, "$A11Y.Action", "GetName", [.Whole { n: k.to_i32() }]))) } } }
+    for (i, k, n) in asked { all[i].actions[k] = a11y_said(b.reply_or_none(n)?) }
+}
+
+/// Runs an action of an element by its place in `actions`. The app says whether it took the call, and not whether anything changed.
+pub fn BusWire.act(mut b: BusWire, n: A11yNode, at: u64) -> bool needs { Wires } fails { WireFault } {
+    let r = b.ask(n.at, "$A11Y.Action", "DoAction", [.Whole { n: at.to_i32() }])?
+    !r.is_empty() && r[0].num() == 1
+}
+
+/// Replaces the text of a field, and gives the text that the field has afterwards.
+pub fn BusWire.write_text(mut b: BusWire, n: A11yNode, text: str) -> str needs { Wires } fails { WireFault } {
+    let _ = b.ask(n.at, "$A11Y.EditableText", "SetTextContents", [.Text { s: text.clone() }])?
+    b.text_of(n)?
+}
+
+/// The whole text of a field. An entry of GTK 4 gives nothing up to "the end" (-1), so this asks for the number of signs first.
+pub fn BusWire.text_of(mut b: BusWire, n: A11yNode) -> str needs { Wires } fails { WireFault } {
+    let count = b.property(n.at, "$A11Y.Text", "CharacterCount")?.num().to_i32()
+    a11y_said(b.ask(n.at, "$A11Y.Text", "GetText", [.Whole { n: 0 }, .Whole { n: count }])?)
+}
+
+/// What a field held before and after, what it had to hold, and where the new text ends.
+pub struct A11yInsert { pub before: str, pub wanted: str, pub now: str, pub end: i64 = 0 }
+
+/// The selected part of a text, or the place of its caret twice. -1 when the element does not tell.
+pub fn BusWire.selection_in(mut b: BusWire, n: A11yNode) -> (i64, i64) needs { Wires } fails { WireFault } {
+    let at = b.property(n.at, "$A11Y.Text", "CaretOffset")?.num()
+    let asked = b.put(n.at, "$A11Y.Text", "GetNSelections", [])
+    let marked = b.reply_or_none(asked)?
+    if !marked.is_empty() && marked[0].num() > 0 {
+        let r = b.ask(n.at, "$A11Y.Text", "GetSelection", [.Whole { n: 0 }])?
+        if r.len() == 2 { return (std.num.min(r[0].num(), r[1].num()), std.num.max(r[0].num(), r[1].num())) }
+    }
+    (at, at)
+}
+
+/// Puts text into a field in place of the part `at`, or at its caret and in place of the selected text, as a keyboard does. Everything
+/// else in the field stays.
+///
+/// Qt counts places and lengths in UTF-16, where some signs are two. The others count places in signs, and the length of new text in
+/// bytes (the lengths are from Cua Driver, platform-linux/src/atspi/native.rs, `editable_insert_length`). A wrong length cuts the
+/// text or adds what lies behind it in memory, and a wrong place splits a sign.
+pub fn BusWire.insert_text(mut b: BusWire, n: A11yNode, text: str, at: Option<(i64, i64)>) -> A11yInsert needs { Wires } fails { WireFault } {
+    let before = b.text_of(n)?
+    let (from, to) = match at { .Some(place) => place, .None => b.selection_in(n)? }
+    let pairs = b.toolkit(n)? == "Qt"
+    let signs: i64 = 0
+    for c in text.chars() { signs += if pairs && c > 0xffff { 2 } else { 1 } }
+    let long = if pairs { signs } else { text.len().to_i64() }
+    if to > from { let _ = b.ask(n.at, "$A11Y.EditableText", "DeleteText", [.Whole { n: from.to_i32() }, .Whole { n: to.to_i32() }])? }
+    let took = b.ask(n.at, "$A11Y.EditableText", "InsertText", [.Whole { n: from.to_i32() }, .Text { s: text.clone() }, .Whole { n: long.to_i32() }])?
+    // The caret has to stand behind the new text, so that the next piece follows this one. GTK 4 does that itself and refuses this.
+    if !took.is_empty() && took[0].num() == 1 {
+        let caret = b.put(n.at, "$A11Y.Text", "SetCaretOffset", [.Whole { n: (from + signs).to_i32() }])
+        let _ = b.reply_or_none(caret)?
+    }
+    A11yInsert { wanted: a11y_joined(before, from, to, text, pairs), now: b.text_of(n)?, before, end: from + signs }
+}
+
+/// `text` in place of the signs from `from` up to `to`, which count from 0. A place outside of the text is its end. With `pairs`, a
+/// sign that needs two units in UTF-16 counts as two.
+pub fn a11y_joined(whole: str, from: i64, to: i64, text: str, pairs: bool) -> str {
+    let head = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    let at: i64 = 0
+    let here: u64 = 0
+    for c in whole.chars() {
+        let next = here + (if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 })
+        if at < from { head.push_str(whole[here..next]) } else if at >= to { tail.push_str(whole[here..next]) }
+        at += if pairs && c > 0xffff { 2 } else { 1 }
+        here = next
+    }
+    "${std.text.from_utf8_lossy(head)}$text${std.text.from_utf8_lossy(tail)}"
+}

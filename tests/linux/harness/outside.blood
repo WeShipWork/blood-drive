@@ -1,0 +1,372 @@
+/// Out-of-desktop, crash-recovery, logout, unfiled-socket, and busy-server proofs
+/// for Linux (port of `tests/linux/guest/outside.py`).
+namespace linux_harness
+
+/// Builds an SSH-like environment outside the desktop session: strips desktop
+/// vars and sets a remote DISPLAY, tty session type, and a secret API key.
+pub fn out_make_ssh_env(desk_env: Map<str, str>) -> Map<str, str> {
+    let ssh: Map<str, str> = Map.new()
+    for k in desk_env.keys_view() {
+        if k == "DBUS_SESSION_BUS_ADDRESS" || k == "XAUTHORITY" || k == "XDG_CURRENT_DESKTOP" {
+            continue
+        }
+        if desk_env.get_view(k) is .Some(v) {
+            ssh.insert(k.clone(), v.to_owned())
+        }
+    }
+    ssh.insert("DISPLAY", "localhost:10.0")
+    ssh.insert("XDG_SESSION_TYPE", "tty")
+    ssh.insert("AGENT_API_KEY", "secret")
+    ssh
+}
+
+/// Computes `/tmp/.X11-unix/X<num>` from a `DISPLAY` string like `":42"` or `":42.0"`.
+pub fn out_display_socket_path(display: str) -> str {
+    let after = if display.starts_with(":") { display[1u64..display.len()].clone() } else { display.clone() }
+    let num = after.split(".")[0].clone()
+    "/tmp/.X11-unix/X$num"
+}
+
+/// Checks whether a `tools/list` JSON response speaks of Linux shortcuts and never mentions macOS.
+pub fn out_check_tools_linux(text: str) -> bool {
+    text.contains("[\\\"ctrl\\\",\\\"s\\\"]") && !text.contains("macOS")
+}
+
+fn out_record(mut bad: u64, what: str, good: bool, said: str) needs { std.sys.Stdio } {
+    if !good { bad += 1u64 }
+    let tag = if good { "pass" } else { "FAIL" }
+    if good {
+        lh_println("$tag  $what")
+    } else {
+        let tail = if said.len() > 900u64 { said[said.len() - 900u64..said.len()] } else { said }
+        lh_println("$tag  $what: $tail")
+    }
+}
+
+fn out_app_of(desk: Session) -> i32 needs { std.sys.Fs } {
+    let lock_path = std.path.join(desk.folder, "blood-drive/app.lock")
+    let txt = lh_read_text_lossy(lock_path).trim()
+    let parsed: Option<i64> = try std.num.parse_i64(txt)
+    let pid = match parsed {
+        .Some(n) => n.to_i32()
+        .None => return 0i32
+    }
+    let cmd = lh_read_text_lossy("/proc/$pid/cmdline")
+    if cmd.contains("serve") { pid } else { 0i32 }
+}
+
+fn out_call(program: str, env: Map<str, str>, tool: str, given_json: str) -> (i32, str, str) needs { std.sys.Process } fails { HarnessFault } {
+    pf_run_cmd(program, ["call", tool.clone(), given_json.clone()], env, 60u64)?
+}
+
+fn out_outside(mut bad: u64, mut desk: Session, home: str, program: str) -> PfStage needs { HarnessSys } fails { HarnessFault } {
+    let ssh = out_make_ssh_env(desk.env)
+    let st = PfStage.new(desk, home, "gtk", program, [])?
+    st.start(mut desk, "canvas")?
+    let (_, g_out, g_err) = out_call(program, ssh, "list_windows", "{}")?
+    out_record(mut bad, "an agent outside of the desktop sees its windows", g_out.contains("Donor"), "$g_out$g_err")
+
+    let app_pid = out_app_of(desk)
+    let env_bytes = std.sys.Fs.read("/proc/$app_pid/environ") catch { std.sys.IoError { .. } => [] }
+    let disp = lh_env_get(desk.env, "DISPLAY")
+    let has_disp = wp_env_contains_entry(env_bytes.view_of(), std.bytes.of_str("DISPLAY=$disp").view_of())
+    let has_x11 = wp_env_contains_entry(env_bytes.view_of(), std.bytes.of_str("XDG_SESSION_TYPE=x11").view_of())
+    let env_str = lh_read_text_lossy("/proc/$app_pid/environ")
+    out_record(mut bad, "the app runs in the desktop", has_disp && has_x11, env_str)
+
+    let (_, h_out, h_err) = out_call(program, desk.env, "health_report", "{}")?
+    let h_ok = match (try std.json.decode<std.json.Value>(h_out)) {
+        .Ok(v) => wp_json_str_field(v, "overall") == "ok"
+        .Err(_) => false
+    }
+    out_record(mut bad, "an agent inside of the desktop uses the same app", h_ok, "$h_out$h_err")
+
+    let agent = McpAgent.start(mut desk, home, "Blood Drive", true)?
+    let list_r = try agent.ask("tools/list", jc_obj_from_map(Map.new()))
+    agent.close()
+    let list_txt = match list_r {
+        .Ok(v) => jc_py_json_dumps_utf8(v)
+        .Err(e) => "${e.code}: ${e.message}"
+    }
+    let cut = wp_clip_str(list_txt, 600u64)
+    out_record(mut bad, "the tools speak of Linux", out_check_tools_linux(list_txt), cut)
+    st
+}
+
+fn out_killed(mut bad: u64, mut desk: Session, home: str, program: str, st: PfStage) needs { HarnessSys } fails { HarnessFault } {
+    let wid = st.window.id
+    let (cx, cy) = st.place("canvas")?
+    let whole = jc_py_json_dumps_utf8(st.look_holes(desk)?)
+    let (_, lw_out, _) = out_call(program, desk.env, "list_windows", "{}")?
+    let lw_v = std.json.decode<std.json.Value>(lw_out) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "killed", message: "bad list_windows JSON: $lw_out" }
+    }
+    let donor_pid: i64 = 0
+    let wins = match lw_v.get_view("windows") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    for w in wins {
+        if wp_json_str_field(w, "title") == "Donor" {
+            donor_pid = wp_json_i64_field(w, "pid")
+            break
+        }
+    }
+    let seen = st.lines(.Some("Donor")).len()
+    let agent = McpAgent.start(mut desk, home, "Blood Drive", true)?
+    let r = try {
+        let _ = pf_mcp_tool(mut agent, "get_window_state", wp_target_json(donor_pid, wid.to_i64()))?
+        let drag_args: Map<str, std.json.Value> = Map.new()
+        drag_args.insert("pid", wp_j_i64(donor_pid))
+        drag_args.insert("window_id", wp_j_u64(wid))
+        drag_args.insert("from_x", wp_j_i64(cx))
+        drag_args.insert("from_y", wp_j_i64(cy))
+        drag_args.insert("to_x", wp_j_i64(cx + 40))
+        drag_args.insert("to_y", wp_j_i64(cy + 20))
+        drag_args.insert("duration_ms", wp_j_i64(4000))
+        let call_m: Map<str, std.json.Value> = Map.new()
+        call_m.insert("name", wp_j_str("drag"))
+        call_m.insert("arguments", jc_obj_from_map(drag_args))
+        let _ = pf_mcp_send_request(mut agent, "tools/call", jc_obj_from_map(call_m))?
+
+        let dead = lh_now_ms() + 10_000u64
+        let saw_down = false
+        while lh_now_ms() < dead {
+            let lines = st.lines(.Some("Donor"))
+            let i = seen
+            while i < lines.len() {
+                if wp_json_str_field(lines[i], "event") == "mouse_down" { saw_down = true; break }
+                i += 1u64
+            }
+            if saw_down { break }
+            lh_sleep_ms(30u64)
+        }
+        if !saw_down {
+            out_record(mut bad, "the app holds a button down", false, "no mouse_down arrived")
+        } else {
+            let app_pid = out_app_of(desk)
+            if app_pid > 0i32 { lh_kill_proc(app_pid, 9i32) }
+            let err_buf = std.bytes.Bytes.new()
+            let err_dead = lh_now_ms() + 30_000u64
+            while lh_now_ms() < err_dead {
+                let n = agent.child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break }
+            }
+            let exit_opt = agent.child.wait_within(30_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+            let exit_code: i32 = match exit_opt {
+                .Some(st_ex) => match st_ex {
+                    .Code { code } => code.to_i32()
+                    _ => -1i32
+                }
+                .None => -1i32
+            }
+            let said = err_buf.to_str() catch { std.Malformed { .. } => "" }
+            out_record(
+                mut bad,
+                "the agent hears that the app is gone",
+                exit_code == 1i32 && said.contains("closed the connection"),
+                "rc=$exit_code stderr=$said",
+            )
+            let lines_after = st.lines(.Some("Donor"))
+            let up_count: u64 = 0
+            let evs: Vec<str> = []
+            let j = seen
+            while j < lines_after.len() {
+                let ev = wp_json_str_field(lines_after[j], "event")
+                if ev == "mouse_up" { up_count += 1u64 }
+                evs.push(ev)
+                j += 1u64
+            }
+            out_record(mut bad, "the button is up again", up_count == 1u64, std.text.join(evs, ", "))
+            let now_holes = jc_py_json_dumps_utf8(st.look_holes(desk)?)
+            out_record(mut bad, "no window has a hole", now_holes == whole, "$whole is now $now_holes")
+            let (_, nw_out, nw_err) = out_call(program, desk.env, "list_windows", "{}")?
+            out_record(mut bad, "the next call starts a new app", nw_out.contains("Donor"), "$nw_out$nw_err")
+        }
+    }
+    agent.close()
+    r?
+}
+
+fn out_logout(mut bad: u64, desk: Session, program: str) needs { HarnessSys } fails { HarnessFault } {
+    let old = out_app_of(desk)
+    let xvfb_pid: i32 = 0i32
+    for pid in desk.running_pids {
+        let cmd = lh_read_text_lossy("/proc/$pid/cmdline")
+        if cmd.contains("Xvfb") {
+            xvfb_pid = pid
+            break
+        }
+    }
+    if xvfb_pid == 0i32 && !desk.running_pids.is_empty() {
+        xvfb_pid = desk.running_pids[0]
+    }
+    desk.end_pid(xvfb_pid)
+    let began = lh_now_ms()
+    let dead = began + 15_000u64
+    let ended = false
+    while lh_now_ms() < dead {
+        if out_app_of(desk) == 0i32 { ended = true; break }
+        lh_sleep_ms(100u64)
+    }
+    let secs = (lh_now_ms() - began).to_f64() / 1000.0
+    if ended {
+        out_record(mut bad, "the app ends after its desktop", secs > 4.0, "after $secs s")
+    } else {
+        out_record(mut bad, "the app ends after its desktop", false, "timed out waiting for end of app $old")
+    }
+    let (rc, g_out, g_err) = out_call(program, desk.env, "list_windows", "{}")?
+    out_record(
+        mut bad,
+        "without a desktop, a call says so and starts nothing",
+        rc == 1i32 && g_err.contains("no desktop of yours") && out_app_of(desk) == 0i32,
+        "$g_out$g_err",
+    )
+}
+
+fn out_unfiled(mut bad: u64, home: str, base_env: Map<str, str>, self_exe: str, program: str) needs { HarnessSys } fails { HarnessFault } {
+    let other = Session.start_with_env(SessionConfig { manager: "xfwm4", server: "xvfb" }, base_env, home, self_exe)?
+    let desk_r = try Session.start_with_env(SessionConfig { manager: "xfwm4", server: "xvfb" }, base_env, home, self_exe)
+    let desk = match desk_r {
+        .Ok(d) => d
+        .Err(e) => {
+            other.close()
+            fail e
+        }
+    }
+    let r = try {
+        let st = PfStage.new(other, home, "gtk", program, [])?
+        st.start(mut other, "canvas")?
+        let sock = out_display_socket_path(lh_env_get(desk.env, "DISPLAY"))
+        let away = "$sock.away"
+        std.sys.Fs.rename(sock, away) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "rename", message: "could not rename $sock" }
+        }
+        let call_r = try out_call(program, desk.env, "list_windows", "{}")
+        let _ = std.sys.Fs.rename(away, sock) catch { std.sys.IoError { .. } => () }
+        let (rc, g_out, g_err) = call_r?
+        out_record(
+            mut bad,
+            "an agent keeps its own desktop when the socket file of the X server is gone",
+            rc == 0i32 && !g_out.contains("Donor"),
+            "$g_out$g_err",
+        )
+        st.stop(mut other)
+    }
+    let p1 = out_app_of(desk)
+    if p1 > 0i32 { lh_kill_proc(p1, 9i32) }
+    let p2 = out_app_of(other)
+    if p2 > 0i32 { lh_kill_proc(p2, 9i32) }
+    desk.close()
+    other.close()
+    r?
+}
+
+fn out_busy(mut bad: u64, base_env: Map<str, str>, program: str) needs { HarnessSys } fails { HarnessFault } {
+    let tmp_home = lh_mkdtemp("/tmp", "blood-drive-busy-")?
+    let path = "/tmp/.X11-unix/X977"
+    let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    let server_r = try std.os.unix_listen(path, 1i32)
+    let server = match server_r {
+        .Ok(fd) => fd
+        .Err(e) => {
+            lh_remove_tree(tmp_home)
+            fail HarnessFault { code: "listen", message: "unix_listen($path) failed errno=${e.code}" }
+        }
+    }
+    let held_raw: Vec<i32> = []
+    let fill_count: u64 = 0
+    while fill_count < 256u64 {
+        let c = try std.os.unix_connect_nonblocking(path)
+        match c {
+            .Ok(fd) => {
+                held_raw.push(std.os.into_raw(move fd))
+                fill_count += 1u64
+            }
+            .Err(_) => break
+        }
+    }
+    let began = lh_now_ms()
+    let env = base_env.clone()
+    env.insert("HOME", tmp_home.clone())
+    env.insert("XDG_RUNTIME_DIR", tmp_home.clone())
+    env.insert("DISPLAY", ":977")
+    let call_r = try out_call(program, env, "list_windows", "{}")
+    match call_r {
+        .Ok(res) => {
+            let (rc, g_out, g_err) = res
+            let combined = "$g_out$g_err"
+            let secs = (lh_now_ms() - began).to_f64() / 1000.0
+            out_record(
+                mut bad,
+                "a call ends when the X server takes nobody in",
+                rc == 1i32 && combined.contains("did not answer"),
+                "($secs s) $combined",
+            )
+        }
+        .Err(e) => {
+            out_record(mut bad, "a call ends when the X server takes nobody in", false, "${e.code}: ${e.message}")
+        }
+    }
+    let stop_env = base_env.clone()
+    stop_env.insert("HOME", tmp_home.clone())
+    stop_env.insert("XDG_RUNTIME_DIR", tmp_home.clone())
+    let _ = pf_run_cmd(program, ["stop"], stop_env, 30u64) catch { HarnessFault { .. } => (1i32, "", "") }
+    for raw in held_raw {
+        lh_close_raw(raw)
+    }
+    std.os.close_quiet(move server)
+    let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    lh_remove_tree(tmp_home)
+}
+
+/// CLI entrypoint for `linux-harness outside`.
+pub fn cmd_outside(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env } {
+    let _ = args
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let program = pf_build_blood_drive(home, base_env) catch {
+        HarnessFault { code, message } => {
+            lh_eprintln("$code: $message")
+            return 1u8
+        }
+    }
+    let bad: u64 = 0
+    let desk_r = try Session.start_with_env(SessionConfig { manager: "xfwm4", server: "xvfb" }, base_env, home, self_exe)
+    match desk_r {
+        .Ok(desk) => {
+            let r = try {
+                let st = out_outside(mut bad, mut desk, home, program)?
+                let k_r = try out_killed(mut bad, mut desk, home, program, st)
+                st.stop(mut desk)
+                k_r?
+                out_logout(mut bad, desk, program)?
+            }
+            if r is .Err(e) {
+                out_record(mut bad, "outside/killed/logout", false, "${e.code}: ${e.message}")
+            }
+            let pid = out_app_of(desk)
+            if pid > 0i32 { lh_kill_proc(pid, 9i32) }
+            desk.close()
+        }
+        .Err(e) => {
+            out_record(mut bad, "session", false, "${e.code}: ${e.message}")
+        }
+    }
+    let u_r = try out_unfiled(mut bad, home, base_env, self_exe, program)
+    if u_r is .Err(e) {
+        out_record(mut bad, "unfiled", false, "${e.code}: ${e.message}")
+    }
+    let b_r = try out_busy(mut bad, base_env, program)
+    if b_r is .Err(e) {
+        out_record(mut bad, "busy", false, "${e.code}: ${e.message}")
+    }
+    if bad == 0u64 {
+        lh_println("the app and the desktop fit")
+        0u8
+    } else {
+        lh_println("$bad checks failed")
+        1u8
+    }
+}

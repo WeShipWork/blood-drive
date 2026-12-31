@@ -1,0 +1,105 @@
+namespace drive
+
+/// One item of a menu, as the app describes it. `el` is a kept element.
+pub struct Item { pub el: u64, pub title: str, pub enabled: bool }
+
+/// The items right under an element of the menu bar. An AXMenu only holds items, so this looks through it. macOS asks the
+/// app to fill a menu when the items are read, so a menu that is empty until it opens has its items here too.
+/// No question waits longer than `ask.limit`, and none is sent after the first one without an answer.
+pub fn items_of(el: u64, mut ask: Patience) -> Vec<Item> needs { Mac, std.sys.Clock } {
+    let out: Vec<Item> = []
+    if ask.gone { return out }
+    let _ = Mac.ax_timeout(el, ask.limit)
+    let kids = ask.time() { children(el, "AXChildren") }
+    for one in kids {
+        let _ = Mac.ax_timeout(one, ask.limit)
+        let role = ask.text() { attribute_text(one, "AXRole") }
+        if role == "AXMenu" {
+            for item in items_of(one, mut ask) { out.push(item.clone()) }
+            Mac.release(one)
+            continue
+        }
+        out.push(Item { el: one, title: ask.text() { attribute_text(one, "AXTitle") }, enabled: ask.text() { attribute_text(one, "AXEnabled") } != "false" })
+    }
+    out
+}
+
+/// How long one question to an app may take, and whether the app stopped answering. macOS does not say which error it
+/// was where a text comes back empty, but only a question without an answer takes the whole time.
+@derive(Copy)
+pub struct Patience { pub limit: f32 = 2.0, pub gone: bool = false }
+
+pub fn Patience.time<T>(mut p: Patience, f: () -> T from { f }) -> T needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let got = f()
+    if (std.sys.Clock.now() - from).to_f64() > p.limit.to_f64() * 900_000_000.0 { p.gone = true }
+    got
+}
+
+/// The answer of an app in words. An app that stopped answering gets no question more, because each one would take the
+/// whole time again.
+pub fn Patience.text(mut p: Patience, f: () -> str from { f }) -> str needs { std.sys.Clock } { if p.gone { "" } else { p.time() { f() } } }
+
+pub fn free_items(items: Vec<Item>) needs { Mac } { for i in items { Mac.release(i.el) } }
+
+/// Goes from the menu bar to the item that a path names. An app that needs longer than `limit` seconds for one answer
+/// counts as frozen.
+pub fn find_item(app: u64, path: Vec<str>, limit: f32) -> MenuWay needs { Mac, std.sys.Clock } {
+    let ask = Patience { limit }
+    let way = walk_menus(app, path, mut ask)
+    if !ask.gone { return way }
+    if way.el != 0 { Mac.release(way.el) }
+    busy_menus()
+}
+
+priv fn walk_menus(app: u64, path: Vec<str>, mut ask: Patience) -> MenuWay needs { Mac, std.sys.Clock } {
+    let _ = Mac.ax_timeout(app, ask.limit)
+    let at = ask.time() { attribute(app, "AXMenuBar") }
+    let items = if at == 0 { [] } else { items_of(at, mut ask) }
+    // An app that builds a large window answers late, or answers with an empty menu bar.
+    let until = std.sys.Clock.now() + 3_000_000_000
+    while items.is_empty() && !ask.gone && std.sys.Clock.now() < until {
+        if at != 0 { Mac.release(at) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        at = ask.time() { attribute(app, "AXMenuBar") }
+        if at != 0 { items = items_of(at, mut ask) }
+    }
+    if at == 0 { return MenuWay { fault: "The app shows no menu bar to macOS.", hint: "It can be busy, or it has none. Use a keyboard shortcut with press_key." } }
+    let enabled = true
+    for step in 0..path.len() {
+        if step > 0 { items = items_of(at, mut ask) }
+        Mac.release(at)
+        let titles = [i.title.clone() for i in items]
+        let fit = places_of(titles, path[step])
+        if fit.len() != 1 {
+            free_items(items)
+            return dead_end(path, step, titles, fit.len())
+        }
+        at = Mac.retain(items[fit[0]].el)
+        enabled = items[fit[0]].enabled
+        free_items(items)
+        if !enabled && step + 1 < path.len() {
+            Mac.release(at)
+            return shut_menu(path[step])
+        }
+    }
+    let inside = items_of(at, mut ask)
+    if !inside.is_empty() {
+        let names = [i.title.clone() for i in inside]
+        free_items(inside)
+        Mac.release(at)
+        return only_menu(path, names)
+    }
+    MenuWay { el: at, enabled }
+}
+
+/// Tells one window of an app that it has the keyboard, or that it lost it. The front of the person does not change.
+/// The records come from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/input/skylight.rs).
+pub fn tell_focus(pid: i32, window: u32, has: bool) needs { Mac, Front } {
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    let record = Mac.dlsym(sky, c"SLPSPostEventRecordTo")
+    if record == 0 { return }
+    let psn = psn_of(pid) ?? return
+    let _ = Front.record(record, psn, focus_record(window, has))
+    if has { for step in [1u8, 2u8] { let _ = Front.record(record, psn, key_record(window, step)) } }
+}

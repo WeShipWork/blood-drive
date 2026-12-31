@@ -1,0 +1,350 @@
+namespace drive
+
+// The vision add-on while it works. One task owns the program, because a pipe has one reader and one writer: `keep_eye` takes the
+// questions of all agents in turn, starts the program for the first one, and ends it after a rest. The tool only leaves a
+// question in `State` and waits for its answer.
+//
+// The names of the failures are those of Cua Driver 0.85, so that an agent that knows them can go on.
+
+/// The pixels of the last pictures, in PNG. A capture_id without them has its size and its place only.
+const EYE_ROOM: u64 = 67_108_864
+/// The program ends when nobody asked for so long. It holds some 190 MB, and it starts again in a second.
+const EYE_REST: u64 = 30_000_000_000
+/// The first start after an update of macOS takes up to half a minute, because macOS prepares its text reader.
+const EYE_START: u64 = 120_000_000_000
+const EYE_ANSWER: u64 = 30_000_000_000
+/// An agent waits no longer than this. The program goes on with its start, so the next question finds it ready.
+pub const EYE_PATIENCE: u64 = 50_000_000_000
+const EYE_LONGEST: u64 = 33_554_432
+
+/// `display` is the number of the display that a picture of the desktop shows, and 0 for the main one.
+pub struct EyeShot { pub id: str, pub pid: i32, pub window: u32, pub png: std.bytes.Bytes, pub at: str, pub display: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum EyeStep { Waiting, Working, Done }
+
+/// What the driver knows about a picture before it asks. The answer must say the same.
+pub struct EyeAsk { pub line: str, pub request: str, pub capture: str, pub width: i64, pub height: i64, pub sha: str }
+
+pub struct EyeJob { pub id: u64, pub ask: EyeAsk, pub step: EyeStep = .Waiting, pub tries: u64 = 0, pub answer: str = "", pub code: str = "", pub why: str = "" }
+
+pub struct Eye {
+    pub shots: Vec<EyeShot> = []
+    pub jobs: Vec<EyeJob> = []
+    pub made: u64 = 0
+    /// Wakes `keep_eye`, which makes it.
+    pub bell: u64 = 0
+    /// Which add-on `blood-drive vision` showed to which session, the newest last.
+    pub offers: Vec<(str, str)> = []
+    /// True after an installation: the program that runs is the old one.
+    pub old: bool = false
+    /// True while an installation moves the folder: no program may start from it.
+    pub still: bool = false
+    /// True while `keep_eye` reads the folder or a program runs from it.
+    pub runs: bool = false
+}
+
+/// Keeps the pixels of a picture until its capture_id is gone. The oldest ones leave when there are too many.
+priv fn State.keep_shot(mut st: State, move s: EyeShot) {
+    st.tidy_shots()
+    if s.png.len() > EYE_ROOM { return }
+    st.eye.shots.push(move s)
+    while st.eye.shots_room() > EYE_ROOM { st.eye.shots.drop_front(1) }
+}
+
+/// How many bytes the kept pictures have.
+pub fn Eye.shots_room(e: Eye) -> u64 {
+    let sum: u64 = 0
+    for s in e.shots { sum += s.png.len() }
+    sum
+}
+
+/// The kept picture behind a capture_id.
+pub fn Eye.shot_of(e: Eye, id: str) -> Option<EyeShot> {
+    for s in e.shots { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+priv fn Eye.drop_job(mut e: Eye, id: u64) { e.jobs.retain({ j => j.id != id }) }
+
+pub fn Desk.keep_shot(d: Desk, s: EyeShot) { d.with { mut st => st.keep_shot(s.clone()) } }
+
+/// Forgets the pixels whose capture_id a session, a click or the time took away.
+pub fn State.tidy_shots(mut st: State) {
+    let known = [c.id.clone() for c in st.pictures.captures]
+    st.eye.shots = st.eye.shots.filter({ s => known.contains(s.id) })
+}
+
+priv fn Desk.ring_eye(d: Desk) needs { System } {
+    System.wake(d.with { mut st => st.eye.bell })
+}
+
+/// Asks the add-on and waits. The answer is its JSON, checked, or a job with a `code`.
+pub fn Desk.ask_eye(d: Desk, c: Caller, ask: EyeAsk) -> EyeJob needs { System, std.sys.Clock } {
+    let id = d.with { mut st =>
+        st.eye.made += 1
+        st.eye.jobs.push(EyeJob { id: st.eye.made, ask: ask.clone() })
+        st.eye.made
+    }
+    d.ring_eye()
+    let start = std.sys.Clock.now()
+    let fault = ""
+    while fault.is_empty() {
+        if d.with({ mut st => st.eye.take_answer(id) }) is .Some(done) { return done }
+        if d.over(c) { fault = "worker_cancelled" }
+        if std.sys.Clock.now() - start > EYE_PATIENCE { fault = "timeout" }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    d.with { mut st => st.eye.drop_job(id) }
+    EyeJob { id, ask: EyeAsk { line: "", request: "", capture: "", width: 0, height: 0, sha: "" }, code: fault.clone(), why: if fault == "timeout" { "The vision add-on gave no answer in ${EYE_PATIENCE / 1_000_000_000} seconds." } else { "The agent cancelled the call." } }
+}
+
+/// Takes a finished job out.
+pub fn Eye.take_answer(mut e: Eye, id: u64) -> Option<EyeJob> {
+    let at = e.jobs.find_index({ j => j.id == id && j.step == .Done }) ?? return .None
+    .Some(e.jobs.remove(at) ?? return .None)
+}
+
+/// The next question, which now counts as in work.
+pub fn Eye.next_job(mut e: Eye) -> Option<EyeJob> {
+    let at = e.jobs.find_index({ j => j.step == .Waiting }) ?? return .None
+    e.jobs[at].step = .Working
+    .Some(e.jobs[at].clone())
+}
+
+pub fn Eye.job_waits(e: Eye) -> bool { e.jobs.any({ j => j.step == .Waiting }) }
+
+pub fn Eye.settle_job(mut e: Eye, id: u64, answer: str, code: str, why: str) {
+    let at = e.jobs.find_index({ j => j.id == id }) ?? return
+    e.jobs[at].answer = answer.clone()
+    e.jobs[at].code = code.clone()
+    e.jobs[at].why = why.clone()
+    e.jobs[at].step = .Done
+}
+
+/// A question that the program did not survive gets one more try with a fresh program: a read changes nothing. When that fails too,
+/// the picture itself can be the cause.
+pub fn Eye.job_again(mut e: Eye, id: u64, code: str, why: str) {
+    let at = e.jobs.find_index({ j => j.id == id }) ?? return
+    e.jobs[at].tries += 1
+    if e.jobs[at].tries < 2 { e.jobs[at].step = .Waiting } else { e.settle_job(id, "", code, why) }
+}
+
+/// Gives every question that waits the same refusal.
+pub fn Eye.fail_jobs(mut e: Eye, code: str, why: str) {
+    for id in [j.id for j in e.jobs if j.step != .Done] { e.settle_job(id, "", code, why) }
+}
+
+/// Runs until the app ends, next to the server.
+pub fn keep_eye(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    let bell = System.new_bell()
+    d.with { mut st => st.eye.bell = bell }
+    while !d.with({ mut st => st.ending }) {
+        if !d.with({ mut st => st.eye.job_waits() && !st.eye.still }) { System.sleep_on(bell, 5000) }
+        d.with { mut st => st.tidy_shots() }
+        if d.with({ mut st => st.eye.job_waits() && st.eye.may_run() }) {
+            d.open_eye()
+            d.with { mut st => st.eye.runs = false }
+        }
+    }
+    d.close()
+}
+
+/// Takes the folder for a program, unless an installation has it. An installation from now on makes this program an old one.
+pub fn Eye.may_run(mut e: Eye) -> bool {
+    if e.still { return false }
+    e.old = false
+    e.runs = true
+    true
+}
+
+/// True when the folder of the add-on is not on the disk. Every question that waits then gets the refusal `not_installed`.
+pub fn Desk.eye_removed(d: Desk) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(d.addon_place()) ?? false { return false }
+    d.with { mut st => st.eye.fail_jobs("not_installed", "The vision add-on is not installed.") }
+    true
+}
+
+/// One life of the program, from its start to its rest or its end.
+priv fn Desk.open_eye(d: Desk) needs { Ground } {
+    let program = d.eye_program()
+    if d.eye_removed() { return }
+    let (_, wrong) = d.addon_state()
+    if !wrong.is_empty() { d.with { mut st => st.eye.fail_jobs("artifact_invalid", "The vision add-on on the disk is not the one that was installed, so Blood Drive did not start it: $wrong.") }; return }
+    let child = System.start_addon(program, "serve", d.with({ mut st => st.home.clone() })) catch { std.sys.IoError { .. } => {
+        d.with { mut st => st.eye.fail_jobs("worker_launch_failed", "${system_name()} did not start the vision add-on.") }
+        return
+    } }
+    d.use_eye(mut child)
+    child.abort()
+}
+
+/// How the wait for a line ended.
+@derive(Copy, Eq)
+pub enum EyeLine { Whole, Late, Gone, TooLong, Left }
+
+/// The next line of the program. `Left` means that `leave` became true, because nobody needs the line any more.
+pub fn eye_line(mut child: std.sys.IoChild, mut held: std.bytes.Bytes, mut line: str, limit: u64, leave: () -> bool from { leave }) -> EyeLine needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let seen: u64 = 1
+    while true {
+        if ends_line(held, seen) { if cut_line(mut held) is .Some(one) { line = one; return .Whole } }
+        if held.len() > EYE_LONGEST { return .TooLong }
+        if std.sys.Clock.now() - start > limit { return .Late }
+        if leave() { return .Left }
+        let more = child.read_stdout_within(mut held, 200_000_000) catch { std.sys.IoError { kind, .. } => { if kind == .TimedOut { continue }; return .Gone } }
+        if more == 0 { return .Gone }
+        seen = more
+    }
+    .Gone
+}
+
+/// Sends one line. False when the program does not take it.
+priv fn eye_send(mut child: std.sys.IoChild, text: str, limit: u64) -> bool needs { std.sys.Clock } {
+    let all = std.bytes.of_str(text)
+    let start = std.sys.Clock.now()
+    let sent: u64 = 0
+    while sent < all.len() {
+        sent += child.write_some(all[sent..all.len()]) catch { std.sys.IoError { kind, .. } => {
+            if kind != .WouldBlock || std.sys.Clock.now() - start > limit { return false }
+            std.sys.Clock.sleep(std.time.millis(1))
+            0
+        } }
+    }
+    true
+}
+
+/// Gives the program its questions, one after the other. It returns when the program shall end.
+priv fn Desk.use_eye(d: Desk, mut child: std.sys.IoChild) needs { Ground } {
+    let held = std.bytes.Bytes.new()
+    let line = ""
+    let first = eye_line(mut child, mut held, mut line, EYE_START) { d.with({ mut st => st.ending }) }
+    let (code, why) = eye_ready(first, line)
+    if !code.is_empty() { d.with { mut st => st.eye.fail_jobs(code, why) }; return }
+    while !d.with({ mut st => st.eye.old || st.ending }) {
+        let job = match d.with({ mut st => st.eye.next_job() }) {
+            .Some(j) => j
+            .None => {
+                // Another ring can be left over from a question that is answered, so the time decides and not the bell.
+                if !d.rest_eye() { return }
+                continue
+            }
+        }
+        let id = job.id
+        // The person removes the add-on with its folder. The program that runs has all of it in memory, and it would answer for as
+        // long as questions come: each one starts its rest anew.
+        if d.eye_removed() { return }
+        if !eye_send(mut child, job.ask.line, EYE_ANSWER) { d.with { mut st => st.eye.job_again(id, "worker_crashed", "The vision add-on ended while it got the picture.") }; return }
+        line = ""
+        let end = eye_line(mut child, mut held, mut line, EYE_ANSWER) { d.with({ mut st => st.ending }) }
+        match end {
+            .Left => { d.with { mut st => st.eye.fail_jobs("worker_cancelled", "Blood Drive ends.") }; return }
+            .Whole => {
+                let problem = eye_problem(line, job.ask)
+                if !problem.0.is_empty() { d.with { mut st => st.eye.settle_job(id, "", problem.0, problem.1) }; continue }
+                let wrong = eye_fault(line, job.ask)
+                if !wrong.is_empty() { d.with { mut st => st.eye.job_again(id, "invalid_frame", "The answer of the vision add-on is broken: $wrong.") }; return }
+                d.with { mut st => st.eye.settle_job(id, line, "", "") }
+            }
+            // A second try would let the agent wait twice as long.
+            .Late => { d.with { mut st => st.eye.settle_job(id, "", "timeout", "The vision add-on gave no answer in ${EYE_ANSWER / 1_000_000_000} seconds, so Blood Drive ended it.") }; return }
+            .Gone => { d.with { mut st => st.eye.job_again(id, "worker_crashed", "The vision add-on ended while it read the picture.") }; return }
+            .TooLong => { d.with { mut st => st.eye.job_again(id, "invalid_frame", "The answer of the vision add-on has no end.") }; return }
+        }
+    }
+}
+
+/// Waits for a question. False after the rest.
+priv fn Desk.rest_eye(d: Desk) -> bool needs { Ground } {
+    let bell = d.with { mut st => st.eye.bell }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < EYE_REST {
+        if d.with({ mut st => st.eye.job_waits() }) { return true }
+        if d.with({ mut st => st.eye.old || st.ending }) { return false }
+        System.sleep_on(bell, 1000)
+    }
+    d.with({ mut st => st.eye.job_waits() })
+}
+
+/// Ends the program after the question in its hands and starts no other one until `renew_eye`. Windows removes no program that runs, and
+/// it moves no folder while somebody reads a file in it. Questions wait so long. False when the agent cancelled.
+pub fn Desk.hold_eye(d: Desk, c: Caller) -> bool needs { System, std.sys.Clock } {
+    d.with { mut st => { st.eye.still = true; st.eye.old = true } }
+    d.ring_eye()
+    while d.with({ mut st => st.eye.runs }) {
+        if d.over(c) { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    true
+}
+
+/// Lets the next question start the program that is in the folder now.
+pub fn Desk.renew_eye(d: Desk) needs { System } {
+    d.with { mut st => { st.eye.still = false; st.eye.old = true } }
+    d.ring_eye()
+}
+
+/// What the first line of the program means: a code and a reason, or two empty texts when it is ready.
+pub fn eye_ready(end: EyeLine, line: str) -> (str, str) {
+    match end {
+        .Left => return ("worker_cancelled", "Blood Drive ends.")
+        .Late => return ("timeout", "The vision add-on was not ready after ${EYE_START / 1_000_000_000} seconds.")
+        .Gone => return ("worker_launch_failed", "The vision add-on ended before it was ready.")
+        .TooLong => return ("incompatible_protocol", "The vision add-on did not say that it is ready.")
+        .Whole => ()
+    }
+    let a = Args.parse(line) catch { std.json.Bad { .. } => return ("incompatible_protocol", "The vision add-on did not say that it is ready.") }
+    if a.flag("ready", false) { return ("", "") }
+    let p = a.part("problem")
+    if p.text("message").is_empty() { return ("incompatible_protocol", "The vision add-on did not say that it is ready.") }
+    ("worker_launch_failed", "The vision add-on cannot work: ${p.text("message")} ${p.text("hint")}")
+}
+
+/// A failure that the program itself reports for this question.
+priv fn eye_problem(line: str, ask: EyeAsk) -> (str, str) {
+    let a = Args.parse(line) catch { std.json.Bad { .. } => return ("", "") }
+    if a.text("code").is_empty() || a.text("message").is_empty() || a.has("regions") || a.text("request_id") != ask.request { return ("", "") }
+    let code = match a.text("code") {
+        // The driver made the picture, so a complaint about it is no mistake of the agent. Only the options come from the agent.
+        "invalid_png" | "input_open_failed" => "inference_failed"
+        "invalid_arguments" => "invalid_arguments"
+        "input_too_large" | "resource_limit" => "resource_limit_exceeded"
+        "not_installed" => "not_installed"
+        "artifact_invalid" => "artifact_invalid"
+        _ => "inference_failed"
+    }
+    (code, a.text("message"))
+}
+
+/// The first way in which an answer is not the answer to this question, or nothing. An agent clicks where the answer says, so a region
+/// outside the picture or of another picture must not reach it.
+pub fn eye_fault(line: str, ask: EyeAsk) -> str {
+    let a = Args.parse(line) catch { std.json.Bad { .. } => return "it is not JSON" }
+    if a.text("schema") != "cua.visual_regions_v1" { return "it has another shape" }
+    if a.text("request_id") != ask.request { return "it belongs to another question" }
+    let shot = a.part("capture").part("screenshot")
+    if a.part("capture").text("capture_id") != ask.capture || shot.text("sha256") != ask.sha { return "it belongs to another picture" }
+    if (shot.int("width") ?? 0) != ask.width || (shot.int("height") ?? 0) != ask.height { return "it is about a picture of another size" }
+    if a.part("parser").text("extension_id").is_empty() || a.part("timing").int("duration_ms").is_none() { return "it does not say who made it" }
+    let regions = a.part("regions").value
+    if !regions.is_array() { return "it has no list of regions" }
+    let known: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < regions.len() {
+        let r = Args { value: match regions.at_view(i) { .Some(v) => v.to_owned(), .None => .Null } }
+        let id = r.text("id")
+        if id.is_empty() || !known.insert(id.clone()) { return "region $i has no name of its own" }
+        if r.text("kind") != "text" && r.text("kind") != "icon" { return "region $id has no kind" }
+        let b = r.part("bounds")
+        let (x, y, w, h) = (b.int("x") ?? -1, b.int("y") ?? -1, b.int("width") ?? 0, b.int("height") ?? 0)
+        // Subtraction, because a sum of two large numbers has no place in 64 bits.
+        if x < 0 || y < 0 || w < 1 || h < 1 || w > ask.width || h > ask.height || x > ask.width - w || y > ask.height - h { return "region $id lies outside the picture" }
+        let sure = r.real("confidence") ?? -1.0
+        if sure < 0.0 || sure > 1.0 { return "region $id has no confidence" }
+        let parent = r.text("parent_id")
+        if !parent.is_empty() && !known.contains(parent) { return "region $id lies in one that is not there" }
+        i += 1
+    }
+    ""
+}

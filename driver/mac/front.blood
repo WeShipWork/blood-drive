@@ -1,0 +1,285 @@
+namespace drive
+
+/// Which app and window are in front, and how to put one there. macOS has no public call that names one window, so these
+/// are found when the program runs. The calls and their order come from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.;
+/// platform-macos/src/input/skylight.rs and tools/bring_to_front.rs), which credits yabai for the records.
+shareable extern service Front {
+    @indirect fn which(fp: u64, @ptr mut psn: [u8]) -> i32
+    @indirect fn pid_of(fp: u64, @ptr psn: [u8], mut out: i32) -> i32
+    @indirect fn psn_of(fp: u64, pid: i32, @ptr mut psn: [u8]) -> i32
+    @indirect fn set(fp: u64, @ptr psn: [u8], window: u32, options: u32) -> i32
+    @indirect fn record(fp: u64, @ptr psn: [u8], @ptr bytes: [u8]) -> i32
+}
+
+const SKYLIGHT: std.ffi.CStr = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+const SERVICES: std.ffi.CStr = c"/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+
+/// The process that has the keyboard and the menu bar, or 0.
+pub fn front_pid() -> i32 needs { Mac, Front } {
+    let which = Mac.dlsym(Mac.dlopen(SKYLIGHT, 1), c"_SLPSGetFrontProcess")
+    let pid_of = Mac.dlsym(Mac.dlopen(SERVICES, 1), c"GetProcessPID")
+    if which == 0 || pid_of == 0 { return 0 }
+    let psn: Vec<u8> = std.Vec.filled(8, 0u8)
+    if Front.which(which, mut psn) != 0 { return 0 }
+    let pid: i32 = 0
+    if Front.pid_of(pid_of, psn, mut pid) == 0 { pid } else { 0 }
+}
+
+/// The app in front, and its window that lies on top.
+@derive(Copy, Eq)
+pub struct InFront { pub pid: i32 = 0, pub window: u32 = 0 }
+
+pub fn in_front(all: Vec<Window>) -> InFront needs { Mac, Front } {
+    let pid = front_pid()
+    InFront { pid, window: first_window(all, pid) }
+}
+
+/// The share of an app in the menu bar of a display, or the title bar of a window that fills the screen. macOS counts both as
+/// normal windows, and they can lie over all others.
+pub fn Window.is_menu_strip(w: Window) -> bool { w.title_bar || (w.frame.height == 30.0 && w.title.is_empty()) }
+
+const WITH_WINDOW: u32 = 0x200
+const NO_WINDOWS: u32 = 0x400
+
+/// The number that WindowServer has for a process, in 8 bytes. Nothing when it is gone.
+pub fn psn_of(pid: i32) -> Option<Vec<u8>> needs { Mac, Front } {
+    let find = Mac.dlsym(Mac.dlopen(SERVICES, 1), c"GetProcessForPID")
+    let psn: Vec<u8> = std.Vec.filled(8, 0u8)
+    if pid <= 0 || find == 0 || Front.psn_of(find, pid, mut psn) != 0 { .None } else { .Some(psn) }
+}
+
+/// Asks macOS to put one window of an app in front and to give it the keyboard. False when macOS refuses at once.
+/// Read back what happened: a yes says only that macOS took the request.
+pub fn put_in_front(pid: i32, window: u32) -> bool needs { Mac, Front } {
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    let set = Mac.dlsym(sky, c"_SLPSSetFrontProcessWithOptions")
+    let record = Mac.dlsym(sky, c"SLPSPostEventRecordTo")
+    if set == 0 || record == 0 { return false }
+    let psn = psn_of(pid) ?? return false
+    if window == 0 { return Front.set(set, psn, 0, NO_WINDOWS) == 0 }
+    // The first request moves the front and no window. Without it, macOS stays in the Space where it is.
+    let _ = Front.set(set, psn, window, NO_WINDOWS)
+    let took = Front.set(set, psn, window, WITH_WINDOW) == 0
+    for step in [1u8, 2u8] { let _ = Front.record(record, psn, key_record(window, step)) }
+    took
+}
+
+/// The two records that make a window the key window of its app.
+pub fn key_record(window: u32, step: u8) -> Vec<u8> {
+    let r: Vec<u8> = std.Vec.filled(248, 0u8)
+    r[4] = 0xF8
+    r[8] = step
+    r[0x3A] = 0x10
+    put_id(mut r, window)
+    for i in 0x20..0x30u64 { r[i] = 0xFF }
+    r
+}
+
+/// The record that WindowServer sends to an app when a click gives one of its windows the keyboard, or takes it away.
+pub fn focus_record(window: u32, has: bool) -> Vec<u8> {
+    let r: Vec<u8> = std.Vec.filled(248, 0u8)
+    r[4] = 0xF8
+    r[8] = 0x0D
+    put_id(mut r, window)
+    r[0x8A] = if has { 1 } else { 2 }
+    r
+}
+
+/// Writes the number of a window into a record, the low byte first.
+pub fn put_id(mut r: Vec<u8>, window: u32) {
+    r[0x3C] = (window & 0xFF).to_u8()
+    r[0x3D] = ((window >> 8) & 0xFF).to_u8()
+    r[0x3E] = ((window >> 16) & 0xFF).to_u8()
+    r[0x3F] = ((window >> 24) & 0xFF).to_u8()
+}
+
+/// The accessibility element of a window for the caller to release, or 0. A window in another Space has none.
+pub fn window_element(app: u64, id: u32) -> u64 needs { Mac } {
+    let found: u64 = 0
+    for name in ["AXWindows", "AXChildren"] {
+        for one in children(app, name) {
+            if found == 0 && window_id_of(one) == id { found = one } else { Mac.release(one) }
+        }
+        if found != 0 { return found }
+    }
+    0
+}
+
+/// Puts a window over the others of its layer and leaves the keyboard where it is.
+pub fn raise(pid: i32, window: u32) needs { Mac } {
+    let app = Mac.ax_app(pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 0.5)
+    let el = window_element(app, window)
+    if el == 0 { return }
+    let action = cf("AXRaise")
+    let _ = Mac.ax_act(el, action)
+    Mac.release(action)
+    Mac.release(el)
+}
+
+/// A guard over an app that Blood Drive started: when it comes to the front by itself, the person gets the front back.
+/// macOS 26 stops the usual ways of an app to do that after a start in the background. It lets pass a window that goes
+/// over the others (`orderFrontRegardless`) and some older calls.
+pub struct FrontGuard {
+    pub id: u64 = 0
+    /// The process, or 0 while macOS still starts it. Until then each process of the bundle counts, but not those of `skip`.
+    pub pid: i32 = 0
+    pub bundle: str
+    pub skip: Vec<i32> = []
+    /// The front of the person, and the first window of all.
+    pub before: InFront
+    pub top: InFront
+    /// When it began. An app that an action put in front after that did not come by itself.
+    pub since: u64
+    pub until: u64
+    /// How often the app came forward, and whether it is there now.
+    pub pushes: u64 = 0
+    pub out: bool = false
+}
+
+/// Whether a process is the one that the guard is about. `bundle` is the `file_key` of the bundle of the process.
+pub fn FrontGuard.holds(w: FrontGuard, pid: i32, bundle: str) -> bool {
+    if pid == 0 || w.skip.contains(pid) { return false }
+    if w.pid != 0 { pid == w.pid } else { !bundle.is_empty() && bundle == w.bundle }
+}
+
+/// All windows, without the clear ones that a program lays over the screen, such as the pointer of an agent. Such a window
+/// is a normal one for macOS, but it lets clicks through and covers nothing. Its program has no place in the Dock, and the
+/// window has no title.
+pub fn solid_windows() -> Vec<Window> needs { Mac } {
+    windows().filter({ w => !(w.visible && w.layer == 0 && w.title.trim().is_empty() && has_no_icon(w.pid)) })
+}
+
+pub fn has_no_icon(pid: i32) -> bool needs { Mac } {
+    let app = running_app(pid)
+    app != 0 && Mac.send(app, Mac.sel(c"activationPolicy")) != 0
+}
+
+/// The first normal window on the screen, of any app.
+pub fn top_window(all: Vec<Window>) -> InFront {
+    for w in all { if w.visible && w.layer == 0 && w.alpha > 0.0 && !w.is_menu_strip() { return InFront { pid: w.pid, window: w.id } } }
+    InFront {}
+}
+
+/// Whether the guarded app put a window over the one that lay on top. When the app in front has no window on the screen,
+/// the new window is the first one without any push.
+pub fn FrontGuard.is_covered(w: FrontGuard, all: Vec<Window>, front: InFront, top: InFront, holds_top: bool) -> bool {
+    front.window != 0 && holds_top && top.pid != front.pid && top.pid != w.top.pid && all.any({ o => o.id == w.top.window && o.visible })
+}
+
+/// Whether an app stands in front because Blood Drive put it there after a guard began: for an action, or as the earlier app
+/// of the person. The guard can also be over since the look at the front, and then nobody takes the app away either.
+pub fn State.may_stay(st: State, id: u64, pid: i32) -> bool {
+    match st.guard_of(id) { .Some(w) => st.fronts_between(w.since, std.u64.MAX).contains(pid), .None => true }
+}
+
+/// Looks once at each guarded app and puts the front back, and looks where the person goes while an action has its app in
+/// front. The main thread calls this all the time. Returns how many milliseconds it may sleep. A new guard needs the bell: see `ring_bell`.
+pub fn keep_front(state: Shared<Mutex<State>>) -> i64 needs { Mac, Front, Hand, Person, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let (todo, choice, visit) = Shared.with_mutex(state) { mut st =>
+        st.guards.retain({ w => w.until > now })
+        (st.guards.clone(), st.choice.clone(), st.visit)
+    }
+    if todo.is_empty() && visit.is_none() { return 5000 }
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let all = solid_windows()
+    let front = in_front(all)
+    let top = top_window(all)
+    let looked = choice.look(all, now)
+    // Only a guard without a process needs the bundles.
+    let open = todo.any({ w => w.pid == 0 })
+    let theirs = if open { file_key(bundle_of_program(program_of(front.pid))) } else { "" }
+    let over = if open { file_key(bundle_of_program(program_of(top.pid))) } else { "" }
+    let done: Vec<FrontGuard> = []
+    for one in todo {
+        let w = one.clone()
+        let took = w.holds(front.pid, theirs) && front.pid != w.before.pid
+        let covers = !took && w.is_covered(all, front, top, w.holds(top.pid, over))
+        if took || covers {
+            // An action notes an app before it puts it in front, so this question comes after the look at the front.
+            let one_of_ours = if took { front.pid } else { top.pid }
+            if Shared.with_mutex(state, { mut st => st.may_stay(w.id, one_of_ours) }) { took = false; covers = false }
+        }
+        if (took && looked.chose(front.pid, now)) || (covers && looked.chose(top.pid, now)) {
+            // The person chose the app, so it stays.
+            w.until = 0
+        } else if took || covers {
+            if took { let _ = put_in_front(w.before.pid, w.before.window) } else { raise(w.top.pid, w.top.window) }
+            if !w.out { w.pushes += 1 }
+            w.out = true
+        } else {
+            if front.pid != 0 { w.before = front }
+            w.top = top
+            w.out = false
+        }
+        done.push(move w)
+    }
+    Shared.with_mutex(state) { mut st =>
+        st.keep_choice(looked)
+        for w in done { st.follow(w) }
+        // The action can have ended in the meantime, and another one begun.
+        if visit is .Some(old) { if st.visit is .Some(v) { if v.since == old.since { let _ = st.look_from(front.pid, looked) } } }
+    }
+    8
+}
+
+/// Writes down what one look found. The tool can have changed the process or the time of the guard in the meantime.
+priv fn State.follow(mut st: State, w: FrontGuard) {
+    for i in 0..st.guards.len() {
+        if st.guards[i].id != w.id { continue }
+        st.guards[i].before = w.before
+        st.guards[i].top = w.top
+        st.guards[i].pushes = w.pushes
+        st.guards[i].out = w.out
+        if w.until == 0 { st.guards[i].until = 0 }
+    }
+}
+
+/// Begins a guard and returns its number.
+pub fn State.guard(mut st: State, w: FrontGuard) -> u64 {
+    st.guarded += 1
+    let one = w.clone()
+    one.id = st.guarded
+    st.guards.push(one)
+    st.guarded
+}
+
+/// Tells a guard its process and how long it goes on.
+pub fn State.aim_guard(mut st: State, id: u64, pid: i32, until: u64) {
+    for i in 0..st.guards.len() { if st.guards[i].id == id && st.guards[i].until != 0 { st.guards[i].pid = pid; st.guards[i].until = until } }
+}
+
+pub fn State.unguard(mut st: State, id: u64) { st.guards.retain({ w => w.id != id }) }
+
+priv fn State.end_guards_of(mut st: State, pid: i32, bundle: str) { st.guards.retain({ w => !w.holds(pid, bundle) }) }
+
+pub fn State.guard_of(st: State, id: u64) -> Option<FrontGuard> { st.guards.find({ w => w.id == id }) }
+
+/// Keeps an app behind the front while an action in the background runs, and one second longer. A window that believes that
+/// it has the keyboard can make its app bring another one to the front: TextEdit does it once after a start that brought
+/// back the windows of the last time.
+pub fn Desk.behind<R>(d: Desk, pid: i32, f: () -> R from { f }) -> R needs { Mac, Front, Bell, std.sys.Clock } {
+    let id = d.guard_over(pid, 60_000_000_000)
+    let out = f()
+    d.with { mut st => st.aim_guard(id, pid, std.sys.Clock.now() + 1_000_000_000) }
+    out
+}
+
+/// Begins a guard over an app that runs, for some nanoseconds, and returns its number.
+pub fn Desk.guard_over(d: Desk, pid: i32, life: u64) -> u64 needs { Mac, Front, Bell, std.sys.Clock } {
+    let since = std.sys.Clock.now()
+    let all = solid_windows()
+    let guard = FrontGuard { pid, bundle: "", before: in_front(all), top: top_window(all), since, until: since + life }
+    let id = d.with { mut st => st.guard(guard) }
+    ring_bell(d.with { mut st => st.bell })
+    id
+}
+
+/// An action is about to put this app in front on purpose, so the guard over it ends.
+pub fn Desk.let_front(d: Desk, pid: i32) needs { Mac, std.sys.Fs } {
+    let bundle = file_key(bundle_of_program(program_of(pid)))
+    d.with { mut st => st.end_guards_of(pid, bundle) }
+}

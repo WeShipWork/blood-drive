@@ -1,0 +1,239 @@
+namespace drive
+
+// Draws soft shapes into memory, for a system that draws nothing for us. Each pixel gets its color from its distance to the edge of a
+// shape: that one number gives a smooth edge, a line of any width and a blur, without a second pass.
+
+/// Pixels in the order of the X server: blue, green, red and alpha, each color already times its alpha. `left` and `top` are where the
+/// first pixel lies.
+pub struct Canvas { pub left: i64, pub top: i64, pub width: u64, pub height: u64, pub dots: Vec<u8> }
+
+/// A clear canvas of whole pixels that covers `r`.
+pub fn Canvas.new(r: Rect) -> Canvas {
+    let (left, top) = (std.f64.floor(r.x).to_i64(), std.f64.floor(r.y).to_i64())
+    let (wide, high) = (std.num.max(std.f64.ceil(r.x + r.width).to_i64() - left, 1).to_u64(), std.num.max(std.f64.ceil(r.y + r.height).to_i64() - top, 1).to_u64())
+    Canvas { left, top, width: wide, height: high, dots: Vec.filled(wide * high * 4, 0u8) }
+}
+
+/// A shape as short straight lines, and the rectangle around them.
+pub struct Outline { lines: Vec<(Point, Point)> = [], pub around: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } }
+
+/// A curve becomes this many lines. The shapes of a cursor are small, so more would not show.
+const CURVE_PARTS: u64 = 8
+
+/// The shape with each of its points where `f` puts it.
+pub fn Outline.of(shape: Vec<Bend>, f: (Point) -> Point from { f }) -> Outline {
+    let out = Outline {}
+    let none = Point { x: 0.0, y: 0.0 }
+    let (now, start) = (none, none)
+    let (low, high) = (Point { x: std.f64.INFINITY, y: std.f64.INFINITY }, Point { x: -std.f64.INFINITY, y: -std.f64.INFINITY })
+    for b in shape {
+        let from = now
+        match b.kind {
+            'M' => { now = f(b.to[0]); start = now }
+            'L' => { now = f(b.to[0]); out.lines.push((from, now)) }
+            'C' => {
+                let (p, q, r) = (f(b.to[0]), f(b.to[1]), f(b.to[2]))
+                for i in 1..=CURVE_PARTS {
+                    let (u, v) = (i.to_f64() / CURVE_PARTS.to_f64(), 1.0 - i.to_f64() / CURVE_PARTS.to_f64())
+                    let (a, b1, c, d) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u)
+                    let next = Point { x: a * from.x + b1 * p.x + c * q.x + d * r.x, y: a * from.y + b1 * p.y + c * q.y + d * r.y }
+                    out.lines.push((now, next))
+                    now = next
+                }
+            }
+            _ => { if now != start { out.lines.push((now, start)) }; now = start }
+        }
+    }
+    for (a, b) in out.lines {
+        for p in [a, b] {
+            low = Point { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }
+            high = Point { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) }
+        }
+    }
+    if !out.lines.is_empty() { out.around = Rect { x: low.x, y: low.y, width: high.x - low.x, height: high.y - low.y } }
+    out
+}
+
+/// How far a point is from the edge: below zero inside of the shape.
+pub fn Outline.depth(o: Outline, p: Point) -> f64 {
+    let near = std.f64.INFINITY
+    let winds: i64 = 0
+    for (a, b) in o.lines {
+        let (dx, dy, px, py) = (b.x - a.x, b.y - a.y, p.x - a.x, p.y - a.y)
+        let long = dx * dx + dy * dy
+        let share = if long > 0.0 { std.f64.clamp((px * dx + py * dy) / long, 0.0, 1.0) } else { 0.0 }
+        let (ex, ey) = (px - dx * share, py - dy * share)
+        let far = ex * ex + ey * ey
+        if far < near { near = far }
+        // A ray to the right crosses each line that goes past the height of the point.
+        if (a.y <= p.y) != (b.y <= p.y) {
+            let side = dx * py - px * dy
+            if dy > 0.0 && side < 0.0 { winds += 1 } else if dy < 0.0 && side > 0.0 { winds -= 1 }
+        }
+    }
+    let far = std.f64.sqrt(near)
+    if winds != 0 { -far } else { far }
+}
+
+/// What to do with a shape: fill it, draw a line of this width along its edge, or fill it with an edge that is blurred this far.
+@derive(Copy, Eq) pub enum Brush { Fill, Line(f64), Soft(f64) }
+
+@derive(Copy) pub struct Wash { pub how: Brush, pub ink: Ink }
+
+/// How far the color goes beyond the edge.
+pub fn Brush.reach(s: Brush) -> f64 { match s { .Fill => 1.0, .Line(wide) => wide / 2.0 + 1.0, .Soft(blur) => 2.5 * blur + 1.0 } }
+
+priv fn Brush.cover(s: Brush, depth: f64) -> f64 {
+    match s {
+        .Fill => std.f64.clamp(0.5 - depth, 0.0, 1.0)
+        .Line(wide) => std.f64.clamp(wide / 2.0 + 0.5 - std.f64.abs(depth), 0.0, 1.0)
+        // Close to the integral of a Gauss curve, and without a table.
+        .Soft(blur) => 1.0 / (1.0 + std.f64.exp(1.7 * depth / std.f64.max(blur, 0.1)))
+    }
+}
+
+/// Paints a shape, one color after the other. `share` makes all of it more transparent.
+pub fn Canvas.paint(mut k: Canvas, o: Outline, all: Vec<Wash>, share: f64) {
+    if o.lines.is_empty() || share <= 0.0 { return }
+    let reach = 0.0
+    for w in all { reach = std.f64.max(reach, w.how.reach()) }
+    let (x0, y0, x1, y1) = k.within(Rect { x: o.around.x - reach, y: o.around.y - reach, width: o.around.width + 2.0 * reach, height: o.around.height + 2.0 * reach })
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let depth = o.depth(k.middle(x, y))
+            if depth > reach { continue }
+            for w in all { k.dot((y * k.width + x) * 4, w.ink, w.how.cover(depth) * share) }
+        }
+    }
+}
+
+/// Paints a round light. `alphas` lie at `places`, which are shares of the radius.
+pub fn Canvas.glow(mut k: Canvas, at: Point, radius: f64, ink: Ink, places: [f64], alphas: [f64], share: f64) {
+    if share <= 0.0 { return }
+    let (x0, y0, x1, y1) = k.within(Rect { x: at.x - radius, y: at.y - radius, width: 2.0 * radius, height: 2.0 * radius })
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let far = at.far(k.middle(x, y)) / radius
+            if far >= 1.0 { continue }
+            for i in 1..places.len() {
+                if far > places[i] { continue }
+                let part = (far - places[i - 1]) / (places[i] - places[i - 1])
+                k.dot((y * k.width + x) * 4, ink, (alphas[i - 1] + (alphas[i] - alphas[i - 1]) * part) * share)
+                break
+            }
+        }
+    }
+}
+
+/// Lays another canvas over this one, with its first pixel at a whole pixel.
+pub fn Canvas.lay(mut k: Canvas, on: Canvas, left: i64, top: i64, share: f64) {
+    for y in 0..on.height {
+        for x in 0..on.width {
+            let (px, py) = (left + x.to_i64() - k.left, top + y.to_i64() - k.top)
+            if px < 0 || py < 0 || px >= k.width.to_i64() || py >= k.height.to_i64() { continue }
+            let (from, to) = ((y * on.width + x) * 4, (py.to_u64() * k.width + px.to_u64()) * 4)
+            let stays = 1.0 - on.dots[from + 3].to_f64() / 255.0 * share
+            for i in 0..4u64 { k.dots[to + i] = level(on.dots[from + i].to_f64() * share + k.dots[to + i].to_f64() * stays) }
+        }
+    }
+}
+
+/// The parts of the rows that are more solid than clear: left, top and width. A screen without effects shows a window in this shape.
+pub fn Canvas.solid(k: Canvas) -> Vec<(i64, i64, u64)> {
+    let out: Vec<(i64, i64, u64)> = []
+    for y in 0..k.height {
+        let begins: Option<u64> = .None
+        for x in 0..=k.width {
+            let on = x < k.width && k.dots[(y * k.width + x) * 4 + 3] >= 128
+            match begins {
+                .None => if on { begins = .Some(x) }
+                .Some(from) => if !on { out.push((k.left + from.to_i64(), k.top + y.to_i64(), x - from)); begins = .None }
+            }
+        }
+    }
+    out
+}
+
+/// Gives each color its full strength, for a screen that shows no alpha.
+pub fn Canvas.harden(mut k: Canvas) {
+    for i in 0..k.width * k.height {
+        let alpha = k.dots[i * 4 + 3].to_f64()
+        if alpha > 0.0 { for part in 0..3u64 { k.dots[i * 4 + part] = level(k.dots[i * 4 + part].to_f64() * 255.0 / alpha) } }
+    }
+}
+
+priv fn Canvas.middle(k: Canvas, x: u64, y: u64) -> Point { Point { x: (k.left + x.to_i64()).to_f64() + 0.5, y: (k.top + y.to_i64()).to_f64() + 0.5 } }
+
+/// The columns and rows of the canvas that a rectangle touches: the first ones, and the ones behind the last.
+priv fn Canvas.within(k: Canvas, r: Rect) -> (u64, u64, u64, u64) {
+    (part_of_canvas(std.f64.floor(r.x), k.left, k.width), part_of_canvas(std.f64.floor(r.y), k.top, k.height), part_of_canvas(std.f64.ceil(r.x + r.width), k.left, k.width), part_of_canvas(std.f64.ceil(r.y + r.height), k.top, k.height))
+}
+
+priv fn part_of_canvas(v: f64, start: i64, most: u64) -> u64 { std.f64.clamp(v - start.to_f64(), 0.0, most.to_f64()).to_u64() }
+
+priv fn Canvas.dot(mut k: Canvas, at: u64, ink: Ink, cover: f64) {
+    let a = ink.alpha * cover
+    if a < 0.002 { return }
+    let stays = 1.0 - a
+    k.dots[at] = level(ink.blue * a * 255.0 + k.dots[at].to_f64() * stays)
+    k.dots[at + 1] = level(ink.green * a * 255.0 + k.dots[at + 1].to_f64() * stays)
+    k.dots[at + 2] = level(ink.red * a * 255.0 + k.dots[at + 2].to_f64() * stays)
+    k.dots[at + 3] = level(a * 255.0 + k.dots[at + 3].to_f64() * stays)
+}
+
+priv fn level(v: f64) -> u8 { std.f64.clamp(v + 0.5, 0.0, 255.0).to_u8() }
+
+/// How far the handles of a curve go for a quarter of a circle.
+const QUARTER: f64 = 0.5523
+
+/// A rectangle with round corners.
+pub fn round_box(r: Rect, round: f64) -> Vec<Bend> {
+    let (x0, y0, x1, y1) = (r.x, r.y, r.x + r.width, r.y + r.height)
+    let c = round * (1.0 - QUARTER)
+    let none = Point { x: 0.0, y: 0.0 }
+    [
+        bend('M', Point { x: x0 + round, y: y0 }, none, none), bend('L', Point { x: x1 - round, y: y0 }, none, none)
+        bend('C', Point { x: x1 - c, y: y0 }, Point { x: x1, y: y0 + c }, Point { x: x1, y: y0 + round }), bend('L', Point { x: x1, y: y1 - round }, none, none)
+        bend('C', Point { x: x1, y: y1 - c }, Point { x: x1 - c, y: y1 }, Point { x: x1 - round, y: y1 }), bend('L', Point { x: x0 + round, y: y1 }, none, none)
+        bend('C', Point { x: x0 + c, y: y1 }, Point { x: x0, y: y1 - c }, Point { x: x0, y: y1 - round }), bend('L', Point { x: x0, y: y0 + round }, none, none)
+        bend('C', Point { x: x0, y: y0 + c }, Point { x: x0 + c, y: y0 }, Point { x: x0 + round, y: y0 }), bend('Z', none, none, none)
+    ]
+}
+
+/// Straight lines from point to point.
+pub fn open_line(by: Vec<Point>) -> Vec<Bend> { [bend(if i == 0 { 'M' } else { 'L' }, by[i], by[i], by[i]) for i in 0..by.len()] }
+
+pub fn bend(kind: u8, a: Point, b: Point, c: Point) -> Bend { Bend { kind, to: [a, b, c] } }
+
+/// The smallest rectangle around both. An empty one adds nothing.
+pub fn Rect.joined(a: Rect, b: Rect) -> Rect {
+    if a.width <= 0.0 || a.height <= 0.0 { return b }
+    if b.width <= 0.0 || b.height <= 0.0 { return a }
+    let (x, y) = (std.f64.min(a.x, b.x), std.f64.min(a.y, b.y))
+    Rect { x, y, width: std.f64.max(a.x + a.width, b.x + b.width) - x, height: std.f64.max(a.y + a.height, b.y + b.height) - y }
+}
+
+/// What is left of a rectangle when these cover it, as rectangles that do not overlap.
+pub fn Rect.uncovered(r: Rect, covers: Vec<Rect>) -> Vec<Rect> {
+    let left = [r]
+    for c in covers {
+        let next: Vec<Rect> = []
+        for one in left {
+            if !one.meets(c) { next.push(one); continue }
+            let (right, bottom) = (one.x + one.width, one.y + one.height)
+            let (top, low) = (std.f64.max(one.y, c.y), std.f64.min(bottom, c.y + c.height))
+            // Above and below the cover in full width, and beside it.
+            if top > one.y { next.push(Rect { height: top - one.y, ..one }) }
+            if low < bottom { next.push(Rect { y: low, height: bottom - low, ..one }) }
+            if c.x > one.x { next.push(Rect { x: one.x, y: top, width: c.x - one.x, height: low - top }) }
+            if c.x + c.width < right { next.push(Rect { x: c.x + c.width, y: top, width: right - c.x - c.width, height: low - top }) }
+        }
+        left = move next
+    }
+    left
+}
+
+pub fn Rect.wider(r: Rect, by: f64) -> Rect { Rect { x: r.x - by, y: r.y - by, width: r.width + 2.0 * by, height: r.height + 2.0 * by } }
+
+/// The place of the canvas on the screen, in whole pixels.
+pub fn Canvas.around(k: Canvas) -> Rect { Rect { x: k.left.to_f64(), y: k.top.to_f64(), width: k.width.to_f64(), height: k.height.to_f64() } }

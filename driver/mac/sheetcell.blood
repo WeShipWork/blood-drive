@@ -1,0 +1,255 @@
+namespace drive
+
+// A cell of LibreOffice Calc, and its Name Box, which shows the address of the chosen cell. Calc accepts a value through
+// accessibility and does nothing with it, so the value goes the way of a person: the Name Box takes the address, and the cell
+// then takes the keys. The keys, their order and the address follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-macos/src/tools/calc_cell.rs).
+
+const NAME_BOX: str = "pos_window"
+/// How long a closed cell must stay the same before its text counts.
+const CELL_REST: u64 = 200_000_000
+/// How long Calc gets for one step.
+pub const SHEET_WAIT: u64 = 1_500_000_000
+
+/// A cell, the box with its address, or the tab of a sheet with its name.
+pub enum SheetPlace { Cell(str), NameBox, Tab(str) }
+
+/// What a control of a sheet is, from what it says about itself.
+pub fn sheet_place_of(role: str, above: str, id: str, names: Vec<str>) -> Option<SheetPlace> {
+    if role == "AXComboBox" && id == NAME_BOX { return .Some(.NameBox) }
+    if role != "AXTextField" || above != "AXTable" { return .None }
+    for name in names { if cell_address(name) is .Some(at) { return .Some(.Cell(at)) } }
+    .None
+}
+
+/// The place in a sheet of LibreOffice, or nothing for every other control.
+pub fn sheet_place(pid: i32, el: u64, role: str) -> Option<SheetPlace> needs { Mac, std.sys.Fs } {
+    if role == "AXRadioButton" {
+        if !is_libreoffice(pid) { return .None }
+        let name = control_name(el)
+        let tabs = SheetTabs.around(el) ?? return .None
+        return if tabs.names.contains(name) { .Some(.Tab(name)) } else { .None }
+    }
+    if role != "AXTextField" && role != "AXComboBox" { return .None }
+    let up = attribute(el, "AXParent")
+    let above = if up == 0 { "" } else { attribute_text(up, "AXRole") }
+    if up != 0 { Mac.release(up) }
+    let place = sheet_place_of(role, above, attribute_text(el, "AXIdentifier"), [attribute_text(el, "AXTitle"), attribute_text(el, "AXDescription")]) ?? return .None
+    if is_libreoffice(pid) { .Some(place) } else { .None }
+}
+
+pub fn is_libreoffice(pid: i32) -> bool needs { Mac, std.sys.Fs } {
+    let program = program_of(pid)
+    let end = program.find(".app/Contents/") ?? return false
+    std.sys.Fs.exists("${program[0..end]}.app/Contents/Frameworks/libvclplug_osxlo.dylib") ?? false
+}
+
+/// The Name Box when it has the keyboard, kept for the caller, or 0. The keyboard is in the box or in the text inside of it.
+priv fn keyed_name_box(app: u64, window: u32) -> u64 needs { Mac } {
+    let el = keyed_control(app, window)
+    if el == 0 || attribute_text(el, "AXIdentifier") == NAME_BOX { return el }
+    let up = attribute(el, "AXParent")
+    Mac.release(el)
+    if up == 0 || attribute_text(up, "AXIdentifier") == NAME_BOX { return up }
+    Mac.release(up)
+    0
+}
+
+priv fn name_box_after(app: u64, window: u32) -> u64 needs { Mac, std.sys.Clock } {
+    let box: u64 = 0
+    let _ = comes_true(SHEET_WAIT, 30) { box = keyed_name_box(app, window); box != 0 }
+    box
+}
+
+priv fn is_in_name_box(app: u64, window: u32) -> bool needs { Mac } {
+    let box = keyed_name_box(app, window)
+    if box != 0 { Mac.release(box) }
+    box != 0
+}
+
+/// Whether the Name Box shows the address and gave the keyboard back to the sheet.
+priv fn arrives_at(app: u64, window: u32, box: u64, address: str) -> bool needs { Mac, std.sys.Clock } {
+    comes_true(SHEET_WAIT, 30) {
+        !is_in_name_box(app, window) && std.text.upper(attribute_text(box, "AXValue").trim()) == address
+    }
+}
+
+/// Chooses a cell through the Name Box, and proves it there. The caller gets the box and releases it.
+priv fn Writer.go_to(mut w: Writer, d: Desk, address: str) -> u64 needs { Ground } fails { Refused } {
+    if !w.push(d, 0, .Stroke(KeyStroke { code: 96, flags: KEY_CMD | KEY_SHIFT })) { fail Refused { reply: w.lost("the sheet") } }
+    let box = name_box_after(w.room.app, w.t.id)
+    if box == 0 { fail Refused { reply: refuse("target_focus_unconfirmed", "The Name Box of the sheet did not take the keyboard, so nothing was typed.", "A dialog or a cell that someone edits can hold it. Read the window, press escape with press_key, and try again.") } }
+    let kept = false
+    defer { if !kept { Mac.release(box) } }
+    let layout = layout_now()
+    let keys: Vec<KeyStroke> = [KeyStroke { code: 0, flags: KEY_CMD }]
+    // A whole piece of text ends up scrambled in the Name Box, so each letter is a key.
+    for one in std.text.lower(address).chars() { keys.push(KeyWish { name: std.text.from_scalar(one), letter: one + 0 }.stroke(layout)) }
+    keys.push(KeyStroke { code: KEY_RETURN })
+    for key in keys { if !w.push(d, 0, .Stroke(key)) { fail Refused { reply: w.give_up(d, address) } } }
+    if !arrives_at(w.room.app, w.t.id, box, address) { fail Refused { reply: refuse("write_not_applied", "The Name Box shows ${quoted(attribute_text(box, "AXValue"))} and not $address, so nothing happened to that cell.", "Read the window, press escape with press_key, and try again.") } }
+    kept = true
+    box
+}
+
+/// Return ends an entry and goes on to the cell below. The next key is for the cell that was set, so the choice goes back up.
+priv fn Writer.stay_on(mut w: Writer, d: Desk, box: u64, address: str) needs { Ground } {
+    let below = cell_below(address)
+    if (comes_true(100_000_000, 20) { std.text.upper(attribute_text(box, "AXValue").trim()) == below }) {
+        let _ = w.push(d, 0, .Stroke(KeyStroke { code: 126 }))
+        let _ = arrives_at(w.room.app, w.t.id, box, address)
+    }
+}
+
+/// Clicks a cell behind the front: once chooses it, and twice opens it. LibreOffice drops the click itself.
+pub fn click_cell(d: Desk, t: Aim, address: str, count: i64) -> Done needs { Ground } fails { Refused } {
+    let w = open_writer(d, t)?
+    defer { w.close(d) }
+    Mac.release(w.go_to(d, address)?)
+    let done = Done { effect: .Confirmed, route: .Events, summary: "Chose cell $address with its address, because LibreOffice drops clicks behind the front", evidence: "the Name Box shows $address" }
+    if count > 1 {
+        if !w.push(d, 0, .Stroke(KeyStroke { code: 120 })) { fail Refused { reply: w.lost("cell $address") } }
+        done.summary = "Opened cell $address"
+        done.effect = .Unverifiable
+        done.hint = "Type with type_text, and end with return, or with escape to leave the cell as it was."
+    }
+    done
+}
+
+/// Goes to a cell, and gives it its new value.
+pub fn Setting.sheet(s: Setting, d: Desk, c: Caller, place: SheetPlace) -> Done needs { Ground } fails { Refused } {
+    let to = match place {
+        .Cell(at) => SheetAddress { cell: at.clone() }
+        .NameBox => sheet_address(s.value) ?? { fail Refused { reply: s.wrong("goes to one cell, and ${quoted(s.value)} is no address.", "Send an address such as B7, or Budget.B7 for a cell of the sheet Budget. To write into a cell, use the element_token of the cell.") } }
+        .Tab(name) => { if s.wanted_switch()? != 1 { fail s.stays_on() }; return click_tab(d, s.t, name)? }
+    }
+    let address = to.cell
+    let only_go = match place { .NameBox => true, _ => false }
+    if s.value.contains("\n") || s.value.contains("\r") || s.value.contains("\t") { fail Refused { reply: s.wrong("takes one entry, and this value has a line break or a tab in it, which would go on to the next cell.", "Set each cell with a call of its own.") } }
+    let w = open_writer(d, s.t)?
+    defer { w.close(d) }
+    d.lead(s.t, .Text, 300.0, 0.0)
+    if !to.sheet.is_empty() { w.open_sheet(d, to.sheet)? }
+    let box = w.go_to(d, address)?
+    defer { Mac.release(box) }
+    if only_go { return Done { route: .Events, summary: if to.sheet.is_empty() { "Went to cell $address" } else { "Went to cell $address of the sheet ${quoted(to.sheet)}" }, delivered: .Some(std.text.char_count(s.value)), ..s.done(.Confirmed, "the Name Box shows $address", "committed") } }
+    let empty = s.value.is_empty()
+    if !w.push_all(d, c, 0, text_pieces(s.value, false), 8, false) { fail Refused { reply: w.give_up(d, address) } }
+    // The whole value stands in the open cell now, so the work goes to its end, also when the agent cancels the call.
+    if !empty { w.t.call = Caller {} }
+    // Forward delete empties a cell. In an open one it takes away what Calc proposes from another cell of the column.
+    if !w.push(d, 0, .Stroke(KeyStroke { code: 117 })) || (!empty && !w.push(d, 0, .Stroke(KeyStroke { code: KEY_RETURN }))) { fail Refused { reply: w.give_up(d, address) } }
+    let now = cell_text(s.el)
+    let quiet = std.sys.Clock.now()
+    // Calc can write a value in its own way, such as 392.4 for 392.40. It is done when the cell is closed and stays the same.
+    let _ = comes_true(SHEET_WAIT, 30) {
+        let last = now.clone()
+        now = cell_text(s.el)
+        if now != last || w.has_open_cell() { quiet = std.sys.Clock.now() }
+        now == .Some(s.value.clone()) || std.sys.Clock.now() - quiet > CELL_REST
+    }
+    if !empty && !w.has_open_cell() { w.stay_on(d, box, address) }
+    let done = Done { route: .Events, summary: "Set cell $address", delivered: .Some(w.out.sent), ..s.done(.Unverifiable, "", "unproven") }
+    let .Some(shown) = now else { done.hint = "The cell is gone from the window. Read the window again."; return done }
+    done.evidence = if shown.is_empty() { "the cell is empty now" } else { "the cell reads ${quoted(shown)} now" }
+    if is_same_entry(s.value, shown) { done.effect = .Confirmed; done.committed = "committed"; return done }
+    // A formula can give an empty text or an error, so its own text above the sheet is the proof.
+    if s.value.starts_with("=") && !w.has_open_cell() && (comes_true(300_000_000, 30) { is_same_formula(s.value, formula_shown(w.room.app, w.t.id)) }) {
+        done.effect = .Confirmed
+        done.committed = "committed"
+        done.evidence = "the cell holds the formula, and it reads ${quoted(shown)}"
+        // LibreOffice tells an error such as #NAME? to nobody but the eye.
+        if shown.is_empty() { done.hint = "Its result reads as empty. An error in a formula reads the same, so look at the cell in the picture." }
+        return done
+    }
+    // The cell is closed, so the entry is in. Only its look differs from the text.
+    if !w.has_open_cell() && !shown.is_empty() { done.committed = "committed" }
+    done.hint = cell_hint(s.value, shown)
+    done
+}
+
+/// Ends the work on a cell in the middle. An open cell keeps half of a value and takes the next keys of the person, and Escape
+/// brings the old value back, also for an agent that cancelled the call.
+priv fn Writer.give_up(mut w: Writer, d: Desk, address: str) -> Reply needs { Ground } {
+    let why = if d.over(w.t.call) { "the call was cancelled" } else { match w.out.fault { .Some(no) => reason_of(no), .None => "the keyboard left the sheet" } }
+    w.t.call = Caller {}
+    // In the Name Box, the first Escape can close only the tip that Calc shows below it.
+    for _ in 0..2 {
+        if !w.push(d, 0, .Stroke(KeyStroke { code: 53 })) { break }
+        if (comes_true(300_000_000, 30) { !is_in_name_box(w.room.app, w.t.id) }) { break }
+    }
+    refuse("write_not_applied", "The work on cell $address ended early: $why.", "Read the window, then set the cell again.")
+}
+
+/// Whether a cell takes keys now. Its text stands in an area of its own then.
+priv fn Writer.has_open_cell(w: Writer) -> bool needs { Mac } {
+    let el = keyed_control(w.room.app, w.t.id)
+    if el == 0 { return false }
+    defer { Mac.release(el) }
+    attribute_text(el, "AXRole") == "AXTextArea"
+}
+
+/// Whether the keyboard is on a cell of Calc that is chosen and not open for a text.
+pub fn is_shut_cell(pid: i32, el: u64, role: str) -> bool needs { Mac, std.sys.Fs } {
+    if el == 0 || (role != "AXTextField" && role != "AXTable") { return false }
+    if role == "AXTable" { is_libreoffice(pid) } else { match sheet_place(pid, el, role) { .Some(.Cell(_)) => true, _ => false } }
+}
+
+/// What a cell shows. An empty cell tells no value, and one that is gone also tells no role.
+priv fn cell_text(el: u64) -> Option<str> needs { Mac } {
+    let v = attribute(el, "AXValue")
+    if v == 0 { return if attribute_text(el, "AXRole").is_empty() { .None } else { .Some("") } }
+    defer { Mac.release(v) }
+    .Some(plain(v))
+}
+
+/// The most controls that the search for the formula looks at. It leaves the cells out.
+const FORMULA_READ: u64 = 400
+
+/// The formula of the chosen cell as the line above the sheet shows it, or "" when no line shows one.
+priv fn formula_shown(app: u64, id: u32) -> str needs { Mac } {
+    let window = window_element(app, id)
+    if window == 0 { return "" }
+    let todo: Vec<u64> = [window]
+    let found = ""
+    let at: u64 = 0
+    while at < todo.len() && at < FORMULA_READ && found.is_empty() {
+        for one in children(todo[at], "AXChildren") {
+            let role = attribute_text(one, "AXRole")
+            if role == "AXTextArea" && found.is_empty() {
+                let text = attribute_text(one, "AXValue")
+                if text.starts_with("=") { found = text }
+            }
+            if role == "AXTable" || role == "AXTextArea" || role == "AXButton" || role == "AXRadioButton" { Mac.release(one) } else { todo.push(one) }
+        }
+        at += 1
+    }
+    for el in todo { Mac.release(el) }
+    found
+}
+
+/// Whether two formulas are the same. Calc writes the names of functions and cells in capitals, and can drop spaces.
+pub fn is_same_formula(given: str, shown: str) -> bool {
+    !shown.is_empty() && std.text.upper(given).replace(" ", "") == std.text.upper(shown).replace(" ", "")
+}
+
+/// What to do when a cell reads something else than it was given.
+pub fn cell_hint(given: str, shown: str) -> str {
+    if given.starts_with("=") { return "The cell reads ${quoted(shown)}, the result of the formula." }
+    "The cell reads ${quoted(shown)}. When the cell must hold the exact text, set it again with ' in front."
+}
+
+/// Whether a cell reads what it was given. Calc writes 1248.60 as 1248.6, which is the same number, and a ' in front says "keep this as
+/// text" and does not show.
+pub fn is_same_entry(given: str, shown: str) -> bool {
+    if given == shown || (given.len() > 1 && given.starts_with("'") && given[1..given.len()] == shown) { return true }
+    let points: u64 = 0
+    for c in given.chars() { if c == '.' { points += 1 } else if (c < '0' || c > '9') && c != '-' { return false } }
+    let short = given.clone()
+    while points == 1 && short.ends_with("0") { short = short[0..short.len() - 1].clone() }
+    if short.ends_with(".") { short = short[0..short.len() - 1].clone() }
+    points == 1 && short == shown
+}
+
+/// Whether two marks (`mark_of`) name the same control. The title of the Name Box is the chosen cell, so it changes all the time.
+pub fn is_same_mark(old: str, now: str) -> bool { old == now || (old.ends_with("\n$NAME_BOX") && now.ends_with("\n$NAME_BOX")) }

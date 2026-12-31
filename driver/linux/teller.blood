@@ -1,0 +1,283 @@
+namespace drive
+
+// KDE and GNOME under Wayland. Neither has a protocol that tells a program where windows lie, but both run small programs of others inside
+// the compositor: KDE a script for one question, and GNOME an extension that the person adds. Blood Drive calls this program the teller.
+// Both give the same answer, so everything above it is the same for both.
+
+/// One window as the teller sees it. `place` is what the app draws without its shadow, `frame` the same with the title bar of the desktop,
+/// and `picture` with the shadow of the app: left, top, width, height.
+@derive(std.Json)
+pub struct ToldWindow {
+    pub id: str = ""
+    pub title: str = ""
+    pub app: str = ""
+    pub name: str = ""
+    pub pid: i64 = 0
+    /// The number that the X server knows it by, or 0 for a window of Wayland.
+    pub x11: u32 = 0
+    pub place: Vec<f64> = []
+    pub frame: Vec<f64> = []
+    pub picture: Vec<f64> = []
+    /// Whether it is on the workspace of the person and not minimized.
+    pub shown: bool = false
+    pub active: bool = false
+    pub full: bool = false
+    pub wide: bool = false
+    /// Its workspace from 0, or -1 for all of them.
+    pub desktop: i64 = -1
+    /// In the words of X11: normal, dialog, dock, desktop, popup_menu, tooltip, notification.
+    pub kind: str = "normal"
+    /// The window that it belongs to, as a dialog does.
+    pub over: str = ""
+    /// Whether the desktop lets it move and change its size.
+    pub moves: bool = true
+    pub sizes: bool = true
+    /// How many points of its app one point of the desktop has. Only GNOME can have two sizes here.
+    pub dots: f64 = 1.0
+    /// Ours: how many pixels a point of its app has.
+    pub grain: f64 = 1.0
+}
+
+/// One display: its name, its place, and how many pixels a point has there.
+@derive(std.Json)
+pub struct ToldScreen { pub name: str = "", pub place: Vec<f64> = [], pub scale: f64 = 1.0 }
+
+/// The windows from the back to the front, the displays, the place of the person's pointer, and the workspaces. `grain` is how many pixels of
+/// the X server a point has, when the teller knows it itself. `held` says that something
+/// that is no window of an app has the keyboard, such as a launcher or a question of the desktop itself. `grip` is the
+/// key with which the person moves a window by a press anywhere in it.
+@derive(std.Json)
+pub struct ToldDesk { pub windows: Vec<ToldWindow> = [], pub screens: Vec<ToldScreen> = [], pub pointer: Vec<f64> = [], pub desktop: i64 = 0, pub desktops: i64 = 1, pub held: bool = false, pub grain: f64 = 0.0, pub grip: str = "", pub made: str = "" }
+
+pub const TELLER_KDE: str = "kde"
+pub const TELLER_GNOME: str = "gnome"
+
+/// Whether the desktop has a teller.
+pub fn LinuxSeat.is_told(s: LinuxSeat) -> bool { !s.teller.is_empty() }
+
+/// What the person does so that KDE lets Blood Drive in.
+pub const LET_IN: str = "The person runs blood-drive permissions grant once in a terminal of this desktop."
+
+/// Why the desktop keeps things from us.
+pub fn LinuxSeat.closed_words(s: LinuxSeat) -> str { if s.teller == TELLER_KDE { KWIN_CLOSED } else { SHELL_CLOSED } }
+
+/// The name of a desktop with a teller, for the person.
+pub fn LinuxSeat.told_name(s: LinuxSeat) -> str { if s.teller == TELLER_KDE { "KDE" } else { "GNOME" } }
+
+const TELLER_ODD: str = "The desktop gave an answer that this version of Blood Drive cannot read."
+
+/// What a kept answer holds when the desktop told nothing, so that nobody asks again for it.
+pub const TOLD_NOTHING: str = "-"
+
+/// What the desktop says about what it shows now, as its text, and "" before the person let us in. `ids` are windows of X11 that the
+/// caller wants to find in the answer.
+pub fn XWire.scene_said(mut x: XWire, ids: Vec<u32>) -> str needs { Wires } fails { WireFault } {
+    let said = x.ask_teller("scene", "[${std.text.join(["$id" for id in ids], ",")}]") catch { WireFault { code, message } => {
+        if code != "permission_missing" { fail WireFault { code, message } }
+        return ""
+    } }
+    if x.seat.teller != TELLER_GNOME { return said }
+    let desk = std.json.decode<ToldDesk>(said) catch { std.json.Bad { .. } => fail WireFault { code: "bad_answer", message: TELLER_ODD } }
+    if desk.made == shell_made() { return said }
+    x.renew_shell()?
+    x.ask_teller("scene", "null")?
+}
+
+/// What the desktop shows now. `ids` are windows of X11 that the caller wants to find in the answer.
+pub fn XWire.told_desk(mut x: XWire, ids: Vec<u32>) -> ToldDesk needs { Wires } fails { WireFault } {
+    let said = if x.scene.is_empty() { x.scene_said(ids)? } else { x.scene.clone() }
+    // Before the person let us in, GNOME tells nothing, and the X server still tells about its own windows.
+    if said.is_empty() || said == TOLD_NOTHING { x.grain = 1.0; return ToldDesk {} }
+    let desk = std.json.decode<ToldDesk>(said) catch { std.json.Bad { .. } => fail WireFault { code: "bad_answer", message: TELLER_ODD } }
+    x.grain = if desk.grain > 0.0 { desk.grain } else { x.seat.grain_of_kde(desk.screens) }
+    desk.grow(x.grain)
+    x.told.clear()
+    for w in desk.windows { x.told.insert(w.number(), w.id.clone()) }
+    desk
+}
+
+/// How many pixels of the X server a point of the desktop has. On a dense display KWin counts in points and gives the X server the pixels of
+/// the densest one, for all displays. The person can switch that off with "Legacy applications: scaled by the system".
+priv fn LinuxSeat.grain_of_kde(s: LinuxSeat, screens: Vec<ToldScreen>) -> f64 needs { std.sys.Fs } {
+    let most = 0.0f64
+    for one in screens { most = std.f64.max(most, one.scale) }
+    if most == 1.0 || most <= 0.0 { return 1.0 }
+    for folder in s.settings { if setting_in(std.sys.Fs.read_text("$folder/kdeglobals") ?? "", "KScreen", "XwaylandClientsScale") is .Some(word) { return if word == "false" { 1.0 } else { most } } }
+    most
+}
+
+/// The value of a key in a group of a file of settings.
+pub fn setting_in(text: str, group: str, key: str) -> Option<str> {
+    let here = false
+    for line in text.split("\n") {
+        let one = line.trim()
+        if one.starts_with("[") { here = one == "[$group]"; continue }
+        let at = one.find("=") ?? continue
+        if here && one[0..at].trim() == key { return .Some(one[at + 1..one.len()].trim()) }
+    }
+    .None
+}
+
+/// Fails when the desktop takes a press with these modifiers for itself, to move the window. A person cannot give it to the app either.
+pub fn XWire.refuse_grip(mut x: XWire, flags: u64) needs { Wires } fails { WireFault } {
+    if flags == 0 { return }
+    if x.seat.is_plain() {
+        x.on_land()?
+        // COSMIC moves a window with Super and the left button, and sizes it with the right one. No setting changes that.
+        if x.is_cosmic() && grip_takes("Super", flags, false) { fail WireFault { code: "compositor_refused", message: GRIP_TAKES } }
+        return
+    }
+    if !x.seat.is_told() { return }
+    let grip = if x.seat.teller == TELLER_KDE { "Meta" } else { x.told_desk([])?.grip }
+    if x.seat.teller == TELLER_KDE { for folder in x.seat.settings { if setting_in(std.sys.Fs.read_text("$folder/kwinrc") ?? "", "MouseBindings", "CommandAllKey") is .Some(word) { grip = word; break } } }
+    if grip_takes(grip, flags, x.seat.teller == TELLER_KDE) { fail WireFault { code: "compositor_refused", message: GRIP_TAKES } }
+}
+
+/// Whether the key that the setting names is among the modifiers, or alone there with `exact`: KDE leaves a press with more keys to the app.
+pub fn grip_takes(grip: str, flags: u64, exact: bool) -> bool {
+    let key = match std.text.lower(grip.replace("<", "").replace(">", "")) { "super" | "meta" | "mod4" => KEY_CMD, "alt" | "mod1" => KEY_OPTION, _ => 0u64 }
+    key != 0 && (if exact { flags == key } else { (flags & key) != 0 })
+}
+
+pub const GRIP_TAKES: str = "The desktop takes a click or a drag with this modifier for itself, to move the window, so it never gets to the app. Nothing was pressed."
+
+/// Turns all places into pixels.
+priv fn ToldDesk.grow(mut d: ToldDesk, grain: f64) {
+    for w in mut d.windows { if w.dots > 0.0 { w.grain = grain / w.dots } }
+    if grain == 1.0 { return }
+    for w in mut d.windows { w.place = grown(w.place, grain); w.frame = grown(w.frame, grain); w.picture = grown(w.picture, grain) }
+    for s in mut d.screens { s.place = grown(s.place, grain) }
+    d.pointer = grown(d.pointer, grain)
+}
+
+priv fn grown(v: Vec<f64>, grain: f64) -> Vec<f64> { [one * grain for one in v] }
+
+/// The same as `told_desk` found it, for whoever has a place and no answer yet.
+pub fn XWire.told_points(mut x: XWire) -> f64 needs { Wires } fails { WireFault } {
+    if x.grain == 0.0 { let _ = x.told_desk([])? }
+    x.grain
+}
+
+/// Asks the teller one thing. `about` is JSON.
+pub fn XWire.ask_teller(mut x: XWire, what: str, about: str) -> str needs { Wires } fails { WireFault } {
+    if x.seat.teller == TELLER_KDE { x.helper.ask_kwin(x.seat.runtime, what, about, "", "")? } else { x.helper.ask_shell(what, about)? }
+}
+
+/// Gives the teller an order about one window. A window that is gone is an error.
+pub fn XWire.order_teller(mut x: XWire, id: u32, what: str, more: str) needs { Wires } fails { WireFault } {
+    let name = match x.told.get_cloned(id) { .Some(known) => known, .None => x.on_told(id)?.id.clone() }
+    let said = x.ask_teller(what, "{\"id\":${std.json.encode(name)}$more}")?
+    if said != "true" { fail WireFault { code: "window_not_found", message: "The window is closed." } }
+}
+
+/// What the teller says about one window.
+pub fn XWire.on_told(mut x: XWire, id: u32) -> ToldWindow needs { Wires } fails { WireFault } {
+    let ids: Vec<u32> = if is_land(id) { [] } else { [id] }
+    if x.told_desk(ids)?.windows.find({ w => w.number() == id }) is .Some(w) { return w.clone() }
+    // A kept answer does not know a window that came after it, so the desktop itself has the last word.
+    if !x.scene.is_empty() {
+        x.scene = ""
+        if x.told_desk(ids)?.windows.find({ w => w.number() == id }) is .Some(w) { return w.clone() }
+    }
+    fail WireFault { code: "window_not_found", message: "The window is closed." }
+}
+
+pub fn ToldWindow.number(w: ToldWindow) -> u32 { if w.x11 != 0 { w.x11 } else { land_number(w.id) } }
+
+pub fn told_rect(v: Vec<f64>) -> Rect { if v.len() == 4 { Rect { x: v[0], y: v[1], width: v[2], height: v[3] } } else { Rect.zero() } }
+
+/// How wide the edge between two lines is. Never below nothing.
+priv fn told_edge(from: f64, to: f64) -> u32 { std.num.max((to - from).round().to_i64(), 0).to_u32() }
+
+/// A window of Wayland in the words of X11.
+pub fn ToldWindow.told(w: ToldWindow) -> XWindow {
+    let id = w.number()
+    let (place, frame, picture) = (told_rect(w.place), told_rect(w.frame), told_rect(w.picture))
+    let states: Vec<str> = []
+    if !w.shown { states.push("hidden") }
+    if w.full { states.push("fullscreen") }
+    if w.wide { states.push("maximized_vert"); states.push("maximized_horz") }
+    if w.active { states.push("active") }
+    XWindow {
+        id, top: id, path: [id], title: w.title.clone(), class: w.app.clone(), instance: if w.name.is_empty() { w.app.clone() } else { w.name.clone() }, pid: w.pid,
+        x: place.x.round().to_i64(), y: place.y.round().to_i64(), width: place.width.round().to_i64(), height: place.height.round().to_i64(),
+        inset_x: told_edge(picture.x, place.x).to_i64(), inset_y: told_edge(picture.y, place.y).to_i64(), full_width: std.num.max(picture.width, place.width).round().to_i64(), full_height: std.num.max(picture.height, place.height).round().to_i64(),
+        edges: [told_edge(frame.x, place.x), told_edge(place.x + place.width, frame.x + frame.width), told_edge(frame.y, place.y), told_edge(place.y + place.height, frame.y + frame.height)],
+        desktop: w.desktop, shown: w.shown, states, kinds: [w.kind.clone()], over: if w.over.is_empty() { 0 } else { land_number(w.over) }, grain: w.grain,
+    }
+}
+
+/// Whether it opens and closes by itself: a menu, a tooltip or a note. No list of windows has these.
+priv fn ToldWindow.floats(w: ToldWindow) -> bool { w.kind == "popup_menu" || w.kind == "tooltip" || w.kind == "notification" }
+
+/// All windows from the back to the front: those of X11 with what the X server says, and those of Wayland with what the teller says.
+/// `loose` adds the menus and notes of Wayland.
+pub fn XWire.among_told(mut x: XWire, own: Vec<XWindow>, loose: bool) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    join_told(x.told_desk([w.id for w in own])?, own, loose)
+}
+
+priv fn join_told(desk: ToldDesk, own: Vec<XWindow>, loose: bool) -> Vec<XWindow> {
+    // A window that the desktop does not know yet, or not any more, lies behind the others. KWin has some of one point for itself.
+    let out = own.filter({ w => w.width > 1 && w.height > 1 && !desk.windows.any({ s => s.x11 == w.id }) })
+    for s in desk.windows {
+        if s.x11 != 0 { out.push(own[own.find_index({ w => w.id == s.x11 }) ?? continue].clone()); continue }
+        if loose || !s.floats() { out.push(s.told()) }
+    }
+    out
+}
+
+/// The window with the person's keyboard and all windows, from one answer. `alone` says that no window of X11 matters now.
+pub fn XWire.scene_of_told(mut x: XWire, alone: bool) -> (u32, Vec<XWindow>) needs { Wires } fails { WireFault } {
+    let own: Vec<XWindow> = if alone { [] } else { x.listed_by_manager()? }
+    let desk = x.told_desk([w.id for w in own])?
+    let front = match desk.windows.find({ w => w.active && !w.floats() }) { .Some(w) => if w.x11 == 1 { x.front()? } else { w.number() }, .None => x.front()? }
+    (front, join_told(desk, own, false))
+}
+
+/// The window with the person's keyboard, or 0. `known` is what the X server says. While a window of Wayland has the keyboard, KDE names none
+/// there, and GNOME a window of its own that nobody sees.
+pub fn XWire.front_of_told(mut x: XWire, known: u32) -> u32 needs { Wires } fails { WireFault } {
+    if known != 0 && x.seat.teller == TELLER_KDE { return known }
+    match x.told_desk([])?.windows.find({ w => w.active && !w.floats() }) { .Some(w) => if w.x11 == 1 { known } else { w.number() }, .None => 0 }
+}
+
+/// The windows with their places and the one with the keyboard, as one text that changes with them.
+pub fn XWire.look_of_told(mut x: XWire) -> str needs { Wires } fails { WireFault } {
+    std.text.join(["${if w.active { "+" } else { "" }}${w.id} ${std.text.join(["$v" for v in w.frame], " ")}" for w in x.told_desk([])?.windows if w.shown], ",")
+}
+
+/// Gives a window of Wayland a place and a size, and says what it has then. The place counts for the inside, as in list_windows.
+pub fn XWire.push_told(mut x: XWire, w: XWindow, want: Rect) -> Rect needs { Wires } fails { WireFault } {
+    let one = x.on_told(w.id)?
+    let place = told_rect(one.place)
+    if !one.moves { fail WireFault { code: "window_not_movable", message: "The desktop does not let window ${w.id} move." } }
+    if !one.sizes && !one.wide && !same_size(place, want) { fail WireFault { code: "window_not_resizable", message: "The app keeps window ${w.id} at the size ${w.width} by ${w.height}. The window is as it was." } }
+    x.order_teller(w.id, "push", one.push_order(want, x.grain))?
+    let until = std.sys.Clock.now() + FRAME_WAIT_NS
+    let (got, same) = (place, 0u64)
+    loop {
+        std.sys.Clock.sleep(std.time.millis(30))
+        let seen = x.on_told(w.id)?
+        let now = told_rect(seen.place)
+        if same_frame(now, want) { return now }
+        same = if same_frame(now, got) { same + 1 } else { 0 }
+        got = now
+        if same >= 12 || std.sys.Clock.now() > until { return got }
+        // A window that stops being maximized gets its old size and the edges of its title bar a moment later.
+        if same == 5 { x.order_teller(w.id, "push", seen.push_order(want, x.grain))? }
+    }
+}
+
+/// The desktop places the frame, so what the title bar adds now comes on top. It counts in points.
+pub fn ToldWindow.push_order(w: ToldWindow, want: Rect, grain: f64) -> str {
+    let (place, frame) = (told_rect(w.place), told_rect(w.frame))
+    let all = grown([want.x + frame.x - place.x, want.y + frame.y - place.y, want.width + frame.width - place.width, want.height + frame.height - place.height], 1.0 / grain)
+    ",\"place\":[${std.text.join(["$v" for v in all], ",")}]"
+}
+
+/// The windows in front of this one that show, with their frames.
+pub fn XWire.covers_on_told(mut x: XWire, w: XWindow) -> Vec<Rect> needs { Wires } fails { WireFault } {
+    let all = x.on_screen()?
+    let at = all.find_index({ one => one.id == w.id }) ?? return []
+    [one.seen_place() for one in all[at + 1..all.len()] if !one.is_glass()]
+}

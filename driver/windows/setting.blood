@@ -1,0 +1,602 @@
+namespace drive
+
+// Gives a control on Windows a new value, and reads it back. The controls of Windows itself (Win32, WinForms, MFC) take it through their
+// own messages, because their app hears nothing of a value that UI Automation gives them. All others take it through UI Automation. That a
+// combo box needs a word to its parent follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-windows/src/tools/set_value.rs).
+
+/// How long a control may take to show its new value, in milliseconds, and a page.
+const WIN_TAKES: u64 = 700
+const WIN_PAGE_TAKES: u64 = 2000
+/// How long one message may wait for the app. An app that shows a dialog for a value answers late, and has the value.
+const WIN_MESSAGE_MS: u32 = 2000
+
+/// One new value on its way to one control. `n` is the control of this moment, and `w` its own window, or 0.
+/// `stays` as in `Caller`.
+struct WinSetting { s: Setting, k: WinKit, n: WinNode, w: u64, class: str, stays: bool }
+
+/// Which way a control of Windows takes a value.
+@derive(Copy, Eq)
+pub enum WinValue { State, Number, Track, Choice, OldChoice, Date, Text, OldText, Other }
+
+/// Sorts a control by its kind, by the class of its window and by what it offers.
+pub fn win_value(n: WinNode, class: str) -> WinValue {
+    if is_old_combo(class) { return .OldChoice }
+    if class.contains("SysDateTimePick32") || class.contains("SysMonthCal32") { return .Date }
+    if std.text.lower(class).contains("msctls_trackbar") { return .Track }
+    if is_old_field(class) { return .OldText }
+    if n.able.contains("toggle") || n.kind == "RadioButton" { return .State }
+    if n.kind == "ComboBox" { return .Choice }
+    // A field of a web page can have a value that is a text and a number.
+    if !n.most.is_empty() && n.kind != "Edit" && n.able.contains("set_value") { return .Number }
+    if n.able.contains("set_value") { return .Text }
+    .Other
+}
+
+/// The combo box of Windows itself, also under the name that WinForms gives it. The extended one holds a plain one inside, and the list
+/// that drops down has a class of its own.
+pub fn is_old_combo(class: str) -> bool { let c = std.text.lower(class); c.contains("combobox") && !c.contains("comboboxex") }
+
+/// The field of Windows itself, its rich brother, and both under the names of WinForms.
+pub fn is_old_field(class: str) -> bool { let c = std.text.lower(class); c == "edit" || c.contains(".edit.") || c.starts_with("richedit") || c.contains(".richedit") }
+
+pub fn Setting.on_windows(s: Setting, d: Desk, c: Caller) -> Done needs { World } fails { Refused } {
+    let k = WinKit.open()
+    defer { k.close() }
+    let el = k.again(s.el)
+    if el == 0 { fail s.is_gone() }
+    defer { com_drop(el) }
+    let n = win_node(el, 0)
+    let own = element_fact(el, 30020, false).whole(0)
+    let w = WinSetting { s: s.clone(), k, n, w: if own > 0 { own.to_u64() } else { 0 }, class: if own > 0 { pane_class(own.to_u64()) } else { "" }, stays: c.stays }
+    if !w.n.enabled || (w.w != 0 && Win.enabled(w.w) == 0) { fail s.is_off() }
+    let way = win_value(w.n, w.class)
+    // The number of WinForms is a field with two buttons.
+    let field = if w.n.kind == "Spinner" && w.w != 0 { old_field_in(w.w) } else { 0u64 }
+    if way != .Text && way != .OldText && field == 0 { d.lead(s.t, .Click, RING_MS, 0.0) }
+    if field != 0 { return w.number_field(d, field)? }
+    // A page of Chromium shows a date as one small field for each of its parts, and takes no date as a whole.
+    if way == .Text && pane_class(s.t.id.to_u64()).starts_with("Chrome_WidgetWin_") {
+        let small = small_fields(k, el)
+        defer { for one in small.clone() { com_drop(one.el) } }
+        if !small.is_empty() { return w.parts(d, c, small)? }
+    }
+    match way {
+        .State => w.state(d)?
+        .Number => w.number(d)?
+        .Track => w.track(d)?
+        .Choice => w.choose(d)?
+        .OldChoice => w.choose_old(d)?
+        .Date => w.date(d)?
+        .Text => w.text(d)?
+        .OldText => w.text_old(d, w.w)?
+        .Other => { fail s.nothing_to_set() }
+    }
+}
+
+/// Changes something in a turn of its own. The next step must follow, so only the first one checks the tree.
+priv fn WinSetting.send(mut w: WinSetting, d: Desk, f: () -> bool) -> bool needs { World } fails { Refused } {
+    let t = w.s.t.clone()
+    w.s.t = t.under_way()
+    d.quiet_turn(t, false, f)?.answer
+}
+
+/// Asks a window that belongs to Windows itself. Nothing when it did not answer in time.
+pub fn ask_old(w: u64, what: u32, a: u64, b: u64) -> Option<i64> needs { Win } {
+    let answer: u64 = 0
+    // SMTO_ABORTIFHUNG
+    if Win.ask(w, what, a, b, 2, WIN_MESSAGE_MS, mut answer) == 0 { .None } else { .Some(answer.to_i64()) }
+}
+
+// Something that is on or off.
+
+/// 0 for off, 1 for on and 2 for mixed, or -1 when the control does not say it.
+priv fn WinSetting.state_now(w: WinSetting) -> i64 needs { Panes } {
+    let el = w.s.el
+    if w.n.able.contains("toggle") { return element_fact(el, 30086, true).whole(-1) }
+    element_fact(el, 30079, true).whole(-1)
+}
+
+priv fn WinSetting.state(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let goal = w.s.wanted_switch()?
+    let first = w.state_now()
+    if first == goal.to_i64() { return w.s.same("it is ${state_word("$first")}") }
+    let toggles = w.n.able.contains("toggle")
+    if !toggles && goal != 1 { fail w.s.stays_on() }
+    let way = element_way(w.s.el, if toggles { .Toggle } else { .Choose })
+    if way == 0 { fail w.s.nothing_to_set() }
+    defer { com_drop(way) }
+    let pane = w.w
+    let quick = !toggles && pane != 0 && is_forms_button(w.class)
+    let now = first
+    for _ in 0..3u64 {
+        let old = now
+        let why: i32 = 0
+        // A radio button of Windows Forms is chosen by a click alone: the choice of UI Automation passes it by.
+        let _ = w.send(d, { => if quick { let _ = Win.post(pane, 0xF5, 0, 0); let _ = drained(pane, 1) } else { why = WinCall.plain(slot(way, 3), way) }; true })?
+        if why < 0 && !is_late(why) { fail Refused { reply: refuse("press_refused", "${w.s.who} refused the press.", "Click its position with x and y.") } }
+        let _ = comes_true(WIN_TAKES * 1_000_000, 15) { now = w.state_now(); now != old }
+        if now == goal.to_i64() { return w.s.done(.Confirmed, "it is ${state_word("$now")} now, and was ${state_word("$first")}", "committed") }
+        if now == old { break }
+    }
+    w.s.stuck(goal, "$first", "$now")
+}
+
+/// Whether UI Automation gave up to wait for the app, which can still do the work: it shows a dialog, for example.
+pub fn is_late(why: i32) -> bool { why.to_u32() == 0x8013_1505 }
+
+// A number with a range.
+
+priv fn real_of(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+priv fn WinSetting.number(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let el = w.s.el
+    let (least, most) = (real_of(w.n.least), real_of(w.n.most))
+    let first = element_fact(el, 30047, true).real() ?? 0.0
+    let goal = w.s.wanted_place(least, most)?
+    let width = if most > least { most - least } else { 1.0 }
+    if same_number(first, goal, width) { return w.s.same("it is ${number(first)}") }
+    let way = element_way(el, .Range)
+    if way == 0 { fail w.s.nothing_to_set() }
+    defer { com_drop(way) }
+    let _ = w.send(d, { => WinCall.put_real(slot(way, 3), way, goal) >= 0 })?
+    let now = first
+    let _ = comes_true(WIN_TAKES * 1_000_000, 15) { now = element_fact(el, 30047, true).real() ?? first; same_number(now, goal, width) }
+    w.s.placed(first, now, goal, width)
+}
+
+/// Moves the slider of Windows itself. The messages are those of TBM_GETPOS, TBM_GETRANGEMIN, TBM_GETRANGEMAX and TBM_SETPOS. An app hears
+/// of a new place from the words of its scroll message alone, first with the place and then with the end of the work.
+priv fn WinSetting.track(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let at = w.w
+    let (least, most) = (track_fact(at, 0x401), track_fact(at, 0x402))
+    let turned = is_turned(at)
+    let first = track_place(at)
+    let goal = w.s.wanted_place(least, most)?
+    let width = if most > least { most - least } else { 1.0 }
+    if same_number(first, goal, width) { return w.s.same("it is ${number(first)}") }
+    let step = (if turned { least + most - goal } else { goal }).round().to_i64()
+    // TBS_VERT
+    let scroll: u32 = if Win.long(at, -16) & 2 != 0 { 0x115 } else { 0x114 }
+    let parent = Win.above(at, 1)
+    let _ = w.send(d, { =>
+        let took = ask_old(at, 0x405, 1, (step & 0xFFFF_FFFF).to_u64()).is_some()
+        // The words carry only 16 bits of the place. An app that needs more asks the slider.
+        for word in [4u64 | ((step & 0xFFFF).to_u64() << 16), 8] { let _ = ask_old(parent, scroll, word, at) }
+        took
+    })?
+    let now = track_place(at)
+    w.s.placed(first, now, goal, width)
+}
+
+/// One number of a slider: 0x400 for its place, 0x401 for the lowest one and 0x402 for the highest one.
+pub fn track_fact(w: u64, what: u32) -> f64 needs { Win } { small_number((ask_old(w, what, 0, 0) ?? 0).to_u64() & 0xFFFF_FFFF).to_f64() }
+
+/// Whether an app counts a slider from the other end than Windows. Windows counts an upright slider from the top, and Windows Forms from the bottom.
+priv fn is_turned(w: u64) -> bool needs { Win } { Win.long(w, -16) & 2 != 0 && pane_class(w).starts_with("WindowsForms") }
+
+/// The place of a slider in the count of its app.
+pub fn track_place(w: u64) -> f64 needs { Win } {
+    let at = track_fact(w, 0x400)
+    if is_turned(w) { track_fact(w, 0x401) + track_fact(w, 0x402) - at } else { at }
+}
+
+// A list that drops down.
+
+/// The reply when no item was chosen.
+priv fn WinSetting.no_choice(w: WinSetting, titles: Vec<str>, old: str) -> Refused {
+    if w.s.value.trim().is_empty() { return Refused { reply: w.s.wrong("needs the title of an item.", "Send the title, such as \"$old\".") } }
+    Refused { reply: w.s.no_item(titles, end_of_try("", "")) }
+}
+
+/// Reads one text of a control of Windows itself, after its length: `long` and `take` are the two messages.
+pub fn old_text(w: u64, long: u32, take: u32, which: u64) -> Option<str> needs { Win } {
+    let n = ask_old(w, long, which, 0) ?? return .None
+    if n < 0 { return .None }
+    let units: Vec<u16> = Vec.filled(n.to_u64() + 2, 0u16)
+    let answer: u64 = 0
+    // WM_GETTEXT wants the room, and an item its number.
+    if Win.ask_text(w, take, if take == 0xD { n.to_u64() + 1 } else { which }, mut units, 2, WIN_MESSAGE_MS, mut answer) == 0 { return .None }
+    .Some(narrow_to_end(units))
+}
+
+/// The items and the choice of a combo box of Windows itself. The messages are CB_GETCOUNT, CB_GETLBTEXTLEN, CB_GETLBTEXT and CB_GETCURSEL.
+priv fn combo_items(w: u64) -> Vec<str> needs { Win } {
+    let n = ask_old(w, 0x146, 0, 0) ?? 0
+    [old_text(w, 0x149, 0x148, i.to_u64()) ?? "" for i in 0..std.num.min(std.num.max(n, 0), 5000)]
+}
+priv fn combo_choice(w: u64) -> i64 needs { Win } { small_number((ask_old(w, 0x147, 0, 0) ?? 0xFFFF_FFFF).to_u64() & 0xFFFF_FFFF) }
+
+priv fn WinSetting.choose_old(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let box = w.w
+    let style = Win.long(box, -16)
+    // A list that the app draws itself, without texts in it, gives numbers and no titles.
+    if style & 0x30 != 0 && style & 0x200 == 0 { return w.choose(d)? }
+    let items = combo_items(box)
+    let was = combo_choice(box)
+    let field = if style & 3 != 3 { old_field_in(box) } else { 0u64 }
+    let old = if field != 0 { old_text(box, 0xE, 0xD, 0) ?? "" } else if was >= 0 && was.to_u64() < items.len() { items[was.to_u64()].clone() } else { "" }
+    let at = items.find_index({ i => same_title(i, w.s.value) }) ?? {
+        // A list with a field takes any text.
+        if field != 0 { return w.text_old(d, field)? }
+        fail w.no_choice(items, old)
+    }
+    if same_title(old, items[at]) && was == at.to_i64() { return w.s.same("${quoted(old)} is selected") }
+    let parent = Win.above(box, 1)
+    let number = (Win.number_in(box).to_i64() & 0xFFFF).to_u64()
+    let _ = w.send(d, { =>
+        // CB_SETCURSEL changes the list and tells nobody. The box itself would tell its parent, so these words come from us, in the order
+        // of the box: CBN_SELENDOK, then CBN_SELCHANGE. They go as mail, because an app that shows a dialog now answers no question.
+        let took = ask_old(box, 0x14E, at, 0).is_some()
+        for word in [9u64, 1] { let _ = Win.post(parent, 0x111, number | (word << 16), box) }
+        took
+    })?
+    let _ = pane_answers(box, WIN_TAKES)
+    let now = combo_choice(box)
+    if now == at.to_i64() { return chosen_done(w.s, items[at]) }
+    let shown = if now >= 0 && now.to_u64() < items.len() { items[now.to_u64()].clone() } else { "" }
+    fail Refused { reply: refuse("write_not_applied", "${w.s.who} did not take the item ${quoted(items[at])}. ${end_of_try(old, shown)}", "Click it, read the window, and click the item in the list that opens.") }
+}
+
+/// The items inside a list of UI Automation, each for the caller to let go.
+priv fn WinKit.items_in(k: WinKit, el: u64, until: u64) -> Vec<u64> needs { Panes, std.sys.Clock } {
+    let out: Vec<u64> = []
+    let rest = k.below(el) ?? []
+    rest.reverse()
+    while !rest.is_empty() {
+        let one = rest.pop() ?? break
+        let kind = win_kind(element_fact(one, 30003, false).whole(0))
+        if (kind == "ListItem" || kind == "MenuItem" || kind == "DataItem") && !element_text(one, 30005, false).trim().is_empty() { out.push(one); continue }
+        if std.sys.Clock.now() < until && kind != "Edit" && kind != "Button" { let more = k.below(one) ?? []; more.reverse(); for m in more { rest.push(m) } }
+        com_drop(one)
+    }
+    out
+}
+
+/// What a list shows as its choice: its own text, or the item with the mark.
+priv fn WinSetting.shown_choice(w: WinSetting, items: Vec<u64>) -> str needs { Panes } {
+    let told = element_text(w.s.el, 30045, true)
+    if !told.trim().is_empty() { return told }
+    for one in items { if element_flag(one, 30079, true) { return element_text(one, 30005, true) } }
+    ""
+}
+
+/// Chooses an item through UI Automation. Some kits make the items only while the list is open. Then it opens for this moment, without the
+/// front, and closes again.
+priv fn WinSetting.choose(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let (el, k) = (w.s.el, w.k)
+    let open = element_way(el, .Open)
+    let opened = false
+    defer { com_drop(open) }
+    let items = k.items_in(el, std.sys.Clock.now() + 2_000_000_000)
+    if items.is_empty() && open != 0 && element_fact(el, 30070, true).whole(3) == 0 {
+        opened = w.send(d, { => WinCall.plain(slot(open, 3), open) >= 0 })?
+        let _ = comes_true(WIN_TAKES * 1_000_000, 40) { for one in items { com_drop(one) }; items = k.items_in(el, std.sys.Clock.now() + 2_000_000_000); !items.is_empty() }
+    }
+    let old = w.shown_choice(items)
+    let done = try { w.choose_in(d, items, old, opened)? }
+    // The list goes back to how it was, also after a refusal.
+    let stuck = opened && element_fact(el, 30070, true).whole(0) != 0 && !(w.send(d, { => WinCall.plain(slot(open, 4), open) >= 0 }) ?? false)
+    for one in items { com_drop(one) }
+    match done {
+        .Ok { value } => { let out = value.clone(); if stuck { add_sentence(mut out.hint, "The list of the control is still open. Close it with press_key and escape.") }; out }
+        .Err { error } => fail error
+    }
+}
+
+priv fn WinSetting.choose_in(mut w: WinSetting, d: Desk, items: Vec<u64>, old: str, opened: bool) -> Done needs { World } fails { Refused } {
+    let titles = [element_text(one, 30005, false) for one in items]
+    let at = titles.find_index({ t => same_title(t, w.s.value) }) ?? {
+        if w.n.able.contains("set_value") { return w.text(d)? }
+        fail w.no_choice(titles, old)
+    }
+    if same_title(old, titles[at]) { return w.s.same("${quoted(old)} is selected") }
+    let item = items[at]
+    if !element_flag(item, 30010, true) { fail Refused { reply: w.s.item_is_off(titles[at], end_of_try("", "")) } }
+    let way = element_way(item, .Choose)
+    let press = if way == 0 { element_way(item, .Press) } else { 0u64 }
+    if way == 0 && press == 0 { fail Refused { reply: refuse("write_not_applied", "The item ${quoted(titles[at])} of ${w.s.who} offers no choice to UI Automation. ${end_of_try("", "")}", "Click the list, read the window, and click the item.") } }
+    let kind = win_kind(element_fact(item, 30003, false).whole(0))
+    defer { com_drop(way); com_drop(press) }
+    let _ = w.send(d, { => if press != 0 { WinCall.plain(slot(press, 3), press) >= 0 } else { System.kit().choose_entry(item, kind) >= 0 } })?
+    let now = old.clone()
+    let _ = comes_true(WIN_TAKES * 1_000_000, 20) { now = w.shown_choice(items); same_title(now, titles[at]) }
+    if same_title(now, titles[at]) { return chosen_done(w.s, now) }
+    // The items of a list that closed are gone, and some kits then tell nothing.
+    if now.is_empty() && opened { return Done { hint: "The list does not tell its choice. Read the window.", ..w.s.done(.Unverifiable, "", "unproven") } }
+    fail Refused { reply: refuse("write_not_applied", "${w.s.who} did not take the item ${quoted(titles[at])}. ${end_of_try(old, now)}", "Click it, read the window, and click the item in the list that opens.") }
+}
+
+// Texts.
+
+/// The first field of Windows itself inside of another window, or 0.
+priv fn old_field_in(w: u64) -> u64 needs { Win } {
+    let one = Win.beside(w, 5)
+    for _ in 0..50u64 {
+        if one == 0 || is_old_field(pane_class(one)) { break }
+        one = Win.beside(one, 2)
+    }
+    one
+}
+
+/// The window with the keyboard in the thread of a window, or 0. The thread has one also while another app is in front.
+priv fn focus_beside(w: u64) -> u64 needs { Win } {
+    let pid: u32 = 0
+    // The struct GUITHREADINFO, which begins with its size.
+    let facts: Vec<u8> = Vec.filled(72, 0u8)
+    facts[0] = 72
+    if Win.thread(Win.owner(w, mut pid), mut facts) == 0 { 0 } else { bytes_number(facts, 16, 8) }
+}
+
+const DRAFT_ON_WINDOWS: str = "The app shows the text. When it takes a text over only after the keyboard leaves the field, press tab there with press_key."
+
+/// Replaces the text of a field of Windows itself as a person does: the keyboard goes to the field, the new text takes the place of all of
+/// the old one, and Tab ends the work in a field of one line. All of it is messages to this window, so the person's keyboard stays.
+priv fn WinSetting.text_old(mut w: WinSetting, d: Desk, field: u64) -> Done needs { World } fails { Refused } {
+    let style = Win.long(field, -16)
+    // ES_READONLY, ES_MULTILINE and ES_PASSWORD
+    if style & 0x800 != 0 { fail w.s.nothing_to_set() }
+    let several = w.s.value.contains("\n") || w.s.value.contains("\r") || w.s.value.contains("\t")
+    let multi = style & 4 != 0
+    if several && !multi { fail w.s.one_line() }
+    let secret = style & 0x20 != 0 || w.n.password
+    d.lead(w.s.t, .Text, 300.0, 0.0)
+    let before = if secret { Option<str>.None } else { field_text(field) }
+    let units = wide(w.s.value.replace("\r\n", "\n").replace("\n", "\r\n"))
+    let keyed = false
+    let took = w.send(d, { =>
+        // A press at its corner gives the field the keyboard of its own thread. The front and the pointer do not move with it.
+        if focus_beside(field) != field { let _ = Win.post(field, 0x201, 1, 0x2_0002); let _ = Win.post(field, 0x202, 0, 0x2_0002) }
+        // Mail waits behind the messages that somebody sends, so only the answer of the thread shows that it came.
+        keyed = comes_true(600_000_000, 10) { focus_beside(field) == field }
+        let answer: u64 = 0
+        // EM_SETSEL over all, and EM_REPLACESEL, which the app hears as a change and which a person can undo.
+        let all = ask_old(field, 0xB1, 0, 0xFFFF_FFFF_FFFF_FFFF).is_some()
+        all && Win.say_text(field, 0xC2, 1, units, 2, WIN_MESSAGE_MS * 5, mut answer) != 0
+    })?
+    if !took { return Done { hint: "The app did not answer in time, so it can take the text later. Read the window before you send it again.", ..w.s.done(.Unverifiable, "", "unproven") } }
+    let ends = !multi && keyed && !w.stays
+    let moved = false
+    if ends {
+        // Tab, down and up, with its place on the keyboard.
+        let _ = w.send(d, { => Win.post(field, 0x100, 9, 0x000F_0001) != 0 && Win.post(field, 0x101, 9, 0xC00F_0001) != 0 })?
+        moved = comes_true(600_000_000, 15) { focus_beside(field) != field }
+    }
+    let e = TextEnd { effect: .Unverifiable, route: .Accessibility, before, now: .None, says: "", secret, ends, moved, draft: DRAFT_ON_WINDOWS }
+    if secret { return w.s.written(e) }
+    e.now = field_text(field)
+    e.says = text_words(e.now)
+    w.s.written(e)
+}
+
+/// The text of a field of Windows itself: WM_GETTEXTLENGTH and WM_GETTEXT.
+priv fn field_text(field: u64) -> Option<str> needs { Win } { match old_text(field, 0xE, 0xD, 0) { .Some(t) => .Some(t.replace("\r\n", "\n")), .None => .None } }
+
+/// The field with two buttons of WinForms. Its range counts when it tells one.
+priv fn WinSetting.number_field(mut w: WinSetting, d: Desk, field: u64) -> Done needs { World } fails { Refused } {
+    if !w.n.most.is_empty() { let _ = w.s.wanted_place(real_of(w.n.least), real_of(w.n.most))? }
+    w.text_old(d, field)?
+}
+
+/// Replaces a text through UI Automation, which has no caret and no keyboard.
+priv fn WinSetting.text(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let el = w.s.el
+    let way = element_way(el, .Value)
+    if way == 0 { fail w.s.nothing_to_set() }
+    defer { com_drop(way) }
+    let secret = w.n.password
+    let class = pane_class(w.s.t.id.to_u64())
+    let web = class.starts_with("Chrome_WidgetWin_")
+    d.lead(w.s.t, .Text, 300.0, 0.0)
+    let before = if secret { Option<str>.None } else { Option.Some(element_text(el, 30045, true)) }
+    let units = wide(w.s.value)
+    let given = WinCom.new_text(units, (units.len() - 1).to_u32())
+    let why: i32 = 0
+    let sent = try { w.send(d, { => why = WinCall.put_long(slot(way, 3), way, given); true })? }
+    WinCom.free_text(given)
+    if sent is .Err(no) { fail no.clone() }
+    if why < 0 && !is_late(why) { fail Refused { reply: refuse("write_not_applied", "${w.s.who} refused the value.", "Click it, and type the text with type_text.") } }
+    let e = TextEnd { effect: .Unverifiable, route: .Accessibility, before: before.clone(), now: .None, says: "", web, secret, ends: false, draft: DRAFT_ON_WINDOWS }
+    if secret { return w.s.written(e) }
+    let value = w.s.value.clone()
+    // A page shows its text a while after the change.
+    let _ = comes_true((if web { WIN_PAGE_TAKES } else { WIN_TAKES }) * 1_000_000, 25) { e.now = .Some(element_text(el, 30045, true)); fit_of(before, e.now, value) == .Whole }
+    // An editor in a page shows several spaces as one, unless all but one are of the kind that stays.
+    let kept = kept_spaces(value)
+    if web && kept != value && fit_of(before, e.now, value) != .Whole {
+        let more = wide(kept)
+        let again = WinCom.new_text(more, (more.len() - 1).to_u32())
+        let sent = try { w.send(d, { => WinCall.put_long(slot(way, 3), way, again) >= 0 })? }
+        WinCom.free_text(again)
+        if sent is .Err(no) { fail no.clone() }
+        let _ = comes_true(WIN_PAGE_TAKES * 1_000_000, 25) { e.now = .Some(element_text(el, 30045, true)); fit_of(before, e.now, value) == .Whole }
+    }
+    e.says = text_words(e.now)
+    let done = w.s.written(e)
+    if done.effect == .Partial && names_day(e.now ?? "", value) { done.effect = .Confirmed; done.hint = "The app shows the date in its own form." }
+    // Nobody knows whether this kit waits for the end of the work in the field.
+    if done.committed == "not_committed" { done.committed = "unproven" }
+    done
+}
+
+/// Whether a text is the wanted day in the form of another language, such as 5/20/2026 12:00:00 AM. 5/9/2026 can be two days, and is none.
+pub fn names_day(text: str, value: str) -> bool {
+    let wish = wanted_date(value) ?? return false
+    if wish.time.is_some() { return false }
+    let (year, month, day) = wish.day ?? return false
+    if day <= 12 && day != month { return false }
+    let found: Vec<i32> = [-1]
+    for c in text.chars() {
+        let last = found.len() - 1
+        if c >= '0' && c <= '9' && found[last] < 100_000 { found[last] = std.num.max(found[last], 0) * 10 + (c - '0').to_i32() } else if found[last] >= 0 { found.push(-1) }
+    }
+    if found.len() < 3 { return false }
+    let three = found[0..3].to_vec()
+    three.contains(year) && three.contains(month) && three.contains(day) && three[0] + three[1] + three[2] == year + month + day
+}
+
+/// The text with each space that begins a line or follows another one as a space that no page leaves out.
+pub fn kept_spaces(text: str) -> str {
+    let some = text.replace("  ", " \u{A0}").replace("\n ", "\n\u{A0}")
+    if some.starts_with(" ") { "\u{A0}${some[1..some.len()]}" } else { some }
+}
+
+// A date in a page.
+
+/// The small fields inside a control, for the caller to let go.
+priv fn small_fields(k: WinKit, el: u64) -> Vec<WinNode> needs { Panes, std.sys.Clock } {
+    com_keep(el)
+    let walk = Walk { limit: 100 }
+    let all = k.nodes(el, 100, std.sys.Clock.now() + 1_000_000_000, mut walk)
+    for one in all { if one.kind != "Spinner" { com_drop(one.el) } }
+    [one.clone() for one in all if one.kind == "Spinner"]
+}
+
+/// Types a date into the small fields of a page.
+priv fn WinSetting.parts(mut w: WinSetting, d: Desk, c: Caller, small: Vec<WinNode>) -> Done needs { World } fails { Refused } {
+    let wish = w.s.wanted_day()?
+    let day = small.any({ one => real_of(one.most) > 1000.0 })
+    let seen: Vec<PartKind> = []
+    let todo: Vec<(u64, PartKind, i32)> = []
+    for one in small {
+        let kind = part_kind(real_of(one.most), seen, day) ?? continue
+        seen.push(kind)
+        if part_goal(wish, kind) is .Some(goal) { todo.push((one.el, kind, goal)) }
+    }
+    if todo.is_empty() { fail w.s.no_parts() }
+    // A busy page can lose a digit, so the parts that are wrong get a second try.
+    let right = false
+    for _ in 0..2u64 {
+        for (part, kind, goal) in todo { if d.over(c) { break }; w.type_part(d, part, kind, goal)? }
+        // A page can change a date as a whole after its last part came.
+        std.sys.Clock.sleep(std.time.millis(60))
+        right = todo.all({ one => part_holds(one.0, one.2) })
+        if right || d.over(c) { break }
+    }
+    w.s.dated(right, [number(element_fact(part, 30047, true).real() ?? 0.0) for (part, _, _) in todo])
+}
+
+/// Whether a part shows its number. An empty part can tell the number that it would begin with, so its signs count too.
+priv fn part_holds(part: u64, goal: i32) -> bool needs { Panes } {
+    element_fact(part, 30047, true).real() == .Some(goal.to_f64()) && (std.num.parse_i32(element_text(part, 30045, true).trim()) ?? goal) == goal
+}
+
+/// How long a page may show nothing new after a digit of a date, in nanoseconds.
+const WIN_PART_WAIT: u64 = 1_500_000_000
+
+priv fn WinSetting.type_part(mut w: WinSetting, d: Desk, part: u64, kind: PartKind, goal: i32) needs { World } fails { Refused } {
+    if part_holds(part, goal) { return }
+    let top = w.s.t.id.to_u64()
+    let took = w.send(d, { =>
+        let there = keys_to_page(top, part)
+        if there { for sign in std.bytes.of_str(part_keys(kind, goal)) { let _ = Win.post(top, 0x102, sign.to_u64(), 1) } }
+        there
+    })?
+    if !took { fail Refused { reply: refuse("target_focus_unconfirmed", "A part of ${w.s.who} did not take the keyboard.", "Click its position with x and y, then type the number with type_text.") } }
+    let _ = comes_true(WIN_PART_WAIT, 20) { part_holds(part, goal) }
+}
+
+// The field for a date.
+
+/// The struct SYSTEMTIME: eight words with the year, the month, the day of the week, the day, the hour, the minute and the second.
+pub fn day_bytes(old: [u8], wish: WantedDate) -> Vec<u8> {
+    let out = old.to_vec()
+    if wish.day is .Some((year, month, day)) { for (at, n) in [(0u64, year), (2, month), (6, day)] { put_number(mut out, at, n.to_u64(), 2) } }
+    if wish.time is .Some((hour, minute, second)) { for (at, n) in [(8u64, hour), (10, minute), (12, second), (14, 0)] { put_number(mut out, at, n.to_u64(), 2) } }
+    out
+}
+
+/// Whether two of them name the same moment. The day of the week follows from the rest, and nobody asks for a part of a second.
+pub fn same_day(a: [u8], b: [u8]) -> bool { [0u64, 2, 6, 8, 10, 12].all({ at => bytes_number(a, at, 2) == bytes_number(b, at, 2) }) }
+
+priv fn day_words(b: [u8]) -> Vec<str> { ["${bytes_number(b, at, 2)}" for at in [0u64, 2, 6, 8, 10, 12]] }
+
+/// Sets the field for a date of Windows itself. Its messages carry an address, which must lie inside of the app, so the date goes into a
+/// small piece of memory there. The field tells its app about a new date only after a key, so one step up and one down follow, which end at
+/// the same date. It hears keys only from the moment on that it has the keyboard, so it gets that word first. A calendar hears the same
+/// messages. It gets the day before, and a step to the right ends at the wanted day.
+priv fn WinSetting.date(mut w: WinSetting, d: Desk) -> Done needs { World } fails { Refused } {
+    let wish = w.s.wanted_day()?
+    let field = w.w
+    // The rights to use and to read and write the memory of a process.
+    let h = WinCore.process(0x38, 0, pane_pid(field).to_u32())
+    if h == 0 { fail w.s.no_parts() }
+    defer { let _ = WinCore.close(h) }
+    // MEM_COMMIT with MEM_RESERVE, and PAGE_READWRITE
+    let far = WinCore.far_room(h, 0, 32, 0x3000, 4)
+    if far == 0 { fail w.s.no_parts() }
+    let calendar = w.class.contains("SysMonthCal32")
+    // MCS_MULTISELECT: such a calendar knows only the first and the last of its days.
+    let place = FarDay { h, far, field, calendar, span: calendar && Win.long(field, -16) & 2 != 0 }
+    // MEM_RELEASE. An app that is late still reads or writes there, so these few bytes then stay.
+    defer { if !place.late { let _ = WinCore.drop_far_room(h, far, 0, 0x8000) } }
+    let first = place.read() ?? { fail w.s.no_parts() }
+    if calendar && wish.day.is_none() { fail Refused { reply: w.s.wrong("shows days and no times.", "Send a day, such as 2026-03-04.") } }
+    let goal = day_bytes(first, if calendar { WantedDate { time: .None, ..wish } } else { wish })
+    if same_day(first, goal) { return w.s.same("its parts are ${std.text.join(day_words(first), " ")}") }
+    let heard = calendar
+    let kept = keyed_pane(w.s.t.id.to_u64()) == field
+    let took = w.send(d, { =>
+        if calendar {
+            let ready = place.write(day_before(goal))
+            if ready { let _ = Win.post(field, 0x100, 0x27, 0x014D_0001); let _ = Win.post(field, 0x101, 0x27, 0xC14D_0001) }
+            return ready
+        }
+        let good = place.write(goal)
+        if !good { return false }
+        // WM_SETFOCUS, and WM_KILLFOCUS at the end, unless the field has the keyboard of its window already.
+        if !kept { let _ = Win.post(field, 7, 0, 0) }
+        // The arrow up and the arrow down, each down and up. A field that takes the first one shows another date until the second one.
+        let _ = Win.post(field, 0x100, 0x26, 0x0148_0001)
+        let _ = Win.post(field, 0x101, 0x26, 0xC148_0001)
+        heard = comes_true(500_000_000, 10) { match place.read() { .Some(now) => !same_day(now, goal), .None => false } }
+        let _ = Win.post(field, 0x100, 0x28, 0x0150_0001)
+        let _ = Win.post(field, 0x101, 0x28, 0xC150_0001)
+        if !kept { let _ = Win.post(field, 8, 0, 0) }
+        good
+    })?
+    if place.late { return Done { hint: "The app did not answer in time, so it can take the date later. Read the window before you send it again.", ..w.s.done(.Unverifiable, "", "unproven") } }
+    if !took { fail w.s.no_parts() }
+    // The keys go as mail, and the date is the same before the first and after the last one.
+    std.sys.Clock.sleep(std.time.millis(120))
+    let now = first.clone()
+    let _ = comes_true(WIN_TAKES * 1_000_000, 20) { now = place.read() ?? first; same_day(now, goal) }
+    // At the end of a month the step down does not lead back to the same day.
+    if !same_day(now, goal) { let _ = w.send(d, { => place.write(goal) })?; now = place.read() ?? first; heard = false }
+    if same_day(now, goal) && !heard { return Done { hint: "The field shows the date, and its app did not hear of it. Click a part of the date and type it with press_key.", ..w.s.done(.Unverifiable, "", "unproven") } }
+    w.s.dated(same_day(now, goal), day_words(now))
+}
+
+/// The day before one, in the same struct.
+pub fn day_before(b: [u8]) -> Vec<u8> {
+    let (year, month, day) = (bytes_number(b, 0, 2).to_i32(), bytes_number(b, 2, 2).to_i32(), bytes_number(b, 6, 2).to_i32())
+    let (y, m, last): (i32, i32, i32) = if day > 1 { (year, month, day - 1) } else if month > 1 { (year, month - 1, days_in(year, month - 1)) } else { (year - 1, 12, 31) }
+    day_bytes(b, WantedDate { day: .Some((y, m, last)), time: .None })
+}
+
+/// A piece of memory inside of another process, for the date of a field there.
+struct FarDay { h: u64, far: u64, field: u64, calendar: bool, span: bool, late: bool = false }
+
+/// Sends a message with the address of that piece. Nothing when the app does not answer in time.
+priv fn FarDay.ask(mut p: FarDay, what: u32) -> Option<i64> needs { Win } {
+    let said = ask_old(p.field, what, 0, p.far)
+    if said.is_none() { p.late = true }
+    said
+}
+
+/// Sets the date: DTM_SETSYSTEMTIME with GDT_VALID, which has the number of MCM_SETCURSEL too, or MCM_SETSELRANGE with the day twice.
+priv fn FarDay.write(mut p: FarDay, day: [u8]) -> bool needs { Win, WinCore } {
+    let both = day.to_vec()
+    for b in day { both.push(b) }
+    WinCore.far_write(p.h, p.far, both, 32, 0) != 0 && (p.ask(if p.span { 0x1006 } else { 0x1002 }) ?? 0) != 0
+}
+
+/// Reads the date. DTM_GETSYSTEMTIME gives 0 for a date, and 1 for a field whose box is off. The messages of a calendar give 0 when they fail.
+priv fn FarDay.read(mut p: FarDay) -> Option<Vec<u8>> needs { Win, WinCore } {
+    let said = p.ask(if p.span { 0x1005 } else { 0x1001 }) ?? return .None
+    if said < 0 || (p.calendar && said == 0) { return .None }
+    let out: Vec<u8> = Vec.filled(16, 0u8)
+    if WinCore.far_read(p.h, p.far, mut out, 16, 0) == 0 { return .None }
+    // A calendar has no time, and leaves there what lay in the memory before.
+    if p.calendar { .Some(day_bytes(out, WantedDate { day: .None, time: .Some((0, 0, 0)) })) } else { .Some(out) }
+}

@@ -1,0 +1,1401 @@
+/// Generates tool documentation pages and validates the website (`./drive contract` and `./drive site check`).
+namespace tools
+
+priv struct StFail {
+    msg: str,
+}
+
+priv struct StToolInfo {
+    combined: bool,
+    on: Vec<(str, std.json.Value)>,
+}
+
+priv struct StRow {
+    path: str,
+    rule: std.json.Value,
+    needed: bool,
+}
+
+priv struct StPage {
+    slug: str,
+    path: str,
+    text: str,
+}
+
+priv struct StCallSite {
+    root: str,
+    path: str,
+    tool: str,
+    text: str,
+}
+
+priv const ST_COMBINED: str = "Combined"
+
+priv fn st_system_name(s: str) -> str {
+    match s {
+        "mac" => "macOS"
+        "linux" => "Linux"
+        "windows" => "Windows"
+        _ => s.clone()
+    }
+}
+
+priv fn st_kind_word(k: str) -> str {
+    match k {
+        "integer" => "whole number"
+        "number" => "number"
+        "string" => "text"
+        "boolean" => "true or false"
+        "object" => "object"
+        "array" => "list"
+        "null" => "null"
+        _ => k.clone()
+    }
+}
+
+priv fn st_about(group: str) -> str {
+    match group {
+        "Combined" => "An agent sees these two by default. They cover the daily work with few calls."
+        "Apps and windows" => "Find, start and arrange what the agent works in."
+        "See" => "Read a window, take a picture, or wait until something shows."
+        "Act" => "Click, type, choose, drag and scroll. Each reply says what Blood Drive could prove."
+        "Scripts" => "A small program that decides what comes next."
+        "Clipboard" => "Read and write what lies on the clipboard."
+        "Cursor" => "The red drop that shows you where an agent works."
+        "Sessions" => "Keep several agents apart."
+        "Recording" => "Keep a record of what an agent did."
+        "Display" => "A screen for the agent that you do not see."
+        "Setup" => "Settings, permissions, health and help."
+        _ => ""
+    }
+}
+
+priv fn st_is_allowed_host(host: str) -> bool {
+    match host {
+        "github.com" | "assets.weship.work" | "cua.ai" | "www.w3.org" | "localhost:4321" | "nimbus-docs.com" => true
+        _ => false
+    }
+}
+
+priv fn st_is_allowed_folder(name: str) -> bool {
+    match name {
+        "ada" | "Shared" => true
+        _ => false
+    }
+}
+
+priv fn st_pcre(pattern: str) -> regex.PcreMatcher fails { StFail } {
+    regex.compile_pcre(pattern) catch {
+        regex.Refused { .. } => fail StFail { msg: "invalid regex: $pattern" }
+    }
+}
+
+priv fn st_read_text(path: str) -> str needs { std.sys.Fs } fails { StFail } {
+    cb_read_text(path) catch {
+        CbFail { msg } => fail StFail { msg: msg }
+    }
+}
+
+priv fn st_parse_json(text: str, where_at: str) -> std.json.Value fails { StFail } {
+    cb_parse_json(text, where_at) catch {
+        CbFail { msg } => fail StFail { msg: msg }
+    }
+}
+
+priv fn st_rel(root: str, path: str) -> str {
+    let prefix = "$root/"
+    if path.starts_with(prefix) { path[prefix.len()..path.len()].clone() } else { path.clone() }
+}
+
+priv fn st_groups(root: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } fails { StFail } {
+    let spec = st_read_text("$root/docs/spec.md")?
+    let out: Vec<(str, Vec<str>)> = [(ST_COMBINED, ["apps", "computer"])]
+    let line_re = st_pcre(r"(?m)^- \*\*([A-Z][a-z ]+):\*\* (`.+)$")?
+    let tick_re = st_pcre(r"`(\w+)`")?
+    let hay = std.bytes.of_str(spec)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if line_re.captures_at(hay, pos) is .Some(caps) {
+            let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+            let name = if caps[1] is .Some(sp1) { spec[sp1.lo..sp1.hi].clone() } else { "" }
+            let line = if caps[2] is .Some(sp2) { spec[sp2.lo..sp2.hi].clone() } else { "" }
+            let members = cg_find_all_group1(tick_re, line)
+            out.push((name, members))
+            pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].0 == "Act" {
+            let m = out[i].1.clone()
+            m.push("parallel_mouse_drag")
+            out[i] = (out[i].0.clone(), m)
+        } else if out[i].0 == "Setup" {
+            let m = out[i].1.clone()
+            m.push("debug_window_info")
+            out[i] = (out[i].0.clone(), m)
+        }
+    }
+    out
+}
+
+priv fn st_read_tools(root: str) -> Map<str, StToolInfo> needs { std.sys.Fs } fails { StFail } {
+    let entries = cb_tools(root) catch {
+        CbFail { msg } => fail StFail { msg: msg }
+    }
+    let out = Map.new<str, StToolInfo>()
+    for t in entries {
+        let on: Vec<(str, std.json.Value)> = []
+        for item in t.texts {
+            let sys_name = item.0.clone()
+            let about_val = st_parse_json("{${item.1}}", "${t.name} about")?
+            let inputs_val = st_parse_json(item.2, "${t.name} inputs")?
+            let merged = cb_obj_set(about_val, "inputs", inputs_val)
+            on.push((sys_name, merged))
+        }
+        out.insert(t.name.clone(), StToolInfo { combined: t.kind == "combined", on: on })
+    }
+    out
+}
+
+priv fn st_regex_sub(re: regex.PcreMatcher, text: str, repl: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if re.find_at(hay, pos) is .Some(sp) {
+            if sp.lo > pos {
+                out.push_str(text[pos..sp.lo])
+            }
+            out.push_str(repl)
+            pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+        } else {
+            out.push_str(text[pos..hay.len()])
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn st_escape_mdx_chunk(part: str, mdx_re: regex.PcreMatcher) -> str {
+    let amp = part.replace("&", "&amp;")
+    let out = std.bytes.Bytes.with_capacity(amp.len() + 16)
+    let hay = std.bytes.of_str(amp)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if mdx_re.find_at(hay, pos) is .Some(sp) {
+            if sp.lo > pos {
+                out.push_str(amp[pos..sp.lo])
+            }
+            let m = amp[sp.lo..sp.hi].clone()
+            if m == ">" {
+                out.push_str(">")
+            } else {
+                out.push_byte('\\')
+                out.push_str(m)
+            }
+            pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+        } else {
+            out.push_str(amp[pos..hay.len()])
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn st_prose(raw: str, cell: bool) -> str fails { StFail } {
+    let text = raw.trim().replace("\t", " ")
+    let tick_re = st_pcre(r"`[^`\n]+`")?
+    let mdx_re = st_pcre(r"([{}<>*\\\[\]]|(?<!\w)_|_(?!\w))")?
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        if tick_re.find_at(hay, pos) is .Some(sp) {
+            if sp.lo > pos {
+                out.push_str(st_escape_mdx_chunk(text[pos..sp.lo].clone(), mdx_re))
+            }
+            out.push_str(text[sp.lo..sp.hi])
+            pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+        } else {
+            if pos < hay.len() {
+                out.push_str(st_escape_mdx_chunk(text[pos..hay.len()].clone(), mdx_re))
+            }
+            break
+        }
+    }
+    let res = out.to_str() ?? ""
+    if cell {
+        res = res.replace("|", "\\|")
+        let para_re = st_pcre(r"\s*\n\s*\n\s*")?
+        let bullet_re = st_pcre(r"\n\s*- ")?
+        let nl_re = st_pcre(r"\s*\n\s*")?
+        res = st_regex_sub(para_re, res, "<br/><br/>")
+        res = st_regex_sub(bullet_re, res, "<br/>- ")
+        res = st_regex_sub(nl_re, res, " ")
+    }
+    res
+}
+
+priv fn st_names(systems: Vec<str>) -> str {
+    let words: Vec<str> = []
+    for s in ["mac", "linux", "windows"] {
+        let has = for x in systems {
+            if x == s { break true }
+        } else {
+            false
+        }
+        if has { words.push(st_system_name(s)) }
+    }
+    if words.is_empty() { return "" }
+    if words.len() == 1 { return words[0].clone() }
+    let head = words.slice(0, words.len() - 1)
+    let last = words[words.len() - 1].clone()
+    "${std.text.join(head, ", ")} and $last"
+}
+
+priv fn st_kind_of(rule: std.json.Value) -> str {
+    let kinds: Vec<str> = []
+    if cb_obj_get(rule, "type") is .Some(tv) {
+        match tv {
+            .Str { value: s } => kinds.push(s.clone())
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items[i] is .Str { value: s } { kinds.push(s.clone()) }
+                }
+            }
+            _ => ()
+        }
+    }
+    let words: Vec<str> = []
+    for k in kinds {
+        if k != "null" { words.push(st_kind_word(k)) }
+    }
+    if kinds.len() == 1 && kinds[0] == "array" {
+        if cb_obj_get(rule, "items") is .Some(iv) {
+            if cb_obj_get(iv, "type") is .Some(itv) {
+                if itv is .Str { value: it } {
+                    words = [if it != "string" { "list of ${st_kind_word(it)}s" } else { "list of texts" }]
+                }
+            }
+        }
+    }
+    if words.is_empty() { "any value" } else { std.text.join(words, " or ") }
+}
+
+priv fn st_num_str(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    match val {
+        .Number { value: n } => .Some(n.text.clone())
+        _ => .None
+    }
+}
+
+priv fn st_truthy_num(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(s) = st_num_str(v) else { return .None }
+    if s == "0" || s == "0.0" { .None } else { .Some(s) }
+}
+
+priv fn st_limits(rule: std.json.Value) -> str {
+    let out: Vec<str> = []
+    if cb_obj_get(rule, "enum") is .Some(ev) {
+        if ev is .List { items } {
+            if items.len() > 0 {
+                let parts: Vec<str> = []
+                for i in 0..items.len() {
+                    let item = items[i].clone()
+                    let s = match item {
+                        .Str { value: sv } => sv
+                        _ => cb_dumps_py(item, true, 0)
+                    }
+                    parts.push("`$s`")
+                }
+                out.push("One of ${std.text.join(parts, ", ")}.")
+            }
+        }
+    }
+    if cb_obj_get(rule, "default") is .Some(dv) {
+        out.push("Default: `${cb_dumps_py(dv, true, 0)}`.")
+    }
+    let low_opt = st_num_str(cb_obj_get(rule, "minimum"))
+    let high_opt = st_num_str(cb_obj_get(rule, "maximum"))
+    match low_opt {
+        .Some(low) => match high_opt {
+            .Some(high) => out.push("From $low to $high.")
+            .None => out.push("$low or more.")
+        }
+        .None => if high_opt is .Some(high) {
+            out.push("At most $high.")
+        }
+    }
+    for spec in [("Items", "entries"), ("Length", "characters")] {
+        let word = spec.0.clone()
+        let what = spec.1.clone()
+        let lo_opt = st_truthy_num(cb_obj_get(rule, "min$word"))
+        let hi_opt = st_truthy_num(cb_obj_get(rule, "max$word"))
+        match lo_opt {
+            .Some(lo) => match hi_opt {
+                .Some(hi) => if lo != hi { out.push("$lo to $hi $what.") } else { out.push("Exactly $lo $what.") }
+                .None => if lo == "1" { out.push("Not empty.") } else { out.push("At least $lo $what.") }
+            }
+            .None => if hi_opt is .Some(hi) {
+                out.push("At most $hi $what.")
+            }
+        }
+    }
+    if cb_obj_get(rule, "pattern") is .Some(pv) {
+        if pv is .Str { value: pat } {
+            if !pat.is_empty() {
+                out.push("Form: `$pat`.")
+            }
+        }
+    }
+    std.text.join(out, " ").replace("|", "\\|")
+}
+
+priv fn st_collect_rows(rules: std.json.Value, at: str, mut out: Vec<StRow>) {
+    let needed = Set.new<str>()
+    if cb_obj_get(rules, "required") is .Some(rv) {
+        if rv is .List { items } {
+            for i in 0..items.len() {
+                if items[i] is .Str { value: s } { needed.insert(s.clone()) }
+            }
+        }
+    }
+    let .Some(props) = cb_obj_get(rules, "properties") else { return }
+    let .Object { keys, values } = props else { return }
+    // Stable sort matching Python key=lambda n: (n not in needed, n == "session")
+    let order: Vec<u64> = []
+    for bucket in 0u64..4 {
+        let want_not_needed = bucket >= 2
+        let want_session = (bucket % 2) == 1
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let not_need = !needed.contains(k)
+            let is_sess = k == "session"
+            if not_need == want_not_needed && is_sess == want_session {
+                order.push(i)
+            }
+        }
+    }
+    for idx in order {
+        let name = keys[idx].clone()
+        let rule = values[idx].clone()
+        let is_need = needed.contains(name)
+        out.push(StRow { path: "$at$name", rule: rule.clone(), needed: is_need })
+        let items_opt = cb_obj_get(rule, "items")
+        let is_items_obj = if items_opt is .Some(iv) { iv is .Object { .. } } else { false }
+        let inner = if is_items_obj { items_opt ?? rule.clone() } else { rule.clone() }
+        if cb_obj_get(inner, "properties") is .Some(ip) {
+            if ip is .Object { keys: ik, .. } {
+                if ik.len() > 0 {
+                    let suffix = if is_items_obj { "[]." } else { "." }
+                    st_collect_rows(inner, "$at$name$suffix", mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn st_inputs_of(tool: StToolInfo) -> str fails { StFail } {
+    let per: Vec<(str, Map<str, StRow>)> = []
+    let paths: Vec<str> = []
+    let path_seen = Set.new<str>()
+    for entry in tool.on {
+        let s = entry.0.clone()
+        let inputs = cb_obj_get(entry.1, "inputs") ?? cb_empty_obj()
+        let rows: Vec<StRow> = []
+        st_collect_rows(inputs, "", mut rows)
+        let tbl = Map.new<str, StRow>()
+        for r in rows {
+            if !path_seen.contains(r.path) {
+                path_seen.insert(r.path.clone())
+                paths.push(r.path.clone())
+            }
+            tbl.insert(r.path.clone(), r.clone())
+        }
+        per.push((s, tbl))
+    }
+    if paths.is_empty() {
+        return "This tool takes no input. Send `{}`."
+    }
+    let out: Vec<str> = ["| Input | What it does |", "| --- | --- |"]
+    for path in paths {
+        let groups: Vec<(str, str, str, bool, Vec<str>)> = []
+        let on_count: u64 = 0
+        for pentry in per {
+            let s = pentry.0.clone()
+            if pentry.1.get_view(path) is .Some(rv) {
+                let r = rv.to_owned()
+                on_count += 1
+                let desc = if cb_obj_get(r.rule, "description") is .Some(dv) {
+                    if dv is .Str { value: ds } { ds.clone() } else { "" }
+                } else { "" }
+                let text = st_prose(desc, true)?
+                let lim = st_limits(r.rule)
+                let kind = st_kind_of(r.rule)
+                let found_idx: Option<u64> = .None
+                for gi in 0..groups.len() {
+                    if groups[gi].0 == text && groups[gi].1 == lim && groups[gi].2 == kind && groups[gi].3 == r.needed {
+                        found_idx = .Some(gi)
+                        break
+                    }
+                }
+                match found_idx {
+                    .Some(gi) => {
+                        let syss = groups[gi].4.clone()
+                        syss.push(s)
+                        groups[gi] = (groups[gi].0.clone(), groups[gi].1.clone(), groups[gi].2.clone(), groups[gi].3, syss)
+                    }
+                    .None => {
+                        let syss: Vec<str> = [s]
+                        groups.push((text, lim, kind, r.needed, syss))
+                    }
+                }
+            }
+        }
+        let first_kind = groups[0].2.clone()
+        let first_needed = groups[0].3
+        let head = "`$path`<br/>$first_kind${if first_needed { ", needed" } else { "" }}"
+        let parts: Vec<str> = []
+        for g in groups {
+            let wlist: Vec<str> = []
+            if !g.0.is_empty() { wlist.push(g.0.clone()) }
+            if !g.1.is_empty() { wlist.push(g.1.clone()) }
+            let words = std.text.join(wlist, " ")
+            let labeled = if groups.len() > 1 || on_count < per.len() {
+                "**${st_names(g.4)}:** $words"
+            } else {
+                words
+            }
+            parts.push(labeled)
+        }
+        out.push("| $head | ${std.text.join(parts, "<br/><br/>")} |")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn st_rstrip(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let end = bytes.len()
+    while end > 0 {
+        let b = bytes[end - 1]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn st_told(tool: StToolInfo) -> str fails { StFail } {
+    let seen: Vec<(str, Vec<str>)> = []
+    for entry in tool.on {
+        let s = entry.0.clone()
+        let desc = if cb_obj_get(entry.1, "description") is .Some(dv) {
+            if dv is .Str { value: ds } { ds.trim().clone() } else { "" }
+        } else { "" }
+        let found_idx: Option<u64> = .None
+        for i in 0..seen.len() {
+            if seen[i].0 == desc {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                let syss = seen[idx].1.clone()
+                syss.push(s)
+                seen[idx] = (seen[idx].0.clone(), syss)
+            }
+            .None => {
+                let syss: Vec<str> = [s]
+                seen.push((desc, syss))
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    for item in seen {
+        let p = st_prose(item.0, false)?
+        let lines = p.split("\n")
+        let qlines: Vec<str> = []
+        for line in lines {
+            qlines.push(st_rstrip("> $line"))
+        }
+        let quote = std.text.join(qlines, "\n")
+        let heading = if seen.len() > 1 {
+            "### On ${st_names(item.1)} {#told-${std.text.join(item.1, "-")}}\n\n"
+        } else {
+            ""
+        }
+        parts.push("$heading$quote")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn st_shlex_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let safe = true
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '@' || b == '%' || b == '+' || b == '=' || b == ':' || b == ',' || b == '.' || b == '/' || b == '-'
+        if !ok {
+            safe = false
+            break
+        }
+    }
+    if safe { return s.clone() }
+    "'${s.replace("'", "'\"'\"'")}'"
+}
+
+priv fn st_obj_keys_sorted(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if !seen.contains(keys[i]) {
+                seen.insert(keys[i].clone())
+                out.push(keys[i].clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn st_example_of(root: str, name: str, tool: StToolInfo, example: std.json.Value) -> str needs { std.sys.Fs } fails { StFail } {
+    let from_s = if cb_obj_get(example, "from") is .Some(fv) {
+        if fv is .Str { value: s } { s.clone() } else { "" }
+    } else { "" }
+    let parts = from_s.split("#")
+    if parts.len() != 2 {
+        fail StFail { msg: "site/data/examples.json, $name: bad from $from_s" }
+    }
+    let file = parts[0].clone()
+    let idx = std.num.parse_u64(parts[1]) catch {
+        std.Malformed { .. } => fail StFail { msg: "site/data/examples.json, $name: bad index in $from_s" }
+        std.Overflow { .. } => fail StFail { msg: "site/data/examples.json, $name: bad index in $from_s" }
+    }
+    let case_val = st_parse_json(st_read_text("$root/$file")?, file)?
+    let .Some(calls_val) = cb_obj_get(case_val, "calls") else {
+        fail StFail { msg: "site/data/examples.json, $name: no calls in $file" }
+    }
+    let .List { items: call_items } = calls_val else {
+        fail StFail { msg: "site/data/examples.json, $name: calls not list in $file" }
+    }
+    let call = call_items[idx].clone()
+    let wrong: Vec<str> = []
+    let call_tool = if cb_obj_get(call, "tool") is .Some(tv) {
+        if tv is .Str { value: s } { s.clone() } else { "" }
+    } else { "" }
+    if call_tool != name {
+        wrong.push("$from_s is a call of $call_tool")
+    }
+    let is_refused = if cb_obj_get(call, "refused") is .Some(rv) {
+        if rv is .Bool { value: b } { b } else { false }
+    } else { false }
+    let is_either = if cb_obj_get(call, "either") is .Some(ev) {
+        !(ev is .Null) && !(ev is .Bool { value: false })
+    } else { false }
+    if is_refused || is_either {
+        wrong.push("$from_s is a call that the driver refuses")
+    }
+    let call_args = cb_obj_get(call, "args") ?? cb_empty_obj()
+    let ex_args = cb_obj_get(example, "args") ?? cb_empty_obj()
+    let call_keys = st_obj_keys_sorted(call_args)
+    let ex_keys = st_obj_keys_sorted(ex_args)
+    if call_keys != ex_keys {
+        wrong.push("its inputs [${std.text.join(ex_keys, ", ")}] are not those of $from_s, [${std.text.join(call_keys, ", ")}]")
+    }
+    let system = if file.starts_with("tests/linux/") { "linux" } else if file.starts_with("tests/windows/") { "windows" } else { "mac" }
+    let sys_inputs = cb_empty_obj()
+    for entry in tool.on {
+        if entry.0 == system {
+            sys_inputs = cb_obj_get(entry.1, "inputs") ?? cb_empty_obj()
+            break
+        }
+    }
+    for f in cb_schema_faults(ex_args, sys_inputs, "the example") {
+        wrong.push(f.clone())
+    }
+    if !wrong.is_empty() {
+        fail StFail { msg: "site/data/examples.json, $name: ${std.text.join(wrong, "; ")}" }
+    }
+    let args = cb_dumps_py(ex_args, false, 0)
+    let pretty = if std.text.char_count(args) < 72 { args.clone() } else { cb_dumps_py(ex_args, false, 2) }
+    let ex_has_keys = if ex_args is .Object { keys, .. } { keys.len() > 0 } else { false }
+    let shell = "blood-drive call $name${if ex_has_keys { " ${st_shlex_quote(args)}" } else { "" }}"
+    let only = if tool.on.len() == 1 || system == "mac" { "" } else { " This one is from ${st_system_name(system)}." }
+    let does_s = if cb_obj_get(example, "does") is .Some(dv) {
+        if dv is .Str { value: s } { s.clone() } else { "" }
+    } else { "" }
+    "$does_s$only\n\n```json title=\"Input of $name\"\n$pretty\n```\n\nThe same call from a shell:\n\n```sh\n$shell\n```"
+}
+
+priv fn st_slug(group: str) -> str {
+    std.text.ascii_lower_str(group).replace(" ", "-")
+}
+
+priv fn st_page(root: str, name: str, tool: StToolInfo, group: str, example: std.json.Value, all_examples: std.json.Value) -> str needs { std.sys.Fs } fails { StFail } {
+    let first = tool.on[0].1.clone()
+    let reads_opt: Option<bool> = if cb_obj_get(first, "annotations") is .Some(ann) {
+        if cb_obj_get(ann, "readOnlyHint") is .Some(rh) {
+            if rh is .Bool { value: b } { .Some(b) } else { .None }
+        } else { .None }
+    } else { .None }
+    let reach = if tool.combined {
+        "An agent sees it by default."
+    } else {
+        "Blood Drive lists it for an agent when you start it with `blood-drive mcp --full`. From a shell, `blood-drive call` reaches it at any time."
+    }
+    let sys_list: Vec<str> = []
+    for entry in tool.on { sys_list.push(entry.0.clone()) }
+    let facts: Vec<str> = [
+        "- **Works on:** ${st_names(sys_list)}",
+        "- **Group:** [$group](/docs/tools/#${st_slug(group)})",
+        "- **How to reach it:** $reach",
+    ]
+    if reads_opt is .Some(reads) {
+        facts.push("- **Effect:** ${if reads { "It only reads. It changes nothing." } else { "It can change something." }}")
+    }
+    let about_s = if cb_obj_get(example, "about") is .Some(av) {
+        if av is .Str { value: s } { s.clone() } else { "" }
+    } else { "" }
+    let reply_s = if cb_obj_get(example, "reply") is .Some(rv) {
+        if rv is .Str { value: s } { s.clone() } else { "" }
+    } else { "" }
+    let reply_extra = if reply_s.contains("`effect`") {
+        " [How a turn works](/docs/use/turn/) explains `confirmed`, `unverifiable` and the other effects."
+    } else { "" }
+    let related_lines: Vec<str> = []
+    if cb_obj_get(example, "see") is .Some(sv) {
+        if sv is .List { items } {
+            for i in 0..items.len() {
+                if items[i] is .Str { value: t } {
+                    let tabout = if cb_obj_get(all_examples, t) is .Some(te) {
+                        if cb_obj_get(te, "about") is .Some(ta) {
+                            if ta is .Str { value: s } { s.clone() } else { "" }
+                        } else { "" }
+                    } else { "" }
+                    related_lines.push("- [`$t`](/docs/tools/$t/): $tabout")
+                }
+            }
+        }
+    }
+    let out: Vec<str> = [
+        "---\ntitle: $name\ndescription: ${cb_json_str(about_s, true)}\n---",
+        "{/* ./drive contract writes this page. Change contract/ or site/data/examples.json, and run it again. */}",
+        std.text.join(facts, "\n"),
+        "## Example",
+        st_example_of(root, name, tool, example)?,
+        "## The reply",
+        "$reply_s$reply_extra",
+        "## Inputs",
+        st_inputs_of(tool)?,
+        "## What the driver tells an agent {#told}",
+        st_told(tool)?,
+        "## Related tools {#related}",
+        std.text.join(related_lines, "\n"),
+    ]
+    "${std.text.join(out, "\n\n")}\n"
+}
+
+priv fn st_overview(order: Vec<(str, Vec<str>)>, tools: Map<str, StToolInfo>, examples: std.json.Value) -> str {
+    let out: Vec<str> = [
+        "---\ntitle: All tools\ndescription: \"The ${tools.len()} tools of Blood Drive, in groups, and the systems that each one works on.\"\n---",
+        "{/* ./drive contract writes this page. */}",
+        "An agent sees two tools by default: `apps` and `computer`. They cover the daily work, and a short list costs an agent less to read.",
+        "Start Blood Drive with `blood-drive mcp --full` to give an agent all single tools as well. From a shell, `blood-drive call` reaches every tool.",
+        "Each page here comes from the contract that the tests use, so the inputs are those of the driver.",
+        "The contract and its words are our own. For each tool that Cua Driver also has, Blood Drive accepts the name and the inputs that Cua Driver uses, so an agent that was written for it works here. [Beside Cua Driver](/docs/help/cua-driver/) says how the two compare.",
+    ]
+    for grp in order {
+        let group = grp.0.clone()
+        let members = grp.1.clone()
+        let rows: Vec<str> = [
+            "## $group",
+            "",
+            st_about(group),
+            "",
+            "| Tool | What it does |",
+            "| --- | --- |",
+        ]
+        for t in members {
+            let sys_list: Vec<str> = []
+            if tools.get_view(t) is .Some(tv) {
+                for entry in tv.to_owned().on { sys_list.push(entry.0.clone()) }
+            }
+            let only = if sys_list.len() == 3 { "" } else { " Only on ${st_names(sys_list)}." }
+            let about_s = if cb_obj_get(examples, t) is .Some(te) {
+                if cb_obj_get(te, "about") is .Some(ta) {
+                    if ta is .Str { value: s } { s.clone() } else { "" }
+                } else { "" }
+            } else { "" }
+            rows.push("| [`$t`](/docs/tools/$t/) | $about_s$only |")
+        }
+        out.push(std.text.join(rows, "\n"))
+    }
+    "${std.text.join(out, "\n\n")}\n"
+}
+
+priv fn st_files(root: str, tools: Map<str, StToolInfo>) -> Map<str, str> needs { std.sys.Fs } fails { StFail } {
+    let order = st_groups(root)?
+    let examples = st_parse_json(st_read_text("$root/site/data/examples.json")?, "site/data/examples.json")?
+    let listed: Vec<str> = []
+    for grp in order {
+        for t in grp.1 { listed.push(t.clone()) }
+    }
+    let tool_keys: Vec<str> = []
+    for k in tools.keys_view() { tool_keys.push(k.clone()) }
+    let listed_sorted = listed.clone()
+    listed_sorted.sort()
+    tool_keys.sort()
+    if listed_sorted != tool_keys {
+        fail StFail { msg: "docs/spec.md and the contract name different tools" }
+    }
+    let ex_keys = st_obj_keys_sorted(examples)
+    if ex_keys != tool_keys {
+        fail StFail { msg: "site/data/examples.json and the contract name different tools" }
+    }
+    let pages_dir = "$root/site/src/content/docs/docs/tools"
+    let list_path = "$root/site/src/generated/tools.json"
+    let out = Map.new<str, str>()
+    out.insert("$pages_dir/index.mdx", st_overview(order, tools, examples))
+    for grp in order {
+        let group = grp.0.clone()
+        for t in grp.1 {
+            let .Some(tv) = tools.get_view(t) else { continue }
+            let .Some(ex) = cb_obj_get(examples, t) else { continue }
+            out.insert("$pages_dir/$t.mdx", st_page(root, t, tv.to_owned(), group, ex, examples)?)
+        }
+    }
+    let list_items: Vec<std.json.Value> = []
+    for grp in order {
+        let tvals: Vec<std.json.Value> = []
+        for t in grp.1 { tvals.push(.Str { value: t.clone() }) }
+        let obj = cb_obj_set(cb_obj_set(cb_empty_obj(), "group", .Str { value: grp.0.clone() }), "tools", .List { items: tvals.items })
+        list_items.push(obj)
+    }
+    let list_json = cb_dumps_py(.List { items: list_items.items }, true, 1)
+    out.insert(list_path, "$list_json\n")
+    out
+}
+
+pub fn run_site_contract() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Result<u64, StFail> = try {
+        let root = cb_repo_root() catch {
+            CbFail { msg } => fail StFail { msg: msg }
+        }
+        let tools = st_read_tools(root)?
+        let wanted = st_files(root, tools)?
+        let pages_dir = "$root/site/src/content/docs/docs/tools"
+        if std.sys.Fs.exists(pages_dir) ?? false {
+            let existing = cb_list_sorted_files(pages_dir, ".mdx") catch {
+                CbFail { msg } => fail StFail { msg: msg }
+            }
+            for fname in existing {
+                let p = "$pages_dir/$fname"
+                if !wanted.contains(p) {
+                    std.sys.Fs.remove(p) catch {
+                        std.sys.IoError { .. } => fail StFail { msg: "failed to remove $p" }
+                    }
+                }
+            }
+        }
+        for path in wanted.keys_view() {
+            let parent = std.path.parent(path) ?? ""
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => fail StFail { msg: "failed to create dir $parent" }
+                }
+            }
+            if wanted.get_view(path) is .Some(tv) {
+                std.sys.write_text(path, tv.to_owned()) catch {
+                    std.sys.IoError { .. } => fail StFail { msg: "failed to write $path" }
+                }
+            }
+        }
+        wanted.len()
+    }
+    match res {
+        .Ok(count) => {
+            println_out("$count files written")
+            0
+        }
+        .Err(StFail { msg }) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+// --- site check ---
+
+priv fn st_bare(text: str) -> str fails { StFail } {
+    let re = st_pcre(r"(?ms)^( *)(`{3,}).*?^\1\2 *$")?
+    cg_remove_all(re, text)
+}
+
+priv fn st_html_unescape(s: str) -> str {
+    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'")
+}
+
+priv fn st_anchors(text: str) -> Set<str> fails { StFail } {
+    let plain = st_bare(text)?
+    let out = Set.new<str>()
+    out.insert("main-content")
+    let det_re = st_pcre(r#"<details id="([\w-]+)""#)?
+    for id in cg_find_all_group1(det_re, plain) { out.insert(id.clone()) }
+    let head_re = st_pcre(r"(?m)^#{2,6} (.+)$")?
+    let own_re = st_pcre(r"\{#([\w-]+)\}\s*\z")?
+    let link_re = st_pcre(r"\]\([^)]*\)")?
+    let strip_re = st_pcre(r"[^\w\- ]")?
+    let seen = Map.new<str, u64>()
+    for line in cg_find_all_group1(head_re, plain) {
+        let hay = std.bytes.of_str(line)
+        if own_re.captures_at(hay, 0) is .Some(caps) {
+            if caps[1] is .Some(sp1) {
+                out.insert(line[sp1.lo..sp1.hi].clone())
+                continue
+            }
+        }
+        let unesc = st_html_unescape(line)
+        let nolink = cg_remove_all(link_re, unesc)
+        let lowered = std.text.lower(nolink)
+        let cleaned = cg_remove_all(strip_re, lowered).trim().replace(" ", "-")
+        let n = seen.lookup(cleaned) ?? 0
+        seen.insert(cleaned.clone(), n + 1)
+        if n > 0 {
+            out.insert("$cleaned-$n")
+        } else {
+            out.insert(cleaned)
+        }
+    }
+    out
+}
+
+priv fn st_walk_files(dir: str, skip_dirs: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } fails { StFail } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail StFail { msg: "failed to list $dir" }
+    }
+    for e in entries {
+        let full = "$dir/${e.name}"
+        if e.kind == .Dir {
+            let skip = for sd in skip_dirs {
+                if sd == e.name { break true }
+            } else {
+                false
+            }
+            if !skip {
+                st_walk_files(full, skip_dirs, mut out)?
+            }
+        } else if e.kind == .File {
+            out.push(full)
+        }
+    }
+}
+
+priv fn st_has_ext(path: str, exts: Vec<str>) -> bool {
+    for ext in exts {
+        if path.ends_with(ext) { return true }
+    }
+    false
+}
+
+priv fn st_trim_char(s: str, ch: u8) -> str {
+    let bytes = std.bytes.of_str(s)
+    let lo: u64 = 0
+    while lo < bytes.len() && bytes[lo] == ch { lo += 1 }
+    let hi = bytes.len()
+    while hi > lo && bytes[hi - 1] == ch { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+priv fn st_rstrip_char(s: str, ch: u8) -> str {
+    let bytes = std.bytes.of_str(s)
+    let hi = bytes.len()
+    while hi > 0 && bytes[hi - 1] == ch { hi -= 1 }
+    s[0..hi].clone()
+}
+
+priv fn st_lstrip_char(s: str, ch: u8) -> str {
+    let bytes = std.bytes.of_str(s)
+    let lo: u64 = 0
+    while lo < bytes.len() && bytes[lo] == ch { lo += 1 }
+    s[lo..bytes.len()].clone()
+}
+
+priv fn st_shlex_split(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(line)
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r' || bytes[i] == '\n') {
+            i += 1
+        }
+        if i >= n { break }
+        let tok = std.bytes.Bytes.new()
+        while i < n {
+            let b = bytes[i]
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            } else if b == '\'' {
+                i += 1
+                while i < n && bytes[i] != '\'' {
+                    tok.push_byte(bytes[i])
+                    i += 1
+                }
+                if i < n { i += 1 }
+            } else if b == '"' {
+                i += 1
+                while i < n && bytes[i] != '"' {
+                    if bytes[i] == '\\' && i + 1 < n {
+                        let nxt = bytes[i + 1]
+                        if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+                            tok.push_byte(nxt)
+                            i += 2
+                            continue
+                        }
+                    }
+                    tok.push_byte(bytes[i])
+                    i += 1
+                }
+                if i < n { i += 1 }
+            } else if b == '\\' && i + 1 < n {
+                tok.push_byte(bytes[i + 1])
+                i += 2
+            } else {
+                tok.push_byte(b)
+                i += 1
+            }
+        }
+        out.push(tok.to_str() ?? "")
+    }
+    out
+}
+
+priv fn st_check_call(call: StCallSite, tools: Map<str, StToolInfo>, mut wrong: Vec<str>) {
+    let rel = st_rel(call.root, call.path)
+    let .Some(tv) = tools.get_view(call.tool) else {
+        wrong.push("$rel: there is no tool ${call.tool}")
+        return
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        std.json.Value.parse(call.text)?
+    }
+    let args = match parsed {
+        .Ok(v) => v
+        .Err(e) => {
+            wrong.push("$rel: the call of ${call.tool} is no JSON: ${e.format()}")
+            return
+        }
+    }
+    let info = tv.to_owned()
+    let all_failed = true
+    let first_err: Vec<str> = []
+    for entry in info.on {
+        let inputs = cb_obj_get(entry.1, "inputs") ?? cb_empty_obj()
+        let errs = cb_schema_faults(args, inputs, call.tool)
+        if errs.is_empty() {
+            all_failed = false
+        } else if first_err.is_empty() {
+            let lim = if errs.len() < 3 { errs.len() } else { 3 }
+            for i in 0..lim { first_err.push(errs[i].clone()) }
+        }
+    }
+    if all_failed && !info.on.is_empty() {
+        wrong.push("$rel: a call does not fit the contract: ${std.text.join(first_err, "; ")}")
+    }
+}
+
+priv fn st_run_check() -> (Vec<str>, u64, u64) needs { std.sys.Fs } fails { StFail } {
+    let root = cb_repo_root() catch {
+        CbFail { msg } => fail StFail { msg: msg }
+    }
+    let site_dir = "$root/site"
+    let content_dir = "$site_dir/src/content/docs"
+    let pages_dir = "$content_dir/docs/tools"
+    let wrong: Vec<str> = []
+
+    // 1. The pages of the tools.
+    let tools = st_read_tools(root)?
+    let wanted = st_files(root, tools)?
+    for path in wanted.keys_view() {
+        let rel = st_rel(root, path)
+        if !(std.sys.Fs.exists(path) ?? false) {
+            wrong.push("$rel: this page is missing. Run ./drive contract")
+        } else if wanted.get_view(path) is .Some(tv) {
+            let actual = st_read_text(path)?
+            if actual != tv.to_owned() {
+                wrong.push("$rel: this differs from the contract. Run ./drive contract")
+            }
+        }
+    }
+    if std.sys.Fs.exists(pages_dir) ?? false {
+        let entries = std.sys.Fs.list(pages_dir) catch {
+            std.sys.IoError { .. } => fail StFail { msg: "failed to list $pages_dir" }
+        }
+        for e in entries {
+            let full = "$pages_dir/${e.name}"
+            if !wanted.contains(full) {
+                wrong.push("${st_rel(root, full)}: no tool has this page. Run ./drive contract")
+            }
+        }
+    }
+
+    // 2. Every page, and every link.
+    let mdx_paths: Vec<str> = []
+    st_walk_files(content_dir, [], mut mdx_paths)?
+    mdx_paths.sort()
+    let pages: Vec<StPage> = []
+    let heads = Map.new<str, Set<str>>()
+    let path_to_slug = Map.new<str, str>()
+    for path in mdx_paths {
+        if !path.ends_with(".mdx") { continue }
+        let rel_c = if path.starts_with("$content_dir/") { path[content_dir.len() + 1..path.len()].clone() } else { path.clone() }
+        let no_ext = rel_c[0..rel_c.len() - 4].clone()
+        let no_idx = if no_ext.ends_with("index") { no_ext[0..no_ext.len() - 5].clone() } else { no_ext }
+        let slug = "/${st_trim_char(no_idx, '/')}"
+        let text = st_read_text(path)?
+        heads.insert(slug.clone(), st_anchors(text)?)
+        path_to_slug.insert(path.clone(), slug.clone())
+        pages.push(StPage { slug: slug, path: path.clone(), text: text })
+    }
+
+    let front_heads = Set.new<str>()
+    front_heads.insert("main-content")
+    let id_re = st_pcre(r#"\bid="([\w-]+)""#)?
+    let front_files: Vec<str> = ["$site_dir/src/pages/index.astro"]
+    if std.sys.Fs.exists("$site_dir/src/demos") ?? false {
+        let demo_astro = cb_list_sorted_files("$site_dir/src/demos", ".astro") catch {
+            CbFail { msg } => fail StFail { msg: msg }
+        }
+        for da in demo_astro { front_files.push("$site_dir/src/demos/$da") }
+    }
+    for fp in front_files {
+        if std.sys.Fs.exists(fp) ?? false {
+            let ft = st_read_text(fp)?
+            for id in cg_find_all_group1(id_re, ft) { front_heads.insert(id.clone()) }
+        }
+    }
+    heads.insert("/", front_heads)
+
+    let static_files = Set.new<str>()
+    for sf in ["/sitemap-index.xml", "/llms.txt", "/llms-full.txt", "/robots.txt", "/index.md", "/_nimbus/shiki.css"] {
+        static_files.insert(sf.clone())
+    }
+    let pub_dir = "$site_dir/public"
+    let pub_paths: Vec<str> = []
+    st_walk_files(pub_dir, [], mut pub_paths)?
+    for pp in pub_paths {
+        if pp.starts_with("$pub_dir/") {
+            static_files.insert("/${pp[pub_dir.len() + 1..pp.len()]}")
+        }
+    }
+
+    let all_site_files: Vec<str> = []
+    st_walk_files(site_dir, ["node_modules", "dist", ".astro", ".nimbus"], mut all_site_files)?
+    all_site_files.sort()
+    let exts: Vec<str> = [".mdx", ".astro", ".ts", ".js", ".json", ".css", ".py"]
+    let md_link_re = st_pcre(r"\]\((/[^)\s]*|#[^)\s]*)\)")?
+    let attr_link_re = st_pcre(r#"(?:href|src)=["'](/[^"'{}]*|#[^"'{}]*)["']"#)?
+    let obj_href_re = st_pcre(r#"href: ["'](/[^"']*)["']"#)?
+    let sidebar_re = st_pcre(r#"page\("[^"]+", "([^"]*)"\)"#)?
+    let host_re = st_pcre(r"https?://([\w.:-]+)")?
+    let user_dir_re = st_pcre(r"(?:/Users/|/home/|\\Users\\)(\w+)")?
+    let gh_re = st_pcre(r"github\.com/WeShipWork/blood-drive/(?:blob|tree)/HEAD/([\w./-]+)")?
+
+    for path in all_site_files {
+        let fname = std.path.file_name(path) ?? ""
+        if !st_has_ext(path, exts) || fname == "package-lock.json" { continue }
+        let text = st_read_text(path)?
+        let plain = if path.ends_with(".mdx") { st_bare(text)? } else { text.clone() }
+        let links: Vec<str> = []
+        for l in cg_find_all_group1(md_link_re, plain) { links.push(l.clone()) }
+        for l in cg_find_all_group1(attr_link_re, plain) { links.push(l.clone()) }
+        for l in cg_find_all_group1(obj_href_re, plain) { links.push(l.clone()) }
+        if fname == "sidebar.ts" {
+            for l in cg_find_all_group1(sidebar_re, plain) { links.push("/docs/$l") }
+        }
+        let has_ui_part = for part in path.split("/") {
+            if part == "ui" { break true }
+        } else {
+            false
+        }
+        if !path.ends_with(".py") && !has_ui_part {
+            for link in links {
+                let page_part = link.clone()
+                let head_part = ""
+                let hres = try link.find("#")
+                if hres is .Ok(hidx) {
+                    page_part = link[0..hidx].clone()
+                    head_part = link[hidx + 1..link.len()].clone()
+                }
+                let trimmed = st_rstrip_char(page_part, '/')
+                let page = if !trimmed.is_empty() {
+                    trimmed
+                } else if link.starts_with("/") {
+                    "/"
+                } else {
+                    ""
+                }
+                if page.is_empty() {
+                    let slug = if path_to_slug.get_view(path) is .Some(sv) { sv.to_owned() } else { "/" }
+                    if !head_part.is_empty() {
+                        let ok = if heads.get_view(slug) is .Some(hv) { hv.to_owned().contains(head_part) } else { false }
+                        if !ok {
+                            wrong.push("${st_rel(root, path)}: the link $link leads to no heading of this page")
+                        }
+                    }
+                } else if !heads.contains(page) && !static_files.contains(page) {
+                    wrong.push("${st_rel(root, path)}: the link $link leads to no page")
+                } else if !head_part.is_empty() {
+                    let ok = if heads.get_view(page) is .Some(hv) { hv.to_owned().contains(head_part) } else { false }
+                    if !ok {
+                        wrong.push("${st_rel(root, path)}: the link $link leads to no heading of that page")
+                    }
+                }
+            }
+        }
+        if fname != "check.py" {
+            for host in cg_find_all_group1(host_re, text) {
+                let h = st_rstrip_char(host, '.')
+                if !st_is_allowed_host(h) {
+                    wrong.push("${st_rel(root, path)}: the address $host is not on the list in tools/site.blood")
+                }
+            }
+            for uname in cg_find_all_group1(user_dir_re, text) {
+                if !st_is_allowed_folder(uname) {
+                    wrong.push("${st_rel(root, path)}: the folder of $uname is not one of an example")
+                }
+            }
+        }
+        for repo_file in cg_find_all_group1(gh_re, text) {
+            if !(std.sys.Fs.exists("$root/$repo_file") ?? false) {
+                wrong.push("${st_rel(root, path)}: our repository has no file $repo_file")
+            }
+        }
+    }
+
+    let sidebar_text = st_read_text("$site_dir/sidebar.ts")?
+    let listed = Set.new<str>()
+    for l in cg_find_all_group1(sidebar_re, sidebar_text) { listed.insert(l.clone()) }
+    let top_re = st_pcre(r"(?s)^---\n(.*?)\n---\n")?
+    let title_re = st_pcre(r"(?m)^title: \S")?
+    let desc_re = st_pcre(r"(?m)^description: \S")?
+    for pg in pages {
+        let hay = std.bytes.of_str(pg.text)
+        let has_top = false
+        if top_re.captures_at(hay, 0) is .Some(caps) {
+            if caps[1] is .Some(sp1) {
+                let fm = std.bytes.of_str(pg.text[sp1.lo..sp1.hi])
+                if title_re.is_match(fm) && desc_re.is_match(fm) {
+                    has_top = true
+                }
+            }
+        }
+        if !has_top {
+            wrong.push("${st_rel(root, pg.path)}: a page needs a title and a description")
+        }
+        let parent = std.path.parent(pg.path) ?? ""
+        if parent != pages_dir {
+            let no_docs = if pg.slug.starts_with("/docs") { pg.slug[5..pg.slug.len()].clone() } else { pg.slug.clone() }
+            let trimmed = st_trim_char(no_docs, '/')
+            let key = st_lstrip_char("$trimmed/", '/')
+            if !listed.contains(key) {
+                wrong.push("${st_rel(root, pg.path)}: sidebar.ts does not list this page")
+            }
+        }
+    }
+
+    // 3. The calls and the commands of the guides.
+    let known_words = Set.new<str>()
+    for extra in ["browser_prepare", "get_browser_state", "browser_cdp"] {
+        known_words.insert(extra.clone())
+    }
+    let ident_re = st_pcre(r"[A-Za-z_]\w*")?
+    let driver_files: Vec<str> = []
+    cb_walk_blood_files("$root/driver", mut driver_files) catch {
+        CbFail { msg } => fail StFail { msg: msg }
+    }
+    for dp in driver_files {
+        let fname = std.path.file_name(dp) ?? ""
+        let stem = if fname.ends_with(".blood") { fname[0..fname.len() - 6].clone() } else { fname }
+        if stem.ends_with("_tests") { continue }
+        for w in cg_find_all_matches(ident_re, st_read_text(dp)?) { known_words.insert(w.clone()) }
+    }
+    let contract_all: Vec<str> = []
+    st_walk_files("$root/contract", [], mut contract_all)?
+    for cp in contract_all {
+        if !cp.ends_with(".json") { continue }
+        let fname = std.path.file_name(cp) ?? ""
+        if fname == "differences.json" { continue }
+        for w in cg_find_all_matches(ident_re, st_read_text(cp)?) { known_words.insert(w.clone()) }
+    }
+    let main_text = st_read_text("$root/driver/main.blood")?
+    let help_re = st_pcre(r#"(?s)const HELP: str = """(.*?)""""#)?
+    let help_caps = cg_find_all_group1(help_re, main_text)
+    let help_str = if help_caps.is_empty() { "" } else { help_caps[0].clone() }
+    let cmd_re = st_pcre(r"(?m)^  blood-drive (\w+)")?
+    let commands = Set.new<str>()
+    for c in cg_find_all_group1(cmd_re, help_str) { commands.insert(c.clone()) }
+    let drive_text = st_read_text("$root/drive")?
+    let drive_cmd_re = st_pcre(r"(?m)^\./drive (\w+)")?
+    let drive_commands = Set.new<str>()
+    for c in cg_find_all_group1(drive_cmd_re, drive_text) { drive_commands.insert(c.clone()) }
+
+    let lead_sp_re = st_pcre(r"(?m)^ +")?
+    let json_block_re = st_pcre(r#"(?s)```json title="Input of (\w+)"\n(.*?)\n```"#)?
+    let sh_block_re = st_pcre(r"(?s)```(?:sh|powershell)\n(.*?)\n```")?
+    let bd_line_re = st_pcre(r#"(?m)^"?[^\n]*?blood-drive(?:\.exe)?"? (.+)$"#)?
+    let tick_drive_re = st_pcre(r"`\./drive (\w+)")?
+    let tick_bd_re = st_pcre(r"`blood-drive (\w+)")?
+    let snake_tick_re = st_pcre(r"`([a-z]+(?:_[a-z]+)+)`")?
+
+    for pg in pages {
+        let parent = std.path.parent(pg.path) ?? ""
+        if parent == pages_dir { continue }
+        let flat = cg_remove_all(lead_sp_re, pg.text)
+        let fhay = std.bytes.of_str(flat)
+        let pos: u64 = 0
+        while pos < fhay.len() {
+            if json_block_re.captures_at(fhay, pos) is .Some(caps) {
+                let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+                if caps[1] is .Some(sp1) {
+                    if caps[2] is .Some(sp2) {
+                        st_check_call(StCallSite { root: root.clone(), path: pg.path.clone(), tool: flat[sp1.lo..sp1.hi].clone(), text: flat[sp2.lo..sp2.hi].clone() }, tools, mut wrong)
+                    }
+                }
+                pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+            } else {
+                break
+            }
+        }
+        let sh_blocks = cg_find_all_group1(sh_block_re, flat)
+        let sh_joined = std.text.join(sh_blocks, "\n")
+        for line in cg_find_all_group1(bd_line_re, sh_joined) {
+            let words = st_shlex_split(line)
+            if words.is_empty() { continue }
+            if !commands.contains(words[0]) {
+                wrong.push("${st_rel(root, pg.path)}: there is no command blood-drive ${words[0]}")
+            } else if words[0] == "call" && words.len() >= 2 {
+                let arg_json = if words.len() > 2 { words[2].clone() } else { "{}" }
+                st_check_call(StCallSite { root: root.clone(), path: pg.path.clone(), tool: words[1].clone(), text: arg_json }, tools, mut wrong)
+            }
+        }
+        for w in cg_find_all_group1(tick_drive_re, pg.text) {
+            if !drive_commands.contains(w) {
+                wrong.push("${st_rel(root, pg.path)}: there is no command ./drive $w")
+            }
+        }
+        for w in cg_find_all_group1(drive_cmd_re, flat) {
+            if !drive_commands.contains(w) {
+                wrong.push("${st_rel(root, pg.path)}: there is no command ./drive $w")
+            }
+        }
+        for w in cg_find_all_group1(tick_bd_re, pg.text) {
+            if !commands.contains(w) {
+                wrong.push("${st_rel(root, pg.path)}: there is no command blood-drive $w")
+            }
+        }
+        let seen_snake = Set.new<str>()
+        for w in cg_find_all_group1(snake_tick_re, pg.text) {
+            if !seen_snake.contains(w) {
+                seen_snake.insert(w.clone())
+                if !known_words.contains(w) {
+                    wrong.push("${st_rel(root, pg.path)}: the driver knows nothing of the name $w")
+                }
+            }
+        }
+    }
+
+    // 4. The demos say only what the driver says.
+    let words_path = "$site_dir/src/demos/words.json"
+    if std.sys.Fs.exists(words_path) ?? false {
+        let wval = st_parse_json(st_read_text(words_path)?, "site/src/demos/words.json")?
+        let placeholder_re = st_pcre(r"\{\w+\}")?
+        if cb_obj_get(wval, "words") is .Some(wlist) {
+            if wlist is .List { items } {
+                for i in 0..items.len() {
+                    let one = items[i].clone()
+                    let file_s = if cb_obj_get(one, "file") is .Some(fv) {
+                        if fv is .Str { value: s } { s.clone() } else { "" }
+                    } else { "" }
+                    let text_s = if cb_obj_get(one, "text") is .Some(tv) {
+                        if tv is .Str { value: s } { s.clone() } else { "" }
+                    } else { "" }
+                    let source = st_read_text("$root/$file_s")?
+                    let hay = std.bytes.of_str(text_s)
+                    let pos: u64 = 0
+                    while pos <= hay.len() {
+                        let part = if placeholder_re.find_at(hay, pos) is .Some(sp) {
+                            let seg = text_s[pos..sp.lo].clone()
+                            pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+                            seg
+                        } else {
+                            let seg = text_s[pos..hay.len()].clone()
+                            pos = hay.len() + 1
+                            seg
+                        }
+                        if !part.trim().is_empty() {
+                            let js = cb_json_str(part, false)
+                            let inner_js = if js.len() >= 2 { js[1..js.len() - 1].clone() } else { "" }
+                            if !source.contains(part) && !source.contains(inner_js) {
+                                wrong.push("${st_rel(root, words_path)}: $file_s does not say '$part'")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (wrong, pages.len(), tools.len())
+}
+
+pub fn run_site_check() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Result<(Vec<str>, u64, u64), StFail> = try {
+        st_run_check()?
+    }
+    match res {
+        .Ok((wrong, page_count, tool_count)) => {
+            if wrong.is_empty() {
+                println_out("The website fits: $page_count pages, $tool_count tools, every link and every call")
+                0
+            } else {
+                println_out(std.text.join(wrong, "\n"))
+                1
+            }
+        }
+        .Err(StFail { msg }) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+test "site_contract generates byte-for-byte identical files and site_check passes on repo" {
+    provide { std.sys.Host } {
+        let root = cb_repo_root()?
+        let tools = st_read_tools(root)?
+        let wanted = st_files(root, tools)?
+        assert wanted.len() == 46
+        for path in wanted.keys_view() {
+            let existing = st_read_text(path)?
+            if wanted.get_view(path) is .Some(tv) {
+                assert existing == tv.to_owned()
+            }
+        }
+        assert run_site_contract() == 0
+        let (wrong, page_count, tool_count) = st_run_check()?
+        assert wrong.is_empty()
+        assert page_count == 63
+        assert tool_count == 44
+        assert run_site_check() == 0
+    }
+}

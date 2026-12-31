@@ -1,0 +1,316 @@
+namespace drive
+
+// How a drag runs on Windows, and how Blood Drive knows what it changed. An app behind others gets the press, the moves and the release as
+// messages. While it works, the button counts as held for its thread, because an app asks Windows, and not the message, whether it is.
+//
+// Drag and drop is different: Windows runs it, follows the person's own pointer, and drops into the window that lies under that one. So
+// Blood Drive ends such a session at once, before anything can drop.
+
+/// What came of the way of a drag. `lifted`: the app started drag and drop.
+struct WinHauled { lifted: bool = false, stopped: bool = false, gone: bool = false, left: bool = false, silent: bool = false }
+
+/// How long the press rests before the first move, so that a list notices it, and the last point before the release.
+const WIN_HAUL_REST: u32 = 30
+/// How long the news that the pointer left gets before the press, in a page that nobody can see.
+const WIN_LEAVE_REST: u32 = 60
+/// How long the button still counts as held after a drag in a page that nobody can see. Drag and drop begins there after the release, and it
+/// would drop at once without the button.
+const WIN_BLIND_NS: u64 = 400_000_000
+/// How long a drop in front rests over its place, so that the app there says whether it takes the thing.
+const WIN_DROP_REST: u32 = 120
+/// The class of the window that has the mouse while Windows runs drag and drop.
+const DROP_CLASS: str = "CLIPBRDWNDCLASS"
+
+pub fn haul_on_windows(d: Desk, c: Caller, t: Aim, way: Way, h: Haul) -> Done needs { World } fails { Refused } {
+    let done = h.sent(t, way)
+    if way == .Behind { done.route = .Events }
+    if way == .Pointer { if stranger_on_linux(h.to) is .Some(w) { fail Refused { reply: stranger_refusal(h.to, w) } } }
+    let top = t.id.to_u64()
+    let held = pane_under(top, h.from)
+    if way == .Behind {
+        let kit = deaf_kit(held.class)
+        if !kit.is_empty() { fail Refused { reply: refuse("background_unavailable", "$kit drew this window, and it hears a drag only from the person's own pointer. Nothing was sent.", "Change a slider with set_value and move a window with set_window_frame. If the person agrees, send the drag again with delivery_mode \"foreground\".") } }
+        if pane_part(held.id, h.from) > 1 { return move_on_windows(d, t, h, done, pane_part(held.id, h.from))? }
+        let list = std.text.lower(held.class)
+        if list.contains("combobox") { fail Refused { reply: refuse("background_unavailable", "A press at this point opens a list above the windows of the person. Nothing was sent.", "Choose the item with set_value.") } }
+    }
+    let proof = WinHaul.of(t)
+    defer { proof.close() }
+    let out = WinHauled {}
+    d.lead(t, .Idle, 0.0, 0.0)
+    let sent = d.act_on_windows(t, way, true) { try {
+        show_haul(d, t, h)
+        proof.begin()
+        if way == .Behind { if !held.haul(d, c, t, h, mut out) { fail walled_refusal(t) } } else {
+            if way == .InFront { let on = Win.above(pane_at(h.to), 2); if on != 0 && pane_app(on) != t.pid { fail Refused { reply: refuse("target_occluded", "Another window lies over the drop point, also with window ${t.id} in front. Nothing was sent.", "Move that window away, or drop at another point.") } } }
+            if !haul_as_person(d, c, h, if way == .InFront { t.pid } else { 0 }, mut out) { fail Refused { reply: no_hold_guard() } }
+        }
+        proof.look(60)
+        true
+    } }?
+    if out.stopped || out.gone || out.left { stop_haul(d, t, h.from) }
+    let end: HaulEnd = if out.gone { .Vanished } else if out.left { .Left } else if out.stopped { .Stopped } else if out.lifted && way == .Behind { .Shy } else if out.lifted { .Carried } else if out.silent { .Silent } else { .Arrived }
+    if end.cut_short(mut done, sent.note()) { return done }
+    if end is .Shy { fail Refused { reply: refuse("background_unavailable", "The app started a drag and drop session. Windows follows the person's own pointer then, and drops into the window under that one, so the driver ended the session. Nothing dropped, and the button is up.", "Use a way without a drag: cut and paste, a menu, or a button. If the person agrees that the window comes to the front for a moment, send the drag again with delivery_mode \"foreground\".").with("reason", "\"drag_and_drop_session\"") } }
+    done.evidence = proof.change(d)
+    if end is .Silent && done.evidence.is_empty() { done.waits_in(match t.window { .Some(w) => "${w.app} (pid ${w.pid})", .None => "The app" }, "drag"); return done }
+    if end is .Carried { done.summary = "${done.summary}, as drag and drop" }
+    if !done.evidence.is_empty() { done.effect = .Confirmed; done.hint = "" } else if proof.mixed {
+        done.hint = "Something changed there after the drag, but another agent worked in the same app at that moment, so the change can be its work. ${done.hint}"
+    } else if proof.slides {
+        done.effect = .SuspectedNoop
+        done.hint = "Its value is still ${proof.was}. Start the drag on its knob, or use set_value."
+    }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// A drag that starts on the frame of a window behind others. The title bar moves the window, and all other parts follow the real pointer.
+priv fn move_on_windows(d: Desk, t: Aim, h: Haul, move done: Done, part: i64) -> Done needs { World } fails { Refused } {
+    let w = t.here()?
+    if part != 2 || h.button != .Left { fail Refused { reply: refuse("background_unavailable", "This point lies on the frame of window ${t.id}, which follows only the person's own pointer. Nothing was sent.", "Use set_window_frame to move or resize the window.") } }
+    let want = Rect { x: w.frame.x + h.to.x - h.from.x, y: w.frame.y + h.to.y - h.from.y, ..w.frame }
+    let got = frame_on_windows(d, w, want)?
+    done.route = got.route
+    if got.now == got.before {
+        done.effect = .SuspectedNoop
+        done.hint = "The window is still in its old place. Use set_window_frame, which says why it stays."
+        return done
+    }
+    done.effect = .Confirmed
+    done.hint = ""
+    done.evidence = "the window is at (${number(got.now.x)}, ${number(got.now.y)}) now, and was at (${number(got.before.x)}, ${number(got.before.y)})"
+    done
+}
+
+/// Whether Windows runs drag and drop for the thread of a window now.
+pub fn drops_now(w: u64) -> u64 needs { Win } {
+    let pid: u32 = 0
+    let all: Vec<u8> = Vec.filled(72, 0u8)
+    all[0] = 72
+    if Win.thread(Win.owner(w, mut pid), mut all) == 0 { return 0 }
+    // The window that has the mouse stands at 24.
+    let has: u64 = 0
+    for i in 0..8u64 { has = has | (all[24 + i].to_u64() << (i * 8)) }
+    if has != 0 && pane_class(has) == DROP_CLASS { has } else { 0 }
+}
+
+/// Drags inside a window that others can cover. False when Windows lets no message through. Nothing in here may leave the thread, so it
+/// waits with `nap`.
+priv fn Pane.haul(p: Pane, d: Desk, c: Caller, t: Aim, h: Haul, mut out: WinHauled) -> bool needs { Win, WinCore, std.sys.Clock } {
+    let pid: u32 = 0
+    let (me, it) = (WinCore.thread(), Win.owner(p.id, mut pid))
+    if it == 0 { out.gone = true; return true }
+    let (down, held, code): (u32, u64, u64) = match h.button { .Left => (0x201, 1, 1), .Right => (0x204, 2, 2), .Middle => (0x207, 16, 4) }
+    let around: u64 = (if h.keys & KEY_SHIFT != 0 { 4u64 } else { 0 }) | (if h.keys & KEY_CTRL != 0 { 8u64 } else { 0 })
+    if Win.post(p.id, 0x200, around, p.at) == 0 { return Win.lives(p.id) == 0 }
+    // Chromium takes the inner window away from a page that nobody can see. Its outer window asks Windows, after a move without a button, to
+    // tell when the pointer leaves. Windows tells it at once, because the person's pointer is elsewhere, and a page that follows a held thing
+    // would lose it with that news. So the news goes by before the press.
+    let blind = p.class.starts_with("Chrome_WidgetWin")
+    if blind { WinCore.nap(WIN_LEAVE_REST); let _ = drained(p.id, 2) }
+    let joined = Win.join(me, it, 1) != 0
+    let old: Vec<u8> = Vec.filled(256, 0u8)
+    let _ = Win.keys(mut old)
+    let now = old.clone()
+    now[code] = 0x80
+    for one in held_keys(h.keys) { now[one] = 0x80 }
+    if joined { let _ = Win.put_keys(now) }
+    let last = p.at
+    let _ = Win.post(p.id, down, held | around, last)
+    WinCore.nap(WIN_HAUL_REST)
+    let began = std.sys.Clock.now()
+    // An app that has more work than time takes a move later than the next one is due. The drag ended then while most moves still
+    // waited, and what the agent did next went ahead of them: a question to a window passes the queue. An answer after each move says
+    // that the app came back to its queue, so only the first few messages can wait at the end, and `drained` waits for those. A slow
+    // app gets a slow drag. An app that gives no answer gets the other moves in their time, and the end tells that it is silent.
+    let follows = true
+    for i in 1..=h.steps {
+        // Clicks and timers of the app can change the state of the keys, and so can the person.
+        if joined { let _ = Win.put_keys(now) }
+        let (x, y) = inside_pane(p.id, h.at(i))
+        last = point_word(x, y)
+        let _ = Win.post(p.id, 0x200, held | around, last)
+        if follows { follows = follows_queue(p.id) }
+        let due = began + h.due(i)
+        loop {
+            if drops_now(p.id) != 0 { out.lifted = true; break }
+            if d.over(c) { out.stopped = true; break }
+            if Win.lives(p.id) == 0 { out.gone = true; break }
+            if std.sys.Clock.now() >= due { break }
+            WinCore.nap(4)
+        }
+        if out.lifted || out.stopped || out.gone { break }
+    }
+    let released = false
+    if blind && !out.lifted && !out.stopped && !out.gone {
+        // This page draws no pictures now, so it looks at all of the way only when the release comes. Its drag and drop begins after that.
+        let _ = Win.post(p.id, down + 1, around, last)
+        released = true
+        let until = std.sys.Clock.now() + WIN_BLIND_NS
+        while std.sys.Clock.now() < until && !out.lifted { if Win.lives(p.id) == 0 { out.gone = true; break }; if joined { let _ = Win.put_keys(now) }; out.lifted = drops_now(p.id) != 0; WinCore.nap(4) }
+    }
+    if !out.lifted && !out.gone {
+        out.silent = !drained(p.id, 3)
+        WinCore.nap(WIN_HAUL_REST)
+        // A session can begin with the last move.
+        out.lifted = drops_now(p.id) != 0
+    }
+    if out.lifted {
+        // Escape ends the session, and it has to come while the button still counts as held: else the thing drops.
+        for _ in 0..40u64 {
+            let one = drops_now(p.id)
+            if one == 0 { break }
+            let _ = Win.post(one, 0x100, 27, 0x0001_0001)
+            let _ = Win.post(one, 0x101, 27, 0xC001_0001)
+            WinCore.nap(10)
+        }
+    }
+    if !out.gone && !released { let _ = Win.post(p.id, down + 1, around, last); let _ = drained(p.id, 2) }
+    if joined { let _ = Win.put_keys(old); let _ = Win.join(me, it, 0) }
+    true
+}
+
+/// Puts the person's pointer to a point, so that the app under it hears a move.
+priv fn move_as_person(p: Point) needs { Win } {
+    let _ = Win.put_pointer(p.x.round().to_i32(), p.y.round().to_i32())
+    // A move by nothing: without it, a session of drag and drop does not look at the new place.
+    send_input(mouse_input(1, 0))
+}
+
+/// Drags with the person's own pointer. `pid` is the app that has to stay in front, or 0. False when no guard watches, and then nothing
+/// was sent.
+priv fn haul_as_person(d: Desk, c: Caller, h: Haul, pid: i32, mut out: WinHauled) -> bool needs { Win, WinCore, std.sys.Clock, std.sys.Process } {
+    let guard = HoldGuard.start(h.button, h.keys) ?? return false
+    let (down, up) = button_flags(h.button)
+    let keys = held_keys(h.keys).filter({ one => one < 0xA0 })
+    let front = Win.front()
+    move_as_person(h.from)
+    WinCore.nap(15)
+    guard.down()
+    for one in keys { send_input(key_input(one, false)) }
+    send_input(mouse_input(down, 0))
+    WinCore.nap(WIN_HAUL_REST)
+    let began = std.sys.Clock.now()
+    for i in 1..=h.steps {
+        move_as_person(h.at(i))
+        let at = pointer_on_windows()
+        d.with { mut st => st.win_left = at }
+        let due = began + h.due(i)
+        loop {
+            if d.over(c) { out.stopped = true }
+            if pid != 0 && pane_app(Win.front()) != pid { if Win.lives(front) == 0 { out.gone = true } else { out.left = true } }
+            if out.stopped || out.gone || out.left || std.sys.Clock.now() >= due { break }
+            WinCore.nap(4)
+        }
+        if drops_now(front) != 0 { out.lifted = true }
+        if out.stopped || out.gone || out.left { break }
+    }
+    if out.stopped || out.gone || out.left {
+        // Nothing may drop here.
+        if out.lifted { for up in [false, true] { send_input(key_input(27, up)) }; WinCore.nap(30) }
+    } else {
+        if !out.lifted { WinCore.nap(WIN_HAUL_REST); out.lifted = drops_now(front) != 0 }
+        if out.lifted { for i in 0..3u64 { move_as_person(Point { x: h.to.x + (if i % 2 == 0 { 1.0 } else { 0.0 }), y: h.to.y }); WinCore.nap(WIN_DROP_REST / 3) }; move_as_person(h.to); let at = pointer_on_windows(); d.with { mut st => st.win_left = at }; WinCore.nap(20) }
+    }
+    send_input(mouse_input(up, 0))
+    for one in keys { send_input(key_input(one, true)) }
+    guard.done()
+    WinCore.nap(20)
+    true
+}
+
+/// What a drag can change that the app tells about: the number of a slider, the selected part of a text, or the place of a window.
+/// Other agents work before and after the turn of this one, so the state before it is read in the turn (`begin`), and so is the first
+/// look at the change (`look`). `mixed` says that a change came while another agent worked there.
+struct WinHaul { el: u64 = 0, slides: bool = false, was: str = "", frame: Option<Rect> = .None, id: u64 = 0, pid: i32 = 0, caller: str = "", since: u64 = 0, seen: str = "", moved: bool = false, mixed: bool = false }
+
+/// Finds the control under the start that would show a change.
+priv fn WinHaul.of(t: Aim) -> WinHaul needs { System, Panes, std.sys.Clock } {
+    let p = WinHaul { id: t.id.to_u64(), pid: t.pid, caller: t.caller.clone() }
+    if t.window.is_none() || !pane_answers(p.id, 500) { return p }
+    let k = System.kit()
+    let top = k.of_window(p.id)
+    if top == 0 { return p }
+    let walk = Walk { limit: 8000 }
+    let map = k.nodes(top, 8000, std.sys.Clock.now() + 2_000_000_000, mut walk)
+    if last_at(map, t.at) is .Some(start) {
+        let at = start
+        for _ in 0..4u64 {
+            let n = map[at].clone()
+            p.slides = match n.kind { "Slider" | "ScrollBar" => !n.value.is_empty(), _ => false }
+            if p.slides || ((n.able.contains("text") || is_old_field(n.class)) && !n.password) { p.el = n.el; break }
+            let above = at
+            while above > 0 && map[above].depth >= map[at].depth { above -= 1 }
+            if above == at { break }
+            at = above
+        }
+    }
+    for n in map { if n.el != p.el { com_drop(n.el) } }
+    p
+}
+
+priv fn WinHaul.close(p: WinHaul) needs { WinCore, WinCall } { com_drop(p.el) }
+
+/// The number or the selected text now. What it was, when the app does not answer.
+priv fn WinHaul.text_now(p: WinHaul) -> str needs { System, Panes } {
+    if p.el == 0 { return "" }
+    if p.slides { return match System.kit().node_now(p.el) { .Some(n) => n.value.clone(), .None => p.was.clone() } }
+    picked_text(p.el) ?? p.was.clone()
+}
+
+/// Reads the state right before the press.
+priv fn WinHaul.begin(mut p: WinHaul) needs { System, Panes, std.sys.Clock } {
+    p.since = std.sys.Clock.now()
+    p.frame = if p.id != 0 { .Some(pane_frame(p.id)) } else { .None }
+    p.was = p.text_now()
+}
+
+/// Looks right after the release, before another agent gets its turn. The place of the window counts only here: later anybody can move it.
+priv fn WinHaul.look(mut p: WinHaul, wait_ms: u64) needs { System, Panes, std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let last = p.seen.clone()
+        p.seen = p.differs()
+        if std.sys.Clock.now() >= until || (!last.is_empty() && p.seen == last) { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    p.frame = .None
+}
+
+/// What is different now, in words.
+priv fn WinHaul.differs(mut p: WinHaul) -> str needs { System, Panes } {
+    if p.frame is .Some(old) { if Win.lives(p.id) != 0 {
+        let f = pane_frame(p.id)
+        if f != old {
+            p.moved = true
+            if f.width != old.width || f.height != old.height { return "the window is at (${number(f.x)}, ${number(f.y)}) now and has the size ${number(f.width)} by ${number(f.height)}" }
+            return "the window is at (${number(f.x)}, ${number(f.y)}) now, and was at (${number(old.x)}, ${number(old.y)})"
+        }
+    } }
+    if p.el == 0 { return "" }
+    let now = p.text_now()
+    if now == p.was { return "" }
+    if p.slides { "its value is $now, and was ${p.was}" } else if now.is_empty() { "the text there is not selected any more" } else { "the selected text is \"${short_text(now)}\"" }
+}
+
+/// What the drag changed, in words. Empty when nothing shows it. It waits a moment, because an app can be slow. A change that comes only
+/// while another agent works in the same app proves nothing about this drag.
+priv fn WinHaul.change(mut p: WinHaul, d: Desk) -> str needs { System, Panes, std.sys.Clock } {
+    if p.moved || p.el == 0 { return p.seen.clone() }
+    let until = std.sys.Clock.now() + 400_000_000
+    let late = p.seen.clone()
+    while late.is_empty() && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(25))
+        late = p.differs()
+    }
+    if late.is_empty() { return "" }
+    std.sys.Clock.sleep(std.time.millis(120))
+    let rest = p.differs()
+    let (caller, pid, since, now) = (p.caller.clone(), p.pid, p.since, std.sys.Clock.now())
+    if d.with({ mut st => st.others_on(caller, pid, since, now) }) {
+        p.mixed = p.seen.is_empty()
+        return p.seen.clone()
+    }
+    rest
+}

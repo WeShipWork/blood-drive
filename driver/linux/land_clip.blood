@@ -1,0 +1,263 @@
+namespace drive
+
+// The clipboard of a Wayland session. An app gets it only while it has the keyboard, but the protocol "data control" of wlroots gives it to
+// a program such as Blood Drive at any time. Each side writes the content into a pipe that the other side gives it. Xwayland takes part, so
+// this holds what apps of X11 copy too.
+
+const LAND_CLIP: str = "zwlr_data_control_manager_v1"
+
+/// The part of a pipe that takes bytes without a wait when it says that it has room.
+const LAND_CLIP_STEP: u64 = 4096
+
+/// Whether the clipboard of this session is the one of a compositor that shows it.
+pub fn LinuxSeat.clips_on_land(seat: LinuxSeat) -> bool needs { Wires } {
+    if seat.land.is_empty() { return false }
+    let w = LandWire.open(seat.land) catch { WireFault { .. } => return false }
+    let has = w.offers(LAND_CLIP)
+    w.close()
+    has
+}
+
+/// Our place at the clipboard of the person's seat: the maker and the device.
+pub fn LandWire.clip_place(mut w: LandWire, sway: bool) -> (u32, u32) needs { Wires } fails { WireFault } {
+    let maker = w.bind(LAND_CLIP, 1)?
+    let seat = w.seat(if sway { "seat0" } else { "" })? ?? { fail WireFault { code: "not_offered", message: "This compositor has no seat." } }
+    let device = w.new_id()
+    let b = land_word(device)
+    b.push_u32_le(seat)
+    w.put(maker, 1, b)
+    (maker, device)
+}
+
+/// Reads the clipboard, as `clip_of_linux` does.
+pub fn clip_on_land(seat: LinuxSeat, want: bool, mut out: Clip) needs { Wires } fails { WireFault } {
+    let w = LandWire.open(seat.land)?
+    let told = try { w.read_land_clip(!seat.sway.is_empty(), want, mut out)? }
+    w.close()
+    told?
+}
+
+/// The content that is there, with its forms.
+priv fn LandWire.clip_offer(mut w: LandWire, sway: bool) -> (u32, Vec<str>) needs { Wires } fails { WireFault } {
+    let (_, device) = w.clip_place(sway)?
+    w.sync()?
+    let now: u32 = 0
+    for n in w.take(device) { if n.op == 1 { now = land_number_at(n.body, 0) } }
+    let forms: Vec<str> = []
+    if now == 0 { return (0, forms) }
+    for n in w.take(now) { let form = land_text(n.body, 0); if n.op == 0 && !is_talk(form) && !forms.contains(form) { forms.push(form) } }
+    (now, forms)
+}
+
+priv fn LandWire.read_land_clip(mut w: LandWire, sway: bool, want: bool, mut out: Clip) needs { Wires } fails { WireFault } {
+    let (offer, forms) = w.clip_offer(sway)?
+    if offer == 0 { return }
+    for f in forms { out.types.push(f.clone()) }
+    out.types.sort()
+    if forms.contains(CLIP_SECRET) { out.secret = std.text.from_utf8_lossy(w.fetch_clip(offer, CLIP_SECRET)?).trim() == "secret" }
+    if !want || out.secret { return }
+    for form in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] {
+        if !forms.contains(form) { continue }
+        let bytes = w.fetch_clip(offer, form)?
+        out.text = .Some(if form == "STRING" { x_latin(bytes) } else { std.text.from_utf8_lossy(bytes) })
+        return
+    }
+}
+
+/// The content in one form. The app that has it writes it into a pipe and closes its end.
+priv fn LandWire.fetch_clip(mut w: LandWire, offer: u32, form: str) -> Vec<u8> needs { Wires } fails { WireFault } {
+    let (from, to) = land_pipe()?
+    let b = std.bytes.Bytes.new()
+    land_say(mut b, form)
+    let sent = try { w.put_file(offer, 0, b, to)? }
+    std.sys.Net.close_quiet(std.os.from_raw(to))
+    let read = try {
+        sent?
+        let out: Vec<u8> = []
+        let part: Vec<u8> = Vec.filled(65536, 0u8)
+        let until = std.sys.Clock.now() + CLIP_SECONDS * 1_000_000_000
+        while out.len() < CLIP_MOST {
+            if !land_waits(from, until) { fail WireFault { code: "clip_late", message: "The app that has the clipboard does not answer." } }
+            let n = std.os.Libc.read(from, mut part) ?? 0
+            if n <= 0 { break }
+            out.push_bytes(part[0..n.to_u64()])
+        }
+        out
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(from))
+    read?
+}
+
+/// Both ends of a new pipe: where one reads, and where one writes.
+priv fn land_pipe() -> (i32, i32) needs { Wires } fails { WireFault } {
+    let ends: Vec<u8> = Vec.filled(8, 0u8)
+    // O_CLOEXEC: no program that we start keeps an end open.
+    if LandTie.pipe(mut ends, 0x8_0000) != 0 { fail WireFault { code: "no_memory", message: "The system gave no pipe for the clipboard." } }
+    (std.bytes.load_u32_le(ends, 0).to_i32(), std.bytes.load_u32_le(ends, 4).to_i32())
+}
+
+/// The content of the clipboard in one form, to compare it with what Blood Drive put there.
+pub fn land_clip_holds(seat: LinuxSeat, form: str) -> (Vec<str>, Vec<u8>) needs { Wires } fails { WireFault } {
+    let w = LandWire.open(seat.land)?
+    let back = try {
+        let (offer, forms) = w.clip_offer(!seat.sway.is_empty())?
+        forms.sort()
+        (forms, if offer == 0 { [] } else { w.fetch_clip(offer, form)? })
+    }
+    w.close()
+    back?
+}
+
+/// One content on its way into the pipe of another app.
+priv struct LandFlow { to: i32, bytes: Vec<u8>, from: u64, until: u64 }
+
+/// Owns the clipboard until another app copies something, as `give_clip` does on X11.
+pub fn Desk.give_land_clip(d: Desk, mut w: LandWire, sway: bool, bell: u64) needs { Wires, LinuxBell } fails { WireFault } {
+    let flows: Vec<LandFlow> = []
+    let done = try { d.serve_land_clip(mut w, sway, bell, mut flows)? }
+    for f in flows { std.sys.Net.close_quiet(std.os.from_raw(f.to)) }
+    done?
+}
+
+priv fn Desk.serve_land_clip(d: Desk, mut w: LandWire, sway: bool, bell: u64, mut flows: Vec<LandFlow>) needs { Wires, LinuxBell } fails { WireFault } {
+    let (maker, device) = w.clip_place(sway)?
+    let (mine, source) = (0u64, 0u32)
+    let gone = false
+    while !d.with({ mut st => st.ending }) {
+        let none: Vec<str> = []
+        let goods: (u64, Vec<str>) = d.with { mut st => match st.goods { .Some(g) => (g.number, [f.0.clone() for f in g.forms]), .None => (0u64, none.clone()) } }
+        if goods.0 == 0 && flows.is_empty() { return }
+        if goods.0 != 0 && goods.0 != mine {
+            source = w.new_id()
+            w.put(maker, 0, land_word(source))
+            for form in goods.1 { let b = std.bytes.Bytes.new(); land_say(mut b, form); w.put(source, 0, b) }
+            w.put(device, 0, land_word(source))
+            w.sync()?
+            mine = goods.0
+            gone = false
+            d.with { mut st => if st.goods is .Some(g) { if g.number == mine { let one = g.clone(); one.taken = true; st.goods = .Some(move one) } } }
+        }
+        let _ = w.hear(0)?
+        // Every new content of any app comes with an offer, and Blood Drive needs none here.
+        for n in w.take(device) { if n.op == 0 { let one = land_number_at(n.body, 0); let _ = w.take(one); w.put(one, 1, []) } }
+        for n in w.take(source) {
+            if n.op == 1 { gone = true; continue }
+            if w.files.is_empty() { continue }
+            let to = w.files.remove(0) ?? continue
+            let form = land_text(n.body, 0)
+            let bytes = d.with { mut st => match st.goods { .Some(g) => match g.forms.find({ f => f.0 == form }) { .Some(f) => f.1.clone(), .None => [] }, .None => [] } }
+            flows.push(LandFlow { to, bytes, from: 0, until: std.sys.Clock.now() + CLIP_STEP_NS })
+        }
+        w.flush()?
+        for i in 0..flows.len() { flows[i].pour() }
+        for f in flows { if f.is_over() { std.sys.Net.close_quiet(std.os.from_raw(f.to)) } }
+        flows.retain({ f => !f.is_over() })
+        // Another app copied something. What is on its way still arrives.
+        if gone { d.with { mut st => if st.goods is .Some(g) { if g.number == mine { st.goods = .None } } } }
+        if flows.is_empty() && !gone { sleep_on_bell(bell, .Some(w.fd), CLIP_NAP_NS) }
+    }
+}
+
+priv fn LandFlow.is_over(f: LandFlow) -> bool { f.from >= f.bytes.len() }
+
+/// Writes as much as the pipe takes now. A reader that went away or waits too long ends it.
+priv fn LandFlow.pour(mut f: LandFlow) needs { Wires } {
+    let now = std.sys.Clock.now()
+    while f.from < f.bytes.len() && land_has_room(f.to) {
+        let n = std.os.Libc.write(f.to, f.bytes[f.from..std.num.min(f.from + LAND_CLIP_STEP, f.bytes.len())]) ?? 0
+        if n <= 0 { f.from = f.bytes.len(); return }
+        f.from += n.to_u64()
+        f.until = now + CLIP_STEP_NS
+    }
+    if now > f.until { f.from = f.bytes.len() }
+}
+
+/// Whether a pipe takes bytes now, or gives an error at once.
+priv fn land_has_room(fd: i32) -> bool needs { std.sys.Poll } {
+    let q = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut q) ?? () }
+    // A file is always ready, and the system refuses to wait for it.
+    std.sys.Poll.register(mut q, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) catch { std.sys.IoError { .. } => return true }
+    let seen: Vec<std.sys.PollEvent> = Vec.new()
+    (std.sys.Poll.wait(mut q, mut seen, .Some(0)) ?? 0) > 0
+}
+
+/// One seat as the mirror sees it: our device there, the content that some app put there, and our copy of the content of the other seat.
+priv struct LandBoard { device: u32, offer: u32 = 0, copy: u32 = 0 }
+
+/// Keeps the clipboard of the agent's seat and that of the person the same. Each seat of Wayland has one of its own, so without this an app
+/// behind the front would paste nothing, and what it copies would stay where nobody finds it. Nothing is read here: when an app pastes,
+/// its pipe goes on to the app that copied.
+pub fn keep_one_clipboard(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { System, Wires } {
+    let d = Desk { state: move state, locks: move locks }
+    let seat = System.seat()
+    while !seat.sway.is_empty() && !d.with({ mut st => st.ending }) {
+        std.sys.Clock.sleep(std.time.millis(300))
+        let w = LandWire.open(seat.land) catch { WireFault { .. } => continue }
+        let _ = try { d.mirror(mut w)? }
+        w.close()
+    }
+    d.close()
+}
+
+priv fn Desk.mirror(d: Desk, mut w: LandWire) needs { Wires } fails { WireFault } {
+    let maker = w.bind(LAND_CLIP, 1)?
+    let boards: Vec<LandBoard> = []
+    for name in ["seat0", LAND_SEAT] {
+        // The seat of the agent comes a moment after the start.
+        let seat = w.seat(name)? ?? return
+        let device = w.new_id()
+        let b = land_word(device)
+        b.push_u32_le(seat)
+        w.put(maker, 1, b)
+        boards.push(LandBoard { device })
+    }
+    while !d.with({ mut st => st.ending }) {
+        w.flush()?
+        let _ = w.hear(std.sys.Clock.now() + 200_000_000)?
+        for i in 0..2u64 {
+            for n in w.take(boards[1 - i].copy) {
+                if n.op == 1 { w.put(boards[1 - i].copy, 1, []); boards[1 - i].copy = 0; break }
+                let to = w.files.remove(0) ?? continue
+                // The content of this seat goes to the app that pastes at the other one.
+                let sent = try { w.put_file(boards[i].offer, 0, n.body, to)? }
+                std.sys.Net.close_quiet(std.os.from_raw(to))
+                sent?
+            }
+            if !boards[i].news(mut w) || boards[i].offer == 0 { continue }
+            let copy = w.new_id()
+            w.put(maker, 0, land_word(copy))
+            for n in w.notes_of(boards[i].offer) { if n.op == 0 { w.put(copy, 0, n.body) } }
+            w.put(boards[1 - i].device, 0, land_word(copy))
+            boards[1 - i].copy = copy
+            w.sync()?
+            // The other seat tells us of our own copy too. When an app was faster, our copy was taken away again.
+            if !w.notes_of(copy).any({ n => n.op == 1 }) { let _ = boards[1 - i].news(mut w); boards[1 - i].offer = 0 }
+        }
+    }
+}
+
+/// Takes in what the compositor says about one seat. True when an app put something there.
+priv fn LandBoard.news(mut b: LandBoard, mut w: LandWire) -> bool {
+    let came = false
+    for n in w.take(b.device) {
+        if n.op != 1 { continue }
+        if b.offer != 0 { let _ = w.take(b.offer); w.put(b.offer, 1, []) }
+        b.offer = land_number_at(n.body, 0)
+        came = true
+    }
+    came
+}
+
+/// Whether a paste in this window finds nothing. Xwayland gives the clipboard to apps of X11 only while one of them has the keyboard of
+/// the person.
+pub fn pastes_nothing(seat: LinuxSeat, window: u32) -> bool needs { Wires } {
+    if seat.land.is_empty() || is_land(window) { return false }
+    if seat.is_plain() || seat.is_told() {
+        let x = XWire.open(seat) catch { WireFault { .. } => return false }
+        defer { x.close() }
+        return is_land(x.front() ?? 0)
+    }
+    let desk = sway_desk(seat.sway) catch { WireFault { .. } => return false }
+    !desk.windows.any({ w => w.focused && w.x11 != 0 })
+}

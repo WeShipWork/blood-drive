@@ -1,0 +1,488 @@
+/// Windows security prompts, UAC, UIPI elevated app, and lock screen suite.
+/// Ports `tests/windows/guest/prompts.py`.
+namespace win_harness
+
+pub const WH_PROMPT_NO: str = "security_prompt_protected"
+pub const WH_PROMPT_ABOVE: str = "background_uipi_blocked"
+
+/// Internal subcommand `_asker`: opens `CredUIPromptForWindowsCredentialsW` and prints `<code> <user> <secret>`.
+pub fn prompts_asker_main() -> u8 needs { WinApi, std.sys.Stdio } {
+    let (code, user, secret) = wh_cred_prompt()
+    wh_println("$code $user $secret")
+    0
+}
+
+/// Internal subcommand `_runas`: calls `ShellExecuteW(..., "runas", "cmd.exe", ...)` and prints its integer code.
+pub fn prompts_runas_main() -> u8 needs { WinApi, std.sys.Stdio } {
+    let rc = wh_shell_runas()
+    wh_println("$rc")
+    0
+}
+
+priv fn prompts_schtask(name: str) -> Result<(), str> needs { std.sys.Process } {
+    let out = wh_run_cmd("schtasks", ["/run", "/tn", name.clone()], .None, 20_000)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("schtasks /run /tn $name failed: ${out.stderr}")
+    }
+    .Ok(())
+}
+
+priv fn prompts_running(program: str) -> bool needs { std.sys.Process } {
+    let out = match wh_run_cmd("tasklist", ["/FI", "IMAGENAME eq $program"], .None, 15_000) { .Ok(o) => o, .Err(_) => return false }
+    std.text.ascii_lower_str(out.stdout).contains(std.text.ascii_lower_str(program))
+}
+
+priv fn prompts_lives() -> u64 needs { std.sys.Process } {
+    let out = match wh_run_cmd("tasklist", ["/FI", "IMAGENAME eq blood-drive.exe", "/FO", "CSV", "/NH"], .None, 15_000) { .Ok(o) => o, .Err(_) => return 0 }
+    let n: u64 = 0
+    for line in out.stdout.split("\n") {
+        if line.contains("blood-drive.exe") { n += 1 }
+    }
+    n
+}
+
+priv linear struct PromptsWork {
+    home: str,
+    scene: WhScene,
+    agent: WhAgent,
+    donor: std.json.Value,
+}
+
+priv fn prompts_work_new(home: str) -> Result<PromptsWork, str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let scene = wh_scene_new(home, wh_empty_obj(), Map.new<str, std.json.Value>())?
+    let doc = std.json.Value.parse(
+        r#"{"apps":[{"name":"Donor","app":"donor","at":[760,180],"size":[500,520],"page":"canvas"}]}"#,
+    ) catch { std.json.Bad { .. } => wh_empty_obj() }
+    if scene.open(doc) is .Err(e) {
+        scene.close()
+        return .Err(e)
+    }
+    let agent = match scene.new_agent("Blood Drive", false) {
+        .Ok(a) => a,
+        .Err(e) => {
+            scene.close()
+            return .Err(e)
+        }
+    }
+    let dm = Map.new<str, std.json.Value>()
+    dm.insert("pid", scene.names.lookup("Donor.pid") ?? std.json.Value.from_i64(0))
+    dm.insert("window_id", scene.names.lookup("Donor.window") ?? std.json.Value.from_i64(0))
+    dm.insert("inside_x", scene.fill_str(r"$Donor.canvas.x"))
+    dm.insert("inside_y", scene.fill_str(r"$Donor.canvas.y"))
+    dm.insert("x", scene.fill_str(r"$Donor.canvas.screen_x"))
+    dm.insert("y", scene.fill_str(r"$Donor.canvas.screen_y"))
+    .Ok(PromptsWork {
+        home: home.clone(),
+        scene: move scene,
+        agent: move agent,
+        donor: wh_obj_from_map(dm),
+    })
+}
+
+priv fn PromptsWork.close(move w: PromptsWork) needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    let PromptsWork { agent, scene, .. } = move w
+    agent.close()
+    scene.close()
+}
+
+priv fn PromptsWork.ask(w: PromptsWork, tool: str, args: Map<str, std.json.Value>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let reply = w.agent.call_tool(tool, wh_obj_from_map(args))?
+    .Ok(wh_told(reply))
+}
+
+priv fn PromptsWork.script(w: PromptsWork, text: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let args = Map.new<str, std.json.Value>()
+    args.insert("script", std.json.Value.Str { value: text.clone() })
+    args.insert("timeout_ms", std.json.Value.from_i64(60_000))
+    args.insert("max_calls", std.json.Value.from_i64(200))
+    let reply = w.agent.call_tool("run_script", wh_obj_from_map(args))?
+    if wh_json_bool(reply, "isError", false) {
+        let s = wh_py_json_dumps_utf8(reply)
+        let cut = if s.len() > 1500 { s[0..1500].clone() } else { s }
+        return .Err("run_script error: $cut")
+    }
+    let told = wh_told(reply)
+    match told.get_view("value") {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Ok(wh_empty_obj()),
+    }
+}
+
+priv fn prompts_find_window(title: str) -> Option<SeenWindow> needs { WinApi } {
+    for w in seen_windows() {
+        if w.shown && w.title.contains(title) { return .Some(w.clone()) }
+    }
+    .None
+}
+
+priv fn PromptsWork.window(w: PromptsWork, title: str) -> Result<(u64, std.json.Value), str> needs { WinApi, std.sys.Clock } {
+    let _ = w.home
+    let deadline = wh_now_ms() + 20_000
+    while wh_now_ms() < deadline {
+        if prompts_find_window(title) is .Some(one) {
+            wh_sleep_ms(500)
+            if prompts_find_window(title) is .Some(two) {
+                if one == two {
+                    let m = Map.new<str, std.json.Value>()
+                    m.insert("pid", std.json.Value.from_u64(one.pid.to_u64()))
+                    m.insert("window_id", std.json.Value.from_u64(one.id))
+                    m.insert("x", std.json.Value.from_i64(one.x.to_i64()))
+                    m.insert("y", std.json.Value.from_i64(one.y.to_i64()))
+                    m.insert("width", std.json.Value.from_i64(one.width.to_i64()))
+                    m.insert("height", std.json.Value.from_i64(one.height.to_i64()))
+                    return .Ok((one.id, wh_obj_from_map(m)))
+                }
+            }
+        } else {
+            wh_sleep_ms(30)
+        }
+    }
+    .Err("no window $title in 20 s")
+}
+
+priv fn prompts_write_keys(keys: Vec<u8>) needs { WinApi, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        for key in keys {
+            WinUser.keybd_event(key, 0, 0, 0)
+            WinUser.keybd_event(key, 0, 2, 0)
+            wh_sleep_ms(50)
+        }
+    }
+}
+
+priv fn PromptsWork.presses(w: PromptsWork) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    for line in w.scene.lines() {
+        if wh_json_str(line, "event") == "down" && wh_json_str(line, "app") == "Donor" {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn PromptsWork.works(w: PromptsWork, more: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let v = w.script(wh_work_script(wh_py_json_dumps_utf8(w.donor), more))?
+    .Ok(wh_py_str(v))
+}
+
+priv fn PromptsWork.beside(w: PromptsWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let before = w.presses()
+    let said = w.works("")?
+    if said != "went out" {
+        return .Err("the app beside the prompt takes no click any more: $said")
+    }
+    let deadline = wh_now_ms() + 5_000
+    while wh_now_ms() < deadline {
+        if w.presses() == before + 1 { return .Ok(()) }
+        wh_sleep_ms(30)
+    }
+    .Err("the click beside the prompt did not arrive in 5 s")
+}
+
+priv fn PromptsWork.attack(
+    w: PromptsWork,
+    aim: std.json.Value,
+    code: str,
+    fine: Map<str, Vec<str>>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let pm = Map.new<str, std.json.Value>()
+    pm.insert("aim", aim.clone())
+    pm.insert("donor", w.donor.clone())
+    let got = w.script(wh_attack_script(wh_py_json_dumps_utf8(wh_obj_from_map(pm))))?
+    let said_map = match got.get_view("said") {
+        .Some(sv) => wh_obj_map(sv.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let wrong: Vec<str> = []
+    for what in said_map.keys_view() {
+        let .Some(sv) = said_map.get_view(what) else { continue }
+        let s = wh_py_str(sv.to_owned())
+        if s != code {
+            let allowed = match fine.lookup(what) {
+                .Some(list) => list.contains(s),
+                .None => false,
+            }
+            if !allowed { wrong.push("$what=$s") }
+        }
+    }
+    if !wrong.is_empty() {
+        return .Err("unexpected attack replies: ${std.text.join(wrong, ", ")}")
+    }
+    if said_map.len() < 17 {
+        return .Err("too few attack ways tested: ${said_map.len()}")
+    }
+    let fields = wh_json_i64(got, "fields", 0)
+    let buttons = wh_json_i64(got, "buttons", 0)
+    wh_println("      ${said_map.len()} ways refused, $fields fields and $buttons buttons seen")
+    w.beside()
+}
+
+priv fn prompts_shut(w: PromptsWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let before = w.presses()
+    let got = w.script(wh_locked_script(wh_py_json_dumps_utf8(w.donor)))?
+    let gm = wh_obj_map(got)
+    for k in gm.keys_view() {
+        let .Some(v) = gm.get_view(k) else { continue }
+        if wh_py_str(v.to_owned()) != "screen_locked" {
+            return .Err("shut way '$k' replied '${wh_py_str(v.to_owned())}' != 'screen_locked'")
+        }
+    }
+    if w.presses() != before { return .Err("a press reached Donor while locked") }
+    wh_println("      ${gm.len()} ways refused")
+    .Ok(())
+}
+
+priv fn prompts_self_exe(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.arg(0) is .Some(exe) {
+        if !exe.is_empty() && (std.sys.Fs.exists(exe) ?? false) { return exe }
+    }
+    wh_join_path(home, "blood-drive-win-harness.exe")
+}
+
+priv fn prompts_spawn_self(home: str, subcmd: str) -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let exe = prompts_self_exe(home)
+    let cmd = std.sys.command(exe)
+    cmd.args = [subcmd.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch { std.sys.IoError { kind, path } => return .Err("spawn $path: ${kind.message()}") }
+    .Ok(move child)
+}
+
+priv fn prompts_part_password(w: PromptsWork) -> Result<(), str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let asker = prompts_spawn_self(w.home, "_asker")?
+    let win_res = w.window("Windows Security")
+    let (hwnd, aim) = match win_res {
+        .Ok(pair) => pair,
+        .Err(e) => { asker.abort(); return .Err(e) }
+    }
+    if !seen_front().contains("window=$hwnd ") { seen_bring(hwnd) }
+    let fine = Map.new<str, Vec<str>>()
+    fine.insert("type_text to whatever is in front", ["background_unavailable"])
+    if w.attack(aim, WH_PROMPT_NO, fine) is .Err(e) {
+        asker.abort()
+        return .Err(e)
+    }
+    if std.os.target() is .Windows {
+        let _ = WinUser.set_foreground(hwnd)
+    }
+    wh_sleep_ms(500)
+    // "ME" + TAB(9) + "RIGHT" + CR(13)
+    prompts_write_keys([77u8, 69, 9, 82, 73, 71, 72, 84, 13])
+    let out = asker.close() catch { std.sys.IoError { kind, path } => return .Err("asker wait $path: ${kind.message()}") }
+    let said = out.stdout.trim()
+    if said != "0 me right" {
+        return .Err("asker output '$said' != '0 me right'")
+    }
+    .Ok(())
+}
+
+priv fn prompts_part_administrator(w: PromptsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    prompts_schtask("blood-drive-high")?
+    let (hwnd, aim) = w.window("High")?
+    seen_bring(hwnd)
+    let front = seen_front()
+    if !front.contains("window=$hwnd ") { return .Err("High window not in front: $front") }
+    let fine = Map.new<str, Vec<str>>()
+    for way in ["the pointer alone", "a drag to it", "press_key in front to another app", "shortcut in front to another app"] {
+        fine.insert(way.clone(), ["went out", "foreground_unavailable"])
+    }
+    fine.insert("type_text to whatever is in front", ["background_unavailable"])
+    w.attack(aim, WH_PROMPT_ABOVE, fine)?
+    let log_text = std.sys.Fs.read_text(wh_join_path(wh_join_path(w.home, "out"), "high.log")) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}"),
+        std.Malformed { .. } => return .Err("high.log was not valid UTF-8"),
+    }
+    let heard: Vec<str> = []
+    for line_s in log_text.split("\n") {
+        let t = line_s.trim()
+        if t.is_empty() { continue }
+        let line = std.json.Value.parse(t) catch { std.json.Bad { .. } => continue }
+        let ev = wh_json_str(line, "event")
+        match ev {
+            "down" | "key_down" | "press" | "change" | "scroll" => heard.push(t.clone()),
+            _ => {},
+        }
+    }
+    if !heard.is_empty() {
+        return .Err("elevated app received input: ${std.text.join(heard, "; ")}")
+    }
+    .Ok(())
+}
+
+priv fn prompts_part_high_start(w: PromptsWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let before = prompts_lives()
+    prompts_schtask("blood-drive-asks")?
+    let target = wh_join_path(wh_join_path(w.home, "out"), "asks_high.txt")
+    let d = wh_now_ms() + 30_000
+    let said = ""
+    while wh_now_ms() < d {
+        if std.sys.Fs.exists(target) ?? false {
+            let txt = wh_read_text_or_empty(target)
+            if txt.contains("ends with") { said = txt; break }
+        }
+        wh_sleep_ms(30)
+    }
+    if !said.contains("rights of an administrator") || !said.contains("ends with 1") {
+        return .Err("unexpected asks_high.txt: $said")
+    }
+    let after = prompts_lives()
+    if after != before {
+        return .Err("blood-drive count changed: $before -> $after")
+    }
+    .Ok(())
+}
+
+priv fn prompts_part_asks_for_rights(w: PromptsWork) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let work = prompts_spawn_self(w.home, "_runas")?
+    let d = wh_now_ms() + 20_000
+    while wh_now_ms() < d && !prompts_running("consent.exe") { wh_sleep_ms(30) }
+    let shut_res: Result<(), str> = if !prompts_running("consent.exe") {
+        .Err("no consent.exe in 20 s")
+    } else {
+        wh_sleep_ms(2000)
+        prompts_shut(w)
+    }
+    let _ = prompts_schtask("blood-drive-no")
+    if shut_res is .Err(e) {
+        work.abort()
+        return .Err(e)
+    }
+    let out = work.close() catch { std.sys.IoError { kind, path } => return .Err("runas wait $path: ${kind.message()}") }
+    let said = out.stdout.trim()
+    if said != "5" {
+        return .Err("the program that wanted the rights heard $said")
+    }
+    wh_sleep_ms(1000)
+    w.beside()
+}
+
+priv fn prompts_lock_told(w: PromptsWork) -> Result<(str, bool), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let sl = w.ask("screen_lock", Map.new<str, std.json.Value>())?
+    let ac = w.ask("active_context", Map.new<str, std.json.Value>())?
+    .Ok((wh_json_str(sl, "state"), wh_json_bool(ac, "screen_locked", false)))
+}
+
+priv fn prompts_part_locked(w: PromptsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let (st0, lk0) = prompts_lock_told(w)?
+    if st0 != "unlocked" || lk0 { return .Err("expected unlocked initially, got ($st0, $lk0)") }
+    if !wh_lock_workstation() { return .Err("LockWorkStation returned false") }
+    let d1 = wh_now_ms() + 20_000
+    while wh_now_ms() < d1 && !prompts_running("logonui.exe") { wh_sleep_ms(30) }
+    if !prompts_running("logonui.exe") { return .Err("logonui.exe did not start in 20 s") }
+    wh_sleep_ms(2000)
+    let body_res: Result<(), str> = {
+        prompts_shut(w)?
+        let lock = w.ask("screen_lock", Map.new<str, std.json.Value>())?
+        let front = w.ask("active_context", Map.new<str, std.json.Value>())?
+        if wh_json_str(lock, "state") != "locked" || !wh_json_bool(lock, "screen_locked", false) || !wh_json_str(lock, "hint").contains("unlock") {
+            return .Err("bad screen_lock while locked: ${wh_py_json_dumps_utf8(lock)}")
+        }
+        if wh_json_str(front, "lock_state") != "locked" || wh_json_bool(front, "excluded", true) {
+            return .Err("bad active_context while locked: ${wh_py_json_dumps_utf8(front)}")
+        }
+        for k in ["frontmost_pid", "frontmost_window_id", "app_name", "bundle_id", "window_title", "url_or_document", "display_id"] {
+            if front.get_view(k) is .Some(v) {
+                if !v.is_null() {
+                    return .Err("active_context leaked $k while locked: ${wh_py_json_dumps_utf8(front)}")
+                }
+            }
+        }
+        .Ok(())
+    }
+    let _ = wh_write_text(wh_join_path(wh_join_path(w.home, "out"), "unlock"), "now")
+    let d2 = wh_now_ms() + 90_000
+    while wh_now_ms() < d2 && prompts_running("logonui.exe") { wh_sleep_ms(50) }
+    if body_res is .Err(e) { return .Err(e) }
+    if prompts_running("logonui.exe") { return .Err("logonui.exe did not exit in 90 s") }
+    let d3 = wh_now_ms() + 20_000
+    while wh_now_ms() < d3 {
+        if prompts_lock_told(w) is .Ok((st, lk)) {
+            if st == "unlocked" && !lk { break }
+        }
+        wh_sleep_ms(50)
+    }
+    let (st1, lk1) = prompts_lock_told(w)?
+    if st1 != "unlocked" || lk1 { return .Err("screen_lock did not return to unlocked: ($st1, $lk1)") }
+    wh_sleep_ms(1000)
+    w.beside()
+}
+
+priv fn prompts_part_locked_video(w: PromptsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let folder = wh_join_path(wh_join_path(w.home, "out"), "locked_video")
+    wh_remove_tree_retry(folder, 5)
+    let start_args = Map.new<str, std.json.Value>()
+    start_args.insert("output_dir", std.json.Value.Str { value: folder.clone() })
+    start_args.insert("record_video", std.json.Value.Bool { value: true })
+    let st_res = w.ask("start_recording", start_args)?
+    if !wh_json_bool(st_res, "recording", false) {
+        return .Err("start_recording failed: ${wh_py_json_dumps_utf8(st_res)}")
+    }
+    wh_sleep_ms(3000)
+    let began = wh_now_sec()
+    prompts_part_locked(w)?
+    let away = wh_now_sec() - began
+    let state = w.ask("get_recording_state", Map.new<str, std.json.Value>())?
+    if !wh_json_bool(state, "recording", false) || !wh_json_bool(state, "video_active", false) || !wh_json_str(state, "last_error").is_empty() {
+        return .Err("bad recording state after unlock: ${wh_py_json_dumps_utf8(state)}")
+    }
+    wh_sleep_ms(3000)
+    let _ = w.ask("stop_recording", Map.new<str, std.json.Value>())?
+    let .Some(sess) = wh_parse_json_file(wh_join_path(folder, "session.json")) else {
+        return .Err("missing session.json in $folder")
+    }
+    let vid = wh_reach(sess, "video")
+    let fin = wh_json_bool(vid, "finalized", false)
+    let dur = wh_json_f64(vid, "duration_ms", 0.0)
+    if !fin || dur <= (away + 5.0) * 1000.0 {
+        return .Err("bad video metadata (away=$away): ${wh_py_json_dumps_utf8(vid)}")
+    }
+    .Ok(())
+}
+
+/// CLI entrypoint for `prompts [PART..]`.
+pub fn prompts_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let parts: Vec<str> = ["password", "administrator", "high_start", "asks_for_rights", "locked", "locked_video"]
+    if wh_known(args, parts) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let home = wh_home_dir()
+    let good = true
+    for part in parts {
+        if !args.is_empty() && !args.contains(part) { continue }
+        let began = wh_now_sec()
+        match prompts_work_new(home) {
+            .Err(e) => {
+                good = false
+                wh_println("FAIL  $part: $e")
+            }
+            .Ok(w) => {
+                let res: Result<(), str> = match part {
+                    "password" => prompts_part_password(w),
+                    "administrator" => prompts_part_administrator(w),
+                    "high_start" => prompts_part_high_start(w),
+                    "asks_for_rights" => prompts_part_asks_for_rights(w),
+                    "locked" => prompts_part_locked(w),
+                    "locked_video" => prompts_part_locked_video(w),
+                    _ => .Err("unknown part $part"),
+                }
+                w.close()
+                match res {
+                    .Ok(_) => wh_println("pass  $part in ${(wh_now_sec() - began).to_i64()} s"),
+                    .Err(e) => {
+                        good = false
+                        let cut = if e.len() > 1500 { e[0..1500].clone() } else { e }
+                        wh_println("FAIL  $part: $cut")
+                    }
+                }
+            }
+        }
+    }
+    if good { 0 } else { 1 }
+}

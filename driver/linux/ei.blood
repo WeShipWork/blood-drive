@@ -1,0 +1,318 @@
+namespace drive
+
+// The pointer of the person on COSMIC. Its compositor takes a pointer from a program only through the portal of the desktop, which asks the
+// person once. The portal then hands out a socket to the compositor, and the language there is that of libei: each message names an object,
+// its own length and a number for what happens. The layouts come from protocol.xml of libei 1.5.
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_SPOT: str = "/org/freedesktop/portal/desktop"
+const PORTAL_HANDS: str = "org.freedesktop.portal.RemoteDesktop"
+
+/// How long the portal gets when nobody has to answer, and how long the person gets for the answer, in milliseconds.
+const PORTAL_MS: u64 = 10_000
+
+/// How long the first call gets: the bus starts the portal for it, and on a busy computer that takes some seconds.
+const PORTAL_START_MS: u64 = 25_000
+const PORTAL_PERSON_MS: u64 = 120_000
+
+/// How long the compositor gets for its part, in nanoseconds.
+const EI_NS: u64 = 3_000_000_000
+
+pub const COSMIC_CLOSED: str = "COSMIC gives the pointer only to a program that the person let in, and Blood Drive is not one of them yet."
+
+/// A device that the compositor made for us, with our numbers for its parts.
+pub struct EiDevice { id: u64, place: u64 = 0, button: u64 = 0, scroll: u64 = 0, ready: bool = false, serves: bool = false }
+
+/// The line to the compositor for the pointer. `bus` is the line to the portal: the permission ends when it closes.
+pub struct EiWire {
+    fd: i32 = -1
+    bus: i32 = -1
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    ids: u64 = 0
+    serial: u32 = 0
+    line: u64 = 0
+    seat: u64 = 0
+    /// The bits of the parts that we want from the seat.
+    wants: u64 = 0
+    devices: Vec<EiDevice> = []
+    done: u64 = 0
+    ended: bool = false
+}
+
+pub fn EiWire.is_open(e: EiWire) -> bool { e.fd >= 0 }
+
+pub fn EiWire.close(mut e: EiWire) needs { std.sys.Net } {
+    if e.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(e.fd)) }
+    if e.bus >= 0 { std.sys.Net.close_quiet(std.os.from_raw(e.bus)) }
+    e = EiWire {}
+}
+
+/// Puts one request in the queue.
+fn EiWire.put(mut e: EiWire, to: u64, op: u32, body: [u8]) {
+    e.out.push_u64_le(to)
+    e.out.push_u32_le(16 + body.len().to_u32())
+    e.out.push_u32_le(op)
+    e.out.push_bytes(body)
+}
+
+pub fn EiWire.flush(mut e: EiWire) needs { Wires } fails { WireFault } {
+    if e.out.is_empty() { return }
+    let sent = send_with_file(e.fd, e.out.view_of(), .None)
+    e.out.clear()
+    if !sent { fail ei_gone() }
+}
+
+priv fn ei_gone() -> WireFault { WireFault { code: "connection_lost", message: "COSMIC took the pointer away from Blood Drive." } }
+
+/// Says who we are, and waits for the device that goes to a place of the screen.
+fn EiWire.greet(mut e: EiWire) needs { Wires } fails { WireFault } {
+    e.put(0, 0, land_word(1))
+    // The kind 2 sends input.
+    e.put(0, 2, land_word(2))
+    let name = std.bytes.Bytes.new()
+    land_say(mut name, "Blood Drive")
+    e.put(0, 3, name)
+    for face in ["ei_callback", "ei_connection", "ei_seat", "ei_device", "ei_pingpong", "ei_pointer_absolute", "ei_button", "ei_scroll"] {
+        let b = std.bytes.Bytes.new()
+        land_say(mut b, face)
+        b.push_u32_le(1)
+        e.put(0, 4, b)
+    }
+    e.put(0, 1, [])
+    e.flush()?
+    let until = std.sys.Clock.now() + EI_NS
+    while !e.devices.any({ d => d.serves && d.place != 0 && d.ready }) {
+        if !e.hear(until)? { fail WireFault { code: "no_answer", message: "COSMIC gave no pointer in time." } }
+    }
+    let _ = e.sync()?
+}
+
+/// Reads what is there, and waits for it until `until`. False when nothing came.
+priv fn EiWire.hear(mut e: EiWire, until: u64) -> bool needs { Wires } fails { WireFault } {
+    if !land_waits(e.fd, until) { return false }
+    let files: Vec<i32> = []
+    let came = land_receive(e.fd, mut files) ?? { fail ei_gone() }
+    // The layout of the keys, which we never asked for.
+    for one in files { std.sys.Net.close_quiet(std.os.from_raw(one)) }
+    e.held.push_bytes(came)
+    let b = e.held.view_of()
+    let notes: Vec<(u64, u32, Vec<u8>)> = []
+    let at: u64 = 0
+    while at + 16 <= b.len() {
+        let size = std.bytes.load_u32_le(b, at + 8).to_u64()
+        if size < 16 || at + size > b.len() { break }
+        let body: Vec<u8> = []
+        body.push_bytes(b[at + 16..at + size])
+        notes.push((std.bytes.load_u64_le(b, at), std.bytes.load_u32_le(b, at + 12), body))
+        at += size
+    }
+    e.held.consume(at)
+    for (from, op, body) in notes { e.hears(from, op, body) }
+    if e.ended { fail ei_gone() }
+    e.flush()?
+    true
+}
+
+/// Takes in one event. The compositor numbers its own objects.
+fn EiWire.hears(mut e: EiWire, from: u64, op: u32, body: [u8]) {
+    // Each event has a text at least once, or numbers: a short one is broken.
+    let n = body.len()
+    if from == 0 {
+        if op == 2 && n >= 16 { e.serial = std.bytes.load_u32_le(body, 0); e.line = std.bytes.load_u64_le(body, 4) }
+        return
+    }
+    if from == e.line {
+        match op {
+            0 => e.ended = true
+            1 if n >= 8 => e.seat = std.bytes.load_u64_le(body, 0)
+            // It asks whether we are still here.
+            3 if n >= 8 => { let b = std.bytes.Bytes.new(); b.push_u64_le(0); e.put(std.bytes.load_u64_le(body, 0), 0, b) }
+            _ => ()
+        }
+        return
+    }
+    if from == e.seat {
+        match op {
+            2 if n >= 12 => if ["ei_pointer_absolute", "ei_button", "ei_scroll"].any({ k => k == land_text(body, 8) }) { e.wants |= std.bytes.load_u64_le(body, 0) }
+            3 => { let b = std.bytes.Bytes.new(); b.push_u64_le(e.wants); e.put(e.seat, 1, b) }
+            4 if n >= 8 => e.devices.push(EiDevice { id: std.bytes.load_u64_le(body, 0) })
+            _ => ()
+        }
+        return
+    }
+    if from == e.done { e.done = 0; return }
+    let i = e.devices.find_index({ d => d.id == from }) ?? return
+    match op {
+        0 => { let _ = e.devices.remove(i) ?? return }
+        5 if n >= 12 => {
+            let part = std.bytes.load_u64_le(body, 0)
+            match land_text(body, 8) { "ei_pointer_absolute" => e.devices[i].place = part, "ei_button" => e.devices[i].button = part, "ei_scroll" => e.devices[i].scroll = part, _ => () }
+        }
+        6 => e.devices[i].serves = true
+        7 if n >= 4 => {
+            e.serial = std.bytes.load_u32_le(body, 0)
+            e.devices[i].ready = true
+            if e.devices[i].place == 0 { return }
+            let b = land_word(e.serial)
+            b.push_u32_le(1)
+            e.put(from, 1, b)
+        }
+        8 => e.devices[i].ready = false
+        _ => ()
+    }
+}
+
+/// Sends what waits, and comes back when the compositor has worked through it.
+pub fn EiWire.sync(mut e: EiWire) needs { Wires } fails { WireFault } {
+    e.ids += 1
+    e.done = e.ids
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(e.ids)
+    b.push_u32_le(1)
+    e.put(e.line, 0, b)
+    e.flush()?
+    let until = std.sys.Clock.now() + EI_NS
+    while e.done != 0 { if !e.hear(until)? { fail WireFault { code: "no_answer", message: "COSMIC did not take the input in time." } } }
+}
+
+/// The number of one part of the device that serves now.
+priv fn EiWire.part(e: EiWire, of: (EiDevice) -> u64) -> (u64, u64) {
+    match e.devices.find({ d => d.ready && d.place != 0 }) { .Some(d) => (d.id, of(d)), .None => (0u64, 0u64) }
+}
+
+fn EiWire.act(mut e: EiWire, device: u64, part: u64, op: u32, body: [u8]) needs { std.sys.Clock } {
+    if part == 0 { return }
+    e.put(part, op, body)
+    let b = land_word(e.serial)
+    b.push_u64_le(std.sys.Clock.now() / 1000)
+    e.put(device, 3, b)
+}
+
+/// Queues one event, in the numbers of XTEST: 4 button down, 5 button up, 6 move.
+pub fn EiWire.fake(mut e: EiWire, kind: u8, detail: u8, px: i64, py: i64) needs { std.sys.Clock } {
+    match kind {
+        6 => { let (d, p) = e.part({ d => d.place }); e.act(d, p, 1, ei_pair(px.to_f64(), py.to_f64())) }
+        4 | 5 => {
+            if detail >= 4 && detail <= 7 {
+                if kind == 5 { return }
+                let step = land_word(if detail >= 6 { if detail == 7 { 120 } else { 0xffff_ff88 } } else { 0 })
+                step.push_u32_le(if detail >= 6 { 0 } else if detail == 5 { 120 } else { 0xffff_ff88 })
+                let (d, p) = e.part({ d => d.scroll })
+                e.act(d, p, 2, step)
+                return
+            }
+            let b = land_word(land_button(detail))
+            b.push_u32_le(if kind == 4 { 1 } else { 0 })
+            let (d, p) = e.part({ d => d.button })
+            e.act(d, p, 1, b)
+        }
+        _ => ()
+    }
+}
+
+/// Queues a turn of the wheel by so many points.
+pub fn EiWire.roll(mut e: EiWire, side: f64, down: f64) needs { std.sys.Clock } { let (d, p) = e.part({ d => d.scroll }); e.act(d, p, 1, ei_pair(side, down)) }
+
+priv fn ei_pair(x: f64, y: f64) -> std.bytes.Bytes {
+    let b = land_word(x.to_f32().to_bits())
+    b.push_u32_le(y.to_f32().to_bits())
+    b
+}
+
+/// Where the sign lies that the person let us in. COSMIC takes it back and gives a new one with each use.
+priv fn LinuxSeat.pointer_folder(s: LinuxSeat) -> str { "${s.data[0]}/blood-drive" }
+
+/// Whether the person let us in and did not take that back.
+pub fn pointer_let_in(seat: LinuxSeat) -> bool needs { std.sys.Fs } { !(std.sys.Fs.read_text("${seat.pointer_folder()}/cosmic-pointer") ?? "").is_empty() }
+
+/// Opens the line for the pointer. With `ask` the desktop may ask the person, and without it a missing permission ends the call at once.
+pub fn EiWire.open(seat: LinuxSeat, ask: bool) -> EiWire needs { Wires } fails { WireFault } {
+    let folder = seat.pointer_folder()
+    let closed = WireFault { code: "permission_missing", message: COSMIC_CLOSED }
+    if !ask && !pointer_let_in(seat) { fail closed }
+    std.sys.Fs.make_dir_all(seat.data[0]) ?? ()
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+    // A sign serves once, so two programs with the same one would make the desktop ask the person again.
+    let lock = std.sys.Fs.lock_path_within("$folder/cosmic-pointer.lock", std.time.seconds(5)) catch { std.sys.IoError { .. } => fail WireFault { code: "busy", message: "Another Blood Drive opens the pointer at this moment." } }
+    let sign = std.sys.Fs.read_text("$folder/cosmic-pointer") ?? ""
+    let next = ""
+    let got = try { portal_pointer(seat, sign.trim(), mut next, if ask { PORTAL_PERSON_MS } else { PORTAL_MS })? }
+    // The old sign is used up as soon as there is a new one, also when the rest fails.
+    if !next.is_empty() || got.is_ok() { std.sys.Fs.write_atomic("$folder/cosmic-pointer", std.bytes.of_str(next)) ?? () } else if got is .Err(why) {
+        // The desktop asked the person, so it does not know the sign any more.
+        if why.code == "permission_missing" { std.sys.Fs.remove("$folder/cosmic-pointer") ?? () }
+    }
+    lock.release()
+    let e = got?
+    e.greet() catch { why => { e.close(); fail why } }
+    e
+}
+
+/// Takes the permission back.
+pub fn forget_pointer(seat: LinuxSeat) needs { Wires } {
+    let file = "${seat.pointer_folder()}/cosmic-pointer"
+    let sign = (std.sys.Fs.read_text(file) ?? "").trim()
+    std.sys.Fs.remove(file) ?? ()
+    if sign.is_empty() { return }
+    let b = BusWire.open(seat.bus) catch { WireFault { .. } => return }
+    let _ = b.ask(BusSpot { name: "org.freedesktop.impl.portal.PermissionStore", path: "/org/freedesktop/impl/portal/PermissionStore" }, "org.freedesktop.impl.portal.PermissionStore", "Delete", [.Text { s: "remote-desktop" }, .Text { s: sign.clone() }]) ?? []
+    b.close()
+}
+
+/// The way through the portal: a session, the kind of device, the answer of the person, and the socket. `next` gets the sign for the next time.
+priv fn portal_pointer(seat: LinuxSeat, sign: str, mut next: str, ms: u64) -> EiWire needs { Wires } fails { WireFault } {
+    let b = BusWire.open(seat.bus)?
+    let got = try { b.portal_ways(sign, mut next, ms)? }
+    if got is .Ok(fd) { return EiWire { fd, bus: b.into_number() } }
+    b.close()
+    got?;
+    fail WireFault { code: "no_answer", message: COSMIC_CLOSED }
+}
+
+fn BusWire.portal_ways(mut b: BusWire, sign: str, mut next: str, ms: u64) -> i32 needs { Wires } fails { WireFault } {
+    let spot = BusSpot { name: PORTAL, path: PORTAL_SPOT }
+    b.wait = PORTAL_START_MS
+    // The desktop shows the name of this desktop file to the person. A portal before 1.20 has no such question.
+    let _ = b.ask(spot, "org.freedesktop.host.portal.Registry", "Register", [.Text { s: LET_ENTRY.replace(".desktop", "") }, .Facts { of: [] }]) catch { why => { if why.code != "bus_error" { fail why }; no_values() } }
+    let who = b.ask(BUS_DAEMON, "org.freedesktop.DBus", "GetNameOwner", [.Text { s: PORTAL }]) catch { WireFault { .. } => fail WireFault { code: "not_offered", message: "This desktop has no portal, so it gives no program a pointer." } }
+    b.friend = if who.is_empty() { "" } else { who[0].text() }
+    let made = b.portal_asks("CreateSession", [.Facts { of: [("handle_token", .Text { s: "drive1" }), ("session_handle_token", .Text { s: "drive" })] }], PORTAL_MS) catch { why => fail why.before_question() }
+    let session = bus_fact(made, "session_handle").text()
+    if session.is_empty() { fail WireFault { code: "not_offered", message: "The portal of this desktop made no session." } }
+    // 2 is the pointer. Without the keyboard in the list COSMIC leaves the input of text alone. 2 also says "until the person takes it back".
+    let wants: Vec<(str, BusWord)> = [("handle_token", .Text { s: "drive2" }), ("types", .Count { n: 2 }), ("persist_mode", .Count { n: 2 })]
+    if !sign.is_empty() { wants.push(("restore_token", .Text { s: sign.clone() })) }
+    let _ = b.portal_asks("SelectDevices", [.Path { s: session.clone() }, .Facts { of: wants }], PORTAL_MS) catch { why => fail why.before_question() }
+    let said = b.portal_asks("Start", [.Path { s: session.clone() }, .Text { s: "" }, .Facts { of: [("handle_token", .Text { s: "drive3" })] }], ms)?
+    if bus_fact(said, "devices").num() & 2 == 0 { fail WireFault { code: "permission_missing", message: COSMIC_CLOSED } }
+    next = bus_fact(said, "restore_token").text()
+    let n = b.put(spot, PORTAL_HANDS, "ConnectToEIS", [.Path { s: session.clone() }, .Facts { of: [] }])
+    b.reply_file(n)?
+}
+
+/// The same fault from a step that asks the person nothing: a slow portal says nothing about the permission.
+fn WireFault.before_question(w: WireFault) -> WireFault { if w.code == "permission_missing" { WireFault { code: "no_answer", message: "The portal of COSMIC did not open the pointer in time." } } else { w.clone() } }
+
+/// Asks the portal, whose answer comes later as a signal: 0 is yes, 1 is a no of the person, and 2 is something else.
+priv fn BusWire.portal_asks(mut b: BusWire, member: str, words: Vec<BusWord>, ms: u64) -> Vec<BusValue> needs { Wires } fails { WireFault } {
+    b.calls.clear()
+    let _ = b.ask(BusSpot { name: PORTAL, path: PORTAL_SPOT }, PORTAL_HANDS, member, words) catch { WireFault { message, .. } => fail WireFault { code: "not_offered", message: "The portal of this desktop gives no pointer: $message" } }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        let left = if until > now { (until - now) / 1_000_000 + 1 } else { 1 }
+        let call = b.next_call(left) catch { why => fail (if why.code == "no_answer" { WireFault { code: "permission_missing", message: COSMIC_CLOSED } } else { why }) }
+        if call.member != "Response" || call.values.len() < 2 { continue }
+        if call.values[0].num() != 0 { fail WireFault { code: "permission_missing", message: "The person did not let Blood Drive use the pointer." } }
+        return call.values[1].list()
+    }
+}
+
+priv fn no_values() -> Vec<BusValue> { [] }
+
+/// One value of a dictionary of the bus.
+pub fn bus_fact(all: Vec<BusValue>, name: str) -> BusValue {
+    for one in all { let pair = one.list(); if pair.len() == 2 && pair[0].text() == name { return pair[1].clone() } }
+    .Text { s: "" }
+}

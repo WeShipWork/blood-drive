@@ -1,0 +1,332 @@
+/// Port of tests/vm/locked.py: proves that no action goes out while the lock screen has the screen,
+/// that keys do when a call has locked_input, and that screen_lock and active_context tell the lock.
+namespace vm_harness
+
+priv const LOCKED_LOG: str = "/tmp/locked.log"
+
+priv fn locked_ask(tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let m = obj_map(args)
+    m.insert("session", json_str("locked"))
+    let .Ok(out) = run_capture(BLOOD_PROGRAM, ["call", tool.clone(), json_dumps_compact(obj_from_map(m))], "", .None) else {
+        return json_empty_obj()
+    }
+    match parse_json_strict(out.stdout) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+}
+
+priv fn locked_lines() -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let raw = read_text_or(LOCKED_LOG, "")
+    let out: Vec<std.json.Value> = []
+    for line in splitlines(raw) {
+        if line.trim().is_empty() { continue }
+        if parse_json_strict(line) is .Ok(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn locked_spawn_donor(title: str, more: Vec<str>) -> Result<i32, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("test-apps/Donor.app/Contents/MacOS/Donor")
+    let args: Vec<str> = ["--log", LOCKED_LOG, "--title", title.clone()]
+    for f in more { args.push(f.clone()) }
+    cmd.args = args
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn Donor ($path) failed: ${kind.message()}"),
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p,
+        .Err(de) => {
+            let std.sys.IoDetachError { child: c, error } = move de
+            c.abort()
+            return .Err("detach Donor failed: ${error.kind.message()}")
+        }
+    }
+    .Ok(pid.to_i32())
+}
+
+priv fn locked_aim(pid: i32, title: str) -> Result<std.json.Value, str> needs { std.sys.Process } {
+    let resp = locked_ask("list_windows", json_obj([("pid", json_i64(pid.to_i64()))]))
+    if resp.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_str(w, "title") == title {
+                return .Ok(json_obj([
+                    ("pid", json_i64(pid.to_i64())),
+                    ("window_id", json_i64(val_i64(w, "window_id", 0))),
+                ]))
+            }
+        }
+    }
+    .Err("window $title for pid $pid not found")
+}
+
+priv fn locked_wrote(control: str) -> str needs { std.sys.Fs } {
+    let lines = locked_lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].clone()
+        if val_str(line, "event") == "change" && val_str(line, "control") == control && val_str(line, "app") == "Fields" {
+            return val_str(line, "value")
+        }
+    }
+    ""
+}
+
+priv fn locked_merge(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(base)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+pub fn run_locked() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let log = CheckLog.new()
+    let _ = write_text_file(LOCKED_LOG, "")
+    let app_pid = match locked_spawn_donor("Donor", []) {
+        .Ok(p) => p,
+        .Err(e) => { log.holds("spawn Donor", false, e); return log.finish() }
+    }
+    let fields_pid = match locked_spawn_donor("Fields", ["--page", "text"]) {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = vm_kill(app_pid, SIGKILL)
+            vm_waitpid_reap(app_pid)
+            log.holds("spawn Fields", false, e)
+            return log.finish()
+        }
+    }
+    let two_pid = match locked_spawn_donor("Two", ["--page", "text", "--second"]) {
+        .Ok(p) => p,
+        .Err(e) => {
+            let _ = vm_kill(app_pid, SIGKILL)
+            vm_waitpid_reap(app_pid)
+            let _ = vm_kill(fields_pid, SIGKILL)
+            vm_waitpid_reap(fields_pid)
+            log.holds("spawn Two", false, e)
+            return log.finish()
+        }
+    }
+    defer {
+        let _ = vm_kill(app_pid, SIGKILL)
+        vm_waitpid_reap(app_pid)
+        let _ = vm_kill(fields_pid, SIGKILL)
+        vm_waitpid_reap(fields_pid)
+        let _ = vm_kill(two_pid, SIGKILL)
+        vm_waitpid_reap(two_pid)
+    }
+
+    sleep_secs(2.0)
+    let target = match locked_aim(app_pid, "Donor") {
+        .Ok(v) => v,
+        .Err(e) => { log.holds("aim Donor", false, e); return log.finish() }
+    }
+    let state_donor = locked_ask("get_window_state", target)
+    let donate_tok = match token_in(state_donor, ["AXButton \"Donate\""]) {
+        .Ok(t) => t,
+        .Err(e) => { log.holds("find Donate button", false, e); return log.finish() }
+    }
+    let field = match locked_aim(fields_pid, "Fields") {
+        .Ok(v) => v,
+        .Err(e) => { log.holds("aim Fields", false, e); return log.finish() }
+    }
+    let pair = match locked_aim(two_pid, "Two") {
+        .Ok(v) => v,
+        .Err(e) => { log.holds("aim Two", false, e); return log.finish() }
+    }
+    let state_field = locked_ask("get_window_state", field)
+    let name_tok = match token_in(state_field, ["AXTextField (Full name)"]) {
+        .Ok(t) => t,
+        .Err(e) => { log.holds("find Full name field", false, e); return log.finish() }
+    }
+
+    let r_type = locked_ask("type_text", json_obj([("element_token", json_str(name_tok)), ("text", json_str("open "))]))
+    log.check_str("a text before the lock", val_str(r_type, "effect"), "confirmed")
+    let _ = locked_ask("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))
+    let _ = locked_ask("click", json_obj([("element_token", json_str(donate_tok))]))
+
+    let open_screen = locked_ask("screen_lock", json_empty_obj())
+    log.holds(
+        "screen_lock says that the screen is open",
+        val_str(open_screen, "state") == "unlocked" && !val_bool(open_screen, "screen_locked", true) && open_screen.get_view("hint").is_none(),
+        json_dumps(open_screen),
+    )
+    let ac_open = locked_ask("active_context", json_empty_obj())
+    log.holds(
+        "active_context names an app before the lock",
+        !val_bool(ac_open, "screen_locked", true) && val_i64(ac_open, "frontmost_pid", 0) > 0,
+        json_dumps(ac_open),
+    )
+
+    // Start async screen_lock wait while locking the screen
+    let wcmd = std.sys.command(BLOOD_PROGRAM)
+    wcmd.args = ["call", "screen_lock", json_dumps_compact(json_obj([
+        ("after", json_str("unlocked")),
+        ("timeout_ms", json_i64(25000)),
+        ("session", json_str("locked")),
+    ]))]
+    let wopts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let watch_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(wcmd, wopts)
+    match watch_res {
+        .Err(e) => {
+            log.holds("spawn screen_lock watch", false, e.kind.message())
+            return log.finish()
+        }
+        .Ok(watch) => {
+            sleep_secs(1.0)
+            let polled = watch.try_wait() catch { std.sys.IoError { .. } => .None }
+            log.check_bool("a wait for the lock goes on while the screen is open", polled.is_none(), true)
+            let _ = try std.sys.Fs.make_dir_all("out")
+            let _ = write_text_file("out/restart", "")
+            let _ = run_quiet("open", ["-a", "ScreenSaverEngine"])
+
+            let out_buf = std.bytes.Bytes.new()
+            let deadline = now_ns() + 30_000_000_000
+            loop {
+                if now_ns() >= deadline { break }
+                let rem = deadline - now_ns()
+                let step = if rem > 250_000_000 { 250_000_000 } else { rem }
+                let rd: Result<u64, std.sys.IoError> = try watch.read_stdout_within(mut out_buf, step)
+                match rd {
+                    .Ok(0) => break,
+                    .Ok(_) => (),
+                    .Err(e) => if !(e.kind is .TimedOut) { break },
+                }
+            }
+            watch.abort()
+            let came_str = out_buf.to_str() catch { std.Malformed { .. } => "" }
+            let came = match parse_json_strict(came_str) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+            log.holds(
+                "the wait ends when the screen locks",
+                val_str(came, "state") == "locked"
+                    && val_bool(came, "screen_locked", false)
+                    && val_bool(came, "changed", false)
+                    && val_i64(came, "waited_ms", 99999) < 20000,
+                json_dumps(came),
+            )
+        }
+    }
+
+    sleep_secs(4.0)
+    let shut = locked_ask("screen_lock", json_empty_obj())
+    log.holds(
+        "screen_lock says that the screen is locked, with the next step",
+        val_str(shut, "state") == "locked"
+            && val_bool(shut, "screen_locked", false)
+            && val_str(shut, "hint").contains("unlock"),
+        json_dumps(shut),
+    )
+    let still = locked_ask("screen_lock", json_obj([("after", json_str("locked")), ("timeout_ms", json_i64(600))]))
+    let waited = val_i64(still, "waited_ms", 0)
+    log.holds(
+        "a wait for the unlock ends with the lock when nobody unlocks",
+        val_str(still, "state") == "locked" && !val_bool(still, "changed", true) && waited >= 500 && waited < 3000,
+        json_dumps(still),
+    )
+    let front = locked_ask("active_context", json_empty_obj())
+    let extra_keys: Vec<str> = []
+    let fm = obj_map(front)
+    for k in fm.keys_view() {
+        if k == "excluded" || k == "screen_locked" || k == "lock_state" || k == "hint" { continue }
+        if fm.get_view(k) is .Some(v) {
+            if !v.to_owned().is_null() { extra_keys.push(k.clone()) }
+        }
+    }
+    log.holds(
+        "active_context names no app behind the lock screen",
+        val_bool(front, "screen_locked", false)
+            && val_str(front, "lock_state") == "locked"
+            && !val_bool(front, "excluded", true)
+            && extra_keys.is_empty(),
+        json_dumps(front),
+    )
+
+    let click_cases: Vec<(str, std.json.Value)> = [
+        ("a token", json_obj([("element_token", json_str(donate_tok))])),
+        ("a point", locked_merge(target, [("x", json_i64(80)), ("y", json_i64(64))])),
+        ("the desktop", json_obj([("scope", json_str("desktop")), ("x", json_i64(280)), ("y", json_i64(214)), ("delivery_mode", json_str("foreground"))])),
+        ("the front", locked_merge(target, [("x", json_i64(80)), ("y", json_i64(64)), ("delivery_mode", json_str("foreground"))])),
+    ]
+    for cc in click_cases {
+        log.check_str("no click on ${cc.0} behind the lock screen", val_str(locked_ask("click", cc.1), "code"), "screen_locked")
+    }
+
+    let key_cases: Vec<(str, std.json.Value, bool)> = [
+        ("type_text", json_obj([("text", json_str("x"))]), false),
+        ("press_key", json_obj([("key", json_str("x"))]), false),
+        ("press_key", json_obj([("key", json_str("a")), ("modifiers", json_list([json_str("cmd")]))]), true),
+    ]
+    for kc in key_cases {
+        let (tool, kargs, has_mod) = kc.clone()
+        let suffix = if has_mod { " with a modifier" } else { "" }
+        let m_base = obj_map(field)
+        let km = obj_map(kargs)
+        for k in km.keys_view() {
+            if km.get_view(k) is .Some(v) { m_base.insert(k.clone(), v.to_owned()) }
+        }
+        log.check_str("no $tool$suffix without locked_input", val_str(locked_ask(tool, obj_from_map(m_base)), "code"), "screen_locked")
+        if !has_mod {
+            let m_ctl = obj_map(kargs)
+            m_ctl.insert("element_token", json_str(name_tok))
+            m_ctl.insert("locked_input", json_bool(true))
+            log.check_str("no $tool into a control", val_str(locked_ask(tool, obj_from_map(m_ctl)), "code"), "screen_locked")
+
+            let m_pt = obj_map(field)
+            for k in km.keys_view() { if km.get_view(k) is .Some(v) { m_pt.insert(k.clone(), v.to_owned()) } }
+            m_pt.insert("x", json_i64(200))
+            m_pt.insert("y", json_i64(150))
+            m_pt.insert("locked_input", json_bool(true))
+            log.check_str("no $tool at a point", val_str(locked_ask(tool, obj_from_map(m_pt)), "code"), "screen_locked")
+
+            let m_pair = obj_map(pair)
+            for k in km.keys_view() { if km.get_view(k) is .Some(v) { m_pair.insert(k.clone(), v.to_owned()) } }
+            m_pair.insert("locked_input", json_bool(true))
+            log.check_str("no $tool into an app with two windows", val_str(locked_ask(tool, obj_from_map(m_pair)), "reason"), "same_pid_keyboard_ambiguity")
+        }
+    }
+
+    log.check_str("no set_value", val_str(locked_ask("set_value", json_obj([("element_token", json_str(name_tok)), ("value", json_str("x"))])), "code"), "screen_locked")
+    log.check_str(
+        "a text with locked_input",
+        val_str(locked_ask("type_text", locked_merge(field, [("text", json_str("locked é 🩸")), ("locked_input", json_bool(true))])), "effect"),
+        "unverifiable",
+    )
+    log.check_str(
+        "a key with locked_input",
+        val_str(locked_ask("press_key", locked_merge(field, [("key", json_str("z")), ("locked_input", json_bool(true))])), "effect"),
+        "unverifiable",
+    )
+    sleep_secs(1.0)
+    log.check_str("the field has the text and the key", locked_wrote("full-name"), "open locked é 🩸z")
+
+    let read = locked_ask("get_window_state", target)
+    let dr = val_str(read, "degraded_reason")
+    let dr_head = match try dr.find(":") {
+        .Ok(i) => dr[0..i].clone(),
+        .Err(_) => dr.clone(),
+    }
+    log.holds("a read says why it has no controls", val_bool(read, "degraded", false) && dr_head == "screen_locked", json_dumps(read))
+    log.check_bool("a read still has the picture", val_bool(read, "screenshot_frame_valid", false), true)
+    sleep_secs(1.0)
+    let presses: i64 = 0
+    for l in locked_lines() {
+        if val_str(l, "event") == "press" { presses += 1 }
+    }
+    log.check_i64("only the press before the lock reached the app", presses, 1)
+    log.finish()
+}

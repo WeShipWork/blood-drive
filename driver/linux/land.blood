@@ -1,0 +1,312 @@
+namespace drive
+
+// A connection to the compositor of a Wayland session, over its socket. The layout of each request comes from the files of the protocols:
+// wayland.xml, and those of wlroots for the pointer, the keyboard, the pictures and the list of windows.
+
+/// Memory that two programs share, messages that carry it, and pipes. The standard library has a pipe only for programs that it starts.
+shareable extern service LandTie {
+    fn memory(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create"
+    fn send(fd: i32, message: u64, flags: i32) -> i64 = "sendmsg"
+    fn receive(fd: i32, message: u64, flags: i32) -> i64 = "recvmsg"
+    fn pipe(@ptr mut ends: [u8], flags: i32) -> i32 = "pipe2"
+    fn grow(fd: i32, n: i64) -> i32 = "ftruncate"
+    fn room(n: u64, each: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn enter(fd: i32, @ptr address: [u8], n: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn into(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn out_of(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+}
+
+/// One thing that the compositor offers.
+pub struct LandGlobal { pub number: u32, pub kind: str, pub version: u32 }
+
+/// One event of an object, for whoever made the object.
+pub struct LandNote { pub from: u32, pub op: u32, pub body: Vec<u8> }
+
+/// The connection. `fd` is below 0 until somebody needs it. Requests wait in `out` until somebody needs an answer.
+pub struct LandWire {
+    pub fd: i32 = -1
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    ids: u32 = 2
+    pub globals: Vec<LandGlobal> = []
+    notes: Vec<LandNote> = []
+    /// Files that came with events, in their order.
+    pub files: Vec<i32> = []
+    /// The time that events of our devices carry, in milliseconds.
+    pub time: u32 = 0
+    /// The list of windows, once somebody follows it.
+    pub bar: LandBar = LandBar {}
+    /// The pointer of the person on COSMIC, once somebody uses it.
+    pub hand: EiWire = EiWire {}
+    /// How many pixels of the X server one point of the desktop has. Only COSMIC needs it here: all places leave this connection in pixels.
+    pub grain: f64 = 1.0
+    path: str = ""
+    /// Whether somebody bound more than the lists of windows, the displays and what a picture needs.
+    busy: bool = false
+}
+
+const LAND_WAIT_NS: u64 = 5_000_000_000
+/// The objects that each connection has: the display itself, and our list of what it offers.
+const LAND_DISPLAY: u32 = 1
+const LAND_REGISTRY: u32 = 2
+
+pub fn LandWire.open(path: str) -> LandWire needs { Wires } fails { WireFault } {
+    let fd = wire_connect(path, "the compositor")?
+    let w = LandWire { fd: std.os.into_raw(move fd), path: path.clone() }
+    let ask = land_word(LAND_REGISTRY)
+    w.put(LAND_DISPLAY, 1, ask)
+    w.sync() catch { why => { w.close(); fail why } }
+    w.learn()
+    w
+}
+
+/// Takes in what the compositor began or stopped to offer since the last look.
+pub fn LandWire.learn(mut w: LandWire) {
+    for n in w.take(LAND_REGISTRY) {
+        let number = land_number_at(n.body, 0)
+        if n.op != 0 { w.globals.retain({ g => g.number != number }); continue }
+        let kind = land_text(n.body, 4)
+        w.globals.push(LandGlobal { number, kind: kind.clone(), version: land_number_at(n.body, 8 + (kind.len() + 4) / 4 * 4) })
+    }
+}
+
+pub fn LandWire.close(mut w: LandWire) needs { Wires } {
+    if w.fd < 0 { return }
+    w.hand.close()
+    if !w.out.is_empty() { w.flush() ?? () }
+    for one in w.files { std.sys.Net.close_quiet(std.os.from_raw(one)) }
+    w.files.clear()
+    std.sys.Net.close_quiet(std.os.from_raw(w.fd))
+    w.fd = -1
+}
+
+pub fn land_word(v: u32) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_u32_le(v); b }
+
+/// A text as the protocol wants it: its length with the zero at the end, and then whole words.
+pub fn land_say(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32() + 1)
+    b.push_str(s)
+    b.push_byte(0)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+/// The text that begins at `at`. Empty when the event is too short.
+pub fn land_text(b: [u8], at: u64) -> str {
+    if at + 4 > b.len() { return "" }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    if n == 0 || at + 4 + n > b.len() { "" } else { std.text.from_utf8_lossy(b[at + 4..at + 3 + n]) }
+}
+
+/// The number that begins at `at`, or 0 when the event is too short. All agents share this program, so a broken event must not end it.
+pub fn land_number_at(b: [u8], at: u64) -> u32 { if at + 4 > b.len() { 0 } else { std.bytes.load_u32_le(b, at) } }
+
+/// A number with a part behind the point, as the protocol wants it.
+pub fn land_fixed(v: f64) -> u32 { ((v * 256.0).round().to_i64() & 0xffff_ffff).to_u32() }
+
+pub fn LandWire.new_id(mut w: LandWire) -> u32 { w.ids += 1; w.ids }
+
+/// Puts one request in the queue.
+pub fn LandWire.put(mut w: LandWire, to: u32, op: u32, body: [u8]) {
+    w.out.push_u32_le(to)
+    w.out.push_u32_le((8 + body.len().to_u32()) << 16 | op)
+    w.out.push_bytes(body)
+}
+
+/// Sends one request together with a file.
+pub fn LandWire.put_file(mut w: LandWire, to: u32, op: u32, body: [u8], file: i32) needs { Wires } fails { WireFault } {
+    w.flush()?
+    w.put(to, op, body)
+    w.pass(.Some(file))?
+}
+
+pub fn LandWire.flush(mut w: LandWire) needs { Wires } fails { WireFault } {
+    w.time = ((std.sys.Clock.now() / 1_000_000) & 0xffff_ffff).to_u32()
+    if !w.out.is_empty() { w.pass(.None)? }
+}
+
+/// Sends what waits. A file goes along with the first byte.
+priv fn LandWire.pass(mut w: LandWire, file: Option<i32>) needs { LandTie } fails { WireFault } {
+    let sent = send_with_file(w.fd, w.out.view_of(), file)
+    w.out.clear()
+    if !sent { fail land_gone() }
+}
+
+/// Sends all bytes over a socket, and a file with the first one. False when nobody is at the other side any more.
+pub fn send_with_file(fd: i32, bytes: [u8], file: Option<i32>) -> bool needs { LandTie } {
+    let m = LandMail.of(bytes.len(), file)
+    defer { m.free() }
+    let at: u64 = 0
+    let _ = LandTie.into(m.text, bytes, bytes.len())
+    while at < bytes.len() {
+        // MSG_NOSIGNAL: a program that went away must not end this one.
+        let n = LandTie.send(fd, m.aim(at, bytes.len() - at, at == 0 && file.is_some()), 0x4000)
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn land_gone() -> WireFault { WireFault { code: "connection_lost", message: "The connection to the compositor ended." } }
+
+/// One message in memory that the kernel reads: its head, the place of its text, and room for the files.
+priv struct LandMail { at: u64, text: u64, room: u64 }
+
+const LAND_FILES: u64 = 28
+
+priv fn LandMail.of(n: u64, file: Option<i32>) -> LandMail needs { LandTie } {
+    let at = LandTie.room(256 + n, 1)
+    let m = LandMail { at, text: at + 256, room: n }
+    if file is .Some(fd) {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(20)
+        b.push_u32_le(1)
+        b.push_u32_le(1)
+        b.push_u32_le(fd.to_u32())
+        let _ = LandTie.into(at + 96, b.view_of(), b.len())
+    }
+    m
+}
+
+priv fn LandMail.free(m: LandMail) needs { LandTie } { LandTie.free(m.at) }
+
+/// Points the message at a part of its text. The head is that of Linux with 64 bits: name, text, files and flags.
+priv fn LandMail.aim(m: LandMail, from: u64, n: u64, files: bool) -> u64 needs { LandTie } {
+    let b = std.bytes.Bytes.new()
+    for v in [0u64, 0, m.at + 64, 1, if files { m.at + 96 } else { 0 }, if files { 24 } else { 0 }, 0, 0, m.text + from, n] { b.push_u64_le(v) }
+    let _ = LandTie.into(m.at, b.view_of(), b.len())
+    m.at
+}
+
+/// Reads what is there, and waits for it until `until`. False when nothing came.
+pub fn LandWire.hear(mut w: LandWire, until: u64) -> bool needs { Wires } fails { WireFault } {
+    if !land_waits(w.fd, until) { return false }
+    let text = land_receive(w.fd, mut w.files) ?? { fail land_gone() }
+    w.held.push_bytes(text)
+    w.sort_mail()?
+    true
+}
+
+/// The bytes that a socket has now, and the files that came along. Nothing when nobody is at the other side any more.
+pub fn land_receive(fd: i32, mut files: Vec<i32>) -> Option<Vec<u8>> needs { LandTie } {
+    let m = LandMail.of(65536, .None)
+    defer { m.free() }
+    let _ = m.aim(0, m.room, false)
+    // Room for the files that come along.
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(m.at + 96)
+    b.push_u64_le(16 + 4 * LAND_FILES)
+    let _ = LandTie.into(m.at + 32, b.view_of(), 16)
+    // MSG_CMSG_CLOEXEC: no program that we start gets such a file.
+    let n = LandTie.receive(fd, m.at, 0x4000_0000)
+    if n <= 0 { return .None }
+    let text: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _ = LandTie.out_of(mut text, m.text, n.to_u64())
+    let head: Vec<u8> = Vec.filled(128, 0u8)
+    let _ = LandTie.out_of(mut head, m.at + 32, 128)
+    if std.bytes.load_u64_le(head, 8) >= 20 { for i in 0..std.num.min((std.bytes.load_u64_le(head, 64) - 16) / 4, 12) { files.push(std.bytes.load_u32_le(head, 80 + i * 4).to_i32()) } }
+    .Some(text)
+}
+
+/// Waits until a socket has something to read.
+pub fn land_waits(fd: i32, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let q = std.sys.Poll.open() catch { std.sys.IoError { .. } => return false }
+    defer { std.sys.Poll.close(mut q) ?? () }
+    std.sys.Poll.register(mut q, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => return false }
+    let seen: Vec<std.sys.PollEvent> = Vec.new()
+    (std.sys.Poll.wait(mut q, mut seen, .Some(if until > now { until - now } else { 0 })) ?? 0) > 0
+}
+
+/// Cuts the bytes that came into events.
+priv fn LandWire.sort_mail(mut w: LandWire) needs { Wires } fails { WireFault } {
+    let at: u64 = 0
+    let why: Option<str> = .None
+    let b = w.held.view_of()
+    while at + 8 <= b.len() {
+        let (from, both) = (std.bytes.load_u32_le(b, at), std.bytes.load_u32_le(b, at + 4))
+        let size = (both >> 16).to_u64()
+        if size < 8 || at + size > b.len() { break }
+        let body: Vec<u8> = []
+        body.push_bytes(b[at + 8..at + size])
+        at += size
+        if from == LAND_DISPLAY && both & 0xffff == 0 { why = .Some(land_text(body, 8)); break }
+        // The display also says which of our numbers are free again, and we use each one once.
+        if from != LAND_DISPLAY { w.notes.push(LandNote { from, op: both & 0xffff, body }) }
+    }
+    w.held.consume(at)
+    if why is .Some(said) { fail WireFault { code: "compositor_refused", message: "The compositor refused a request: $said" } }
+}
+
+/// Whether no request waits.
+pub fn LandWire.is_idle(w: LandWire) -> bool { w.out.is_empty() }
+
+/// Sends what waits, and comes back when the compositor has worked through it.
+pub fn LandWire.sync(mut w: LandWire) needs { Wires } fails { WireFault } {
+    let done = w.new_id()
+    w.put(LAND_DISPLAY, 0, land_word(done))
+    let _ = w.await(done, 0, LAND_WAIT_NS)?
+    let _ = w.take(done)
+}
+
+/// Waits for an event of an object. The event stays for `take`.
+pub fn LandWire.await(mut w: LandWire, from: u32, op: u32, ns: u64) -> LandNote needs { Wires } fails { WireFault } {
+    w.flush()?
+    let until = std.sys.Clock.now() + ns
+    loop {
+        if w.notes.find({ n => n.from == from && n.op == op }) is .Some(n) { return n.clone() }
+        if !w.hear(until)? { fail WireFault { code: "no_answer", message: "The compositor did not answer in time." } }
+    }
+}
+
+/// The events of an object that came since the last look.
+pub fn LandWire.take(mut w: LandWire, from: u32) -> Vec<LandNote> {
+    let mine = [n.clone() for n in w.notes if n.from == from]
+    w.notes.retain({ n => n.from != from })
+    mine
+}
+
+/// The same, and they stay.
+pub fn LandWire.notes_of(w: LandWire, from: u32) -> Vec<LandNote> { [n.clone() for n in w.notes if n.from == from] }
+
+pub fn LandWire.offers(w: LandWire, kind: str) -> bool { w.globals.any({ g => g.kind == kind }) }
+
+/// Our number for one thing that the compositor offers.
+pub fn LandWire.bind(mut w: LandWire, kind: str, version: u32) -> u32 fails { WireFault } {
+    let g = w.globals.find({ g => g.kind == kind }) ?? { fail WireFault { code: "not_offered", message: "This compositor does not offer $kind." } }
+    w.bind_one(g.clone(), version)
+}
+
+pub fn LandWire.bind_one(mut w: LandWire, g: LandGlobal, version: u32) -> u32 {
+    if !is_calm(g.kind) { w.busy = true }
+    let id = w.new_id()
+    let b = land_word(g.number)
+    land_say(mut b, g.kind)
+    b.push_u32_le(std.num.min(version, g.version))
+    b.push_u32_le(id)
+    w.put(LAND_REGISTRY, 0, b)
+    id
+}
+
+/// The seat with this name, or the first one when the name is empty.
+pub fn LandWire.seat(mut w: LandWire, name: str) -> Option<u32> needs { Wires } fails { WireFault } {
+    let mine: Vec<u32> = []
+    for g in w.globals.clone() { if g.kind == "wl_seat" { mine.push(w.bind_one(g, 5)) } }
+    w.sync()?
+    for id in mine { if name.is_empty() || w.take(id).any({ n => n.op == 1 && land_text(n.body, 0) == name }) { return .Some(id) } }
+    .None
+}
+
+/// Memory of this size that the compositor can read and write too.
+pub fn land_memory(n: u64, text: [u8]) -> i32 needs { Wires } fails { WireFault } {
+    let fd = LandTie.memory(c"blood-drive", 1)
+    let bad = WireFault { code: "no_memory", message: "The system gave no memory to share with the compositor." }
+    if fd < 0 { fail bad }
+    let at: u64 = 0
+    while at < text.len() {
+        let k = std.os.Libc.write(fd, text[at..]) catch { std.os.Errno { .. } => { std.sys.Net.close_quiet(std.os.from_raw(fd)); fail bad } }
+        at += k.to_u64()
+    }
+    if n > text.len() && LandTie.grow(fd, n.to_i64()) != 0 { std.sys.Net.close_quiet(std.os.from_raw(fd)); fail bad }
+    fd
+}

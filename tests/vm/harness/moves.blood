@@ -1,0 +1,1899 @@
+/// Port of tests/vm/moves.py: comprehensive suite for drag, scroll, verify_state, cancellation,
+/// app crashes/freezes, Electron inspector door-guard, open panel drags, typing isolation, and concurrency.
+namespace vm_harness
+
+priv const MOVES_SLOW_JS: str = """
+const net = require('net');
+net.createServer((s) => { s.on('error', () => {}); setInterval(() => s.write('x'), 300); }).listen(0, '127.0.0.1');
+for (let i = 0; i < 2; i++) net.createServer((s) => { s.on('error', () => {}) }).listen(0, '127.0.0.1');
+"""
+
+priv fn mv_cover_app() -> std.json.Value {
+    json_obj([("name", json_str("Cover")), ("app", json_str("cover")), ("at", json_list([json_i64(180), json_i64(130)]))])
+}
+
+priv fn mv_donor_app(page: str) -> std.json.Value {
+    json_obj([("name", json_str("Donor")), ("app", json_str("donor")), ("at", json_list([json_i64(200), json_i64(150)])), ("page", json_str(page))])
+}
+
+priv fn mv_electron_app(page: str) -> std.json.Value {
+    json_obj([("name", json_str("Donor")), ("app", json_str("electron")), ("at", json_list([json_i64(200), json_i64(150)])), ("page", json_str(page))])
+}
+
+priv fn mv_held() -> bool needs { VmMac } {
+    for state in [0i32, 1] {
+        for btn in [0u32, 1, 2] {
+            if VmMac.button_state(state, btn) != 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn mv_keys_held() -> bool needs { VmMac } {
+    for state in [0i32, 1] {
+        if (VmMac.flags_state(state) & 0x9E0000) != 0 { return true }
+    }
+    false
+}
+
+priv fn mv_programs() -> Set<i32> needs { VmMac } {
+    let room = Vec.filled<i32>(4096, 0)
+    let bytes_got = VmMac.proc_listallpids(mut room.slice_mut(0, 4096), 4096 * 4)
+    let count = if bytes_got > 0 { (bytes_got / 4).to_u64() } else { 0 }
+    let out = Set.new<i32>()
+    for i in 0..count {
+        if i < room.len() { let _ = out.insert(room[i]) }
+    }
+    out
+}
+
+priv fn mv_proc_is_lsof(pid: i32) -> bool needs { VmMac } {
+    let buf = Vec.filled<u8>(64, 0)
+    let n = VmMac.proc_name(pid, mut buf.slice_mut(0, 64), 64)
+    if n <= 0 { return false }
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0 { end += 1 }
+    let name = std.text.from_utf8(buf.slice(0, end)) catch { std.Malformed { .. } => "" }
+    name == "lsof"
+}
+
+priv fn mv_is_open(port: u16) -> bool needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    match try std.sys.Net.connect(addr, .None) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); true }
+        .Err(_) => false,
+    }
+}
+
+priv fn mv_listens(pid: i64) -> str needs { std.sys.Process } {
+    match run_capture("/usr/sbin/lsof", ["-a", "-n", "-P", "-p", "$pid", "-iTCP", "-sTCP:LISTEN", "-Fn"], "", .None) {
+        .Ok(o) => o.stdout,
+        .Err(_) => "",
+    }
+}
+
+priv fn mv_guards() -> Vec<str> needs { std.sys.Process } {
+    let .Ok(out) = run_capture("pgrep", ["-f", "blood-drive door-guard"], "", .None) else { return [] }
+    let res: Vec<str> = []
+    for s in out.stdout.trim().split("\n") {
+        let t = s.trim()
+        if !t.is_empty() { res.push(t) }
+    }
+    res
+}
+
+priv fn mv_app_pid() -> Result<i32, str> needs { std.sys.Process } {
+    let out = run_capture("pgrep", ["-x", "blood-drive"], "", .None)?
+    for line in splitlines(out.stdout) {
+        let pid_s = line.trim()
+        if pid_s.is_empty() { continue }
+        if run_capture("ps", ["-o", "args=", "-p", pid_s.clone()], "", .None) is .Ok(po) {
+            let cmd = po.stdout.trim()
+            if cmd == BLOOD_PROGRAM || cmd == "$BLOOD_PROGRAM serve" {
+                let p = std.num.parse_i64(pid_s) catch { std.Malformed => 0, std.Overflow => 0 }
+                if p > 0 { return .Ok(p.to_i32()) }
+            }
+        }
+    }
+    .Err("blood-drive server pid not found")
+}
+
+priv fn mv_merge(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(base)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+priv fn mv_long_drag(scene: Scene, mut a: Agent, extra: Vec<(str, std.json.Value)>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+    let _ = a.call_timed("get_window_state", win)?
+    let pts = scene.fill(json_obj([
+        ("from_x", json_str("$$Donor.canvas.x-100")), ("from_y", json_str("$$Donor.canvas.y")),
+        ("to_x", json_str("$$Donor.canvas.x+100")), ("to_y", json_str("$$Donor.canvas.y")),
+    ]))
+    let m = obj_map(win)
+    let pm = obj_map(pts)
+    for k in pm.keys_view() { if pm.get_view(k) is .Some(v) { m.insert(k.clone(), v.to_owned()) } }
+    m.insert("duration_ms", json_i64(6000))
+    m.insert("steps", json_i64(100))
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    .Ok(obj_from_map(m))
+}
+
+priv fn mv_row_drag(scene: Scene, mut a: Agent, extra: Vec<(str, std.json.Value)>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock } {
+    let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+    let _ = a.call_timed("get_window_state", win)?
+    let start = if scene.resolve_names().contains("Donor.bag-a.x") {
+        scene.fill(json_obj([("x", json_str("$$Donor.bag-a.x")), ("y", json_str("$$Donor.bag-a.y"))]))
+    } else {
+        scene.fill(json_obj([("x", json_str("$$Donor.shelf.left+30")), ("y", json_str("$$Donor.shelf.top+12"))]))
+    }
+    let to = scene.fill(json_obj([("to_x", json_str("$$Donor.fridge.x")), ("to_y", json_str("$$Donor.fridge.y"))]))
+    let m = obj_map(win)
+    m.insert("from_x", reach(start, "x"))
+    m.insert("from_y", reach(start, "y"))
+    m.insert("to_x", reach(to, "to_x"))
+    m.insert("to_y", reach(to, "to_y"))
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    .Ok(obj_from_map(m))
+}
+
+priv fn mv_on_canvas(scene: Scene) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for line in scene.lines() {
+        if val_str(line, "control") != "canvas" { continue }
+        let ev = val_str(line, "event")
+        if ev == "down" || ev == "drag" || ev == "up" || (ev == "move" && is_truthy(reach(line, "buttons"))) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn mv_sessions(scene: Scene) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for line in scene.lines() {
+        let ev = val_str(line, "event")
+        if ev == "drag_start" || ev == "drop" || ev == "drag_end" {
+            out.push((ev, val_str(line, "value")))
+        }
+    }
+    out
+}
+
+priv fn mv_size(scene: Scene) -> std.json.Value needs { std.sys.Fs } {
+    scene.fill(json_obj([("width", json_str("$$Donor.width")), ("height", json_str("$$Donor.height"))]))
+}
+
+priv fn mv_busy_start(scene: Scene) -> Result<(Agent, i64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let ag = connect_tools()?
+    let cover = scene.fill(json_obj([("pid", json_str("$$Cover.pid")), ("window_id", json_str("$$Cover.window"))]))
+    if ag.call_timed("get_window_state", cover) is .Err(e) {
+        ag.kill()
+        return .Err(e)
+    }
+    let req = match ag.start("drag", mv_merge(cover, [
+        ("from_x", json_i64(300)), ("from_y", json_i64(300)),
+        ("to_x", json_i64(340)), ("to_y", json_i64(300)),
+        ("duration_ms", json_i64(2500)), ("steps", json_i64(20)),
+    ])) {
+        .Ok(r) => r,
+        .Err(e) => {
+            ag.kill()
+            return .Err(e)
+        }
+    }
+    sleep_secs(0.8)
+    .Ok((move ag, req))
+}
+
+priv fn mv_busy_finish(move pair: (Agent, i64)) needs { std.sys.Process, std.sys.Clock } {
+    let (ag, req) = move pair
+    let _ = ag.end(req)
+    let _ = ag.close()
+}
+
+priv fn mv_file_at(mut a: Agent, win: std.json.Value, name: str) -> Result<(f64, f64), str> needs { std.sys.Clock } {
+    let res = a.call_timed("get_window_state", mv_merge(win, [("max_elements", json_i64(2000)), ("tree_format", json_str("both"))]))?
+    if res.sc.get_view("elements") is .Some(ev) {
+        for el in list_items(ev.to_owned()) {
+            let lbl = val_str(el, "label")
+            let v = val_str(el, "value")
+            if lbl == name || v == name {
+                if el.get_view("screenshot_frame") is .Some(sf) {
+                    let sfo = sf.to_owned()
+                    let x = val_f64(sfo, "x", 0.0)
+                    let y = val_f64(sfo, "y", 0.0)
+                    let w = val_f64(sfo, "w", 0.0)
+                    let h = val_f64(sfo, "h", 0.0)
+                    let hw = if w / 2.0 < 30.0 { w / 2.0 } else { 30.0 }
+                    return .Ok((x + hw, y + h / 2.0))
+                }
+            }
+        }
+    }
+    .Err("no $name in file list")
+}
+
+priv fn mv_cancelled(scene: Scene, mut a: Agent, extra: Vec<(str, std.json.Value)>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let first = val_str(witness_state()?, "front")
+    let args = mv_long_drag(scene, mut a, extra)?
+    a.dropped("drag", 1.5, args)?
+    let began = now_secs()
+    let _ = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?
+    let took = now_secs() - began
+    sleep_ms(500)
+    let seen = mv_on_canvas(scene)
+    if took >= 1.5 { return .Err("the next call waited $took s") }
+    if seen.len() <= 2 || seen.len() >= 60 { return .Err("unexpected canvas event count ${seen.len()}") }
+    let ups: u64 = 0
+    for l in seen { if val_str(l, "event") == "up" { ups += 1 } }
+    if val_str(seen[0], "event") != "down" || val_str(seen[seen.len() - 1], "event") != "up" || ups != 1 {
+        return .Err("bad down/up sequence")
+    }
+    let dx = abs_f64(val_f64(seen[seen.len() - 1], "x", 0.0) - val_f64(seen[seen.len() - 2], "x", 0.0))
+    if dx > 3.0 { return .Err("release moved by $dx") }
+    if mv_held() { return .Err("a button is still down") }
+    let now_f = val_str(witness_state()?, "front")
+    if now_f != first { return .Err("$first then $now_f") }
+    .Ok(())
+}
+
+priv fn mv_ended(mut scene: Scene, mut a: Agent, extra: Vec<(str, std.json.Value)>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let first = val_str(witness_state()?, "front")
+    let args = mv_long_drag(scene, mut a, extra)?
+    let req = a.start("drag", args)?
+    let end_w = now_secs() + 10.0
+    while now_secs() < end_w && mv_on_canvas(scene).len() <= 5 { sleep_ms(50) }
+    scene.end_app("Donor")?
+    let began = now_secs()
+    let rep = a.end(req)?
+    let took = now_secs() - began
+    let data = told(rep)
+    let text = reply_text(rep)
+    if took >= 3.0 { return .Err("reply came $took s after end") }
+    if val_str(data, "effect") != "partial" || !text.contains("went away") || !text.contains("button is up") {
+        return .Err("unexpected reply: $text")
+    }
+    sleep_ms(500)
+    if mv_held() { return .Err("a button is still down") }
+    let now_f = val_str(witness_state()?, "front")
+    if now_f != first { return .Err("$first then $now_f") }
+    .Ok(())
+}
+
+priv fn mv_driver_ends(
+    scene: Scene,
+    ways: Vec<(str, i32, bool)>,
+    extra: Vec<(str, std.json.Value)>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    for way in ways {
+        let (name, sig, kill_app_only) = way.clone()
+        let before = mv_on_canvas(scene).len()
+        let a = connect_tools()?
+        let args = match mv_long_drag(scene, mut a, extra.clone()) {
+            .Ok(v) => v,
+            .Err(e) => { a.kill(); return .Err(e) }
+        }
+        if a.start("drag", args) is .Err(e) {
+            a.kill()
+            return .Err(e)
+        }
+        let end_w = now_secs() + 10.0
+        while now_secs() < end_w && mv_on_canvas(scene).len() <= before + 5 { sleep_ms(50) }
+        if !extra.is_empty() && (!mv_held() || !mv_keys_held()) {
+            a.kill()
+            return .Err("the drag holds no button and no key, so this shows nothing")
+        }
+        if kill_app_only {
+            let pid = match mv_app_pid() {
+                .Ok(p) => p,
+                .Err(e) => { a.kill(); return .Err(e) }
+            }
+            let _ = vm_kill(pid, sig)
+        } else {
+            let _ = run_quiet("pkill", ["-$name", "-x", "blood-drive"])
+        }
+        sleep_secs(1.5)
+        a.kill()
+        let all = mv_on_canvas(scene)
+        let seen = if before < all.len() { all.slice(before, all.len()) } else { [] }
+        if mv_held() || mv_keys_held() {
+            return .Err("after $name: button down ${mv_held()}, key down ${mv_keys_held()}")
+        }
+        if seen.len() < 2 || val_str(seen[seen.len() - 1], "event") != "up" {
+            return .Err("after $name: missing up event")
+        }
+        let ups: u64 = 0
+        for l in seen { if val_str(l, "event") == "up" { ups += 1 } }
+        if ups != 1 { return .Err("after $name: expected 1 up, got $ups") }
+        let dx = abs_f64(val_f64(seen[seen.len() - 1], "x", 0.0) - val_f64(seen[seen.len() - 2], "x", 0.0))
+        if dx > 4.0 { return .Err("after $name: release jumped by $dx") }
+        let end_g = now_secs() + 8.0
+        while now_secs() < end_g && run_quiet("pgrep", ["-x", "blood-drive"]) == 0 { sleep_ms(100) }
+    }
+    for btn in [0u32, 1, 2] {
+        if VmMac.button_state(0, btn) != 0 { return .Err("button $btn still down") }
+    }
+    .Ok(())
+}
+
+priv fn mv_chat(mut scene: Scene, page: str, replace_from: str, replace_to: str, append_js: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let apps = std.path.join(drive_home(), "test-apps")
+    let place = std.path.join(apps, "Chat.app")
+    let _ = try std.sys.Fs.remove_tree(place)
+    copy_tree(std.path.join(apps, "Donor Electron.app"), place)?
+    let _ = try std.sys.Fs.rename("$place/Contents/MacOS/Donor Electron", "$place/Contents/MacOS/Chat")
+    let _ = run_quiet("plutil", ["-replace", "CFBundleExecutable", "-string", "Chat", "$place/Contents/Info.plist"])
+    let main_js = "$place/Contents/Resources/app/main.js"
+    let orig = read_text_or(main_js, "")
+    let next = if !replace_from.is_empty() { orig.replace(replace_from, replace_to) } else { orig.clone() }
+    if !append_js.is_empty() { next.push(append_js) }
+    if next == orig { return .Err("main.js is not what this check expects") }
+    write_text_file(main_js, next)?
+    let _ = run_quiet("codesign", ["--force", "--sign", "-", place])
+    scene.set_apps(json_obj([("apps", json_list([
+        json_obj([("name", json_str("Donor")), ("app", json_str("chat")), ("at", json_list([json_i64(200), json_i64(150)])), ("page", json_str(page))]),
+        mv_cover_app(),
+    ]))]))
+}
+
+priv fn mv_freeze_worker(
+    pid: i32,
+    began: f64,
+    initial: Set<i32>,
+) needs { std.sys.Clock, VmMac } {
+    let known = initial.clone()
+    let looks: i64 = 0
+    while now_secs() < began + 5.0 {
+        let now = mv_programs()
+        for p in now.items_view() {
+            if !known.contains(p) && mv_proc_is_lsof(p) { looks += 1 }
+        }
+        known = now
+        if looks > 1 {
+            let _ = vm_kill(pid, SIGSTOP)
+            return
+        }
+    }
+}
+
+priv fn mv_asked_while_stopped(scene: Scene, mut a: Agent) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.tasks.Tasks, VmMac } {
+    let pid = match scene.names.get_view("Donor.pid") { .Some(v) => (val_i64_opt(v.to_owned()) ?? 0).to_i32(), .None => 0 }
+    let args = mv_long_drag(scene, mut a, [("duration_ms", json_i64(300)), ("steps", json_i64(5))])?
+    for _ in 0..12 {
+        let began = now_secs()
+        let snap = mv_programs()
+        let req_id: i64 = 0
+        scope {
+            let t = fork { mv_freeze_worker(pid, began, snap) }
+            req_id = match a.start("drag", args) { .Ok(n) => n, .Err(_) => 0 }
+            let () = t.join_ok()
+        }
+        sleep_ms(200)
+        if !mv_is_open(9229) && !mv_guards().is_empty() {
+            let rep = a.end(req_id)?
+            return .Ok(reply_text(rep))
+        }
+        let _ = vm_kill(pid, SIGCONT)
+        if req_id > 0 { let _ = a.end(req_id) }
+        sleep_secs(3.0)
+    }
+    .Err("the app never stopped in time, so this shows nothing")
+}
+
+priv fn mv_whole_electron(scene: Scene, mut a: Agent, ms: i64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let before = mv_on_canvas(scene).len()
+    let args = mv_long_drag(scene, mut a, [("duration_ms", json_i64(ms)), ("steps", json_i64(ms / 50))])?
+    let res = a.call_timed("drag", args)?
+    sleep_ms(400)
+    let all = mv_on_canvas(scene)
+    let seen = if before < all.len() { all.slice(before, all.len()) } else { [] }
+    if seen.is_empty() { return .Err("no canvas events") }
+    let last = seen[seen.len() - 1].clone()
+    out_println("   a drag of ${ms.to_f64() / 1000.0} s took ${res.took_secs} s and came to ${val_f64(last, "x", 0.0)} of ${val_f64(args, "to_x", 0.0)} by ${val_str(res.sc, "route")}")
+    if val_str(res.sc, "route") != "trusted_input" || res.took_secs <= ms.to_f64() / 1000.0 || val_str(last, "event") != "up" || val_i64(last, "x", -1) != val_i64(args, "to_x", -2) {
+        return .Err("whole_electron mismatch: ${res.text}")
+    }
+    if mv_is_open(9229) { return .Err("the door is still open") }
+    .Ok(())
+}
+
+priv fn mv_door_watch_worker(
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move seen_sh: Shared<Mutex<Vec<(f64, bool)>>>,
+) needs { std.sys.Net, std.sys.Clock } {
+    defer {
+        Shared.release_atomic(move stop_flag)
+        Shared.release_mutex(move seen_sh)
+    }
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        let open = mv_is_open(9229)
+        let now = now_secs()
+        Shared.with_mutex(seen_sh, { mut v => v.push((now, open)) })
+        sleep_ms(10)
+    }
+}
+
+priv fn mv_slow_clicker_worker(
+    cover: std.json.Value,
+    env: Vec<str>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move times_sh: Shared<Mutex<Vec<f64>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_atomic(move stop_flag)
+        Shared.release_mutex(move times_sh)
+    }
+    let .Ok(b) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    let _ = b.call_timed("get_window_state", cover)
+    let cargs = mv_merge(cover, [("x", json_i64(300)), ("y", json_i64(620))])
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        if b.call_timed("click", cargs) is .Ok(r) {
+            let t = r.took_secs
+            Shared.with_mutex(times_sh, { mut v => v.push(t) })
+        }
+    }
+    let _ = b.close()
+}
+
+priv fn mv_frame_mover_worker(
+    cover: std.json.Value,
+    env: Vec<str>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move times_sh: Shared<Mutex<Vec<f64>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_atomic(move stop_flag)
+        Shared.release_mutex(move times_sh)
+    }
+    let .Ok(b) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    let flip = false
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        let x: i64 = if flip { 190 } else { 180 }
+        flip = !flip
+        let args = mv_merge(cover, [("x", json_i64(x)), ("y", json_i64(130)), ("width", json_i64(800)), ("height", json_i64(640))])
+        if b.call_timed("set_window_frame", args) is .Ok(r) {
+            let t = r.took_secs
+            Shared.with_mutex(times_sh, { mut v => v.push(t) })
+        }
+    }
+    let _ = b.close()
+}
+
+priv fn mv_typer_worker(
+    cua_env: Vec<str>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move ready_flag: Shared<std.sync.Atomic<bool>>,
+    move typed_sh: Shared<Mutex<Vec<str>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_atomic(move stop_flag)
+        Shared.release_atomic(move ready_flag)
+        Shared.release_mutex(move typed_sh)
+    }
+    let .Ok(hand) = Agent.connect([CUA_PROGRAM, "mcp", "--legacy-mcp"], "Cua Driver", .Some(cua_env.clone())) else { return }
+    let alpha = "abcdefghijklmnopqrstuvwxyz"
+    let chunk_idx: u64 = 0
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        let part = ""
+        for n in 0..40 {
+            let idx = (chunk_idx * 40 + n) % 26
+            part.push(alpha[idx..idx + 1])
+        }
+        let args = json_obj([
+            ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+            ("delivery_mode", json_str("foreground")),
+            ("text", json_str(part)),
+            ("delay_ms", json_i64(1)),
+        ])
+        if hand.call_timed("type_text", args) is .Ok(res) {
+            if res.text.contains("Typed text") {
+                chunk_idx += 1
+                Shared.with_mutex(typed_sh, { mut v => v.push(part.clone()) })
+                ready_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+            }
+        }
+    }
+    let _ = hand.close()
+}
+
+priv fn mv_while_typing(
+    scene: Scene,
+    work: () -> Result<(), str>,
+) -> Result<Vec<std.json.Value>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let before = scene.lines().len()
+    let stop_flag = Shared.new_atomic<bool>(false)
+    let ready_flag = Shared.new_atomic<bool>(false)
+    let typed_sh = Shared.new_mutex<Vec<str>>([])
+    let cua_env = env_with([])
+    let work_res: Result<(), str> = .Ok(())
+    scope {
+        let t = fork { mv_typer_worker(cua_env, stop_flag.share(), ready_flag.share(), typed_sh.share()) }
+        let w_end = now_secs() + 15.0
+        while now_secs() < w_end && !ready_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+            sleep_ms(50)
+        }
+        work_res = work()
+        stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+        let () = t.join_ok()
+    }
+    let typed = Shared.with_mutex(typed_sh, { mut v => v.clone() })
+    Shared.release_atomic(move stop_flag)
+    Shared.release_atomic(move ready_flag)
+    Shared.release_mutex(move typed_sh)
+    cua_driver().stop()
+    work_res?
+
+    sleep_secs(1.0)
+    let all = scene.lines()
+    let new_lines = if before < all.len() { all.slice(before, all.len()) } else { [] }
+    let wanted = std.text.join(typed, "")
+    let got = ""
+    let i = new_lines.len()
+    while i > 0 {
+        i -= 1
+        let l = new_lines[i].clone()
+        if val_str(l, "app") == "Cover" && val_str(l, "control") == "cover-text" && val_str(l, "event") == "change" {
+            got = val_str(l, "value")
+            break
+        }
+    }
+    let away: Vec<str> = []
+    for l in new_lines {
+        let ev = val_str(l, "event")
+        if val_str(l, "app") == "Cover" && (ev == "resign_key" || ev == "inactive") {
+            away.push(ev)
+        }
+    }
+    out_println("   ${wanted.len()} letters typed, ${wanted.len().to_i64() - got.len().to_i64()} lost, the window wrote ${std.text.join(away, ",")}")
+    if got != wanted || !away.is_empty() {
+        return .Err("typing lost letters or Cover lost focus: away=${std.text.join(away, ",")}")
+    }
+    .Ok(new_lines)
+}
+
+priv fn mv_frozen(
+    scene: Scene,
+    mut a: Agent,
+    tool: str,
+    args: std.json.Value,
+    own: f64,
+    wait_fn: () -> bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    let pid = match scene.names.get_view("Donor.pid") { .Some(v) => (val_i64_opt(v.to_owned()) ?? 0).to_i32(), .None => 0 }
+    let cover = scene.fill(json_obj([("pid", json_str("$$Cover.pid")), ("window_id", json_str("$$Cover.window"))]))
+    let req = a.start(tool, args)?
+    let w_end = now_secs() + 10.0
+    while now_secs() < w_end && !wait_fn() { sleep_ms(50) }
+    let _ = vm_kill(pid, SIGSTOP)
+
+    let stop_flag = Shared.new_atomic<bool>(false)
+    let times_sh = Shared.new_mutex<Vec<f64>>([])
+    let env_b = env_with(driver_extra_env())
+    let rep_res: Result<std.json.Value, str> = .Err("not run")
+    let took: f64 = 0.0
+    scope {
+        let began = now_secs()
+        let mate = fork { mv_frame_mover_worker(cover, env_b, stop_flag.share(), times_sh.share()) }
+        rep_res = a.end(req)
+        took = now_secs() - began
+        sleep_secs(1.0)
+        stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+        let () = mate.join_ok()
+    }
+    let _ = vm_kill(pid, SIGCONT)
+    let slow = Shared.with_mutex(times_sh, { mut v => v.clone() })
+    Shared.release_atomic(move stop_flag)
+    Shared.release_mutex(move times_sh)
+    sleep_secs(2.0)
+
+    let rep = rep_res?
+    let data = told(rep)
+    let text = reply_text(rep)
+    let max_s: f64 = 0.0
+    for s in slow { if s > max_s { max_s = s } }
+    out_println("   $tool: the other agent waited at most $max_s s, and the reply came after $took s: ${str_prefix(text, 150)}")
+    if max_s >= own + 1.5 { return .Err("another agent waited $max_s s") }
+    if !text.contains("stopped answering") || val_str(data, "effect") != "unverifiable" {
+        return .Err("unexpected frozen reply: $text")
+    }
+    if mv_held() { return .Err("a button is still down") }
+    .Ok(text)
+}
+
+priv fn mv_panel_drag(mut scene: Scene, mut a: Agent) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let folder = std.path.join(home_dir(), "panel-bags")
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    scene.folders.push(folder.clone())
+    write_text_file("$folder/bag.txt", "bag")?
+    scene.set_apps(json_obj([("apps", json_list([
+        json_obj([
+            ("name", json_str("Donor")), ("app", json_str("donor")),
+            ("at", json_list([json_i64(200), json_i64(150)])),
+            ("page", json_str("dialogs")),
+            ("flags", json_list([json_str("--files"), json_str(folder)])),
+        ]),
+        mv_cover_app(),
+    ]))]))?
+    let donor = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+    let _ = a.call_timed("get_window_state", donor)?
+    let pt = scene.fill(json_obj([("x", json_str("$$Donor.choose-file.x")), ("y", json_str("$$Donor.choose-file.y"))]))
+    let _ = a.call_timed("click", mv_merge(donor, [("x", reach(pt, "x")), ("y", reach(pt, "y"))]))?
+    let panel_wid: Option<i64> = .None
+    let end_p = now_secs() + 15.0
+    while now_secs() < end_p {
+        if a.call_timed("list_windows", json_obj([("pid", reach(donor, "pid"))])) is .Ok(lw) {
+            for w in list_items(reach(lw.sc, "windows")) {
+                if val_str(w, "title") == "Choose a donor file" {
+                    panel_wid = .Some(val_i64(w, "window_id", 0))
+                    break
+                }
+            }
+        }
+        if panel_wid.is_some() { break }
+        sleep_ms(100)
+    }
+    let .Some(pwid) = panel_wid else { return .Err("never saw panel") }
+    let pwin = json_obj([("pid", reach(donor, "pid")), ("window_id", json_i64(pwid))])
+    sleep_secs(2.0)
+    let (fx, fy) = mv_file_at(mut a, pwin, "bag.txt")?
+    .Ok(mv_merge(pwin, [
+        ("from_x", json_f64(fx)), ("from_y", json_f64(fy)),
+        ("to_x", json_f64(fx + 200.0)), ("to_y", json_f64(fy + 100.0)),
+        ("delivery_mode", json_str("foreground")),
+        ("duration_ms", json_i64(6000)),
+        ("steps", json_i64(100)),
+    ]))
+}
+
+priv fn mv_pushed(
+    mut scene: Scene,
+    mut a: Agent,
+    page: str,
+    args: std.json.Value,
+) -> Result<(std.json.Value, str, Vec<std.json.Value>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let before = scene.lines().len()
+    let req = a.start("drag", mv_merge(args, [
+        ("delivery_mode", json_str("foreground")),
+        ("duration_ms", json_i64(6000)),
+        ("steps", json_i64(100)),
+    ]))?
+    sleep_ms(200)
+    // Spawn Third app (which pushes its window over the drop point after --delay 2.5s)
+    let _ = scene.start_app(json_obj([
+        ("name", json_str("Third")), ("app", json_str("donor")),
+        ("at", json_list([json_i64(200), json_i64(150)])),
+        ("page", json_str(page)),
+        ("front", json_bool(false)),
+        ("flags", json_list([json_str("--push"), json_str("window"), json_str("--delay"), json_str("2.5")])),
+    ]))
+    let rep = a.end(req)?
+    let data = told(rep)
+    let text = reply_text(rep)
+    sleep_secs(1.0)
+    let all = scene.lines()
+    let new_l = if before < all.len() { all.slice(before, all.len()) } else { [] }
+    let saw_push = false
+    for l in new_l { if is_truthy(reach(l, "pushes")) { saw_push = true; break } }
+    if !saw_push || mv_held() { return .Err("no window came, so this shows nothing") }
+    out_println("   ${val_str(data, "effect")}: ${str_prefix(text, 240)}")
+    .Ok((data, text, new_l))
+}
+
+priv fn mv_letters_during_choices(
+    scene: Scene,
+    mut a: Agent,
+    menus: Vec<(str, std.json.Value, str, Option<str>)>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let w_end = now_secs() + 15.0
+    while now_secs() < w_end {
+        let pushed = false
+        for l in scene.lines() { if is_truthy(reach(l, "pushes")) { pushed = true; break } }
+        if pushed { break }
+        sleep_ms(100)
+    }
+    sleep_ms(500)
+    let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+    let new_lines = mv_while_typing(scene) {
+        for m in menus {
+            let (tool, margs, item, tok_needle) = m.clone()
+            let seen = a.call_timed("get_window_state", win)?.sc
+            let full_args = match tok_needle {
+                .Some(nd) => {
+                    let tok = token_in(seen, [nd])?
+                    mv_merge(margs, [("element_token", json_str(tok))])
+                }
+                .None => {
+                    let filled = scene.fill(margs)
+                    let fm = obj_map(win)
+                    let am = obj_map(filled)
+                    for k in am.keys_view() { if am.get_view(k) is .Some(v) { fm.insert(k.clone(), v.to_owned()) } }
+                    obj_from_map(fm)
+                }
+            }
+            let _ = a.call_timed(tool, full_args)?
+            let m_end = now_secs() + 5.0
+            while now_secs() < m_end {
+                let tr = val_str(a.call_timed("get_window_state", win)?.sc, "tree_markdown")
+                if tr.contains(item) { break }
+                sleep_ms(100)
+            }
+            sleep_ms(500)
+            let seen2 = a.call_timed("get_window_state", win)?.sc
+            let item_tok = token_in(seen2, ["AXMenuItem", item])?
+            let _ = a.call_timed("click", json_obj([("element_token", json_str(item_tok))]))?
+            sleep_ms(500)
+        }
+        .Ok(())
+    }?
+    let done: Vec<str> = []
+    for l in new_lines {
+        let ev = val_str(l, "event")
+        if val_str(l, "app") == "Donor" && (ev == "pick" || ev == "change") {
+            let v = val_str(l, "value")
+            done.push(if !v.is_empty() { v } else { json_dumps(reach(l, "path")) })
+        }
+    }
+    out_println("   chosen: ${std.text.join(done, ", ")}")
+    for m in menus {
+        let ok = false
+        for d in done { if d.contains(m.2) { ok = true; break } }
+        if !ok { return .Err("missing chosen item ${m.2} in ${std.text.join(done, ", ")}") }
+    }
+    .Ok(())
+}
+
+priv fn mv_cancel_drop(scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let first = val_str(witness_state()?, "front")
+    let args = mv_row_drag(scene, mut a, [("delivery_mode", json_str("foreground")), ("duration_ms", json_i64(8000)), ("steps", json_i64(200))])?
+    let _ = a.call_timed("drag", mv_merge(args, [("duration_ms", json_i64(600))]))?
+    let saw_moved = false
+    for s in mv_sessions(scene) { if s.0 == "drag_end" && s.1 == "moved" { saw_moved = true } }
+    if !saw_moved { return .Err("the whole drag moved nothing, so this shows nothing") }
+    let before = mv_sessions(scene).len()
+    a.dropped("drag", 7.6, args)?
+    let took = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?.took_secs
+    sleep_secs(1.0)
+    let all_s = mv_sessions(scene)
+    let seen = if before < all_s.len() { all_s.slice(before, all_s.len()) } else { [] }
+    if seen.len() != 2 || seen[0].0 != "drag_start" || seen[1].0 != "drag_end" || seen[1].1 != "none" {
+        return .Err("unexpected cancel_drop sessions count=${seen.len()}")
+    }
+    if took >= 2.5 || mv_held() || mv_keys_held() { return .Err("took=$took held=${mv_held()} keys=${mv_keys_held()}") }
+    let now_f = val_str(witness_state()?, "front")
+    if now_f != first { return .Err("$first then $now_f") }
+    .Ok(())
+}
+
+priv fn mv_scroll_val(sc: Scene) -> f64 needs { std.sys.Fs } {
+    let ls = sc.lines()
+    let i = ls.len()
+    while i > 0 {
+        i -= 1
+        if val_str(ls[i], "event") == "scroll" && val_str(ls[i], "control") == "tall" {
+            let vs = list_items(reach(ls[i], "value"))
+            if vs.len() >= 2 { return val_f64_opt(vs[1]) ?? 0.0 }
+        }
+    }
+    0.0
+}
+
+pub fn mv_all_check_names() -> Vec<str> {
+    [
+        "cancel_behind", "cancel_front", "end_behind", "end_front", "person_holds",
+        "click_during_hold", "cursor_along", "waits_beside", "wait_cancelled",
+        "signal_behind", "signal_front", "signal_electron", "usual_electron",
+        "killed_behind", "killed_front", "killed_click", "cancel_drop", "cancel_drop_finder",
+        "cancel_electron", "cancel_drop_electron", "door_short", "door_late",
+        "drag_after_late", "door_frozen", "port_taken", "slow_ports", "killed_electron",
+        "person_leaves_drag", "pushed_canvas", "pushed_file", "panel_leaves", "panel_cancel",
+        "letters_during_drag", "letters_during_menu", "letters_during_context_menu",
+        "letters_during_menu_key", "letters_two_agents", "letters_after_crash",
+        "person_goes_to_target", "unwatched_menu", "stuck_session", "slow_step",
+        "frozen_canvas", "frozen_title", "frozen_drop", "frozen_scroll", "stale_title",
+        "moved_by_other", "scrolls_apart", "scroll_cancelled",
+        "cancel_drop_in_webkit", "cancel_drop_in_electron", "cancel_drop_in_chromium",
+    ]
+}
+
+priv fn mv_scene_for(name: str) -> Vec<std.json.Value> {
+    let cover = mv_cover_app()
+    match name {
+        "cancel_drop_in_webkit" => [json_obj([("name", json_str("Donor")), ("app", json_str("webkit")), ("at", json_list([json_i64(200), json_i64(150)])), ("page", json_str("drag"))]), cover],
+        "cancel_drop_in_electron" => [json_obj([("name", json_str("Donor")), ("app", json_str("electron")), ("at", json_list([json_i64(200), json_i64(150)])), ("page", json_str("drag"))]), cover],
+        "cancel_drop_in_chromium" => [json_obj([("name", json_str("Donor")), ("app", json_str("chromium")), ("at", json_list([json_i64(200), json_i64(150)])), ("page", json_str("drag"))]), cover],
+        "cursor_along" | "person_goes_to_target" => [
+            json_obj([("name", json_str("Donor")), ("app", json_str("donor")), ("at", json_list([json_i64(200), json_i64(40)])), ("page", json_str("canvas"))]),
+            json_obj([("name", json_str("Cover")), ("app", json_str("cover")), ("at", json_list([json_i64(10), json_i64(650)])), ("size", json_list([json_i64(300), json_i64(100)]))]),
+        ],
+        "cancel_drop" | "frozen_drop" | "person_leaves_drag" | "pushed_file" | "stuck_session" => [mv_donor_app("drag"), cover],
+        "letters_during_drag" => [
+            json_obj([("name", json_str("Donor")), ("app", json_str("donor")), ("at", json_list([json_i64(330), json_i64(60)])), ("page", json_str("drag"))]),
+            json_obj([("name", json_str("Cover")), ("app", json_str("cover")), ("at", json_list([json_i64(10), json_i64(520)])), ("size", json_list([json_i64(300), json_i64(200)]))]),
+        ],
+        "letters_during_menu" | "letters_during_menu_key" | "unwatched_menu" => [
+            json_obj([("name", json_str("Donor")), ("app", json_str("donor")), ("at", json_list([json_i64(330), json_i64(60)])), ("page", json_str("choices")), ("flags", json_list([json_str("--push"), json_str("window"), json_str("--delay"), json_str("3")]))]),
+            json_obj([("name", json_str("Cover")), ("app", json_str("cover")), ("at", json_list([json_i64(10), json_i64(520)])), ("size", json_list([json_i64(300), json_i64(200)]))]),
+        ],
+        "letters_during_context_menu" => [
+            json_obj([("name", json_str("Donor")), ("app", json_str("donor")), ("at", json_list([json_i64(330), json_i64(60)])), ("page", json_str("buttons")), ("flags", json_list([json_str("--push"), json_str("window"), json_str("--delay"), json_str("3")]))]),
+            json_obj([("name", json_str("Cover")), ("app", json_str("cover")), ("at", json_list([json_i64(10), json_i64(520)])), ("size", json_list([json_i64(300), json_i64(200)]))]),
+        ],
+        "letters_two_agents" => [
+            json_obj([("name", json_str("Donor")), ("app", json_str("donor")), ("at", json_list([json_i64(330), json_i64(60)])), ("page", json_str("drag"))]),
+            json_obj([("name", json_str("Second")), ("app", json_str("donor")), ("at", json_list([json_i64(700), json_i64(300)])), ("page", json_str("choices")), ("flags", json_list([json_str("--push"), json_str("window"), json_str("--delay"), json_str("4")]))]),
+            json_obj([("name", json_str("Cover")), ("app", json_str("cover")), ("at", json_list([json_i64(10), json_i64(520)])), ("size", json_list([json_i64(300), json_i64(200)]))]),
+        ],
+        "usual_electron" | "slow_ports" | "panel_leaves" | "panel_cancel" => [],
+        "cancel_electron" | "signal_electron" | "door_short" | "door_late" | "drag_after_late" | "door_frozen" | "port_taken" | "killed_electron" => [mv_electron_app("canvas"), cover],
+        "cancel_drop_electron" => [mv_electron_app("drag"), cover],
+        "frozen_scroll" | "scrolls_apart" | "scroll_cancelled" => [mv_donor_app("scroll"), cover],
+        _ => [mv_donor_app("canvas"), cover],
+    }
+}
+
+priv fn mv_run_one(
+    name: str,
+    mut scene: Scene,
+    mut a: Agent,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VmMac } {
+    match name {
+        "cancel_behind" => mv_cancelled(scene, mut a, []),
+        "cancel_front" => mv_cancelled(scene, mut a, [("delivery_mode", json_str("foreground"))]),
+        "end_behind" => mv_ended(mut scene, mut a, []),
+        "end_front" => mv_ended(mut scene, mut a, [("delivery_mode", json_str("foreground"))]),
+        "person_holds" => {
+            let hand = connect_cua_tools()?
+            defer { let _ = hand.close() }
+            let args = mv_long_drag(scene, mut a, [("delivery_mode", json_str("foreground"))])?
+            let _ = hand.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?
+            let desk = json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])
+            let req = hand.start("drag", json_obj([
+                ("target", desk), ("from_x", json_i64(600)), ("from_y", json_i64(700)),
+                ("to_x", json_i64(640)), ("to_y", json_i64(700)), ("duration_ms", json_i64(4000)), ("steps", json_i64(100)),
+            ]))?
+            let end_w = now_secs() + 10.0
+            while now_secs() < end_w && !mv_held() { sleep_ms(50) }
+            let res = a.call_timed("drag", args)?
+            let _ = hand.end(req)
+            if val_str(res.sc, "code") != "user_busy" || val_str(res.sc, "reason") != "pointer_in_use" { return .Err(res.text) }
+            if !mv_on_canvas(scene).is_empty() { return .Err("canvas got events while person held mouse") }
+            let again = a.call_timed("drag", mv_merge(args, [("duration_ms", json_i64(200)), ("steps", json_i64(5))]))?
+            let cv = mv_on_canvas(scene)
+            if val_str(again.sc, "effect") != "unverifiable" || cv.is_empty() || val_str(cv[cv.len() - 1], "event") != "up" {
+                return .Err("drag after person released failed: ${again.text}")
+            }
+            .Ok(())
+        }
+        "click_during_hold" => {
+            let hand = connect_cua_tools()?
+            defer { let _ = hand.close() }
+            let args = scene.fill(json_obj([
+                ("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window")),
+                ("x", json_str("$$Donor.canvas.x")), ("y", json_str("$$Donor.canvas.y")),
+            ]))
+            let _ = a.call_timed("get_window_state", json_obj([("pid", reach(args, "pid")), ("window_id", reach(args, "window_id"))]))?
+            let _ = hand.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?
+            let _ = a.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?
+            let first_full = val_str(witness_state()?, "front")
+            let first = match try first_full.find(" pointer=") { .Ok(i) => first_full[0..i].clone(), .Err(_) => first_full.clone() }
+            let req = hand.start("drag", json_obj([
+                ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                ("from_x", json_i64(600)), ("from_y", json_i64(700)), ("to_x", json_i64(640)), ("to_y", json_i64(700)),
+                ("duration_ms", json_i64(4000)), ("steps", json_i64(100)),
+            ]))?
+            let end_w = now_secs() + 10.0
+            while now_secs() < end_w && !mv_held() { sleep_ms(50) }
+            let r1 = a.call_timed("click", mv_merge(args, [("delivery_mode", json_str("foreground"))]))?
+            let r2 = a.call_timed("hover", json_obj([
+                ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                ("x", json_i64(300)), ("y", json_i64(300)), ("delivery_mode", json_str("foreground")),
+            ]))?
+            let still = mv_held()
+            let _ = hand.end(req)
+            if !still { return .Err("the button of the person came up") }
+            if val_str(r1.sc, "reason") != "pointer_in_use" || val_str(r2.sc, "reason") != "pointer_in_use" {
+                return .Err("expected pointer_in_use for click and hover")
+            }
+            let now_f = val_str(witness_state()?, "front")
+            if !mv_on_canvas(scene).is_empty() || !now_f.starts_with(first) { return .Err("front or canvas changed: $first vs $now_f") }
+            let after = a.call_timed("click", mv_merge(args, [("delivery_mode", json_str("foreground"))]))?
+            if val_str(after.sc, "effect") != "unverifiable" || mv_on_canvas(scene).is_empty() {
+                return .Err("click after drag did not come")
+            }
+            .Ok(())
+        }
+        "cursor_along" => {
+            let eye = connect_cua_tools()?
+            defer {
+                let _ = eye.close()
+                cua_driver().stop()
+            }
+            let _ = a.call_timed("set_config", json_obj([("cursor.float", json_str("off")), ("cursor.halo", json_str("off")), ("cursor.rotate", json_str("off"))]))
+            let args = mv_long_drag(scene, mut a, [])?
+            let line_y = (val_i64_opt(scene.fill(json_str("$$Donor.y"))) ?? 0) + (val_i64_opt(scene.fill(json_str("$$Donor.canvas.y"))) ?? 0)
+            let left = val_i64_opt(scene.fill(json_str("$$Donor.x"))) ?? 0
+            let _ = a.call_timed("set_agent_cursor", json_obj([
+                ("motion", json_obj([("idle_hide_ms", json_i64(0)), ("effects", json_obj([("trail", json_str("off")), ("glow", json_str("off")), ("ripple", json_str("off"))]))])),
+            ]))
+            let req = a.start("drag", args)?
+            let end_w = now_secs() + 10.0
+            while now_secs() < end_w && mv_on_canvas(scene).len() <= 3 { sleep_ms(50) }
+            let seen: Vec<(i64, Option<i64>, i64)> = []
+            for _ in 0..8 {
+                let cv1 = mv_on_canvas(scene)
+                let before_sx = if cv1.is_empty() { 0 } else { std.f64.round_ties_even(val_f64(cv1[cv1.len() - 1], "screen_x", 0.0)).to_i64() }
+                let .Some(pic) = reply_bitmap(eye.call_reply("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?)? else { continue }
+                let cv2 = mv_on_canvas(scene)
+                let after_ev = if cv2.is_empty() { "" } else { val_str(cv2[cv2.len() - 1], "event") }
+                let after_sx = if cv2.is_empty() { 0 } else { std.f64.round_ties_even(val_f64(cv2[cv2.len() - 1], "screen_x", 0.0)).to_i64() }
+                let tip_x: Option<i64> = .None
+                for x in left..(left + 760) {
+                    let hit = false
+                    for y in (line_y + 4)..(line_y + 14) {
+                        if apart(pic.at(x, y), BLOOD_RGB) < 48 { tip_x = .Some(x); hit = true; break }
+                    }
+                    if hit { break }
+                }
+                if after_ev == "drag" { seen.push((before_sx, tip_x, after_sx)) }
+                sleep_ms(300)
+            }
+            let rep = a.end(req)?
+            sleep_ms(800)
+            let .Some(last_pic) = reply_bitmap(eye.call_reply("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?)? else {
+                return .Err("missing last_pic in cursor_along")
+            }
+            let last_tip: Option<i64> = .None
+            for x in left..(left + 760) {
+                let hit = false
+                for y in (line_y + 4)..(line_y + 14) {
+                    if apart(last_pic.at(x, y), BLOOD_RGB) < 48 { last_tip = .Some(x); hit = true; break }
+                }
+                if hit { break }
+            }
+            let _ = a.call_timed("set_config", json_obj([("cursor.float", json_str("default")), ("cursor.halo", json_str("default")), ("cursor.rotate", json_str("default"))]))
+            if val_str(told(rep), "effect") != "unverifiable" { return .Err("drag effect not unverifiable") }
+            let ok_mid = seen.len() >= 3
+            for s in seen {
+                match s.1 {
+                    .Some(at) => if at < s.0 - 14 || at > s.2 + 14 { ok_mid = false },
+                    .None => ok_mid = false,
+                }
+            }
+            let want_end = left + val_i64(args, "to_x", 0)
+            let ok_end = match last_tip {
+                .Some(l) => abs_i64(l - want_end) < 12,
+                .None => false,
+            }
+            if !ok_mid || !ok_end { return .Err("cursor_along mismatch: seen=${seen.len()} end_ok=$ok_end") }
+            .Ok(())
+        }
+        "waits_beside" => {
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let _ = b.call_timed("get_window_state", win)?
+            let pt = scene.fill(json_obj([("x", json_str("$$Donor.canvas.x")), ("y", json_str("$$Donor.canvas.y"))]))
+            let cargs = mv_merge(win, [("x", reach(pt, "x")), ("y", reach(pt, "y"))])
+            let alone: f64 = 0.0
+            for _ in 0..3 {
+                let t = b.call_timed("click", cargs)?.took_secs
+                if t > alone { alone = t }
+            }
+            let b_w = now_secs()
+            let req = a.start("verify_state", mv_merge(win, [
+                ("expect", json_list([json_obj([("element", json_obj([("selector", json_obj([("role", json_str("AXButton")), ("label_contains", json_str("Never"))])), ("enabled", json_bool(true))]))])])),
+                ("timeout_ms", json_i64(6000)),
+            ]))?
+            sleep_ms(500)
+            let beside: f64 = 0.0
+            for _ in 0..6 {
+                let t = b.call_timed("click", cargs)?.took_secs
+                if t > beside { beside = t }
+            }
+            let rep = a.end(req)?
+            let took = now_secs() - b_w
+            let data = told(rep)
+            out_println("   a click took $alone s alone and $beside s beside the wait, and the wait $took s")
+            if val_str(data, "status") != "unknown" || took <= 5.8 || took >= 8.0 { return .Err(reply_text(rep)) }
+            if beside >= alone + 0.5 { return .Err("$beside s beside vs $alone s alone") }
+            .Ok(())
+        }
+        "wait_cancelled" => {
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            a.dropped("verify_state", 1.0, mv_merge(win, [
+                ("expect", json_list([json_obj([("window", json_obj([("exists", json_bool(false))]))])])),
+                ("timeout_ms", json_i64(10000)),
+            ]))?
+            let took = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?.took_secs
+            if took >= 1.0 { return .Err("the next call waited $took s") }
+            .Ok(())
+        }
+        "signal_behind" => mv_driver_ends(scene, [("TERM", SIGTERM, false), ("INT", SIGINT, false), ("HUP", SIGHUP, false)], []),
+        "signal_front" => mv_driver_ends(scene, [("TERM", SIGTERM, false), ("INT", SIGINT, false), ("HUP", SIGHUP, false)], [("delivery_mode", json_str("foreground")), ("modifier", json_list([json_str("shift")]))]),
+        "signal_electron" => {
+            mv_driver_ends(scene, [("TERM", SIGTERM, false), ("INT", SIGINT, false), ("HUP", SIGHUP, false)], [])?
+            let dpid = match scene.names.get_view("Donor.pid") { .Some(v) => val_i64_opt(v.to_owned()) ?? 0, .None => 0 }
+            let lst = mv_listens(dpid)
+            if !lst.is_empty() { return .Err("electron still listening: $lst") }
+            .Ok(())
+        }
+        "usual_electron" => {
+            mv_chat(mut scene, "drag", "backgroundThrottling: false, ", "", "")?
+            let res = a.call_timed("drag", mv_row_drag(scene, mut a, [("duration_ms", json_i64(1500)), ("steps", json_i64(30))])?)?
+            sleep_ms(500)
+            let sess = mv_sessions(scene)
+            if val_str(res.sc, "route") != "trusted_input" || val_str(res.sc, "effect") != "unverifiable" { return .Err(res.text) }
+            if sess.len() != 3 || sess[0].0 != "drag_start" || sess[1].0 != "drop" || sess[2].0 != "drag_end" || sess[2].1 != "moved" {
+                return .Err("unexpected usual_electron sessions")
+            }
+            let dpid = match scene.names.get_view("Donor.pid") { .Some(v) => val_i64_opt(v.to_owned()) ?? 0, .None => 0 }
+            if !mv_listens(dpid).is_empty() { return .Err("usual_electron left listening socket") }
+            .Ok(())
+        }
+        "slow_ports" => {
+            mv_chat(mut scene, "canvas", "", "", MOVES_SLOW_JS)?
+            let cover = scene.fill(json_obj([("pid", json_str("$$Cover.pid")), ("window_id", json_str("$$Cover.window"))]))
+            let dargs = mv_long_drag(scene, mut a, [("duration_ms", json_i64(300)), ("steps", json_i64(5))])?
+            let alone: f64 = 0.0
+            {
+                let b = connect_tools()?
+                defer { let _ = b.close() }
+                let _ = b.call_timed("get_window_state", cover)?
+                for _ in 0..4 {
+                    let t = b.call_timed("click", mv_merge(cover, [("x", json_i64(300)), ("y", json_i64(620))]))?.took_secs
+                    if t > alone { alone = t }
+                }
+            }
+            let stop_flag = Shared.new_atomic<bool>(false)
+            let times_sh = Shared.new_mutex<Vec<f64>>([])
+            let env_b = env_with(driver_extra_env())
+            let drag_res: Result<CallTimed, str> = .Err("not run")
+            scope {
+                let mate = fork { mv_slow_clicker_worker(cover, env_b, stop_flag.share(), times_sh.share()) }
+                drag_res = a.call_timed("drag", dargs)
+                stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = mate.join_ok()
+            }
+            let slow = Shared.with_mutex(times_sh, { mut v => v.clone() })
+            Shared.release_atomic(move stop_flag)
+            Shared.release_mutex(move times_sh)
+            let res = drag_res?
+            let max_s: f64 = 0.0
+            for s in slow { if s > max_s { max_s = s } }
+            out_println("   a click took $alone s alone and at most $max_s s beside the drag, and the drag ${res.took_secs} s")
+            let cv = mv_on_canvas(scene)
+            if val_str(res.sc, "route") != "trusted_input" || cv.is_empty() || val_i64(cv[cv.len() - 1], "x", -1) != val_i64(dargs, "to_x", -2) {
+                return .Err(res.text)
+            }
+            if max_s >= alone + 1.0 { return .Err("$max_s s vs $alone s alone") }
+            .Ok(())
+        }
+        "killed_behind" => mv_driver_ends(scene, [("KILL", SIGKILL, true)], []),
+        "killed_front" => mv_driver_ends(scene, [("KILL", SIGKILL, true)], [("delivery_mode", json_str("foreground")), ("modifier", json_list([json_str("shift")]))]),
+        "killed_click" => {
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let pt = scene.fill(json_obj([("x", json_str("$$Donor.canvas.x")), ("y", json_str("$$Donor.canvas.y"))]))
+            let click_args = mv_merge(win, [
+                ("x", reach(pt, "x")), ("y", reach(pt, "y")), ("count", json_i64(3)),
+                ("modifier", json_list([json_str("cmd"), json_str("shift")])),
+                ("delivery_mode", json_str("foreground")),
+            ])
+            let key_args = mv_merge(win, [
+                ("key", json_str("right")),
+                ("modifiers", json_list([json_str("ctrl"), json_str("shift"), json_str("option")])),
+                ("delivery_mode", json_str("foreground")),
+            ])
+            let rounds: Vec<(str, str, std.json.Value, bool)> = [
+                ("a click and KILL", "click", click_args.clone(), false),
+                ("a click, TERM and KILL", "click", click_args, true),
+                ("a shortcut, TERM and KILL", "press_key", key_args, true),
+            ]
+            for rd in rounds {
+                let (rname, tool, targs, send_term) = rd.clone()
+                let seen: i64 = 0
+                for turn in 0..8 {
+                    {
+                        let b = connect_tools()?
+                        defer { b.kill() }
+                        let _ = b.call_timed("get_window_state", win)?
+                        let req = b.start(tool, targs)?
+                        let pid = mv_app_pid()?
+                        let end_w = now_secs() + 5.0
+                        while now_secs() < end_w && !(mv_held() || mv_keys_held()) { sleep_secs(0.0005) }
+                        sleep_secs(0.003 * turn.to_f64())
+                        if send_term { let _ = run_quiet("pkill", ["-TERM", "-x", "blood-drive"]) }
+                        if mv_held() || mv_keys_held() { seen += 1 }
+                        let _ = vm_kill(pid, SIGKILL)
+                        let _ = b.end(req)
+                    }
+                    sleep_secs(1.0)
+                    if mv_held() || mv_keys_held() {
+                        let _ = run_quiet(BLOOD_PROGRAM, ["key-guard", "${0x9E0000u32}", "124"])
+                        if connect_cua_tools() is .Ok(hand) {
+                            let _ = hand.call_timed("click", json_obj([
+                                ("x", json_i64(1000)), ("y", json_i64(740)),
+                                ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                                ("delivery_mode", json_str("foreground")),
+                            ]))
+                            let _ = hand.close()
+                        }
+                        return .Err("after $rname: button/key stayed down")
+                    }
+                }
+                if seen <= 2 { return .Err("$rname: end came while down only $seen of 8 runs") }
+                out_println("   $rname: $seen of 8 times with something down")
+            }
+            .Ok(())
+        }
+        "cancel_drop" | "cancel_drop_in_webkit" | "cancel_drop_in_electron" | "cancel_drop_in_chromium" => mv_cancel_drop(scene, mut a),
+        "cancel_electron" => {
+            mv_cancelled(scene, mut a, [])?
+            let dpid = match scene.names.get_view("Donor.pid") { .Some(v) => val_i64_opt(v.to_owned()) ?? 0, .None => 0 }
+            if !mv_listens(dpid).is_empty() { return .Err("electron listening after cancel") }
+            for ms in [200i64, 200, 2500] {
+                let before = mv_on_canvas(scene).len()
+                let res = a.call_timed("drag", mv_long_drag(scene, mut a, [("duration_ms", json_i64(ms)), ("steps", json_i64(5))])?)?
+                sleep_ms(300)
+                let all = mv_on_canvas(scene)
+                let seen = if before < all.len() { all.slice(before, all.len()) } else { [] }
+                if seen.len() != 7 || val_str(seen[0], "event") != "down" || val_str(seen[6], "event") != "up" {
+                    return .Err("expected down + 5 move + up, got ${seen.len()}")
+                }
+                if !mv_listens(dpid).is_empty() { return .Err("electron left door open") }
+                out_println("   a drag of ${ms.to_f64() / 1000.0} s in Electron took ${res.took_secs} s")
+            }
+            .Ok(())
+        }
+        "door_short" => {
+            let args = mv_long_drag(scene, mut a, [("duration_ms", json_i64(600)), ("steps", json_i64(20))])?
+            let first = mv_busy_start(scene)?
+            let asked = now_secs()
+            let req = match a.start("drag", args) {
+                .Ok(r) => r,
+                .Err(e) => { mv_busy_finish(move first); return .Err(e) }
+            }
+            let stop_flag = Shared.new_atomic<bool>(false)
+            let seen_sh = Shared.new_mutex<Vec<(f64, bool)>>([])
+            let rep_res: Result<std.json.Value, str> = .Err("not run")
+            let done_t: f64 = 0.0
+            scope {
+                let eye_t = fork { mv_door_watch_worker(stop_flag.share(), seen_sh.share()) }
+                mv_busy_finish(move first)
+                rep_res = a.end(req)
+                done_t = now_secs()
+                sleep_secs(1.0)
+                stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = eye_t.join_ok()
+            }
+            let seen = Shared.with_mutex(seen_sh, { mut v => v.clone() })
+            Shared.release_atomic(move stop_flag)
+            Shared.release_mutex(move seen_sh)
+            let rep = rep_res?
+            let was: Vec<f64> = []
+            for item in seen { if item.1 { was.push(item.0) } }
+            if was.is_empty() { return .Err("door never opened") }
+            out_println("   the door opened ${was[0] - asked} s after the call and stood open for ${was[was.len() - 1] - was[0]} s")
+            if was[0] - asked <= 0.8 { return .Err("nobody held the turn") }
+            if val_str(told(rep), "route") != "trusted_input" { return .Err(reply_text(rep)) }
+            if was[was.len() - 1] - was[0] >= 1.2 || was[was.len() - 1] >= done_t + 0.3 {
+                return .Err("door stayed open too long")
+            }
+            .Ok(())
+        }
+        "door_late" => {
+            let pid = match scene.names.get_view("Donor.pid") { .Some(v) => (val_i64_opt(v.to_owned()) ?? 0).to_i32(), .None => 0 }
+            let text = mv_asked_while_stopped(scene, mut a)?
+            let _ = vm_kill(pid, SIGCONT)
+            let began = now_secs()
+            let was: Vec<f64> = []
+            while now_secs() < began + 8.0 {
+                if mv_is_open(9229) { was.push(now_secs() - began) }
+                sleep_ms(2)
+            }
+            if was.is_empty() { return .Err("the door never opened: ${str_prefix(text, 120)}") }
+            out_println("   the door stood open from ${was[0]} to ${was[was.len() - 1]} s")
+            if mv_is_open(9229) || !mv_listens(pid.to_i64()).is_empty() || !mv_guards().is_empty() {
+                return .Err("door or guard stayed open")
+            }
+            .Ok(())
+        }
+        "drag_after_late" => {
+            let pid = match scene.names.get_view("Donor.pid") { .Some(v) => (val_i64_opt(v.to_owned()) ?? 0).to_i32(), .None => 0 }
+            for rest in [0.0f64, 0.02, 0.1] {
+                let _ = mv_asked_while_stopped(scene, mut a)?
+                let _ = vm_kill(pid, SIGCONT)
+                sleep_secs(rest)
+                mv_whole_electron(scene, mut a, 1500)?
+                if !mv_guards().is_empty() { return .Err("guards remained after drag_after_late") }
+            }
+            .Ok(())
+        }
+        "port_taken" => {
+            let short = mv_long_drag(scene, mut a, [("duration_ms", json_i64(300)), ("steps", json_i64(5))])?
+            let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 9229 }
+            // Round 1: occupy port 9229 for 2 drags
+            {
+                let l1 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 5 }) catch {
+                    std.sys.IoError { kind, .. } => return .Err("bind 9229 failed: ${kind.message()}"),
+                }
+                defer { std.sys.Net.close_quiet(move l1) }
+                for _ in 0..2 {
+                    let r = a.call_timed("drag", short)?
+                    if val_str(r.sc, "route") == "trusted_input" {
+                        return .Err("the app opened a door, so this shows nothing")
+                    }
+                }
+            }
+            if mv_guards().len() != 1 { return .Err("expected 1 guard") }
+            mv_whole_electron(scene, mut a, 6000)?
+            if !mv_guards().is_empty() { return .Err("guards remained") }
+            // Round 2: occupy port 9229 for 1 drag
+            let r2 = {
+                let l2 = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 5 }) catch {
+                    std.sys.IoError { kind, .. } => return .Err("bind 9229 (2) failed: ${kind.message()}"),
+                }
+                defer { std.sys.Net.close_quiet(move l2) }
+                a.call_timed("drag", short)?
+            }
+            if val_str(r2.sc, "route") == "trusted_input" { return .Err("app opened door in round 2") }
+            let end_g = now_secs() + 6.0
+            while now_secs() < end_g && !mv_guards().is_empty() { sleep_ms(100) }
+            if !mv_guards().is_empty() { return .Err("guard never ended") }
+            .Ok(())
+        }
+        "door_frozen" => {
+            let pid = match scene.names.get_view("Donor.pid") { .Some(v) => (val_i64_opt(v.to_owned()) ?? 0).to_i32(), .None => 0 }
+            let args = mv_long_drag(scene, mut a, [("duration_ms", json_i64(300)), ("steps", json_i64(5))])?
+            let _ = vm_kill(pid, SIGSTOP)
+            let res = a.call_timed("drag", args)
+            let left = mv_guards()
+            let _ = vm_kill(pid, SIGCONT)
+            let end_o = now_secs() + 2.0
+            let opened = false
+            while now_secs() < end_o {
+                if mv_is_open(9229) { opened = true }
+                sleep_ms(2)
+            }
+            let r = res?
+            if val_str(r.sc, "code") != "app_unresponsive" || !left.is_empty() || opened {
+                return .Err("door_frozen failed: ${r.text}")
+            }
+            .Ok(())
+        }
+        "killed_electron" => {
+            let _ = a.start("drag", mv_long_drag(scene, mut a, [("duration_ms", json_i64(2000)), ("steps", json_i64(40))])?)?
+            let end_w = now_secs() + 10.0
+            while now_secs() < end_w && mv_on_canvas(scene).len() <= 5 { sleep_ms(50) }
+            if !mv_is_open(9229) { return .Err("no door is open, so this shows nothing") }
+            let pid = mv_app_pid()?
+            let _ = vm_kill(pid, SIGKILL)
+            let killed = now_secs()
+            let end_c = now_secs() + 1.5
+            while now_secs() < end_c && mv_is_open(9229) { sleep_ms(20) }
+            if mv_is_open(9229) { return .Err("door did not close in 1.5s") }
+            out_println("   the door closed ${now_secs() - killed} s after the crash")
+            let end_u = now_secs() + 5.0
+            while now_secs() < end_u {
+                let cv = mv_on_canvas(scene)
+                if !cv.is_empty() && val_str(cv[cv.len() - 1], "event") == "up" { break }
+                sleep_ms(50)
+            }
+            sleep_secs(1.5)
+            let dpid = match scene.names.get_view("Donor.pid") { .Some(v) => val_i64_opt(v.to_owned()) ?? 0, .None => 0 }
+            if !mv_listens(dpid).is_empty() { return .Err("electron still listening") }
+            .Ok(())
+        }
+        "person_leaves_drag" => {
+            let hand = connect_cua_tools()?
+            defer {
+                let _ = hand.close()
+                cua_driver().stop()
+            }
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let cover = scene.fill(json_obj([("pid", json_str("$$Cover.pid")), ("window_id", json_str("$$Cover.window"))]))
+            let _ = hand.call_timed("list_windows", json_empty_obj())?
+            let _ = a.call_timed("get_window_state", win)?
+            let file_a = scene.fill(json_obj([
+                ("from_x", json_str("$$Donor.file-source.x")), ("from_y", json_str("$$Donor.file-source.y")),
+                ("to_x", json_str("$$Donor.file-drop.x")), ("to_y", json_str("$$Donor.file-drop.y")),
+            ]))
+            let row_a = mv_row_drag(scene, mut a, [])?
+            let nothing_a = json_obj([("from_x", json_i64(700)), ("from_y", json_i64(590)), ("to_x", json_i64(720)), ("to_y", json_i64(560))])
+            for item in [("a file", file_a), ("a row", row_a), ("nothing", nothing_a)] {
+                let before = scene.lines().len()
+                let dm = obj_map(win)
+                let im = obj_map(item.1)
+                for k in im.keys_view() { if im.get_view(k) is .Some(v) { dm.insert(k.clone(), v.to_owned()) } }
+                dm.insert("delivery_mode", json_str("foreground"))
+                dm.insert("duration_ms", json_i64(3000))
+                dm.insert("steps", json_i64(60))
+                let req = a.start("drag", obj_from_map(dm))?
+                sleep_secs(1.4)
+                let _ = hand.call_timed("bring_to_front", cover)?
+                let rep = a.end(req)?
+                sleep_secs(1.0)
+                let data = told(rep)
+                let text = reply_text(rep)
+                let all = scene.lines()
+                let new_l = if before < all.len() { all.slice(before, all.len()) } else { [] }
+                for l in new_l {
+                    let ev = val_str(l, "event")
+                    if val_str(l, "app") == "Cover" && (ev == "change" || ev == "drop" || ev == "key_down" || ev == "key_up") {
+                        return .Err("Cover received $ev during ${item.0}")
+                    }
+                    if ev == "drop" {
+                        return .Err("unexpected drop during ${item.0}")
+                    }
+                }
+                if val_str(data, "effect") != "partial" || !text.contains("came to the front") || mv_held() || mv_keys_held() || !val_str(witness_state()?, "front").contains("app=Cover") {
+                    return .Err("person_leaves_drag ${item.0} failed: $text")
+                }
+            }
+            .Ok(())
+        }
+        "pushed_canvas" => {
+            let args = mv_long_drag(scene, mut a, [])?
+            let (data, text, _) = mv_pushed(mut scene, mut a, "canvas", args)?
+            let donor_cv: Vec<std.json.Value> = []
+            for l in mv_on_canvas(scene) { if val_str(l, "app") == "Donor" { donor_cv.push(l.clone()) } }
+            if donor_cv.is_empty() { return .Err("no Donor canvas events") }
+            let last = donor_cv[donor_cv.len() - 1].clone()
+            if val_str(last, "event") != "up" || val_i64(last, "x", -1) != val_i64(args, "to_x", -2) {
+                return .Err("canvas did not finish drag")
+            }
+            if val_str(data, "effect") != "unverifiable" || !text.contains("Dragged from") { return .Err(text) }
+            .Ok(())
+        }
+        "pushed_file" => {
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let _ = a.call_timed("get_window_state", win)?
+            let file_a = scene.fill(json_obj([
+                ("from_x", json_str("$$Donor.file-source.x")), ("from_y", json_str("$$Donor.file-source.y")),
+                ("to_x", json_str("$$Donor.file-drop.x")), ("to_y", json_str("$$Donor.file-drop.y")),
+            ]))
+            let (data, text, new_l) = mv_pushed(mut scene, mut a, "drag", mv_merge(win, [
+                ("from_x", reach(file_a, "from_x")), ("from_y", reach(file_a, "from_y")),
+                ("to_x", reach(file_a, "to_x")), ("to_y", reach(file_a, "to_y")),
+            ]))?
+            for l in new_l { if val_str(l, "event") == "drop" { return .Err("unexpected drop") } }
+            let sess = mv_sessions(scene)
+            if sess.is_empty() || sess[sess.len() - 1].0 != "drag_end" || sess[sess.len() - 1].1 != "none" {
+                return .Err("last session not drag_end/none")
+            }
+            if val_str(data, "effect") != "partial" || !text.contains("A window of Donor came over the drop point") || !text.contains("nothing dropped") {
+                return .Err(text)
+            }
+            .Ok(())
+        }
+        "panel_leaves" => {
+            let hand = connect_cua_tools()?
+            defer {
+                let _ = hand.close()
+                cua_driver().stop()
+            }
+            let args = mv_panel_drag(mut scene, mut a)?
+            let cover = scene.fill(json_obj([("pid", json_str("$$Cover.pid")), ("window_id", json_str("$$Cover.window"))]))
+            let _ = hand.call_timed("list_windows", json_empty_obj())?
+            let before = scene.lines().len()
+            let req = a.start("drag", args)?
+            sleep_secs(2.5)
+            let _ = hand.call_timed("bring_to_front", cover)?
+            let rep = a.end(req)?
+            sleep_secs(1.0)
+            let all = scene.lines()
+            for i in before..all.len() {
+                let ev = val_str(all[i], "event")
+                if ev == "key_down" || ev == "key_up" { return .Err("Escape went to an app") }
+            }
+            let data = told(rep)
+            let text = reply_text(rep)
+            if val_str(data, "effect") != "partial" || !text.contains("came to the front") || !text.contains("nothing dropped") || mv_held() {
+                return .Err(text)
+            }
+            .Ok(())
+        }
+        "panel_cancel" => {
+            let args = mv_panel_drag(mut scene, mut a)?
+            let before = scene.lines().len()
+            a.dropped("drag", 2.5, args)?
+            let took = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?.took_secs
+            sleep_secs(1.0)
+            let all = scene.lines()
+            for i in before..all.len() {
+                let ev = val_str(all[i], "event")
+                if ev == "key_down" || ev == "key_up" || ev == "answer" || ev == "drop" {
+                    return .Err("unexpected event $ev after panel_cancel")
+                }
+            }
+            let lw = a.call_timed("list_windows", json_obj([("pid", reach(args, "pid"))]))?
+            let wid = val_i64(args, "window_id", 0)
+            let still_open = false
+            for w in list_items(reach(lw.sc, "windows")) { if val_i64(w, "window_id", 0) == wid { still_open = true } }
+            if !still_open || took >= 1.5 || mv_held() { return .Err("panel_cancel failed: open=$still_open took=$took") }
+            .Ok(())
+        }
+        "letters_during_drag" => {
+            let _ = mv_while_typing(scene) {
+                for n in 0..6 {
+                    let base = mv_row_drag(scene, mut a, [])?
+                    let dargs = if (n % 2) == 1 {
+                        let back = scene.fill(json_obj([("to_x", json_str("$$Donor.shelf.left+30")), ("to_y", json_str("$$Donor.shelf.top+30"))]))
+                        mv_merge(base, [("to_x", reach(back, "to_x")), ("to_y", reach(back, "to_y"))])
+                    } else {
+                        base
+                    }
+                    let _ = a.call_timed("drag", dargs)?
+                }
+                .Ok(())
+            }?
+            let starts: i64 = 0
+            let drops: i64 = 0
+            for s in mv_sessions(scene) {
+                if s.0 == "drag_start" { starts += 1 }
+                if s.0 == "drop" { drops += 1 }
+            }
+            out_println("   $starts sessions, $drops drops")
+            if starts < 6 || drops == 0 { return .Err("expected >=6 drag_starts and >=1 drop") }
+            .Ok(())
+        }
+        "letters_during_menu" => mv_letters_during_choices(scene, mut a, [
+            ("click", json_empty_obj(), "Negative", .Some("(Rh factor)")),
+            ("click", json_obj([("x", json_str("$$Donor.rh-factor.x")), ("y", json_str("$$Donor.rh-factor.y"))]), "Weak D", .None),
+        ]),
+        "letters_during_menu_key" => mv_letters_during_choices(scene, mut a, [
+            ("press_key", json_obj([("key", json_str("space"))]), "Negative", .Some("(Rh factor)")),
+            ("press_key", json_obj([("key", json_str("space")), ("x", json_str("$$Donor.rh-factor.x")), ("y", json_str("$$Donor.rh-factor.y"))]), "Weak D", .None),
+        ]),
+        "letters_during_context_menu" => mv_letters_during_choices(scene, mut a, [
+            ("click", json_obj([("x", json_str("$$Donor.context-box.x")), ("y", json_str("$$Donor.context-box.y")), ("button", json_str("right"))]), "Move to Fridge", .None),
+        ]),
+        "letters_two_agents" => {
+            let w_end = now_secs() + 15.0
+            while now_secs() < w_end {
+                let pushed = false
+                for l in scene.lines() { if is_truthy(reach(l, "pushes")) { pushed = true; break } }
+                if pushed { break }
+                sleep_ms(100)
+            }
+            sleep_ms(500)
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let dargs = mv_row_drag(scene, mut a, [])?
+            let win2 = scene.fill(json_obj([("pid", json_str("$$Second.pid")), ("window_id", json_str("$$Second.window"))]))
+            let new_l = mv_while_typing(scene) {
+                for item in ["Negative", "Weak D", "Positive"] {
+                    let req = a.start("drag", dargs)?
+                    let s1 = b.call_timed("get_window_state", win2)?.sc
+                    let _ = b.call_timed("click", json_obj([("element_token", json_str(token_in(s1, ["(Rh factor)"])?))]))?
+                    let me = now_secs() + 5.0
+                    while now_secs() < me {
+                        if val_str(b.call_timed("get_window_state", win2)?.sc, "tree_markdown").contains("AXMenuItem") { break }
+                        sleep_ms(100)
+                    }
+                    let s2 = b.call_timed("get_window_state", win2)?.sc
+                    let _ = b.call_timed("click", json_obj([("element_token", json_str(token_in(s2, ["AXMenuItem", item.clone()])?))]))?
+                    let _ = a.end(req)?
+                    sleep_ms(300)
+                }
+                for _ in 0..2 { let _ = a.call_timed("drag", dargs)? }
+                .Ok(())
+            }?
+            let chosen: Vec<str> = []
+            for l in new_l {
+                if val_str(l, "control") == "rh-factor" && val_str(l, "event") == "change" {
+                    chosen.push(val_str(l, "value"))
+                }
+            }
+            let starts: i64 = 0
+            for s in mv_sessions(scene) { if s.0 == "drag_start" { starts += 1 } }
+            if chosen != ["Negative", "Weak D", "Positive"] || starts != 5 {
+                return .Err("chosen=${std.text.join(chosen, ",")} starts=$starts")
+            }
+            .Ok(())
+        }
+        "person_goes_to_target" => {
+            let hand = connect_cua_tools()?
+            defer {
+                let _ = hand.close()
+                cua_driver().stop()
+            }
+            let args = mv_long_drag(scene, mut a, [])?
+            let h_end = now_secs() + 15.0
+            while now_secs() < h_end {
+                if !hand.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?.text.contains("permissions_pending") { break }
+                sleep_ms(100)
+            }
+            let req = a.start("drag", args)?
+            for app_name in ["Donor", "Cover"] {
+                sleep_secs(1.0)
+                let ax = match scene.names.get_view("$app_name.x") { .Some(v) => val_i64_opt(v.to_owned()) ?? 0, .None => 0 }
+                let ay = match scene.names.get_view("$app_name.y") { .Some(v) => val_i64_opt(v.to_owned()) ?? 0, .None => 0 }
+                let _ = hand.call_timed("click", json_obj([
+                    ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                    ("delivery_mode", json_str("foreground")),
+                    ("x", json_i64(ax + 150)), ("y", json_i64(ay + 14)),
+                ]))?
+                let f_end = now_secs() + 5.0
+                while now_secs() < f_end && !val_str(witness_state()?, "front").contains("app=$app_name ") { sleep_ms(100) }
+                sleep_ms(300)
+                let before = scene.lines().len()
+                let _ = hand.call_timed("type_text", json_obj([
+                    ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                    ("delivery_mode", json_str("foreground")),
+                    ("text", json_str("blood")), ("delay_ms", json_i64(5)),
+                ]))?
+                sleep_ms(300)
+                let all = scene.lines()
+                let got = ""
+                for i in before..all.len() {
+                    if val_str(all[i], "event") == "key_down" && val_str(all[i], "kind") == "input" {
+                        if val_str(all[i], "app") != app_name {
+                            let _ = a.end(req)
+                            return .Err("key went to wrong app")
+                        }
+                        got.push(val_str(all[i], "key"))
+                    }
+                }
+                if got != "blood" {
+                    let _ = a.end(req)
+                    return .Err("expected 'blood' in $app_name, got '$got'")
+                }
+            }
+            let _ = a.end(req)
+            .Ok(())
+        }
+        "letters_after_crash" => {
+            let args = mv_long_drag(scene, mut a, [])?
+            let _ = mv_while_typing(scene) {
+                let _ = a.start("drag", args)?
+                sleep_secs(1.5)
+                let _ = run_quiet("pkill", ["-9", "-f", "blood-drive( serve)?$"])
+                sleep_secs(1.0)
+                .Ok(())
+            }?
+            .Ok(())
+        }
+        "unwatched_menu" => {
+            let hand = connect_cua_tools()?
+            defer {
+                let _ = hand.close()
+                cua_driver().stop()
+            }
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let w_end = now_secs() + 15.0
+            while now_secs() < w_end {
+                let pushed = false
+                for l in scene.lines() { if is_truthy(reach(l, "pushes")) { pushed = true; break } }
+                if pushed { break }
+                sleep_ms(100)
+            }
+            let h_end = now_secs() + 15.0
+            while now_secs() < h_end {
+                if !hand.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?.text.contains("permissions_pending") { break }
+                sleep_ms(100)
+            }
+            let menu = token_in(a.call_timed("get_window_state", win)?.sc, ["(Rh factor)"])?
+            let _ = hand.call_timed("press_key", json_obj([
+                ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                ("delivery_mode", json_str("foreground")),
+                ("key", json_str("space")), ("modifiers", json_list([json_str("cmd")])),
+            ]))?
+            sleep_secs(1.5)
+            let said = a.call_timed("click", json_obj([("element_token", json_str(menu))]))?.text
+            let _ = a.call_timed("press_key", mv_merge(win, [("key", json_str("escape"))]))
+            let _ = run_quiet("pkill", ["-x", "Spotlight"])
+            if !said.contains("could not keep the keyboard") { return .Err(said) }
+            .Ok(())
+        }
+        "stuck_session" => {
+            let hand = connect_cua_tools()?
+            defer {
+                let _ = hand.close()
+                cua_driver().stop()
+            }
+            let args = mv_row_drag(scene, mut a, [("delivery_mode", json_str("foreground")), ("duration_ms", json_i64(4000)), ("steps", json_i64(80))])?
+            let cover = scene.fill(json_obj([("pid", json_str("$$Cover.pid")), ("window_id", json_str("$$Cover.window"))]))
+            let pid = match scene.names.get_view("Donor.pid") { .Some(v) => (val_i64_opt(v.to_owned()) ?? 0).to_i32(), .None => 0 }
+            let _ = hand.call_timed("list_windows", json_empty_obj())?
+            let req = a.start("drag", args)?
+            sleep_secs(1.5)
+            let _ = vm_kill(pid, SIGSTOP)
+            let _ = hand.call_timed("bring_to_front", cover)
+            let rep_res = a.end(req)
+            let _ = vm_kill(pid, SIGCONT)
+            let rep = rep_res?
+            let data = told(rep)
+            let text = reply_text(rep)
+            let sess = mv_sessions(scene)
+            if sess.is_empty() || sess[0].0 != "drag_start" { return .Err("missing drag_start") }
+            if val_str(data, "effect") != "unverifiable" || !text.contains("can have dropped") || text.contains("nothing dropped") || mv_held() {
+                return .Err(text)
+            }
+            .Ok(())
+        }
+        "cancel_drop_finder" => {
+            let folder = std.path.parent(scene.file_path) catch { NotFound => return .Err("no scene file parent") }
+            let first = list_rglob_rel(folder, "")
+            let _ = run_quiet("defaults", ["write", "com.apple.finder", "FXPreferredViewStyle", "-string", "Nlsv"])
+            let _ = run_quiet("open", [folder.clone()])
+            let fname = path_basename(folder)
+            let fwin: Option<std.json.Value> = .None
+            let end_w = now_secs() + 15.0
+            while now_secs() < end_w {
+                if a.call_timed("list_windows", json_empty_obj()) is .Ok(lw) {
+                    for w in list_items(reach(lw.sc, "windows")) {
+                        if val_str(w, "app_name") == "Finder" && val_str(w, "title") == fname {
+                            fwin = .Some(json_obj([("pid", json_i64(val_i64(w, "pid", 0))), ("window_id", json_i64(val_i64(w, "window_id", 0)))]))
+                            break
+                        }
+                    }
+                }
+                if fwin.is_some() { break }
+                sleep_ms(100)
+            }
+            let .Some(win) = fwin else { return .Err("never saw Finder window") }
+            sleep_secs(2.0)
+            let (fx, fy) = mv_file_at(mut a, win, "bag.txt")?
+            let (tx, ty) = mv_file_at(mut a, win, "bags")?
+            let args = mv_merge(win, [
+                ("from_x", json_f64(fx)), ("from_y", json_f64(fy)), ("to_x", json_f64(tx)), ("to_y", json_f64(ty)),
+                ("delivery_mode", json_str("foreground")), ("duration_ms", json_i64(5000)), ("steps", json_i64(100)),
+            ])
+            a.dropped("drag", 4.7, args)?
+            let took = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?.took_secs
+            sleep_secs(1.5)
+            if list_rglob_rel(folder, "") != first || took >= 2.5 || mv_held() {
+                return .Err("cancel_drop_finder moved file or took $took s")
+            }
+            let text = a.call_timed("drag", mv_merge(args, [("duration_ms", json_i64(1000)), ("steps", json_i64(20))]))?.text
+            sleep_secs(1.5)
+            if !list_rglob_rel(folder, "").contains("bags/bag.txt") {
+                return .Err("the whole drag moved nothing: $text")
+            }
+            .Ok(())
+        }
+        "slow_step" => {
+            let extras: Vec<Vec<(str, std.json.Value)>> = [[], [("delivery_mode", json_str("foreground"))]]
+            for extra in extras {
+                let args = mv_long_drag(scene, mut a, extra)?
+                a.dropped("drag", 1.5, mv_merge(args, [("duration_ms", json_i64(10000)), ("steps", json_i64(1))]))?
+                let took = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?.took_secs
+                if took >= 1.5 || mv_held() { return .Err("slow_step waited $took s or held=${mv_held()}") }
+            }
+            .Ok(())
+        }
+        "cancel_drop_electron" => {
+            let args = mv_row_drag(scene, mut a, [("duration_ms", json_i64(5000)), ("steps", json_i64(100))])?
+            a.dropped("drag", 4.6, args)?
+            let _ = a.call_timed("get_desktop_state", json_obj([("metadata_only", json_str("pointer"))]))?
+            sleep_secs(1.0)
+            let sess = mv_sessions(scene)
+            let any_drop = false
+            for s in sess { if s.0 == "drop" { any_drop = true } }
+            if sess.is_empty() || sess[sess.len() - 1].0 != "drag_end" || sess[sess.len() - 1].1 != "none" || any_drop {
+                return .Err("cancel_drop_electron dropped or bad session end")
+            }
+            .Ok(())
+        }
+        "frozen_canvas" => {
+            let args = mv_long_drag(scene, mut a, [("duration_ms", json_i64(1500))])?
+            let _ = mv_frozen(scene, mut a, "drag", args, 1.5) { mv_on_canvas(scene).len() > 5 }?
+            let cv = mv_on_canvas(scene)
+            if cv.is_empty() || val_str(cv[cv.len() - 1], "event") != "up" { return .Err("missing up after frozen_canvas") }
+            .Ok(())
+        }
+        "frozen_title" => {
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let _ = a.call_timed("get_window_state", win)?
+            let args = mv_merge(win, [
+                ("from_x", json_i64(400)), ("from_y", json_i64(10)), ("to_x", json_i64(460)), ("to_y", json_i64(40)),
+                ("duration_ms", json_i64(1500)), ("steps", json_i64(60)),
+            ])
+            let _ = mv_frozen(scene, mut a, "drag", args, 0.0) {
+                let all = scene.lines()
+                let cnt: i64 = 0
+                for i in scene.mark..all.len() {
+                    if val_str(all[i], "event") == "move" && val_str(all[i], "app") == "Donor" { cnt += 1 }
+                }
+                cnt > 3
+            }?
+            .Ok(())
+        }
+        "frozen_drop" => {
+            let args = mv_row_drag(scene, mut a, [("duration_ms", json_i64(1500)), ("steps", json_i64(60))])?
+            let began = scene.lines().len()
+            let res = mv_frozen(scene, mut a, "drag", args, 1.5) {
+                let all = scene.lines()
+                for i in began..all.len() {
+                    let ev = val_str(all[i], "event")
+                    if val_str(all[i], "kind") == "input" || ev == "active" || ev == "change" || ev == "drag_start" { return true }
+                }
+                false
+            }
+            if res is .Err(e) {
+                if !e.contains("drag and drop session") { return .Err(e) }
+            }
+            for s in mv_sessions(scene) { if s.0 == "drop" { return .Err("unexpected drop in frozen_drop") } }
+            .Ok(())
+        }
+        "frozen_scroll" => {
+            let win = scene.fill(json_obj([
+                ("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window")),
+                ("x", json_str("$$Donor.tall.x")), ("y", json_str("$$Donor.tall.y")),
+            ]))
+            let _ = a.call_timed("get_window_state", json_obj([("pid", reach(win, "pid")), ("window_id", reach(win, "window_id"))]))?
+            let _ = mv_frozen(scene, mut a, "scroll", mv_merge(win, [("direction", json_str("down")), ("amount", json_i64(40)), ("by", json_str("line"))]), 0.0) {
+                for l in scene.lines() { if val_str(l, "event") == "scroll" { return true } }
+                false
+            }?
+            .Ok(())
+        }
+        "stale_title" => {
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let _ = a.call_timed("get_window_state", win)?
+            let first = mv_busy_start(scene)?
+            let sz = mv_size(scene)
+            let moved_req = match b.start("set_window_frame", mv_merge(win, [
+                ("x", json_i64(260)), ("y", json_i64(190)), ("width", reach(sz, "width")), ("height", reach(sz, "height")),
+            ])) {
+                .Ok(r) => r,
+                .Err(e) => { mv_busy_finish(move first); return .Err(e) }
+            }
+            sleep_ms(400)
+            let res_r = a.call_timed("drag", mv_merge(win, [
+                ("from_x", json_i64(400)), ("from_y", json_i64(10)), ("to_x", json_i64(440)), ("to_y", json_i64(50)),
+            ]))
+            mv_busy_finish(move first)
+            let res = res_r?
+            let mrep = b.end(moved_req)?
+            if told(mrep).get_view("code").is_some() { return .Err(reply_text(mrep)) }
+            if val_str(res.sc, "code") != "px_frame_mismatch" { return .Err(res.text) }
+            let wid = val_i64(win, "window_id", 0)
+            for w in list_items(reach(witness_state()?, "windows")) {
+                if val_i64(w, "id", 0) == wid {
+                    if val_i64(w, "x", 0) != 260 || val_i64(w, "y", 0) != 190 { return .Err("window moved unexpectedly") }
+                }
+            }
+            .Ok(())
+        }
+        "moved_by_other" => {
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let args = mv_long_drag(scene, mut a, [("delivery_mode", json_str("foreground"))])?
+            let win = json_obj([("pid", reach(args, "pid")), ("window_id", reach(args, "window_id"))])
+            let sz = mv_size(scene)
+            for at in [240i64, 200] {
+                let _ = a.call_timed("get_window_state", win)?
+                let req = a.start("drag", mv_merge(args, [("duration_ms", json_i64(1000)), ("steps", json_i64(20))]))?
+                sleep_ms(600)
+                let other = b.call_timed("set_window_frame", mv_merge(win, [
+                    ("x", json_i64(at)), ("y", json_i64(150)), ("width", reach(sz, "width")), ("height", reach(sz, "height")),
+                ]))?
+                let rep = a.end(req)?
+                if other.sc.get_view("code").is_some() { return .Err(other.text) }
+                let text = reply_text(rep)
+                if val_str(told(rep), "effect") != "unverifiable" || text.contains("the window is at") {
+                    return .Err(text)
+                }
+            }
+            .Ok(())
+        }
+        "scrolls_apart" => {
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let pt = scene.fill(json_obj([("x", json_str("$$Donor.tall.x")), ("y", json_str("$$Donor.tall.y"))]))
+            let spot = mv_merge(win, [("x", reach(pt, "x")), ("y", reach(pt, "y"))])
+            let _ = a.call_timed("get_window_state", win)?
+            let _ = b.call_timed("get_window_state", win)?
+            let _ = a.call_timed("scroll", mv_merge(spot, [("direction", json_str("down")), ("amount", json_i64(20))]))?
+            let start = mv_scroll_val(scene)
+            let first1 = mv_busy_start(scene)?
+            let up_req = match b.start("scroll", mv_merge(spot, [("direction", json_str("up")), ("amount", json_i64(10))])) {
+                .Ok(r) => r,
+                .Err(e) => { mv_busy_finish(move first1); return .Err(e) }
+            }
+            sleep_ms(400)
+            let down1_r = a.call_timed("scroll", mv_merge(spot, [("direction", json_str("down")), ("amount", json_i64(1))]))
+            mv_busy_finish(move first1)
+            let down1 = down1_r?
+            let up1 = told(b.end(up_req)?)
+            let now_v = mv_scroll_val(scene)
+            if abs_f64(now_v - (start - 200.0 + 20.0)) > 0.5 { return .Err("scroll value $now_v != ${start - 180.0}") }
+            if val_str(up1, "effect") != "confirmed" || !json_dumps(reach(up1, "evidence")).contains("by 200 points") {
+                return .Err("up1 mismatch")
+            }
+            if val_str(down1.sc, "effect") != "confirmed" || !json_dumps(reach(down1.sc, "evidence")).contains("by 20 points") {
+                return .Err("down1 mismatch")
+            }
+            let _ = a.call_timed("scroll", mv_merge(spot, [("direction", json_str("down")), ("by", json_str("page")), ("amount", json_i64(50))]))?
+            let first2 = mv_busy_start(scene)?
+            let down_req = match a.start("scroll", mv_merge(spot, [("direction", json_str("down")), ("amount", json_i64(1))])) {
+                .Ok(r) => r,
+                .Err(e) => { mv_busy_finish(move first2); return .Err(e) }
+            }
+            sleep_ms(400)
+            let up2_r = b.call_timed("scroll", mv_merge(spot, [("direction", json_str("up")), ("amount", json_i64(5))]))
+            mv_busy_finish(move first2)
+            let up2 = up2_r?
+            let down2 = told(a.end(down_req)?)
+            if val_str(up2.sc, "effect") != "confirmed" || !json_dumps(reach(up2.sc, "evidence")).contains("by 100 points") {
+                return .Err("up2 mismatch")
+            }
+            if val_str(down2, "effect") == "confirmed" { return .Err("down2 at bottom should not be confirmed") }
+            .Ok(())
+        }
+        "scroll_cancelled" => {
+            let win = scene.fill(json_obj([("pid", json_str("$$Donor.pid")), ("window_id", json_str("$$Donor.window"))]))
+            let _ = a.call_timed("get_window_state", win)?
+            let first = mv_busy_start(scene)?
+            let drop_r = a.dropped("scroll", 0.5, mv_merge(win, [("direction", json_str("down")), ("amount", json_i64(5))]))
+            mv_busy_finish(move first)
+            drop_r?
+            sleep_secs(1.0)
+            for l in scene.lines() { if val_str(l, "event") == "scroll" { return .Err("the list moved") } }
+            let ok = a.call_timed("scroll", mv_merge(win, [("direction", json_str("down")), ("amount", json_i64(1))]))?
+            if val_str(ok.sc, "effect") != "confirmed" { return .Err(ok.text) }
+            .Ok(())
+        }
+        _ => .Err("unknown moves check: $name"),
+    }
+}
+
+pub fn run_moves(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let all = mv_all_check_names()
+    let chosen = if args.is_empty() { all.clone() } else { args.clone() }
+    if stage_known(chosen, all) is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let failed: Vec<str> = []
+    let chat_app = std.path.join(std.path.join(drive_home(), "test-apps"), "Chat.app")
+    for name in chosen {
+        blood_driver().stop()
+        let apps = mv_scene_for(name)
+        let scene_res = Scene.open(json_obj([("apps", json_list(apps))]), Map.new<str, std.json.Value>(), .None)
+        match scene_res {
+            .Err(e) => {
+                failed.push(name.clone())
+                out_println("FAIL  $name: $e")
+            }
+            .Ok(scene) => {
+                let ag_res = connect_tools()
+                let res: Result<(), str> = match move ag_res {
+                    .Ok(agent) => {
+                        let r = mv_run_one(name, mut scene, mut agent)
+                        let _ = agent.close()
+                        r
+                    }
+                    .Err(e) => .Err(e),
+                }
+                let _ = try std.sys.Fs.remove_tree(chat_app)
+                scene.close()
+                blood_driver().stop()
+                match res {
+                    .Ok(()) => out_println("pass  $name"),
+                    .Err(e) => {
+                        failed.push(name.clone())
+                        out_println("FAIL  $name: ${str_prefix(e, 1500)}")
+                    }
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        out_println("all ${chosen.len()} passed")
+        0
+    } else {
+        out_println("${failed.len()} failed: ${std.text.join(failed, ", ")}")
+        1
+    }
+}

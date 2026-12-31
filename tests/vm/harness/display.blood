@@ -1,0 +1,579 @@
+/// Port of tests/vm/display.py: proves how a virtual display ends, and that the person's own display
+/// and windows are the same after it. Supports `display mode W H PX` and `display idle`.
+namespace vm_harness
+
+priv fn disp_size_of(mode: u64) -> Vec<u64> needs { VmMac } {
+    if mode == 0 { return [] }
+    [VmMac.mode_width(mode), VmMac.mode_height(mode), VmMac.mode_pixel_width(mode)]
+}
+
+priv fn disp_displays() -> Map<u32, Vec<f64>> needs { VmMac } {
+    let ids = Vec.filled<u32>(32, 0)
+    let n: u32 = 0
+    let _ = VmMac.online_displays(32, mut ids.slice_mut(0, 32), mut n)
+    let out = Map.new<u32, Vec<f64>>()
+    for i in 0..n.to_u64() {
+        let one = ids[i]
+        let r = VmMac.display_bounds(one)
+        let vals: Vec<f64> = [r.x, r.y, r.width, r.height]
+        let mode = VmMac.display_copy_mode(one)
+        if mode != 0 {
+            vals.push(VmMac.mode_width(mode).to_f64())
+            vals.push(VmMac.mode_height(mode).to_f64())
+            vals.push(VmMac.mode_pixel_width(mode).to_f64())
+            VmMac.cf_release(mode)
+        }
+        out.insert(one, vals)
+    }
+    out
+}
+
+priv fn disp_displays_eq(a: Map<u32, Vec<f64>>, b: Map<u32, Vec<f64>>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(va) = a.lookup(k) else { return false }
+        let .Some(vb) = b.lookup(k) else { return false }
+        if va != vb { return false }
+    }
+    true
+}
+
+priv fn disp_modes(main_id: u32) -> Vec<Vec<u64>> needs { VmMac } {
+    let out: Vec<Vec<u64>> = []
+    let arr = VmMac.display_copy_all_modes(main_id, 0)
+    if arr == 0 { return out }
+    let count = VmMac.cf_array_count(arr)
+    for i in 0..count {
+        let m = VmMac.cf_array_at(arr, i)
+        if m != 0 { out.push(disp_size_of(m)) }
+    }
+    VmMac.cf_release(arr)
+    out
+}
+
+priv fn disp_set_mode(main_id: u32, width: u64, height: u64, pixels: u64) -> u8 needs { VmMac } {
+    let arr = VmMac.display_copy_all_modes(main_id, 0)
+    if arr == 0 { return 1 }
+    let count = VmMac.cf_array_count(arr)
+    let chosen: u64 = 0
+    for i in 0..count {
+        let m = VmMac.cf_array_at(arr, i)
+        if m != 0 && VmMac.mode_width(m) == width && VmMac.mode_height(m) == height && VmMac.mode_pixel_width(m) == pixels {
+            chosen = m
+            break
+        }
+    }
+    if chosen == 0 {
+        VmMac.cf_release(arr)
+        return 1
+    }
+    let cfg: u64 = 0
+    let _ = VmMac.begin_display_config(mut cfg)
+    let _ = VmMac.config_display_mode(cfg, main_id, chosen, 0)
+    let rc = VmMac.complete_display_config(cfg, 1)
+    VmMac.cf_release(arr)
+    if rc == 0 { 0 } else { 1 }
+}
+
+priv fn disp_log_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(drive_home(), "out"), "display.log")
+}
+
+priv fn disp_apps_dir() -> str needs { std.sys.Env } {
+    std.path.join(drive_home(), "test-apps")
+}
+
+priv fn disp_lines(log_path: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let raw = read_text_or(log_path, "")
+    let parts = raw.split("\n")
+    let out: Vec<std.json.Value> = []
+    if parts.len() <= 1 { return out }
+    for i in 0..(parts.len() - 1) {
+        if parse_json_strict(parts[i]) is .Ok(v) { out.push(v) }
+    }
+    out
+}
+
+priv fn disp_frames(log_path: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let out = Map.new<str, std.json.Value>()
+    for line in disp_lines(log_path) {
+        if val_str(line, "kind") == "window" && val_str(line, "window") == val_str(line, "app") {
+            if line.get_view("frame") is .Some(fv) {
+                out.insert(val_str(line, "app"), fv.to_owned())
+            }
+        }
+    }
+    out
+}
+
+priv fn disp_desk(main_id: u32, apps_dir: str, log_path: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, VmMac } {
+    let out = run_capture(std.path.join(apps_dir, "front"), [], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("front tool failed: ${out.stderr}")
+    }
+    let now = parse_json_strict(out.stdout)?
+    let win_id: std.json.Value = match now.get_view("window") {
+        .Some(wv) => {
+            let wo = wv.to_owned()
+            if wo.is_object() {
+                match wo.get_view("window_id") {
+                    .Some(iv) => iv.to_owned(),
+                    .None => std.json.Value.Null,
+                }
+            } else {
+                std.json.Value.Null
+            }
+        }
+        .None => std.json.Value.Null,
+    }
+    let disp_vals: Vec<std.json.Value> = []
+    if disp_displays().lookup(main_id) is .Some(dv) {
+        for x in dv { disp_vals.push(json_f64(x)) }
+    }
+    let fr = disp_frames(log_path)
+    let front_obj = json_obj([
+        ("app", match now.get_view("app") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }),
+        ("window", win_id),
+        ("pointer", match now.get_view("pointer") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }),
+    ])
+    .Ok(json_obj([
+        ("display", json_list(disp_vals)),
+        ("windows", obj_from_map(fr)),
+        ("front", front_obj),
+    ]))
+}
+
+priv fn disp_rest(one: std.json.Value, alone: bool) -> std.json.Value {
+    if !alone { return one.clone() }
+    let m = obj_map(one)
+    let fm = match m.get_view("front") {
+        .Some(v) => obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    fm.insert("window", std.json.Value.Null)
+    m.insert("front", obj_from_map(fm))
+    obj_from_map(m)
+}
+
+priv fn disp_wait(timeout_secs: f64, f: () -> bool) -> bool needs { std.sys.Clock } {
+    let end = now_secs() + timeout_secs
+    while now_secs() < end {
+        if f() { return true }
+        sleep_ms(50)
+    }
+    false
+}
+
+priv fn disp_connect(home: Option<str>) -> Result<Agent, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let extra: Vec<(str, str)> = match home {
+        .Some(h) => [("BLOOD_DRIVE_HOME", h.clone())],
+        .None => [],
+    }
+    Agent.blood(true, extra)
+}
+
+priv fn disp_call(mut a: Agent, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let reply = a.call_reply(tool, args)?
+    if val_bool(reply, "isError", false) {
+        return .Err(reply_text(reply))
+    }
+    match reply.get_view("structuredContent") {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Ok(json_empty_obj()),
+    }
+}
+
+priv fn disp_spawn_app(apps_dir: str, log_path: str, name: str, flags: Vec<str>) -> Result<i32, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let bin = std.path.join(std.path.join(std.path.join(std.path.join(apps_dir, "$name.app"), "Contents"), "MacOS"), name)
+    let cmd = std.sys.command(bin)
+    let args: Vec<str> = ["--log", log_path.clone()]
+    for f in flags { args.push(f.clone()) }
+    cmd.args = args
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn $name ($path): ${kind.message()}"),
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p,
+        .Err(de) => {
+            let std.sys.IoDetachError { child: c, error } = move de
+            c.abort()
+            return .Err("detach $name: ${error.kind.message()}")
+        }
+    }
+    let _ = disp_wait(20.0) {
+        if !(std.sys.Fs.exists(log_path) ?? false) { return false }
+        for line in disp_lines(log_path) {
+            if val_str(line, "app") == name && val_str(line, "event") == "ready" { return true }
+        }
+        false
+    }
+    .Ok(pid.to_i32())
+}
+
+priv fn disp_server_pid() -> i32 needs { std.sys.Process } {
+    let .Ok(out) = run_capture("pgrep", ["-x", "-P", "1", "blood-drive"], "", .None) else { return 0 }
+    let n = std.num.parse_i64(out.stdout.trim()) catch { std.Malformed => 0, std.Overflow => 0 }
+    n.to_i32()
+}
+
+priv fn disp_choose(main_id: u32, size: Vec<u64>) -> Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    // Re-exec our own binary in a child process because macOS hides later display changes
+    // from the process that called CGCompleteDisplayConfiguration.
+    let self_exe = std.sys.Env.arg(0) ?? "drive-vm-harness"
+    let out = run_capture(self_exe, ["display", "mode", "${size[0]}", "${size[1]}", "${size[2]}"], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("display mode switch failed: ${out.stderr}")
+    }
+    let _ = disp_wait(8.0) {
+        match disp_displays().lookup(main_id) {
+            .Some(v) => v.len() >= 7 && v[4].to_u64() == size[0] && v[5].to_u64() == size[1] && v[6].to_u64() == size[2],
+            .None => false,
+        }
+    }
+    sleep_secs(1.0)
+    .Ok(())
+}
+
+priv fn disp_donor_x(log_path: str) -> f64 needs { std.sys.Fs } {
+    match disp_frames(log_path).get_view("Donor") {
+        .Some(v) => {
+            let items = list_items(v.to_owned())
+            if items.is_empty() { -99999.0 } else { val_f64_opt(items[0]) ?? -99999.0 }
+        }
+        .None => -99999.0,
+    }
+}
+
+priv enum DispEndKind {
+    Remove,
+    CloseAgent,
+    KillAgent,
+    TwoSessions,
+    NewMode,
+    EndSession { name: str },
+    IdleWait,
+    StopCmd,
+    Signal { sig: i32 },
+}
+
+priv fn disp_ends(
+    mut log: CheckLog,
+    main_id: u32,
+    apps_dir: str,
+    log_path: str,
+    mut before: std.json.Value,
+    what: str,
+    kind: DispEndKind,
+    session: Option<str>,
+    alone: bool,
+    home: Option<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let agent = match disp_connect(home) {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("$what: connect", false, e); return }
+    }
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("action", json_str("create")),
+        ("width", json_i64(1280)),
+        ("height", json_i64(800)),
+        ("name", json_str("Until $what")),
+    ]
+    if session is .Some(s) { pairs.push(("session", json_str(s))) }
+    let made = match disp_call(mut agent, "agent_display", json_obj(pairs)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = agent.close()
+            log.holds("$what: create display", false, e)
+            return
+        }
+    }
+    let made_id = val_i64(made, "display_id", 0).to_u32()
+    let made_x = val_f64(made, "x", 0.0)
+    let made_y = val_f64(made, "y", 0.0)
+    let made_w = val_f64(made, "width", 0.0)
+    let made_h = val_f64(made, "height", 0.0)
+
+    let there = disp_wait(8.0) { disp_donor_x(log_path) == made_x + 80.0 }
+    let now = match disp_desk(main_id, apps_dir, log_path) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+    let now_cmp = obj_map(now)
+    let now_wins = match now_cmp.get_view("windows") {
+        .Some(v) => obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let before_donor = reach(before, "windows.Donor")
+    now_wins.insert("Donor", before_donor)
+    now_cmp.insert("windows", obj_from_map(now_wins))
+    let same = json_eq(obj_from_map(now_cmp), before)
+    let dmap = disp_displays()
+    let geom_ok = match dmap.lookup(made_id) {
+        .Some(v) => v.len() >= 4 && v[0] == made_x && v[1] == made_y && v[2] == made_w && v[3] == made_h,
+        .None => false,
+    }
+    log.holds(
+        "$what: the display is there with the window, and the person's desk is the same",
+        there && same && geom_ok,
+        "there=$there same=$same geom_ok=$geom_ok made=${json_dumps(made)} now=${json_dumps(now)} before=${json_dumps(before)}",
+    )
+
+    let limit: f64 = 8.0
+    let keep_agent: Option<Agent> = match kind {
+        .Remove => {
+            let _ = disp_call(mut agent, "agent_display", json_obj([("action", json_str("remove")), ("display_id", json_i64(made_id.to_i64()))]))
+            .Some(move agent)
+        }
+        .CloseAgent => {
+            let _ = agent.close()
+            .None
+        }
+        .KillAgent => {
+            agent.kill()
+            .None
+        }
+        .TwoSessions => {
+            if disp_connect(.None) is .Ok(other) {
+                if disp_call(mut other, "agent_display", json_obj([("action", json_str("create")), ("width", json_i64(640)), ("height", json_i64(640))])) is .Ok(m2) {
+                    let more_id = val_i64(m2, "display_id", 0).to_u32()
+                    let _ = other.close()
+                    let ds = disp_displays()
+                    log.holds("another agent that leaves takes only its own display along", !ds.contains(more_id) && ds.contains(made_id), "more=$more_id one=$made_id")
+                } else {
+                    other.kill()
+                }
+            }
+            let _ = disp_call(mut agent, "agent_display", json_obj([("action", json_str("remove")), ("display_id", json_i64(made_id.to_i64()))]))
+            .Some(move agent)
+        }
+        .NewMode => {
+            let old: Vec<u64> = match disp_displays().lookup(main_id) {
+                .Some(v) => if v.len() >= 7 { [v[4].to_u64(), v[5].to_u64(), v[6].to_u64()] } else { [] },
+                .None => [],
+            }
+            let other: Option<Vec<u64>> = .None
+            for sz in disp_modes(main_id) {
+                if sz.len() >= 3 && sz[0] >= 800 && sz != old {
+                    other = .Some(sz.clone())
+                    break
+                }
+            }
+            if other is .Some(o) {
+                let _ = disp_choose(main_id, o.clone())
+                let _ = disp_call(mut agent, "agent_display", json_obj([("action", json_str("remove")), ("display_id", json_i64(made_id.to_i64()))]))
+                sleep_secs(1.0)
+                let cur: Vec<u64> = match disp_displays().lookup(main_id) {
+                    .Some(v) => if v.len() >= 7 { [v[4].to_u64(), v[5].to_u64(), v[6].to_u64()] } else { [] },
+                    .None => [],
+                }
+                log.holds("a resolution that the person chose meanwhile stays", cur == o, "cur=$cur wanted=$o")
+                if old.len() >= 3 { let _ = disp_choose(main_id, old) }
+                if disp_desk(main_id, apps_dir, log_path) is .Ok(d_after) {
+                    let bm = obj_map(before)
+                    let bf = match bm.get_view("front") { .Some(v) => obj_map(v.to_owned()), .None => Map.new<str, std.json.Value>() }
+                    bf.insert("pointer", reach(d_after, "front.pointer"))
+                    bm.insert("front", obj_from_map(bf))
+                    before = obj_from_map(bm)
+                }
+            }
+            .Some(move agent)
+        }
+        .EndSession { name } => {
+            let _ = disp_call(mut agent, "end_session", json_obj([("session", json_str(name))]))
+            .Some(move agent)
+        }
+        .IdleWait => {
+            limit = 330.0
+            .Some(move agent)
+        }
+        .StopCmd => {
+            let _ = run_quiet(BLOOD_PROGRAM, ["stop"])
+            .Some(move agent)
+        }
+        .Signal { sig } => {
+            let spid = disp_server_pid()
+            if spid > 0 { let _ = vm_kill(spid, sig) }
+            .Some(move agent)
+        }
+    }
+
+    let gone = disp_wait(limit) { !disp_displays().contains(made_id) }
+    let back = disp_wait(8.0) {
+        match disp_desk(main_id, apps_dir, log_path) {
+            .Ok(cur) => json_eq(disp_rest(cur, alone), disp_rest(before, alone)),
+            .Err(_) => false,
+        }
+    }
+    let cur_dbg = match disp_desk(main_id, apps_dir, log_path) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+    log.holds("$what: the display is gone, and all windows are back", gone && back, "gone=$gone back=$back now=${json_dumps(cur_dbg)} before=${json_dumps(before)}")
+    if move keep_agent is .Some(a) { let _ = a.close() }
+}
+
+priv fn disp_cancelled(mut log: CheckLog, main_id: u32, apps_dir: str, log_path: str, before: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let agent = match disp_connect(.None) {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("cancelled: connect", false, e); return }
+    }
+    let old = disp_displays()
+    let asked = match agent.start("agent_display", json_obj([("action", json_str("create")), ("width", json_i64(1280)), ("height", json_i64(800))])) {
+        .Ok(n) => n,
+        .Err(e) => { let _ = agent.close(); log.holds("cancelled: start", false, e); return }
+    }
+    let came = disp_wait(8.0) { disp_displays().len() > old.len() }
+    let _ = agent.cancel(asked)
+    let mine: Vec<std.json.Value> = match disp_call(mut agent, "agent_display", json_obj([("action", json_str("list"))])) {
+        .Ok(v) => match v.get_view("displays") { .Some(dv) => list_items(dv.to_owned()), .None => [] },
+        .Err(_) => [json_str("err")],
+    }
+    let back = disp_wait(8.0) {
+        match disp_desk(main_id, apps_dir, log_path) {
+            .Ok(cur) => json_eq(cur, before),
+            .Err(_) => false,
+        }
+    }
+    log.holds(
+        "the agent cancels the request: the display came and is gone again",
+        came && mine.is_empty() && disp_displays_eq(disp_displays(), old) && back,
+        "came=$came mine=${mine.len()} back=$back",
+    )
+    let _ = agent.close()
+}
+
+priv fn disp_without_accessibility(mut log: CheckLog, main_id: u32, apps_dir: str, log_path: str, mut before: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let home = "/tmp/blood-drive-display"
+    let copy = "/tmp/not-the-app"
+    let _ = try std.sys.Fs.remove_tree(home)
+    let _ = try std.sys.Fs.remove(copy)
+    if (try std.sys.Fs.copy_file(BLOOD_PROGRAM, copy)) is .Err(e) {
+        log.holds("copy binary", false, e.kind.message())
+        return
+    }
+    let _ = run_quiet("codesign", ["--force", "--sign", "-", "--identifier", "not.the.app", copy.clone()])
+    let wcmd = std.sys.command(copy)
+    wcmd.args = ["serve"]
+    wcmd.env = .Some(env_with([("BLOOD_DRIVE_HOME", home.clone())]))
+    let wopts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let work_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(wcmd, wopts)
+    match work_res {
+        .Err(e) => {
+            log.holds("spawn unsigned copy", false, e.kind.message())
+            let _ = try std.sys.Fs.remove(copy)
+            return
+        }
+        .Ok(work) => {
+            let sock = "$home/drive.sock"
+            let _ = disp_wait(8.0) { std.sys.Fs.exists(sock) ?? false }
+            if disp_connect(.Some(home.clone())) is .Ok(told) {
+                if disp_call(mut told, "list_windows", json_empty_obj()) is .Ok(lw) {
+                    let donor_pid: i64 = 0
+                    let donor_wid: i64 = 0
+                    if lw.get_view("windows") is .Some(wv) {
+                        for w in list_items(wv.to_owned()) {
+                            if val_str(w, "title") == "Donor" || val_str(w, "app_name") == "Donor" {
+                                donor_pid = val_i64(w, "pid", 0)
+                                donor_wid = val_i64(w, "window_id", 0)
+                                break
+                            }
+                        }
+                    }
+                    let state = match told.call_reply("get_window_state", json_obj([("pid", json_i64(donor_pid)), ("window_id", json_i64(donor_wid))])) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+                    log.holds("the other copy of the app has no permission", json_dumps(state).contains("permission_denied"), json_dumps(state))
+                }
+                let _ = told.close()
+            }
+            disp_ends(mut log, main_id, apps_dir, log_path, mut before, "no Accessibility", .Remove, .None, true, .Some(home.clone()))
+            work.abort()
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(home)
+    let _ = try std.sys.Fs.remove(copy)
+}
+
+pub fn run_display(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    let main_id = VmMac.main_display()
+    if args.len() >= 4 && args[0] == "mode" {
+        let w = std.num.parse_u64(args[1]) catch { std.Malformed => 0, std.Overflow => 0 }
+        let h = std.num.parse_u64(args[2]) catch { std.Malformed => 0, std.Overflow => 0 }
+        let px = std.num.parse_u64(args[3]) catch { std.Malformed => 0, std.Overflow => 0 }
+        return disp_set_mode(main_id, w, h, px)
+    }
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let log = CheckLog.new()
+    let apps_dir = disp_apps_dir()
+    let log_path = disp_log_path()
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(drive_home(), "out"))
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    let _ = write_text_file(log_path, "")
+
+    let donor_pid: i32 = match disp_spawn_app(apps_dir, log_path, "Donor", ["--at", "200,60", "--size", "700,500", "--follow", "80,60"]) {
+        .Ok(p) => p,
+        .Err(_) => 0,
+    }
+    let cover_pid: i32 = match disp_spawn_app(apps_dir, log_path, "Cover", ["--at", "420,240", "--size", "560,460"]) {
+        .Ok(p) => p,
+        .Err(_) => 0,
+    }
+    defer {
+        if donor_pid > 0 {
+            let _ = vm_kill(donor_pid, SIGKILL)
+            vm_waitpid_reap(donor_pid)
+        }
+        if cover_pid > 0 {
+            let _ = vm_kill(cover_pid, SIGKILL)
+            vm_waitpid_reap(cover_pid)
+        }
+    }
+
+    sleep_secs(1.0)
+    let before = match disp_desk(main_id, apps_dir, log_path) {
+        .Ok(b) => b,
+        .Err(e) => { log.holds("initial desk", false, e); return log.finish() }
+    }
+    let has_end_session = false
+    if disp_connect(.None) is .Ok(first) {
+        if first.ask("tools/list", json_empty_obj()) is .Ok(tl) {
+            if tl.get_view("tools") is .Some(tv) {
+                for t in list_items(tv.to_owned()) {
+                    if val_str(t, "name") == "end_session" { has_end_session = true }
+                }
+            }
+        }
+        let _ = first.close()
+    }
+
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "remove", .Remove, .None, false, .None)
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "the agent leaves", .CloseAgent, .None, false, .None)
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "the agent dies", .KillAgent, .None, false, .None)
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "the agent dies after it named its session", .KillAgent, .Some("named"), false, .None)
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "two agents", .TwoSessions, .None, false, .None)
+    disp_cancelled(mut log, main_id, apps_dir, log_path, before)
+    disp_without_accessibility(mut log, main_id, apps_dir, log_path, mut before)
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "another resolution", .NewMode, .None, false, .None)
+    if has_end_session {
+        disp_ends(mut log, main_id, apps_dir, log_path, mut before, "end_session", .EndSession { name: "work" }, .Some("work"), false, .None)
+    }
+    if args.contains("idle") {
+        disp_ends(mut log, main_id, apps_dir, log_path, mut before, "nobody uses the session", .IdleWait, .Some("rest"), false, .None)
+    }
+    if has_end_session {
+        disp_ends(mut log, main_id, apps_dir, log_path, mut before, "the app gets the command stop", .StopCmd, .None, true, .None)
+    }
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "the app gets the signal to end", .Signal { sig: SIGTERM }, .None, true, .None)
+    disp_ends(mut log, main_id, apps_dir, log_path, mut before, "the app is killed", .Signal { sig: SIGKILL }, .None, true, .None)
+    log.finish()
+}

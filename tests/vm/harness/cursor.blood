@@ -1,0 +1,1095 @@
+/// Port of tests/vm/cursor.py: proves what the person sees of the agents' cursors across
+/// all 16 parts (order, moves, follows, hidden, covered, through, many, pair, marks,
+/// displays, styles, effects, looks, calm, rests, costs).
+namespace vm_harness
+
+priv const CUR_DARK: str = "#202428"
+priv const CUR_LIGHT: str = "#f4f4f0"
+priv const CUR_RED: str = "#D30A1E"
+priv const CUR_PILL: str = "#3F2B40"
+
+priv const CUR_BODY: (i64, i64) = (9, 11)
+priv const CUR_NAME: (i64, i64) = (6, 43)
+
+priv fn cur_off(tip: (i64, i64), by: (i64, i64)) -> (i64, i64) {
+    (tip.0 + by.0, tip.1 + by.1)
+}
+
+priv fn cur_pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv linear struct CurBoard {
+    pub title: str,
+    pub at_x: i64,
+    pub at_y: i64,
+    pub window: i64,
+    priv child: std.sys.IoChild,
+    priv buf: std.bytes.Bytes,
+    priv pending: Vec<str>,
+}
+
+priv fn cur_board_next_line(mut b: CurBoard, timeout_secs: f64) -> Result<str, str> needs { std.sys.Clock } {
+    let deadline = now_ns() + (timeout_secs * 1_000_000_000.0).to_u64()
+    loop {
+        if !b.pending.is_empty() {
+            let first = b.pending[0].clone()
+            b.pending = b.pending.slice(1, b.pending.len())
+            return .Ok(first.trim())
+        }
+        let now = now_ns()
+        if now >= deadline { return .Err("Board ${b.title} timed out waiting for stdout") }
+        let rem = deadline - now
+        let step = if rem > 200_000_000 { 200_000_000 } else { rem }
+        let res: Result<u64, std.sys.IoError> = try b.child.read_stdout_within(mut b.buf, step)
+        match res {
+            .Ok(0) => return .Err("Board ${b.title} closed stdout"),
+            .Ok(_) => extract_lines(mut b.buf, mut b.pending),
+            .Err(e) => if !(e.kind is .TimedOut) { return .Err("Board ${b.title} read error: ${e.kind.message()}") },
+        }
+    }
+}
+
+priv fn cur_board_open(
+    board_bin: str,
+    title: str,
+    at_x: i64,
+    at_y: i64,
+    w: i64,
+    h: i64,
+    color: str,
+) -> Result<CurBoard, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(board_bin)
+    cmd.args = [title.clone(), "$at_x,$at_y", "$w,$h", color.clone()]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn board ($path): ${kind.message()}"),
+    }
+    let b = CurBoard {
+        title: title.clone(),
+        at_x: at_x,
+        at_y: at_y,
+        window: 0,
+        child: move child,
+        buf: std.bytes.Bytes.new(),
+        pending: [],
+    }
+    let line = match cur_board_next_line(mut b, 20.0) {
+        .Ok(l) => l,
+        .Err(e) => { b.end(); return .Err(e) }
+    }
+    let parts = line.split(" ")
+    if parts.len() < 2 {
+        b.end()
+        return .Err("Board unexpected first line: $line")
+    }
+    b.window = std.num.parse_i64(parts[1]) catch { std.Malformed => 0, std.Overflow => 0 }
+    sleep_ms(500)
+    .Ok(move b)
+}
+
+priv fn CurBoard.pid(b: CurBoard) -> i64 {
+    b.child.pid().to_i64()
+}
+
+priv fn CurBoard.tell(mut b: CurBoard, line: str, settle: f64) -> Result<(), str> needs { std.sys.Clock } {
+    let payload = "$line\n"
+    b.child.write_all(std.bytes.of_str(payload)) catch {
+        std.sys.IoError { kind, .. } => return .Err("Board.tell write failed: ${kind.message()}"),
+    }
+    loop {
+        let got = cur_board_next_line(mut b, 20.0)?
+        if got == "ok" { break }
+    }
+    if line.starts_with("move ") {
+        let rest = line[5..line.len()].trim()
+        let parts = rest.split(",")
+        if parts.len() >= 2 {
+            b.at_x = std.num.parse_i64(parts[0].trim()) catch { std.Malformed => b.at_x, std.Overflow => b.at_x }
+            b.at_y = std.num.parse_i64(parts[1].trim()) catch { std.Malformed => b.at_y, std.Overflow => b.at_y }
+        }
+    }
+    sleep_secs(settle)
+    .Ok(())
+}
+
+priv fn CurBoard.presses(mut b: CurBoard) -> Vec<(i64, i64)> {
+    let _ = try b.child.read_stdout_within(mut b.buf, 0)
+    extract_lines(mut b.buf, mut b.pending)
+    let out: Vec<(i64, i64)> = []
+    for l in b.pending {
+        let t = l.trim()
+        if t.starts_with("down ") {
+            let parts = t.split(" ")
+            if parts.len() >= 3 {
+                let x = std.num.parse_i64(parts[1]) catch { std.Malformed => 0, std.Overflow => 0 }
+                let y = std.num.parse_i64(parts[2]) catch { std.Malformed => 0, std.Overflow => 0 }
+                out.push((x, y))
+            }
+        }
+    }
+    b.pending.clear()
+    out
+}
+
+priv fn CurBoard.end(move b: CurBoard) needs { std.sys.Process } {
+    let CurBoard { title: _, at_x: _, at_y: _, window: _, child, buf: _, pending: _ } = move b
+    child.abort()
+}
+
+priv struct CurLayer {
+    pub num: i64,
+    pub who: str,
+    pub frame: Vec<i64>,
+}
+
+priv fn cur_layers(board_bin: str) -> Vec<CurLayer> needs { std.sys.Process } {
+    let out: Vec<CurLayer> = []
+    let .Ok(res) = run_capture(board_bin, ["layers"], "", .None) else { return out }
+    for line in splitlines(res.stdout) {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let s1 = t.find(" ") catch { NotFound => continue }
+        let rest1 = t[s1 + 1..t.len()]
+        let s2 = rest1.find(" ") catch { NotFound => continue }
+        let num = std.num.parse_i64(t[0..s1]) catch { std.Malformed => 0, std.Overflow => 0 }
+        let frame_s = rest1[0..s2].clone()
+        let who = rest1[s2 + 1..rest1.len()].clone()
+        let fr: Vec<i64> = []
+        for fpart in frame_s.split(",") {
+            fr.push(std.num.parse_i64(fpart.trim()) catch { std.Malformed => 0, std.Overflow => 0 })
+        }
+        out.push(CurLayer { num: num, who: who, frame: fr })
+    }
+    out
+}
+
+priv fn cur_above(board_bin: str, window_id: i64) -> bool needs { std.sys.Process } {
+    let order = cur_layers(board_bin)
+    for i in 0..order.len() {
+        if order[i].num == window_id {
+            return i > 0 && order[i - 1].who == "Blood Drive"
+        }
+    }
+    false
+}
+
+priv fn cur_drawn(board_bin: str) -> bool needs { std.sys.Process } {
+    for l in cur_layers(board_bin) {
+        if l.who == "Blood Drive" { return true }
+    }
+    false
+}
+
+priv fn cur_cpu(name: str) -> f64 needs { std.sys.Process } {
+    let .Ok(res) = run_capture("ps", ["-axo", "time=,comm="], "", .None) else { return 0.0 }
+    let total: f64 = 0.0
+    for line in splitlines(res.stdout) {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let sp = t.find(" ") catch { NotFound => continue }
+        let spent = t[0..sp].trim()
+        let path = t[sp + 1..t.len()].trim()
+        if path.ends_with("/$name") || path == name {
+            // Parse HH:MM:SS.xx or MM:SS.xx
+            let parts = spent.split(":")
+            if parts.len() >= 2 {
+                let secs = std.num.parse_f64(parts[parts.len() - 1]) catch { std.Malformed => 0.0 }
+                let mult: f64 = 60.0
+                let idx = parts.len() - 1
+                while idx > 0 {
+                    idx -= 1
+                    let v = std.num.parse_f64(parts[idx]) catch { std.Malformed => 0.0 }
+                    total += v * mult
+                    mult *= 60.0
+                }
+                total += secs
+            }
+        }
+    }
+    total
+}
+
+priv fn cur_spends(seconds: f64) -> (f64, f64) needs { std.sys.Process, std.sys.Clock } {
+    let b_bd = cur_cpu("blood-drive")
+    let b_ws = cur_cpu("WindowServer")
+    sleep_secs(seconds)
+    let d_bd = std.f64.round_ties_even((cur_cpu("blood-drive") - b_bd) / seconds * 10000.0) / 100.0
+    let d_ws = std.f64.round_ties_even((cur_cpu("WindowServer") - b_ws) / seconds * 10000.0) / 100.0
+    (d_bd, d_ws)
+}
+
+priv fn cur_look(
+    mut eye: Agent,
+    out_dir: str,
+    name: str,
+    places: Vec<(i64, i64)>,
+) -> Result<Map<str, str>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let reply = eye.call_reply("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?
+    if reply_image_b64(reply) is .Some(b64) {
+        if (try std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard)) is .Ok(raw) {
+            let _ = write_bytes_file("$out_dir/$name.png", raw)
+        }
+    }
+    let plist: Vec<str> = []
+    for p in places { plist.push("${p.0},${p.1}") }
+    reply_colors(reply, plist)
+}
+
+priv fn cur_plain(path: str) -> Result<Bitmap, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: p } => return .Err("read $p: ${kind.message()}"),
+    }
+    let b64 = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    let fake_reply = json_obj([("content", json_list([json_obj([("type", json_str("image")), ("data", json_str(b64))])]))])
+    match reply_bitmap(fake_reply)? {
+        .Some(bmp) => .Ok(bmp),
+        .None => .Err("failed decoding bitmap from $path"),
+    }
+}
+
+priv fn cur_sees(
+    mut log: CheckLog,
+    mut eye: Agent,
+    out_dir: str,
+    name: str,
+    what: str,
+    wanted: Vec<((i64, i64), str)>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let places: Vec<(i64, i64)> = []
+    for w in wanted { places.push(w.0) }
+    let seen = match cur_look(mut eye, out_dir, name, places) {
+        .Ok(m) => m,
+        .Err(e) => { log.holds(what, false, e); return }
+    }
+    let bad: Vec<str> = []
+    for w in wanted {
+        let key = "${w.0.0},${w.0.1}"
+        let got = seen.lookup(key) ?? "missing"
+        let neg = w.1.starts_with("not ")
+        let col = if neg { w.1[4..w.1.len()].clone() } else { w.1.clone() }
+        if alike_hex(got, col) == neg {
+            bad.push("($key): got $got wanted ${w.1}")
+        }
+    }
+    log.holds(what, bad.is_empty(), std.text.join(bad, "; "))
+}
+
+priv fn cur_call(mut log: CheckLog, mut driver: Agent, tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Clock, std.sys.Stdio } {
+    let reply = match driver.call_reply(tool, args) {
+        .Ok(r) => r,
+        .Err(e) => { log.holds("$tool", false, e); return json_empty_obj() }
+    }
+    if val_bool(reply, "isError", false) {
+        log.holds("$tool ${json_dumps(args)}", false, reply_text(reply))
+    }
+    match reply.get_view("structuredContent") {
+        .Some(v) => v.to_owned(),
+        .None => json_empty_obj(),
+    }
+}
+
+priv fn cur_press(
+    mut log: CheckLog,
+    mut driver: Agent,
+    board: CurBoard,
+    x: i64,
+    y: i64,
+    session: str,
+    pause: f64,
+) -> (i64, i64) needs { std.sys.Clock, std.sys.Stdio } {
+    let _ = cur_call(mut log, mut driver, "get_window_state", json_obj([
+        ("session", json_str(session)),
+        ("pid", json_i64(board.pid())),
+        ("window_id", json_i64(board.window)),
+    ]))
+    let _ = cur_call(mut log, mut driver, "click", json_obj([
+        ("session", json_str(session)),
+        ("window_id", json_i64(board.window)),
+        ("x", json_i64(x)),
+        ("y", json_i64(y)),
+    ]))
+    sleep_secs(pause)
+    (board.at_x + x, board.at_y + y)
+}
+
+/// Films `count` desktop frames from Cua Driver while Blood Drive executes a click (via start/end).
+priv fn cur_filmed(
+    mut log: CheckLog,
+    mut driver: Agent,
+    mut eye: Agent,
+    out_dir: str,
+    board: CurBoard,
+    x: i64,
+    y: i64,
+    name: str,
+    count: u64,
+    places: Vec<(i64, i64)>,
+    delivery_mode: Option<str>,
+) -> ((i64, i64), Vec<Map<str, str>>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let _ = cur_call(mut log, mut driver, "get_window_state", json_obj([
+        ("session", json_str("scout")),
+        ("pid", json_i64(board.pid())),
+        ("window_id", json_i64(board.window)),
+    ]))
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("session", json_str("scout")),
+        ("window_id", json_i64(board.window)),
+        ("x", json_i64(x)),
+        ("y", json_i64(y)),
+    ]
+    if delivery_mode is .Some(dm) { pairs.push(("delivery_mode", json_str(dm))) }
+    let req_id = match driver.start("click", json_obj(pairs)) { .Ok(n) => n, .Err(_) => 0 }
+    let seen: Vec<Map<str, str>> = []
+    for i in 0..count {
+        if cur_look(mut eye, out_dir, "$name-${cur_pad2(i)}", places) is .Ok(m) {
+            seen.push(m)
+        }
+    }
+    if req_id > 0 {
+        let rep = match driver.end(req_id) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+        if val_bool(rep, "isError", false) {
+            log.holds("filmed click $name", false, reply_text(rep))
+        }
+    }
+    ((board.at_x + x, board.at_y + y), seen)
+}
+
+priv fn cur_landing(
+    mut log: CheckLog,
+    mut driver: Agent,
+    mut eye: Agent,
+    mut person: CurBoard,
+    out_dir: str,
+    film_bin: str,
+    name: str,
+    at: (i64, i64),
+    dark: CurBoard,
+    x: i64,
+    y: i64,
+    session: str,
+) -> Option<f64> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let folder = "$out_dir/$name-video"
+    let _ = eye.call_reply("start_recording", json_obj([
+        ("output_dir", json_str(folder)),
+        ("record_video", json_bool(true)),
+        ("include_accessibility_tree", json_bool(false)),
+    ]))
+    sleep_secs(1.0)
+    let px = person.at_x
+    let py = person.at_y
+    let _ = person.tell("move ${px + 100},$py", 0.0)
+    let _ = cur_press(mut log, mut driver, dark, x, y, session, 0.0)
+    sleep_secs(6.0)
+    let _ = person.tell("move $px,$py", 0.0)
+    let _ = eye.call_reply("stop_recording", json_empty_obj())
+
+    let .Ok(place) = make_temp_dir("cursor-film") else { return .None }
+    defer { let _ = try std.sys.Fs.remove_tree(place) }
+    let .Ok(out) = run_capture(film_bin, ["video", "$folder/recording.mp4", place.clone(), "0", "9"], "", .None) else { return .None }
+    let .Ok(seen) = parse_json_strict(out.stdout) else { return .None }
+    let begins: Option<f64> = .None
+    let lands: Option<f64> = .None
+    let blue = Rgb { r: 0x30, g: 0x60, b: 0xC0 }
+    let target_pt = cur_off(at, CUR_BODY)
+    for fr in list_items(reach(seen, "frames")) {
+        let t = val_f64(fr, "at", 0.0)
+        let fpath = val_str(fr, "file")
+        let bytes = std.sys.Fs.read(fpath) catch { std.sys.IoError { .. } => continue }
+        let pic = Bitmap.from_bytes(bytes)
+        if pic.width <= 0 || pic.height <= 0 { continue }
+        let bx = std.f64.round_ties_even((px + 120).to_f64() * pic.width.to_f64() / 1024.0).to_i64()
+        let by = std.f64.round_ties_even((py + 20).to_f64() * pic.width.to_f64() / 1024.0).to_i64()
+        if begins.is_none() && apart(pic.at(bx, by), blue) < 60 {
+            begins = .Some(t)
+        }
+        if begins is .Some(bt) && t >= bt && lands.is_none() {
+            let tx = std.f64.round_ties_even(target_pt.0.to_f64() * pic.width.to_f64() / 1024.0).to_i64()
+            let ty = std.f64.round_ties_even(target_pt.1.to_f64() * pic.width.to_f64() / 1024.0).to_i64()
+            if apart(pic.at(tx, ty), BLOOD_RGB) < 60 {
+                lands = .Some(t)
+                break
+            }
+        }
+    }
+    match (begins, lands) {
+        (.Some(b), .Some(l)) => .Some(std.f64.round_ties_even((l - b) * 100.0) / 100.0),
+        _ => .None,
+    }
+}
+
+priv fn cur_beating(
+    mut eye: Agent,
+    out_dir: str,
+    name: str,
+    tip: (i64, i64),
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pics: Vec<Bitmap> = []
+    for i in 0..16 {
+        let fname = "$name-${cur_pad2(i)}"
+        let _ = cur_look(mut eye, out_dir, fname, [])
+        if cur_plain("$out_dir/$fname.png") is .Ok(bmp) { pics.push(bmp) }
+    }
+    look_beats(pics, tip.0, tip.1)
+}
+
+priv fn cur_run_part(
+    part: str,
+    mut log: CheckLog,
+    mut driver: Agent,
+    mut eye: Agent,
+    mut person: CurBoard,
+    board_bin: str,
+    film_bin: str,
+    out_dir: str,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    match part {
+        "order" => {
+            let order_false: Vec<str> = []
+            let order_true: Vec<str> = []
+            for on in [false, true] {
+                let dark = cur_board_open(board_bin, "Dark", 40, 60, 460, 420, CUR_DARK)?
+                let light = match cur_board_open(board_bin, "Light", 520, 60, 460, 420, CUR_LIGHT) {
+                    .Ok(l) => move l,
+                    .Err(e) => { dark.end(); return .Err(e) }
+                }
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("enabled", json_bool(on))]))
+                let _ = cur_press(mut log, mut driver, dark, 60, 60, "scout", 1.0)
+                let seq: Vec<str> = []
+                for l in cur_layers(board_bin) {
+                    if l.num == dark.window { seq.push("Dark") }
+                    else if l.num == light.window { seq.push("Light") }
+                    else if l.num == person.window { seq.push("Person") }
+                }
+                if on { order_true = seq } else { order_false = seq }
+                dark.end()
+                light.end()
+            }
+            log.holds("a click leaves the same order with and without a cursor", order_false == order_true, "${std.text.join(order_false, ",")} vs ${std.text.join(order_true, ",")}")
+        }
+        "moves" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 460, 420, CUR_DARK)?
+            let light = match cur_board_open(board_bin, "Light", 520, 60, 460, 420, CUR_LIGHT) {
+                .Ok(l) => move l,
+                .Err(e) => { dark.end(); return .Err(e) }
+            }
+            let _ = person.tell("front", 0.4)
+            let front = match witness_state() {
+                .Ok(st) => val_str(st, "front"),
+                .Err(e) => { dark.end(); light.end(); return .Err(e) }
+            }
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                ("session", json_str("scout")),
+                ("motion", json_obj([("glide_duration_ms", json_i64(900)), ("idle_hide_ms", json_i64(0))])),
+            ]))
+            // Dark board
+            let _ = cur_press(mut log, mut driver, dark, 60, 60, "scout", 1.4)
+            let (tip_d, _) = cur_filmed(mut log, mut driver, mut eye, out_dir, dark, 380, 330, "moves-Dark", 14, [], .None)
+            sleep_secs(1.0)
+            cur_sees(mut log, mut eye, out_dir, "moves-Dark-rest", "the drop rests where the agent pressed, on Dark", [(cur_off(tip_d, CUR_BODY), CUR_RED)])
+            log.holds("the cursor lies directly above Dark", cur_above(board_bin, dark.window), "")
+            let in_d = "${tip_d.0 - dark.at_x + CUR_BODY.0},${tip_d.1 - dark.at_y + CUR_BODY.1}"
+            if driver.call_reply("get_window_state", json_obj([("session", json_str("scout")), ("pid", json_i64(dark.pid())), ("window_id", json_i64(dark.window))])) is .Ok(shot) {
+                if reply_colors(shot, [in_d.clone()]) is .Ok(cols) {
+                    let got = cols.lookup(in_d) ?? ""
+                    log.holds("the picture that the agent gets of Dark has no drop", alike_hex(got, CUR_DARK), got)
+                }
+            }
+            // Light board
+            let _ = cur_press(mut log, mut driver, light, 60, 60, "scout", 1.4)
+            let (tip_l, _) = cur_filmed(mut log, mut driver, mut eye, out_dir, light, 380, 330, "moves-Light", 14, [], .None)
+            sleep_secs(1.0)
+            cur_sees(mut log, mut eye, out_dir, "moves-Light-rest", "the drop rests where the agent pressed, on Light", [(cur_off(tip_l, CUR_BODY), CUR_RED)])
+            log.holds("the cursor lies directly above Light", cur_above(board_bin, light.window), "")
+            let in_l = "${tip_l.0 - light.at_x + CUR_BODY.0},${tip_l.1 - light.at_y + CUR_BODY.1}"
+            if driver.call_reply("get_window_state", json_obj([("session", json_str("scout")), ("pid", json_i64(light.pid())), ("window_id", json_i64(light.window))])) is .Ok(shot) {
+                if reply_colors(shot, [in_l.clone()]) is .Ok(cols) {
+                    let got = cols.lookup(in_l) ?? ""
+                    log.holds("the picture that the agent gets of Light has no drop", alike_hex(got, CUR_LIGHT), got)
+                }
+            }
+            let now_f = match witness_state() {
+                .Ok(st) => val_str(st, "front"),
+                .Err(e) => { dark.end(); light.end(); return .Err(e) }
+            }
+            log.holds("the front app, the front window and the pointer stay", now_f == front, "$front then $now_f")
+            dark.end()
+            light.end()
+        }
+        "follows" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 400, 300, CUR_DARK)?
+            let light = match cur_board_open(board_bin, "Light", 480, 300, 400, 300, CUR_LIGHT) {
+                .Ok(l) => move l,
+                .Err(e) => { dark.end(); return .Err(e) }
+            }
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            let old = cur_press(mut log, mut driver, dark, 200, 150, "scout", 1.5)
+            let _ = dark.tell("move 100,200", 0.4)
+            let nw = (dark.at_x + 200, dark.at_y + 150)
+            cur_sees(mut log, mut eye, out_dir, "follows-moved", "the cursor moves along with its window", [(cur_off(nw, CUR_BODY), CUR_RED), (cur_off(old, CUR_BODY), "not $CUR_RED")])
+            let _ = light.tell("move 200,250", 0.4)
+            let _ = light.tell("front", 0.4)
+            cur_sees(mut log, mut eye, out_dir, "follows-covered", "a window over the target covers the cursor", [(cur_off(nw, CUR_BODY), CUR_LIGHT)])
+            let _ = dark.tell("front", 0.4)
+            cur_sees(mut log, mut eye, out_dir, "follows-raised", "the cursor comes back with its window", [(cur_off(nw, CUR_BODY), CUR_RED)])
+            log.holds("the cursor lies directly above its raised window", cur_above(board_bin, dark.window), "")
+            let _ = dark.tell("minimize", 1.5)
+            log.holds("a window in the Dock has no cursor on the screen", !cur_drawn(board_bin), "")
+            let _ = cur_look(mut eye, out_dir, "follows-minimized", [])
+            let _ = dark.tell("restore", 1.5)
+            cur_sees(mut log, mut eye, out_dir, "follows-restored", "the cursor comes back from the Dock", [(cur_off(nw, CUR_BODY), CUR_RED)])
+            let _ = dark.tell("full", 2.5)
+            let tip_f = cur_press(mut log, mut driver, dark, 300, 200, "scout", 1.5)
+            if dark.at_x != 0 || dark.at_y != 0 { tip_f = (300, 200) }
+            cur_sees(mut log, mut eye, out_dir, "follows-full", "the cursor shows over a full screen window", [(cur_off(tip_f, CUR_BODY), CUR_RED)])
+            let _ = dark.tell("full", 2.5)
+            let _ = light.tell("full", 2.5)
+            log.holds("a target on another Space has no cursor on this one", !cur_drawn(board_bin), "")
+            let _ = cur_look(mut eye, out_dir, "follows-other-space", [])
+            let _ = light.tell("full", 2.5)
+            let cx: i64 = 0
+            let cy: i64 = 0
+            for l in cur_layers(board_bin) {
+                if l.num == dark.window && l.frame.len() >= 2 { cx = l.frame[0]; cy = l.frame[1]; break }
+            }
+            cur_sees(mut log, mut eye, out_dir, "follows-space-back", "the cursor is there again when the person comes back to its Space", [(cur_off(cur_off((cx, cy), (300, 200)), CUR_BODY), CUR_RED)])
+            let _ = dark.tell("close", 0.4)
+            log.holds("a closed window takes its cursor along", !cur_drawn(board_bin), "")
+            let _ = cur_look(mut eye, out_dir, "follows-closed", [])
+            dark.end()
+            light.end()
+        }
+        "hidden" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 400, 300, CUR_DARK)?
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            let old = cur_press(mut log, mut driver, dark, 200, 150, "scout", 1.5)
+            for how in ["before", "after"] {
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("enabled", json_bool(false))]))
+                if how == "after" { old = cur_press(mut log, mut driver, dark, 250, 100, "scout", 0.5) }
+                let _ = dark.tell(if how == "before" { "move 500,300" } else { "move 100,200" }, 0.4)
+                let nw = (dark.at_x + (if how == "before" { 200 } else { 250 }), dark.at_y + (if how == "before" { 150 } else { 100 }))
+                let st = cur_call(mut log, mut driver, "get_agent_cursor_state", json_obj([("session", json_str("scout"))]))
+                let pos = reach(st, "position")
+                log.holds("the state of a cursor that is off follows its window, off $how the click", val_i64(pos, "x", -1) == nw.0 && val_i64(pos, "y", -1) == nw.1, json_dumps(pos))
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("enabled", json_bool(true))]))
+                sleep_secs(0.6)
+                cur_sees(mut log, mut eye, out_dir, "hidden-$how", "the drop comes back at the right place, off $how the click", [(cur_off(nw, CUR_BODY), CUR_RED), (cur_off(old, CUR_BODY), "not $CUR_RED")])
+            }
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("motion", json_obj([("idle_hide_ms", json_i64(500))]))]))
+            let tip = cur_press(mut log, mut driver, dark, 200, 150, "scout", 2.5)
+            cur_sees(mut log, mut eye, out_dir, "hidden-rest", "the drop hides after its rest", [(cur_off(tip, CUR_BODY), CUR_DARK)])
+            log.holds("a cursor that hides has no window on the screen", !cur_drawn(board_bin), "")
+            let _ = dark.tell("move 300,100", 0.4)
+            let pos2 = reach(cur_call(mut log, mut driver, "get_agent_cursor_state", json_obj([("session", json_str("scout"))])), "position")
+            log.holds("the state of a cursor that hid itself follows its window", val_i64(pos2, "x", -1) == 500 && val_i64(pos2, "y", -1) == 250, json_dumps(pos2))
+            dark.end()
+        }
+        "covered" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 800, 500, CUR_DARK)?
+            let cover = match cur_board_open(board_bin, "Light", 690, 520, 330, 240, CUR_LIGHT) {
+                .Ok(c) => move c,
+                .Err(e) => { dark.end(); return .Err(e) }
+            }
+            let plain_places: Vec<(i64, i64)> = [(600, 500), (900, 300), (900, 100)]
+            let clear = match cur_look(mut eye, out_dir, "covered-clear", plain_places) {
+                .Ok(m) => m,
+                .Err(e) => { dark.end(); cover.end(); return .Err(e) }
+            }
+            let took_open: Option<f64> = .None
+            let took_first: Option<f64> = .None
+            let took_later: Option<f64> = .None
+            let rounds: Vec<(str, str, str, i64, i64)> = [
+                ("open", "open", "", 420, 200),
+                ("first", "hidden", "60,80", 420, 200),
+                ("later", "hidden", "400,200", 180, 330),
+            ]
+            for r in rounds {
+                let (rname, sess, place, x, y) = r.clone()
+                if !place.is_empty() { let _ = cover.tell("move $place", 0.4) }
+                let _ = cover.tell("front", 0.4)
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str(sess)), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+                let t = cur_landing(mut log, mut driver, mut eye, mut person, out_dir, film_bin, "covered-$rname", (dark.at_x + x, dark.at_y + y), dark, x, y, sess)
+                if rname == "open" {
+                    took_open = t
+                    let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str(sess)), ("enabled", json_bool(false))]))
+                } else if rname == "first" {
+                    took_first = t
+                } else {
+                    took_later = t
+                }
+            }
+            let veiled = match cur_look(mut eye, out_dir, "covered-veiled", plain_places) {
+                .Ok(m) => m,
+                .Err(e) => { dark.end(); cover.end(); return .Err(e) }
+            }
+            let same_pixels = true
+            for p in plain_places {
+                let k = "${p.0},${p.1}"
+                if (clear.lookup(k) ?? "") != (veiled.lookup(k) ?? "") { same_pixels = false }
+            }
+            log.holds("no pixel beside the drop changes", same_pixels && cur_drawn(board_bin), "")
+            for pair in [("first", took_first), ("later", took_later)] {
+                let ok = match (took_open, pair.1) {
+                    (.Some(o), .Some(v)) => v <= o + 0.3,
+                    _ => false,
+                }
+                log.holds("a way that begins under a window shows as soon as an open one, ${pair.0}", ok, "")
+            }
+            dark.end()
+            cover.end()
+        }
+        "through" => {
+            let dark = cur_board_open(board_bin, "Dark", 200, 200, 400, 300, CUR_DARK)?
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            let tip = cur_press(mut log, mut driver, dark, 200, 150, "scout", 4.0)
+            let _ = dark.presses()
+            cur_sees(mut log, mut eye, out_dir, "through-before", "the name is gone after a while", [(cur_off(tip, CUR_BODY), CUR_RED), (cur_off(tip, CUR_NAME), CUR_DARK)])
+            let bp = cur_off(tip, CUR_BODY)
+            let _ = eye.call_reply("click", json_obj([
+                ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                ("x", json_i64(bp.0)),
+                ("y", json_i64(bp.1)),
+                ("delivery_mode", json_str("foreground")),
+            ]))
+            sleep_secs(0.6)
+            let got = dark.presses()
+            log.holds("the window gets the press on the drop", got.len() == 1 && got[0].0 == bp.0 - 200 && got[0].1 == bp.1 - 200, "got ${got.len()} presses")
+            cur_sees(mut log, mut eye, out_dir, "through-after", "the name shows while the pointer is on the drop", [(cur_off(tip, CUR_NAME), CUR_PILL)])
+            dark.end()
+        }
+        "many" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 440, 400, CUR_DARK)?
+            let light = match cur_board_open(board_bin, "Light", 500, 60, 440, 400, CUR_LIGHT) {
+                .Ok(l) => move l,
+                .Err(e) => { dark.end(); return .Err(e) }
+            }
+            for sess in ["scout", "helper", "third"] {
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str(sess)), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            }
+            let t0 = cur_press(mut log, mut driver, dark, 100, 100, "scout", 0.0)
+            let t1 = cur_press(mut log, mut driver, light, 100, 100, "helper", 0.0)
+            let t2 = cur_press(mut log, mut driver, dark, 250, 200, "third", 4.0)
+            cur_sees(mut log, mut eye, out_dir, "many", "three cursors and three names", [
+                (cur_off(t0, CUR_BODY), CUR_RED), (cur_off(t1, CUR_BODY), CUR_RED), (cur_off(t2, CUR_BODY), CUR_RED),
+                (cur_off(t0, CUR_NAME), CUR_PILL), (cur_off(t1, CUR_NAME), CUR_PILL), (cur_off(t2, CUR_NAME), CUR_PILL),
+            ])
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("third")), ("enabled", json_bool(false))]))
+            sleep_secs(0.4)
+            cur_sees(mut log, mut eye, out_dir, "many-off", "one is off and the others stay", [
+                (cur_off(t0, CUR_BODY), CUR_RED), (cur_off(t1, CUR_BODY), CUR_RED), (cur_off(t2, CUR_BODY), CUR_DARK),
+            ])
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("third")), ("enabled", json_bool(true))]))
+            let low = match cur_board_open(board_bin, "Low", 620, 460, 404, 308, CUR_DARK) {
+                .Ok(l) => move l,
+                .Err(e) => { dark.end(); light.end(); return .Err(e) }
+            }
+            let _ = cur_press(mut log, mut driver, low, 380, 290, "helper", 1.0)
+            let _ = cur_look(mut eye, out_dir, "many-edge", [])
+            dark.end()
+            light.end()
+            low.end()
+        }
+        "pair" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 500, 420, CUR_DARK)?
+            for sess in ["scout", "helper"] {
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str(sess)), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            }
+            let _ = cur_press(mut log, mut driver, dark, 100, 100, "scout", 1.5)
+            let _ = cur_press(mut log, mut driver, dark, 300, 250, "helper", 1.5)
+            sleep_secs(3.0)
+            for to in ["400,250", "60,300", "300,80"] {
+                let old_x = dark.at_x
+                let old_y = dark.at_y
+                let was0 = (old_x + 100, old_y + 100)
+                let was1 = (old_x + 300, old_y + 250)
+                let _ = dark.tell("move $to", 1.0)
+                let now0 = (dark.at_x + 100, dark.at_y + 100)
+                let now1 = (dark.at_x + 300, dark.at_y + 250)
+                cur_sees(mut log, mut eye, out_dir, "pair-${to.replace(",", "-")}", "both cursors go along from ($old_x,$old_y) to $to", [
+                    (cur_off(now0, CUR_BODY), CUR_RED), (cur_off(now1, CUR_BODY), CUR_RED),
+                    (cur_off(was0, CUR_BODY), "not $CUR_RED"), (cur_off(was1, CUR_BODY), "not $CUR_RED"),
+                ])
+            }
+            dark.end()
+        }
+        "marks" => {
+            let sfile = std.path.join(home_dir(), "Library/Application Support/Blood Drive/settings.json")
+            let old_s: Option<str> = if std.sys.Fs.exists(sfile) ?? false {
+                .Some(read_text_or(sfile, ""))
+            } else {
+                .None
+            }
+            for item in [("verbose", true), ("minimal", false), ("off", false)] {
+                let (word, tiles) = item.clone()
+                let _ = write_text_file(sfile, "{\"cursor.badges\":\"$word\"}")
+                blood_driver().stop()
+                let next_driver = connect_case_agent(blood_driver(), true)?
+                let old_driver = std.mem.replace(mut driver, move next_driver)
+                old_driver.kill()
+                let board = cur_board_open(board_bin, "Light", 300, 200, 460, 420, CUR_LIGHT)?
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                    ("session", json_str("scout")),
+                    ("theme", json_obj([("theme_id", json_str("blood.drop")), ("reduced_motion", json_str("on"))])),
+                ]))
+                let tip: (i64, i64) = (400, 300)
+                let p1 = cur_off(tip, (32, 13))
+                let p2 = cur_off(tip, (54, 7))
+                let k1 = "${p1.0},${p1.1}"
+                let k2 = "${p2.0},${p2.1}"
+                let (_, seen) = cur_filmed(mut log, mut driver, mut eye, out_dir, board, 100, 100, "marks-$word", 10, [p1, p2], .Some("background"))
+                let ok = if tiles {
+                    let any_both = false
+                    for one in seen {
+                        if alike_hex(one.lookup(k1) ?? "", CUR_RED) && alike_hex(one.lookup(k2) ?? "", CUR_PILL) {
+                            any_both = true
+                            break
+                        }
+                    }
+                    any_both
+                } else {
+                    let all_light = true
+                    for one in seen {
+                        if !alike_hex(one.lookup(k1) ?? "", CUR_LIGHT) || !alike_hex(one.lookup(k2) ?? "", CUR_LIGHT) {
+                            all_light = false
+                        }
+                    }
+                    all_light
+                }
+                log.holds("the badge $word has ${if tiles { "two tiles" } else { "no tile" }}", ok, "")
+                sleep_secs(0.6)
+                cur_sees(mut log, mut eye, out_dir, "marks-$word-later", "after the action no tile stays, with the badge $word", [
+                    (p1, CUR_LIGHT), (p2, CUR_LIGHT), (cur_off(tip, CUR_NAME), if word == "off" { CUR_LIGHT } else { CUR_PILL }),
+                ])
+                board.end()
+            }
+            match old_s {
+                .Some(t) => { let _ = write_text_file(sfile, t) }
+                .None => { let _ = try std.sys.Fs.remove(sfile) }
+            }
+        }
+        "displays" => {
+            let main_id = VmMac.main_display()
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 400, 300, CUR_DARK)?
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            let disp_bin = match compile_guest_helper("display.m", ["clang", "-fobjc-arc", "-framework", "AppKit"]) {
+                .Ok(b) => b,
+                .Err(e) => { dark.end(); return .Err(e) }
+            }
+            let scmd = std.sys.command(disp_bin)
+            scmd.args = ["1280", "800", "2"]
+            let sopts = std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Null,
+                own_group: false,
+                reset_sigpipe: false,
+                detached: false,
+            }
+            let side = std.sys.spawn_io(scmd, sopts) catch {
+                std.sys.IoError { kind, .. } => { dark.end(); return .Err("spawn display.m: ${kind.message()}") }
+            }
+            let sbuf = std.bytes.Bytes.new()
+            let _ = try side.read_stdout_within(mut sbuf, 10_000_000_000)
+            let sline = (sbuf.to_str() catch { std.Malformed { .. } => "" }).trim()
+            let sparts = sline.split(" ")
+            let other_id: u32 = if sparts.len() >= 2 {
+                (std.num.parse_u64(sparts[1]) catch { std.Malformed => 0, std.Overflow => 0 }).to_u32()
+            } else {
+                0
+            }
+            sleep_secs(2.0)
+            let _ = cur_press(mut log, mut driver, dark, 200, 150, "scout", 1.5)
+            let ov1: Vec<i64> = []
+            for l in cur_layers(board_bin) { if l.who == "Blood Drive" { ov1 = l.frame.clone(); break } }
+            log.holds("the cursor lies on the first display", ov1 == [0, 0, 1024, 768], "")
+            let _ = dark.tell("move 1300,200", 0.8)
+            let ov2: Vec<i64> = []
+            for l in cur_layers(board_bin) { if l.who == "Blood Drive" { ov2 = l.frame.clone(); break } }
+            log.holds("the cursor goes to the second display with its window", ov2 == [1024, 0, 1280, 800] && cur_above(board_bin, dark.window), "")
+            let pos = reach(cur_call(mut log, mut driver, "get_agent_cursor_state", json_obj([("session", json_str("scout"))])), "position")
+            log.holds("its place is on the second display", val_i64(pos, "x", 0) == 1500 && val_i64(pos, "y", 0) == 350, json_dumps(pos))
+
+            let cfg: u64 = 0
+            let _ = VmMac.begin_display_config(mut cfg)
+            let _ = VmMac.config_display_origin(cfg, other_id, 0, 0)
+            let _ = VmMac.config_display_origin(cfg, main_id, 1280, 0)
+            let _ = VmMac.complete_display_config(cfg, 1)
+            sleep_secs(2.0)
+            let _ = dark.tell("move 300,200", 0.8)
+            let p_m = cur_off((500, 350), CUR_BODY)
+            cur_sees(mut log, mut eye, out_dir, "displays-moved", "the drop shows on the Retina display", [((p_m.0 * 2, p_m.1 * 2), CUR_RED)])
+            let _ = cur_press(mut log, mut driver, dark, 200, 160, "scout", 0.0)
+            let tip_r = cur_off((dark.at_x, dark.at_y), (100, 80))
+            let _ = cur_look(mut eye, out_dir, "displays-flight", [])
+            sleep_secs(1.5)
+            let rb = cur_off(tip_r, CUR_BODY)
+            let rn = cur_off(tip_r, CUR_NAME)
+            cur_sees(mut log, mut eye, out_dir, "displays-rest", "a move ends at the right place on the Retina display", [((rb.0 * 2, rb.1 * 2), CUR_RED), ((rn.0 * 2, rn.1 * 2), CUR_PILL)])
+            let _ = try side.close()
+            sleep_secs(2.0)
+            dark.end()
+        }
+        "styles" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 900, 560, CUR_DARK)?
+            for style in ["signature_arc", "spring_settle", "magnetic", "comet_swoop", "adaptive", "classic"] {
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                    ("session", json_str("scout")),
+                    ("motion", json_obj([
+                        ("style", json_str(style)),
+                        ("glide_duration_ms", json_i64(1200)),
+                        ("idle_hide_ms", json_i64(0)),
+                        ("effects", json_obj([("trail", json_str("on")), ("glow", json_str("on")), ("magnet", json_str("on"))])),
+                    ])),
+                ]))
+                let _ = cur_press(mut log, mut driver, dark, 120, 120, "scout", 1.8)
+                let _ = cur_filmed(mut log, mut driver, mut eye, out_dir, dark, 760, 420, "styles-$style", 12, [], .None)
+            }
+            dark.end()
+        }
+        "effects" => {
+            let specs: Vec<(str, str, Vec<str>)> = [
+                ("signature_arc", "default", ["ripple", "squish", "trail"]),
+                ("spring_settle", "default", ["glow", "ripple", "squish", "trail"]),
+                ("magnetic", "default", ["magnet", "ripple", "squish", "trail"]),
+                ("magnetic", "on", ["glow", "magnet", "ripple", "squish", "trail"]),
+                ("magnetic", "off", []),
+            ]
+            for bg in [(CUR_DARK, "Dark"), (CUR_LIGHT, "Light")] {
+                let board = cur_board_open(board_bin, bg.1, 40, 60, 900, 560, bg.0)?
+                for sp in specs {
+                    let (style, chosen, wanted) = sp.clone()
+                    let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                        ("session", json_str("scout")),
+                        ("motion", json_obj([
+                            ("style", json_str(style)),
+                            ("idle_hide_ms", json_i64(0)),
+                            ("effects", json_obj([
+                                ("trail", json_str(chosen)), ("glow", json_str(chosen)),
+                                ("magnet", json_str(chosen)), ("ripple", json_str(chosen)), ("squish", json_str(chosen)),
+                            ])),
+                        ])),
+                    ]))
+                    let _ = cur_press(mut log, mut driver, board, 800, 500, "scout", 2.0)
+                    let tag = if chosen == "default" { "None" } else { chosen.clone() }
+                    let (tip, seen) = cur_filmed(mut log, mut driver, mut eye, out_dir, board, 200, 150, "effects-${bg.1}-$style-$tag", 24, [], .None)
+                    let pics: Vec<Bitmap> = []
+                    for i in 0..seen.len() {
+                        if cur_plain("$out_dir/effects-${bg.1}-$style-$tag-${cur_pad2(i)}.png") is .Ok(b) { pics.push(b) }
+                    }
+                    let got = set_to_sorted_vec(look_effects(pics, tip.0, tip.1))
+                    log.holds("$style on ${bg.1} with the effects $chosen", got == wanted, "${std.text.join(got, ",")} vs ${std.text.join(wanted, ",")}")
+                }
+                board.end()
+            }
+        }
+        "looks" => {
+            let combos: Vec<(str, str, str)> = [
+                ("off", "off", "off"),
+                ("on", "on", "heading"),
+                ("on", "on", "lean"),
+            ]
+            for bg in [(CUR_DARK, "Dark"), (CUR_LIGHT, "Light")] {
+                let board = cur_board_open(board_bin, bg.1, 40, 60, 900, 560, bg.0)?
+                let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                    ("session", json_str("scout")),
+                    ("motion", json_obj([
+                        ("glide_duration_ms", json_i64(1200)), ("arc_size", json_i64(0)), ("idle_hide_ms", json_i64(0)),
+                        ("effects", json_obj([("trail", json_str("off")), ("glow", json_str("off")), ("ripple", json_str("off"))])),
+                    ])),
+                ]))
+                for cb in combos {
+                    let (fl, ha, tu) = cb.clone()
+                    let word = "$fl-$ha-$tu"
+                    let _ = cur_call(mut log, mut driver, "set_config", json_obj([
+                        ("cursor.float", json_str(fl)), ("cursor.halo", json_str(ha)), ("cursor.rotate", json_str(tu)),
+                    ]))
+                    let _ = cur_press(mut log, mut driver, board, 120, 120, "scout", 2.0)
+                    let (tip, seen) = cur_filmed(mut log, mut driver, mut eye, out_dir, board, 760, 460, "looks-${bg.1}-$word-way", 16, [], .None)
+                    let way_pics: Vec<Bitmap> = []
+                    for i in 0..seen.len() {
+                        if cur_plain("$out_dir/looks-${bg.1}-$word-way-${cur_pad2(i)}.png") is .Ok(b) { way_pics.push(b) }
+                    }
+                    let rest_pics: Vec<Bitmap> = []
+                    for i in 0..30 {
+                        let rn = "looks-${bg.1}-$word-rest-${cur_pad2(i)}"
+                        let _ = cur_look(mut eye, out_dir, rn, [])
+                        if cur_plain("$out_dir/$rn.png") is .Ok(b) { rest_pics.push(b) }
+                    }
+                    let want_turn: Vec<str> = if tu == "off" { [] } else { [tu.clone()] }
+                    let got_turn = set_to_sorted_vec(look_on_way(way_pics, tip.0, tip.1))
+                    log.holds("the drop turns by $tu on ${bg.1}", got_turn == want_turn, "${std.text.join(got_turn, ",")}")
+                    let want_rest: Vec<str> = []
+                    if fl == "on" { want_rest.push("float") }
+                    if ha == "on" { want_rest.push("halo") }
+                    want_rest.sort()
+                    let got_rest = set_to_sorted_vec(look_at_rest(rest_pics, tip.0, tip.1))
+                    log.holds("at rest it shows ${std.text.join(want_rest, ",")} on ${bg.1}", got_rest == want_rest, "${std.text.join(got_rest, ",")}")
+                    let max_dist: i64 = 0
+                    for p in rest_pics {
+                        let best: i64 = 99
+                        for dx in -4i64..9 {
+                            for dy in -4i64..9 {
+                                if apart(p.at(tip.0 + dx, tip.1 + dy), BLOOD_RGB) < 60 {
+                                    let adx = abs_i64(dx)
+                                    let ady = abs_i64(dy)
+                                    let d = if adx > ady { adx } else { ady }
+                                    if d < best { best = d }
+                                }
+                            }
+                        }
+                        if best > max_dist { max_dist = best }
+                    }
+                    log.holds("its tip stays at the point on ${bg.1}, $word", max_dist <= 3, "max_dist=$max_dist")
+                }
+                board.end()
+            }
+            let _ = cur_call(mut log, mut driver, "set_config", json_obj([
+                ("cursor.float", json_str("default")), ("cursor.halo", json_str("default")), ("cursor.rotate", json_str("default")),
+            ]))
+        }
+        "calm" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 900, 560, CUR_DARK)?
+            let before_rm = match run_capture(board_bin, ["reduce", "?"], "", .None) { .Ok(o) => o.stdout.trim(), .Err(_) => "off" }
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                ("session", json_str("scout")),
+                ("motion", json_obj([("glide_duration_ms", json_i64(1500)), ("idle_hide_ms", json_i64(0))])),
+            ]))
+            let _ = cur_press(mut log, mut driver, dark, 100, 100, "scout", 1.8)
+            let tip1 = cur_press(mut log, mut driver, dark, 700, 400, "scout", 0.0)
+            cur_sees(mut log, mut eye, out_dir, "calm-before", "the drop is still on its way", [(cur_off(tip1, CUR_BODY), "not $CUR_RED")])
+            let _ = run_quiet(board_bin, ["reduce", "on"])
+            sleep_secs(1.5)
+            let tip2 = cur_press(mut log, mut driver, dark, 100, 100, "scout", 0.0)
+            cur_sees(mut log, mut eye, out_dir, "calm", "with \"Reduce motion\" the drop is there at once", [(cur_off(tip2, CUR_BODY), CUR_RED)])
+            sleep_secs(0.5)
+            log.holds("the heart of the drop stands still then", !cur_beating(mut eye, out_dir, "calm-still", tip2), "")
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                ("session", json_str("scout")),
+                ("theme", json_obj([("theme_id", json_str("blood.drop")), ("reduced_motion", json_str("off"))])),
+            ]))
+            let tip3 = cur_press(mut log, mut driver, dark, 700, 400, "scout", 0.0)
+            cur_sees(mut log, mut eye, out_dir, "calm-off", "a session can ask for the moves again", [(cur_off(tip3, CUR_BODY), "not $CUR_RED")])
+            let _ = run_quiet(board_bin, ["reduce", before_rm])
+            dark.end()
+        }
+        "rests" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 900, 560, CUR_DARK)?
+            let _ = cur_call(mut log, mut driver, "get_window_state", json_obj([("session", json_str("scout")), ("pid", json_i64(dark.pid())), ("window_id", json_i64(dark.window))]))
+            sleep_secs(5.0)
+            let (empty_bd, empty_ws) = cur_spends(60.0)
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("motion", json_obj([("idle_hide_ms", json_i64(0))]))]))
+            let _ = cur_press(mut log, mut driver, dark, 100, 100, "scout", 22.0)
+            let (quiet_bd, quiet_ws) = cur_spends(60.0)
+            out_println("costs without a cursor bd=$empty_bd ws=$empty_ws and with one that rests bd=$quiet_bd ws=$quiet_ws")
+            log.holds("a resting cursor adds nothing to what the driver costs", (quiet_bd - empty_bd) <= 0.05, "empty=$empty_bd quiet=$quiet_bd")
+            dark.end()
+        }
+        "costs" => {
+            let dark = cur_board_open(board_bin, "Dark", 40, 60, 900, 560, CUR_DARK)?
+            sleep_secs(8.0)
+            let (c1_bd, c1_ws) = cur_spends(10.0)
+            out_println("costs nothing drawn yet   bd=$c1_bd ws=$c1_ws")
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([
+                ("session", json_str("scout")),
+                ("motion", json_obj([("idle_hide_ms", json_i64(0)), ("glide_duration_ms", json_i64(4900))])),
+            ]))
+            let _ = cur_press(mut log, mut driver, dark, 100, 100, "scout", 6.0)
+            let (c2_bd, c2_ws) = cur_spends(8.0)
+            out_println("costs resting, heart beats bd=$c2_bd ws=$c2_ws")
+            let _ = cur_call(mut log, mut driver, "get_window_state", json_obj([("session", json_str("scout")), ("pid", json_i64(dark.pid())), ("window_id", json_i64(dark.window))]))
+            let b_bd = cur_cpu("blood-drive")
+            let b_ws = cur_cpu("WindowServer")
+            let began = now_secs()
+            let move_pts: Vec<(i64, i64)> = [(800, 500), (100, 500), (800, 100)]
+            for pt in move_pts {
+                let _ = cur_call(mut log, mut driver, "click", json_obj([
+                    ("session", json_str("scout")), ("window_id", json_i64(dark.window)),
+                    ("x", json_i64(pt.0)), ("y", json_i64(pt.1)),
+                ]))
+                sleep_secs(4.9)
+            }
+            let took = now_secs() - began
+            let m_bd = std.f64.round_ties_even((cur_cpu("blood-drive") - b_bd) / took * 10000.0) / 100.0
+            let m_ws = std.f64.round_ties_even((cur_cpu("WindowServer") - b_ws) / took * 10000.0) / 100.0
+            out_println("costs moving all the time  bd=$m_bd ws=$m_ws")
+            let _ = cur_call(mut log, mut driver, "set_agent_cursor", json_obj([("session", json_str("scout")), ("enabled", json_bool(false))]))
+            let (c4_bd, c4_ws) = cur_spends(10.0)
+            out_println("costs hidden               bd=$c4_bd ws=$c4_ws")
+            dark.end()
+        }
+        _ => return .Err("unknown cursor part: $part"),
+    }
+    .Ok(())
+}
+
+pub fn run_cursor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let all_parts: Vec<str> = [
+        "order", "moves", "follows", "hidden", "covered", "through", "many",
+        "pair", "marks", "displays", "styles", "effects", "looks", "calm", "rests", "costs",
+    ]
+    let default_parts: Vec<str> = [
+        "order", "moves", "follows", "hidden", "covered", "through", "many",
+        "pair", "marks", "displays", "styles", "effects", "looks", "calm", "rests",
+    ]
+    let chosen = if args.is_empty() { default_parts } else { args.clone() }
+    if stage_known(chosen, all_parts) is .Err(e) {
+        err_println(e)
+        return 1
+    }
+
+    let log = CheckLog.new()
+    let out_dir = std.path.join(std.path.join(drive_home(), "out"), "cursor")
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    let board_bin = match compile_guest_helper("board.swift", ["swiftc", "-O"]) {
+        .Ok(p) => p,
+        .Err(e) => { log.holds("compile board.swift", false, e); return log.finish() }
+    }
+    let film_bin = match compile_guest_helper("film.swift", ["swiftc", "-O", "-suppress-warnings"]) {
+        .Ok(p) => p,
+        .Err(e) => { log.holds("compile film.swift", false, e); return log.finish() }
+    }
+
+    blood_driver().stop()
+    cua_driver().stop()
+    let _ = run_quiet("pkill", ["-x", "UserNotificationCenter"])
+    let eye = match connect_case_agent(cua_driver(), true) {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("connect Cua Driver", false, e); return log.finish() }
+    }
+
+    let board_name = path_basename(board_bin)
+    for part in chosen {
+        out_println("---- $part")
+        let driver = match connect_case_agent(blood_driver(), true) {
+            .Ok(a) => move a,
+            .Err(e) => { log.holds(part, false, e); continue }
+        }
+        let person = match cur_board_open(board_bin, "Person", 10, 690, 40, 40, "#3060c0") {
+            .Ok(b) => move b,
+            .Err(e) => { let _ = driver.close(); log.holds(part, false, e); continue }
+        }
+        let _ = person.tell("activate", 0.4)
+        if cur_run_part(part, mut log, mut driver, mut eye, mut person, board_bin, film_bin, out_dir) is .Err(e) {
+            log.holds(part, false, e)
+        }
+        let _ = driver.close()
+        person.end()
+        blood_driver().stop()
+        let _ = run_quiet("pkill", ["-x", board_name.clone()])
+    }
+
+    let _ = eye.close()
+    cua_driver().stop()
+    log.finish()
+}

@@ -1,0 +1,629 @@
+namespace drive
+
+// What the combined tools `apps` and `computer` need and what works without macOS: the memory of one agent, the actions of a
+// call, the short tree, and the words of a reply. The names, the limits and the idea of a numbered view that counts once follow
+// Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver/src/live). The design is new.
+
+/// The most actions of one call, and the longest side of a picture when the agent names none.
+pub const COMBINED_ACTIONS: u64 = 40
+pub const COMBINED_SIDE: i64 = 1024
+pub const COMBINED_CELLS: u64 = 128
+/// How many characters of a tree one reply shows.
+const COMBINED_TREE: u64 = 8000
+
+/// What one agent works on.
+pub struct Combined {
+    pub key: str
+    /// The app that `apps` selected; 0 for none. `born` tells it from a later process with the same number.
+    pub pid: i32 = 0
+    pub born: u64 = 0
+    pub app: str = ""
+    /// The number of the last view. It never goes back, so an old number never fits a new view.
+    pub view: i64 = 0
+    /// Whether actions can still name the view. The first call with actions uses it up.
+    pub open: bool = false
+    /// Whether the last call sent all its actions and stayed in its window. Then the next call may name controls without this view: a model
+    /// that sends two calls at once means the same as with one longer list.
+    pub trail: bool = false
+    /// Whether the last call sent nothing, so its view shows the same as the view before it.
+    pub idle: bool = false
+    pub window: u32 = 0
+    pub snapshot: str = ""
+    /// The lines that the view showed.
+    pub lines: Vec<str> = []
+    /// The controls that earlier views of this window showed, by their numbers, each as it was last.
+    pub past: Vec<Row> = []
+    /// Whether these are only the lines that fit a query.
+    pub part: bool = false
+    /// The picture in pixels, and the window in points.
+    pub wide: i64 = 0
+    pub high: i64 = 0
+    pub size: Point = Point { x: 0.0, y: 0.0 }
+    /// The picture itself and how it was made, to see later whether a place in it still shows the same.
+    pub seen: Option<Picture> = .None
+    pub shape: CombinedShape = CombinedShape {}
+    /// The brightness of the picture in `COMBINED_CELLS` by `COMBINED_CELLS` cells, to see later whether the window looks different.
+    pub cells: Vec<u8> = []
+    /// The text of the picture, when the window tells no controls. Empty when nobody read it.
+    pub prints: Vec<PrintRow> = []
+    /// When the agent got this view.
+    pub given: u64 = 0
+    /// When this view was made right after an action, or 0.
+    pub acted: u64 = 0
+    /// The windows that the app had, and those that the agent worked in before the current one.
+    pub windows: Vec<u32> = []
+    pub behind: Vec<u32> = []
+    /// Windows that only show news, so they neither become the view nor end a list of actions.
+    pub bubbles: Vec<u32> = []
+    /// Whether the agent has read how a cell of a sheet takes its value.
+    pub told_cells: bool = false
+    /// Whether the agent has read that a name can be text in the picture.
+    pub told_paint: bool = false
+}
+
+/// Whether a call without a view can only mean the last one, because it names its window or no window at all. Two calls that a model sends at once come one right after
+/// the other, and the model saw nothing of the view between them. A model that read the view needs longer than this for its answer.
+pub fn Combined.is_meant(now: Combined, window: Option<i64>, time: u64) -> bool { now.open && now.given != 0 && (window.is_none() || window == .Some(now.window.to_i64())) && time > now.given + COMBINED_READ_NS }
+
+/// Whether the number of the view before the last one means the last one: the call between them sent nothing, and the model had the time to
+/// read its answer.
+pub fn Combined.is_same(now: Combined, time: u64) -> bool { now.open && now.idle && now.given != 0 && time > now.given + COMBINED_READ_NS }
+
+/// The shortest time in which a model reads a view and answers.
+const COMBINED_READ_NS: u64 = 500_000_000
+
+/// How an agent wants its pictures: the longest side in pixels, and the quality of a jpeg.
+@derive(Copy, Eq)
+pub struct CombinedShape { pub side: i64 = COMBINED_SIDE, pub jpeg: bool = false, pub quality: i64 = 85 }
+
+/// Remembers the controls of a view before the next one takes its place.
+pub fn Combined.keep_past(mut c: Combined, rows: Vec<Row>) {
+    // Only the name and the kind count later. The control itself may be gone by then.
+    for i in 0..rows.len() {
+        let row = Row { el: 0, ..rows[i].clone() }
+        if i < c.past.len() { c.past[i] = move row } else { c.past.push(move row) }
+    }
+}
+
+/// A control with a name that an earlier view showed under this number, and the current one does not.
+pub fn Combined.past_row(c: Combined, n: u64) -> Option<Row> {
+    if n >= c.past.len() || c.lines.any({ l => combined_row(l) == .Some(n) }) || plain_name(c.past[n].name).is_empty() { return .None }
+    .Some(c.past[n].clone())
+}
+
+/// Forgets what the agent saw, but not which app it chose.
+pub fn Combined.shut(mut c: Combined) {
+    c.open = false
+    c.snapshot = ""
+    c.lines.clear()
+    c.seen = .None
+}
+
+/// What kind of window lies on a layer: `window` for a normal one and a dialog, `floating` for a panel over the normal windows,
+/// `above` for menus and the few windows that lie even higher, or nothing for the desktop.
+pub fn combined_layer(layer: i64) -> str {
+    if layer == 0 || layer == 8 { "window" } else if layer < 0 { "" } else if layer <= 25 { "floating" } else { "above" }
+}
+
+pub fn State.combined_of(st: State, key: str) -> Combined {
+    match st.combined.find_index({ c => c.key == key }) { .Some(at) => st.combined[at].clone(), .None => Combined { key: key.clone() } }
+}
+
+pub fn State.keep_combined(mut st: State, one: Combined) {
+    match st.combined.find_index({ c => c.key == one.key }) { .Some(at) => st.combined[at] = one.clone(), .None => st.combined.push(one.clone()) }
+}
+
+/// The controls of a read, only to compare them: a caller that acts on one needs its token.
+pub fn State.rows_read(st: State, snapshot: str) -> Vec<Row> {
+    match st.snapshots.find_index({ s => "s${hex8(s.id)}" == snapshot }) { .Some(at) => st.snapshots[at].rows.clone(), .None => [] }
+}
+
+/// A session that rests loses its tokens, so its view is over. The app stays selected.
+pub fn State.rest_combined(mut st: State, key: str) { for c in mut st.combined { if c.key == key { c.shut() } } }
+
+pub fn State.drop_combined(mut st: State, key: str) { st.combined.retain({ c => c.key != key }) }
+
+/// What an action aims at.
+@derive(Eq)
+pub enum CombinedAim { Nothing, Row(u64), Name(str), Spot { x: i64, y: i64 } }
+
+/// One checked action. `text` is what it types, waits for or presses.
+pub struct CombinedStep { pub verb: str, pub aim: CombinedAim = .Nothing, pub text: str = "", pub given: Args }
+
+const COMBINED_VERBS: str = "click double_click right_click drag scroll type insert set key shortcut menu expect wait_ms hover read window"
+
+priv fn combined_fault(why: str, next: str) -> Refused { Refused { reply: refuse("invalid_arguments", "Nothing was sent: $why.", next) } }
+
+/// The longest rest between two actions, in milliseconds.
+const COMBINED_REST: i64 = 5000
+
+/// Reads one item of `actions`. `at` is its place in the list.
+pub fn CombinedStep.of(item: Args, at: u64) -> CombinedStep fails { Refused } {
+    let place = "actions[$at]"
+    let verbs = COMBINED_VERBS.split(" ").filter { v => item.has(v) }
+    if verbs.len() != 1 { fail combined_fault(if verbs.is_empty() { "$place holds no action" } else { "$place holds ${std.text.join(verbs, " and ")}" }, "Put exactly one action into each item, such as {\"click\":{\"row\":3}}.") }
+    let verb = verbs[0].clone()
+    let given = item.part(verb)
+    let s = CombinedStep { verb: verb.clone(), given: given.clone() }
+    match verb {
+        "click" | "double_click" | "right_click" | "hover" | "type" | "set" => {
+            s.aim = CombinedAim.of(given, "$place.$verb", verb != "set")?
+            s.text = given.text("value")
+            if verb == "type" && s.text.is_empty() { fail combined_fault("$place.type has an empty value", "Give the text to type. To empty a field, use set with an empty value.") }
+        }
+        "drag" => if given.numbers().len() != 4 { fail combined_fault("$place.drag needs four numbers", "Send [x1,y1,x2,y2] in pixels of the last picture.") }
+        "menu" => {
+            let path = item.texts("menu")
+            if path.is_empty() || path.any({ p => p.trim().is_empty() }) { fail combined_fault("$place.menu needs the titles on the way to one item", "Send the way from the menu bar, such as [\"File\",\"Save\"].") }
+            s.text = std.text.join(path, " > ")
+        }
+        "scroll" => s.text = given.text("direction")
+        "read" => s.text = given.text("query").trim()
+        "window" => s.text = "${item.int(verb) ?? 0}"
+        "wait_ms" => s.text = "${std.num.min(std.num.max(item.int(verb) ?? 0, 0), COMBINED_REST)}"
+        _ => {
+            s.text = item.text(verb)
+            if s.text.is_empty() { fail combined_fault("$place.$verb is empty", "Give it a text.") }
+        }
+    }
+    s
+}
+
+priv fn CombinedAim.of(given: Args, place: str, spots: bool) -> CombinedAim fails { Refused } {
+    let ways = "row name point".split(" ").filter { w => given.has(w) }
+    let all = if spots { "row, name or point" } else { "row or name" }
+    if ways.len() != 1 { fail combined_fault("$place needs exactly one of $all", "For example {\"row\":3}, with a number from the last view.") }
+    match ways[0] {
+        "row" => .Row((given.int("row") ?? 0).to_u64())
+        "name" => .Name(given.text("name"))
+        _ => {
+            let at = given.part("point").numbers()
+            if at.len() != 2 { fail combined_fault("$place.point needs two numbers", "Send [x,y] in pixels of the last picture.") }
+            .Spot { x: at[0], y: at[1] }
+        }
+    }
+}
+
+/// The whole numbers of a list; nothing when one item is no number.
+pub fn Args.numbers(a: Args) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if !a.value.is_array() { return out }
+    for i in 0..a.value.len() { out.push(whole_in(a.value.at_view(i) ?? return []) ?? return []) }
+    out
+}
+
+/// The points of the picture that an action uses.
+pub fn CombinedStep.points(s: CombinedStep) -> Vec<(i64, i64)> {
+    if s.aim is .Spot { x, y } { return [(x, y)] }
+    if s.verb == "scroll" { return [(s.given.int("x") ?? 0, s.given.int("y") ?? 0)] }
+    if s.verb == "drag" { let n = s.given.numbers(); return [(n[0], n[1]), (n[2], n[3])] }
+    []
+}
+
+/// The points whose place must look as in the view. A scroll moves what lies under its point, so it presses nothing by mistake.
+pub fn CombinedStep.still_points(s: CombinedStep) -> Vec<(i64, i64)> { if s.verb == "scroll" { [] } else { s.points() } }
+
+/// Whether an action only looks or waits.
+pub fn CombinedStep.is_quiet(s: CombinedStep) -> bool { s.verb == "expect" || s.verb == "wait_ms" || s.verb == "read" }
+
+/// Whether a list needs a view that the agent looked at. One that only looks needs none, and one that goes to a window first names what it
+/// uses there.
+pub fn combined_needs_view(steps: Vec<CombinedStep>) -> bool {
+    for s in steps { if s.verb == "window" { return false }; if !s.is_quiet() { return true } }
+    false
+}
+
+/// Why an action cannot work in a window that no view showed in this form, or nothing. There a name says what is meant. A number, a place and
+/// the keyboard do not. `there` tells whether the list went to such a window already, and `met` whether it read or named something in it.
+pub fn combined_blind(steps: Vec<CombinedStep>, there: bool) -> str {
+    let (away, met) = (there, false)
+    for i in 0..steps.len() {
+        let s = steps[i].clone()
+        if s.verb == "window" { away = true; met = false; continue }
+        if !away { continue }
+        let place = "actions[$i] (${s.words()})"
+        if s.aim is .Row(_) || !s.points().is_empty() { return "$place works in a window that no view showed yet, so its number or point means nothing there. Use the name of the control, or end the list with {\"window\":ID} and act in the next call" }
+        if s.verb == "key" || s.verb == "insert" || s.verb == "shortcut" { if !met { return "$place would go to a window that nobody looked at. Name a control or use read before it" } }
+        if s.verb == "read" || s.verb == "expect" || s.verb == "menu" || s.aim is .Name(_) { met = true }
+    }
+    ""
+}
+
+/// Whether these actions say what they mean without the numbers and the picture of a view. A key goes to the control that the action before it
+/// named.
+pub fn combined_by_name(steps: Vec<CombinedStep>) -> bool {
+    let named = false
+    for s in steps {
+        match s.aim { .Name(_) => named = true, .Nothing => { if !s.points().is_empty() || !(named || s.is_quiet() || s.verb == "menu") { return false } }, _ => return false }
+    }
+    named
+}
+
+/// An action in few words. It repeats no typed text, because that can be a secret and the agent knows it.
+pub fn CombinedStep.words(s: CombinedStep) -> str {
+    let aim = match s.aim { .Row(n) => " [$n]", .Name(name) => " \"${one_line(name, 80)}\"", .Spot { x, y } => " $x,$y", .Nothing => "" }
+    match s.verb {
+        "type" => "type into$aim"
+        "insert" => "insert"
+        "drag" => { let n = s.given.numbers(); "drag ${n[0]},${n[1]} to ${n[2]},${n[3]}" }
+        "scroll" => "scroll ${s.text} ${s.given.int("amount") ?? 0}"
+        "key" | "shortcut" | "menu" | "wait_ms" | "window" => "${s.verb} ${one_line(s.text, 120)}"
+        "read" => if s.text.is_empty() { "read" } else { "read \"${one_line(s.text, 80)}\"" }
+        "expect" => "expect \"${one_line(s.text, 80)}\""
+        _ => "${s.verb}$aim"
+    }
+}
+
+/// The single tool that does an action, and its arguments. `token` names the control when the action has one.
+pub fn CombinedStep.single(s: CombinedStep, pid: i32, window: u32, token: str) -> (str, str) {
+    let o = Out.new()
+    o.object("")
+    // A token holds its window. A control can sit in a sheet, which has a window of its own.
+    if token.is_empty() { o.int("pid", pid.to_i64()); o.int("window_id", window.to_i64()) } else { o.put("element_token", token) }
+    if s.verb != "drag" { for (x, y) in s.points() { o.int("x", x); o.int("y", y) } }
+    let tool = match s.verb {
+        "type" | "insert" => { o.put("text", s.text); "type_text" }
+        "set" => { o.put("value", s.text); "set_value" }
+        "key" => { o.put("key", s.text); "press_key" }
+        "shortcut" => {
+            o.put("key", match s.text { "find" => "f", "select_all" => "a", "save" => "s", _ => "z" })
+            o.list("modifiers")
+            o.put("", if std.os.target() is .MacOs { "cmd" } else { "ctrl" })
+            o.end_list()
+            "press_key"
+        }
+        "double_click" => { o.int("count", 2); "click" }
+        "right_click" => { o.put("button", "right"); "click" }
+        "scroll" => { o.put("direction", s.text); o.int("amount", s.given.int("amount") ?? 3); "scroll" }
+        "drag" => {
+            let n = s.given.numbers()
+            for (key, v) in [("from_x", n[0]), ("from_y", n[1]), ("to_x", n[2]), ("to_y", n[3])] { o.int(key, v) }
+            "drag"
+        }
+        "menu" => { o.raw("path", s.given.value.encode()); "invoke_menu" }
+        "hover" => { if s.given.flag("front", false) { o.put("delivery_mode", "foreground"); o.flag("stay", true) }; "hover" }
+        other => other
+    }
+    o.end_object()
+    (tool.clone(), o.done())
+}
+
+/// The inputs of one call of `computer`, checked as far as nobody needs to look at the app.
+pub struct CombinedAsk {
+    pub steps: Vec<CombinedStep> = []
+    pub view: Option<i64> = .None
+    pub window: Option<i64> = .None
+    pub image_only: bool = false
+    pub query: str = ""
+    pub side: Option<i64> = .None
+    pub jpeg: bool = false
+    pub quality: i64 = 85
+    pub replay: bool = false
+    pub stop: bool = false
+    /// `change`, `window` or nothing, and how long at most, in milliseconds.
+    pub wait_for: str = ""
+    pub wait_ms: u64 = 0
+}
+
+/// What a call asks for. `format` and `quality` are what the person saved with set_config: they count for what the call leaves out.
+pub fn CombinedAsk.saved(a: Args, format: str, quality: Option<i64>) -> CombinedAsk fails { Refused } {
+    let q = CombinedAsk {
+        view: a.int("view"), window: a.int("window"), image_only: a.flag("image_only", false), query: a.text("query"), side: a.int("max_width")
+        jpeg: (if a.has("format") { a.text("format") } else { format.clone() }) == "jpeg", quality: a.int("quality") ?? quality ?? 85, replay: a.flag("replay", false), stop: a.flag("stop", false)
+        wait_for: a.text("wait_for"), wait_ms: (a.int("wait_ms") ?? if a.has("wait_for") { 1500 } else { 0 }).to_u64()
+    }
+    if a.has("wait_for") && q.wait_ms == 0 { q.wait_ms = 1500 }
+    if q.wait_ms > 0 && q.wait_for.is_empty() { q.wait_for = "change" }
+    if a.has("actions") {
+        let list = a.items("actions")
+        let n = list.len()
+        // An empty list asks for nothing, so the call is a look.
+        if n > COMBINED_ACTIONS { fail combined_fault("$n actions are more than $COMBINED_ACTIONS", "Send the first ones, look, then send the rest.") }
+        for i in 0..n { q.steps.push(CombinedStep.of(list[i], i)?) }
+    }
+    if q.stop && a.value is .Object { keys, .. } {
+        for i in 0..keys.len() { if keys[i] != "stop" && !keys[i].starts_with("_") && a.has(keys[i]) { fail combined_fault("stop goes alone", "Send {\"stop\":true}.") } }
+    }
+    if a.has("query") && q.query.trim().is_empty() { fail combined_fault("query is blank", "Give a word that the wanted rows hold, or leave query out.") }
+    if a.has("query") && q.image_only { fail combined_fault("query chooses rows, and image_only leaves all rows out", "Leave one of them out.") }
+    if a.has("quality") && !q.jpeg { fail combined_fault("quality works only with format jpeg", "Add \"format\":\"jpeg\", or leave quality out.") }
+    q
+}
+
+/// Accepts short forms that models send, and makes the forms of the schema from them: `{"click":3}`, `{"click":"Save"}`,
+/// `{"click":[10,20]}`, `{"insert":{"value":"Ada"}}`, `{"view":3}` as the first action, `{"set":[2,"Ada"]}`, `{"scroll":[10,20,"down",3]}`, `{"menu":"File > Save"}`, `{"key":"Return"}`, `{"key":{"key":"enter"}}`, `{"query":"total"}` for a read, `{"type":{"value":"Ada"}}` for an insert, one action
+/// without its list, and a list that came as text.
+pub fn combined_forms(a: Args) -> Args {
+    if !a.has("actions") { return a.clone() }
+    let list = a.part("actions").value
+    if list is .Str { value } { list = std.json.Value.parse(value) ?? return a.clone() }
+    if list.is_object() { list = std.json.Value.parse("[${list.encode()}]") ?? return a.clone() }
+    if !list.is_array() { return a.clone() }
+    let out: Vec<str> = []
+    let whole = a.value.clone()
+    for i in 0..list.len() {
+        let item = (list.at_view(i) ?? return a.clone()).to_owned()
+        // The number of the view belongs beside the list. As the first action it can mean only that.
+        if i == 0 && list.len() > 1 && !a.has("view") && item is .Object { keys, values } && keys.len() == 1 && keys[0] == "view" { whole = with_member(whole, "view", .Some(values[0].clone())); continue }
+        out.push(combined_form(item))
+    }
+    Args { value: with_member(whole, "actions", .Some(std.json.Value.parse("[${std.text.join(out, ",")}]") ?? return a.clone())) }
+}
+
+priv fn combined_form(item: std.json.Value) -> str {
+    let .Object { keys, values } = item else { return item.encode() }
+    // It belongs beside the list. Between two actions, a short rest does what the model wants of it.
+    if keys.len() == 1 && keys[0] == "wait_for" { return "{\"wait_ms\":500}" }
+    // Without a field, the text goes where the keyboard is.
+    if keys.len() == 1 && keys[0] == "type" {
+        let v = values[0].clone()
+        if (if v.is_object() && v.len() == 1 { v.get("value") ?? (v.get("text") ?? .Null) } else { v.clone() }).as_str() is .Some(text) { return "{\"insert\":${std.json.encode(text)}}" }
+    }
+    if keys.len() == 1 && keys[0] == "query" { return "{\"read\":{\"query\":${values[0].encode()}}}" }
+    // The words to look for can stand beside an empty read, and they belong in it.
+    if keys.len() == 2 && ((keys[0] == "read" && keys[1] == "query") || (keys[0] == "query" && keys[1] == "read")) {
+        let at: u64 = if keys[0] == "query" { 0 } else { 1 }
+        if values[1 - at].len() == 0 || values[1 - at].as_bool() == .Some(true) { return "{\"read\":{\"query\":${values[at].encode()}}}" }
+    }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let v = values[i].clone()
+        let long = match keys[i] {
+            "click" | "double_click" | "right_click" | "hover" => target_form(v)
+            "type" | "set" => if v.is_array() && v.len() == 2 {
+                let aim = target_form(v.at(0) ?? .Null)
+                if aim.starts_with("{") { "${aim[0..aim.len() - 1]},\"value\":${(v.at(1) ?? .Null).encode()}}" } else { v.encode() }
+            } else { with_kind(v) }
+            "scroll" => if v.is_array() && v.len() == 4 { "{\"x\":${(v.at(0) ?? .Null).encode()},\"y\":${(v.at(1) ?? .Null).encode()},\"direction\":${(v.at(2) ?? .Null).encode()},\"amount\":${(v.at(3) ?? .Null).encode()}}" } else { v.encode() }
+            "read" => if v.as_str() is .Some(query) { "{\"query\":${std.json.encode(query)}}" } else if v.is_object() { v.encode() } else { "{}" }
+            "window" => match v.as_str() { .Some(n) => if (std.num.parse_i64(n) ?? 0) > 0 { n.clone() } else { v.encode() }, .None => v.encode() }
+            "menu" => match v.as_str() { .Some(way) => "[${std.text.join([std.json.encode(p.trim()) for p in way.split(">")], ",")}]", .None => v.encode() }
+            "insert" => if v.is_object() && v.len() == 1 { (v.get("value") ?? (v.get("text") ?? v.clone())).encode() } else { v.encode() }
+            "key" => match (if v.is_object() && v.len() == 1 { v.get("key") ?? (v.get("name") ?? v.clone()) } else { v.clone() }).as_str() { .Some(name) => std.json.encode(key_form(name)), .None => v.encode() }
+            _ => v.encode()
+        }
+        out.push("${std.json.encode(keys[i])}:$long")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The name of a key in the way of the schema. Models also write the names of other systems, and with capital letters.
+priv fn key_form(name: str) -> str {
+    match std.text.lower(name) {
+        "return" => "enter"
+        "esc" => "escape"
+        " " => "space"
+        "page_up" => "pageup"
+        "page_down" => "pagedown"
+        "arrowup" => "up"
+        "arrowdown" => "down"
+        "arrowleft" => "left"
+        "arrowright" => "right"
+        other => other.clone()
+    }
+}
+
+/// A text of digits could be a row or a name, so it stays as it is, and the schema refuses it.
+priv fn target_form(v: std.json.Value) -> str {
+    if v.is_array() { return "{\"point\":${v.encode()}}" }
+    if v.as_str() is .Some(name) { return if whole_in(v).is_some() { v.encode() } else { "{\"name\":${std.json.encode(name)}}" } }
+    if whole_in(v) is .Some(n) { "{\"row\":$n}" } else { with_kind(v) }
+}
+
+/// The kind of a control can stand beside its name. Together they are what a row shows, such as `Button "Save"`.
+priv fn with_kind(v: std.json.Value) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let .Some(kind) = (v.get("role") ?? .Null).as_str() else { return v.encode() }
+    let .Some(name) = (v.get("name") ?? .Null).as_str() else { return v.encode() }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "role" { continue }
+        out.push("${std.json.encode(keys[i])}:${if keys[i] == "name" { std.json.encode("${kind.strip_prefix("AX") ?? kind} \"$name\"") } else { values[i].encode() }}")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The lines of a tree in the short form: one space for each level, and one line for the closed menus of the menu bar.
+pub fn combined_lines(tree: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<TreeRow> = []
+    // An empty line stands before the note about a partial tree.
+    for l in tree.lines() { if l.trim().is_empty() { break }; all.push(TreeRow.of(l)) }
+    let i: u64 = 0
+    while i < all.len() {
+        let r = all[i].clone()
+        let level = r.indent / 2
+        if r.text == "MenuBar" {
+            let menus: Vec<str> = []
+            let next = i + 1
+            while next < all.len() && all[next].indent > r.indent {
+                let closed = next + 1 == all.len() || all[next + 1].indent <= all[next].indent
+                if !closed || !all[next].text.starts_with("MenuBarItem") { menus.clear(); break }
+                if all[next].text.starts_with("MenuBarItem \"") { menus.push(all[next].text[12..all[next].text.len()].clone()) }
+                next += 1
+            }
+            if !menus.is_empty() {
+                out.push("${" ".repeat(level)}Menus: ${std.text.join(menus, ", ")}")
+                i = next
+                continue
+            }
+        }
+        out.push("${" ".repeat(level)}${match r.index { .Some(n) => "[$n] ", .None => "" }}${r.text}")
+        i += 1
+    }
+    out
+}
+
+/// Whether a window shows anything that an agent can read or use. A bubble with news, such as "update available" in LibreOffice, draws
+/// its text and tells accessibility nothing.
+pub fn combined_is_bare(lines: Vec<str>) -> bool {
+    lines.all({ line => { let r = TreeRow.of(line); let at = line.trim(); r.text.starts_with("Window") || r.text.starts_with("MenuBar") || at.starts_with("Menus: ") } })
+}
+
+/// Whether a window is the list of suggestions that a browser with Chromium opens below its address bar as soon as that has the keyboard. The
+/// list is a page of its own with this title in every language, and the keyboard stays in the address bar.
+pub fn combined_is_suggestions(lines: Vec<str>) -> bool { lines.any({ line => TreeRow.of(line).text.starts_with("WebArea \"Omnibox Popup\"") }) }
+
+/// The row number of a line, if it has one.
+pub fn combined_row(line: str) -> Option<u64> { TreeRow.of(line).index }
+
+/// What a view says when no row is different.
+pub const COMBINED_SAME: str = "No control changed."
+
+/// As many lines as one reply holds. The last one can end early: a row that a query found must not go only because it is long.
+pub fn combined_cut(lines: Vec<str>) -> Vec<str> { combined_fit(lines, COMBINED_TREE) }
+
+/// The most characters that all reads of one call return together.
+pub const COMBINED_READS: u64 = 20_000
+
+/// Lines without the numbers of their rows. The next view numbers its rows anew, so a number from the middle of a call would mislead.
+pub fn combined_unnumbered(lines: Vec<str>) -> Vec<str> {
+    [{ let r = TreeRow.of(l); "${" ".repeat(r.indent)}${r.text}" } for l in lines]
+}
+
+/// As many lines as fit into this many characters.
+pub fn combined_fit(lines: Vec<str>, most: u64) -> Vec<str> {
+    let room = most
+    let out: Vec<str> = []
+    for line in lines {
+        let size = characters_in(line)
+        if size >= room {
+            if room > 500 { out.push("${one_line(line, room - 50)}$COMBINED_CUT") }
+            break
+        }
+        room -= size + 1
+        out.push(line.clone())
+    }
+    out
+}
+
+const COMBINED_CUT: str = " (cut)"
+
+/// Whether a text of the app is cut in these lines.
+pub fn combined_is_cut(said: str) -> bool { said.contains(" more characters)") || said.contains(COMBINED_CUT) }
+
+/// What changed from one view to the next, when that says it in fewer words than the whole tree, or nothing.
+pub fn combined_change(old: Vec<str>, new: Vec<str>) -> Option<str> {
+    let c = tree_change(old, new) ?? return .None
+    if c.is_empty() { return .Some(COMBINED_SAME) }
+    let whole = std.text.join(new, "\n").len()
+    let said = std.text.join(c.lines, "\n")
+    // Many moved numbers are easy to get wrong, so then only a long tree is worth the trouble.
+    if said.len() * 2 > whole || (!c.moved.is_empty() && whole < 3000) || c.moved.len() > 5 { return .None }
+    let rest = if c.moved.is_empty() { "all other rows keep their numbers" } else { "moved rows: ${std.text.join(c.moved, ", ")}" }
+    .Some("Changes (+ new, ~ changed, - gone; $rest):\n$said")
+}
+
+/// Whether two pictures of a window differ by more than a blinking text caret.
+pub fn combined_differs(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return !a.is_empty() && !b.is_empty() }
+    let n: u64 = 0
+    for i in 0..a.len() { if (if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }) > 12 { n += 1 } }
+    n > 8
+}
+
+/// Whether a control has exactly this name. Capital letters, spaces around it and three dots at the end do not count.
+pub fn is_called(row: Row, name: str) -> bool {
+    let wanted = plain_name(name)
+    !wanted.is_empty() && (plain_name(row.name) == wanted || row.mark.split("\n").any({ part => plain_name(part) == wanted }))
+}
+
+pub fn plain_name(name: str) -> str {
+    let s = std.text.lower(name.replace("\n", " ")).trim()
+    for end in ["...", "\u{2026}", ":"] { if s.ends_with(end) { s = s[0..s.len() - end.len()].trim() } }
+    s
+}
+
+/// The kind and the name in a text that an agent copied from a row, such as `Button "Save"`.
+pub fn combined_copied(text: str) -> Option<(str, str)> {
+    let s = text.trim()
+    let at = s.find(" \"") ?? return .None
+    if at == 0 || !s.ends_with("\"") || at + 3 >= s.len() || s[0..at].contains("\"") { return .None }
+    .Some((s[0..at].clone(), s[at + 2..s.len() - 1].clone()))
+}
+
+/// The rows that a name means for an action, by their numbers. `shown` are the rows whose lines the read returned.
+pub fn combined_named(rows: Vec<Row>, shown: Vec<u64>, name: str, verb: str) -> Vec<u64> {
+    let all = shown.filter { n => n < rows.len() && !rows[n].role.starts_with("AXMenuBar") && is_called(rows[n], name) }
+    if all.len() < 2 { return all }
+    // LibreOffice shows the address of the chosen cell in the Name Box too, and in the text inside it. The address means the cell.
+    if cell_address(name) is .Some(_) {
+        let cells = all.filter { n => is_cell_row(rows[n]) }
+        if cells.len() == 1 { return cells }
+    }
+    // A label and its field can have one name, and in a web page the text inside a button is a control too.
+    let fit = all.filter { n => match rows[n].role {
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" => true
+        "AXPopUpButton" | "AXSlider" | "AXStepper" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" => verb == "set" || !(verb == "type")
+        "AXStaticText" | "AXHeading" | "AXImage" | "AXGroup" | "AXWindow" | "AXCell" | "AXRow" => false
+        _ => verb != "set" && verb != "type"
+    } }
+    if fit.is_empty() { all } else { fit }
+}
+
+/// Whether a row can be a cell of a sheet: a control for an address of its own, and not the box that shows the address of the chosen cell.
+priv fn is_cell_row(row: Row) -> bool {
+    if row.role != "AXTextField" && row.role != "AXCell" && row.role != "table cell" && row.role != "DataItem" { return false }
+    cell_address(row.name).is_some()
+}
+
+/// What became of an action that a single tool did, in words, and whether the rest of the batch must wait until the agent looked.
+/// A typed text is a draft until the work in the field ends, and the next action can be the key that ends it. After `set`, the
+/// batch waits only when the app says that it did not take the new value over: a button that follows would save the old one. Cua Driver
+/// waits after each value that is not proven (cua-driver/src/live/mod.rs, needs_edit_review), and a form then costs one call for each field.
+/// `ends` is true when the next action is the key that ends the work in a field, as in the address bar of a browser.
+pub fn combined_verdict(verb: str, data: Args, last: bool, ends: bool) -> (str, bool) {
+    if verb == "hover" {
+        if data.part("delivery").text("mode") != "foreground" { return ("sent. If nothing shows for it and the person agrees that their pointer moves, add \"front\":true", false) }
+        let proof = [e.text("detail") for e in data.items("evidence")]
+        return (if proof.is_empty() { "done, but no tooltip and no new control came" } else { "done: ${combined_plain(std.text.join(proof, ". "))}" }, false)
+    }
+    let hint = combined_plain(data.text("hint"))
+    let more = if hint.is_empty() { "" } else { ". $hint" }
+    let open = match data.text("committed") { "not_committed" | "unproven" => true, _ => false }
+    match data.text("effect") {
+        "confirmed" => if !open { (if verb == "set" { "done$more" } else { "done" }, false) }
+            else if verb == "set" { if ends { ("written", false) } else if data.text("committed") == "unproven" { (if last { "written$more" } else { "written" }, false) } else { ("written, but the app did not take it over yet$more", true) } }
+            else { (if last { "done$more" } else { "done" }, false) }
+        "partial" => ("done in part. ${"${combined_plain(data.text("summary"))}$more".trim()}", true)
+        "suspected_noop" => ("sent, but probably without effect$more", true)
+        // Some buttons do their work without a sign in the window. An agent that reads only "sent" there presses them again.
+        _ => if verb == "click" && data.text("summary").starts_with("Pressed ") { ("pressed, and the app took it", false) } else if verb == "set" { (if open { "sent, but the new value is not proven$more" } else { "sent$more" }, open) } else { ("sent", false) }
+    }
+}
+
+/// What an agent with three tools does next after a refusal of a single tool. The hint of that tool can name tools and inputs
+/// that this agent does not have; the sentences with such names go.
+pub fn combined_hint(code: str, why: str, hint: str) -> str {
+    match code {
+        "permission_denied" => {
+            for name in ["Accessibility", "Screen Recording"] { if why.contains("no $name permission") { return "Ask the person to switch on Blood Drive in System Settings > Privacy & Security > $name." } }
+            return "Work without it, or ask the person. Only the person can change what is approved."
+        }
+        "window_place_unknown" => return "Use a row that offers a press, set for a value, or menu. If only the pointer helps, ask the person to do this step."
+        "background_unavailable" => return "For a command, use menu. For a pop-up list, use set with the title of the option. Else choose another way in the view, or ask the person."
+        "stale_element_token" | "target_changed" => return "Choose it again in the new view."
+        "bounded_resource_outside_manifest" => return "Use an app of the list that apps with {} shows. To start one, give launch its ${match std.os.target() { .MacOs => "bundle id, such as com.apple.TextEdit", .Windows => "id or the full path of its program, such as C:\\Windows\\System32\\notepad.exe", _ => "bundle id, such as org.gnome.TextEditor" }}. Only the person can change the list."
+        "unknown_tool" => return "Use another action."
+        _ => ()
+    }
+    combined_plain(hint)
+}
+
+/// A text on one line, without the sentences that name a single tool or one of its inputs.
+pub fn combined_plain(text: str) -> str {
+    let kept = [s.trim() for s in flat_text(text).replace(". ", ".\n").split("\n")].filter { s => !s.is_empty() && !names_single(s) }
+    std.text.join(kept, " ")
+}
+
+priv fn names_single(sentence: str) -> bool {
+    let words = sentence.clone()
+    for sign in [".", ",", ":", ";", "(", ")", "\"", "=", "`"] { words = words.replace(sign, " ") }
+    words.split(" ").any { w => w.contains("_") && (is_tool(w) || match w {
+        "window_id" | "element_token" | "bundle_id" | "delivery_mode" | "coordinate_space" | "capture_id" | "tree_format" | "post_action_wait" | "max_elements" | "max_depth" | "timeout_ms" | "launch_path" | "ui_tree_revision" | "snapshot_id" | "next_call" => true
+        _ => false
+    }) }
+}
+
+/// Whether this action goes to the field of the action before it: Return gives the value to the app, an arrow chooses a suggestion.
+pub fn CombinedStep.stays_in_field(s: CombinedStep) -> bool { s.verb == "key" || s.verb == "insert" }

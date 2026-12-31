@@ -1,0 +1,132 @@
+namespace drive
+
+// The displays of the agents in KDE. KWin makes a display without a screen for a program that wants to film it, and keeps it as long as the
+// connection of that program. So this connection stays open, nobody films, and the display is gone when Blood Drive ends, however it ends.
+
+/// The protocol for that. KWin offers it only to a program that the person let in.
+pub const KWIN_CAST: str = "zkde_screencast_unstable_v1"
+
+/// KWin remembers each display by its name in a file of the person, so the names are always the same few.
+const KWIN_OURS: str = "Blood Drive "
+
+/// KWin puts this before the name.
+const KWIN_VIRTUAL: str = "Virtual-"
+
+/// How far our displays lie from those of the person. The pointer stays on the display that is nearest, so no hand moves it over this gap.
+const KWIN_GAP: f64 = 4000.0
+
+/// How long KWin gets to make a display, or to end one.
+const KWIN_DISPLAY_NS: u64 = 4_000_000_000
+
+pub fn ToldScreen.is_ours(s: ToldScreen) -> bool { s.name.starts_with("$KWIN_VIRTUAL$KWIN_OURS") }
+
+/// The first name that no display has, and where the display goes: right of the last one of ours, or far right of the person's.
+pub fn kwin_next_display(all: Vec<ToldScreen>) -> (str, f64) {
+    let (person, ours, n) = (0.0f64, 0.0f64, 1u64)
+    for s in all {
+        let place = told_rect(s.place)
+        if s.is_ours() { ours = std.f64.max(ours, place.x + place.width) } else { person = std.f64.max(person, place.x + place.width) }
+    }
+    while all.any({ s => s.name == "$KWIN_VIRTUAL$KWIN_OURS$n" }) { n += 1 }
+    ("$KWIN_OURS$n", if ours > 0.0 { ours } else { person + KWIN_GAP })
+}
+
+pub fn XWire.add_display_on_kde(mut x: XWire, width: u32, height: u32, name: str) -> Virtual needs { Wires } fails { WireFault } {
+    let w = LandWire.open(x.seat.land)?
+    match try { x.cast_display(mut w, width, height, name)? } {
+        .Ok(made) => made
+        .Err(why) => { w.close(); fail why }
+    }
+}
+
+priv fn XWire.cast_display(mut x: XWire, mut w: LandWire, width: u32, height: u32, name: str) -> Virtual needs { Wires } fails { WireFault } {
+    if !w.offers(KWIN_CAST) { fail WireFault { code: "permission_missing", message: "KDE makes a display only for a program that the person let in with blood-drive permissions grant" } }
+    let (word, left) = kwin_next_display(x.told_desk([])?.screens)
+    let cast = w.bind(KWIN_CAST, 4)?
+    let stream = w.new_id()
+    let b = land_word(stream)
+    land_say(mut b, word)
+    land_say(mut b, name)
+    b.push_u32_le(width)
+    b.push_u32_le(height)
+    let grain = x.told_points()?
+    b.push_u32_le(land_fixed(grain))
+    b.push_u32_le(1)
+    w.put(cast, 5, b)
+    w.flush()?
+    let until = std.sys.Clock.now() + KWIN_DISPLAY_NS
+    while !w.notes_of(stream).any({ n => n.op == 1 }) {
+        if w.notes_of(stream).any({ n => n.op != 1 }) { fail WireFault { code: "no_display", message: "KDE makes no display here. It needs PipeWire and a graphics card" } }
+        if !w.hear(until)? { fail WireFault { code: "no_display", message: "KDE made no display in time" } }
+    }
+    let output = "$KWIN_VIRTUAL$word"
+    let want = Rect { x: left, y: 0.0, width: width.to_f64(), height: height.to_f64() }
+    w.place_output(output, (left / grain).round().to_i64(), until)?
+    while !x.told_desk([])?.screens.any({ s => s.name == output && same_frame(told_rect(s.place), want) }) {
+        if std.sys.Clock.now() > until { fail WireFault { code: "no_display", message: "KDE did not give the new display its place in time" } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    Virtual { handle: w.fd.to_u64() + 1, id: land_number(output), frame: want }
+}
+
+/// Moves one output. Each output is an object of its own that tells its name.
+priv fn LandWire.place_output(mut w: LandWire, name: str, left: i64, until: u64) needs { Wires } fails { WireFault } {
+    let (mine, known) = (0u32, 0u32)
+    while mine == 0 {
+        w.sync()?
+        w.learn()
+        for g in w.globals.clone() {
+            if g.kind != "kde_output_device_v2" || g.number <= known { continue }
+            known = g.number
+            let one = w.bind_one(g, 2)
+            w.sync()?
+            if w.take(one).any({ n => n.op == 14 && land_text(n.body, 0) == name }) { mine = one }
+        }
+        if mine == 0 && std.sys.Clock.now() > until { fail WireFault { code: "no_display", message: "KDE does not tell of the new display" } }
+        if mine == 0 { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    let maker = w.bind("kde_output_management_v2", 2)?
+    let plan = w.new_id()
+    w.put(maker, 0, land_word(plan))
+    let b = land_word(mine)
+    b.push_u32_le(left.to_u32())
+    b.push_u32_le(0)
+    w.put(plan, 3, b)
+    w.put(plan, 5, [])
+    w.sync()?
+}
+
+/// Ends one of our displays. True when it is gone.
+pub fn XWire.end_display_on_kde(mut x: XWire, one: Virtual) -> bool needs { Wires } fails { WireFault } {
+    std.sys.Net.close_quiet(std.os.from_raw((one.handle - 1).to_i32()))
+    let until = std.sys.Clock.now() + KWIN_DISPLAY_NS
+    while x.told_desk([])?.screens.any({ s => land_number(s.name) == one.id }) {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    true
+}
+
+/// Gives our displays their places back. KWin puts all displays side by side again when one comes or goes, and beside the person's screen
+/// the pointer could walk into ours.
+pub fn XWire.keep_kwin_places(mut x: XWire, all: Vec<Virtual>) needs { Wires } fails { WireFault } {
+    let until = std.sys.Clock.now() + KWIN_DISPLAY_NS
+    loop {
+        let off: Vec<(str, i64)> = []
+        for s in x.told_desk([])?.screens { for one in all { if land_number(s.name) == one.id && !same_frame(told_rect(s.place), one.frame) { off.push((s.name.clone(), (one.frame.x / x.grain).round().to_i64())) } } }
+        if off.is_empty() || std.sys.Clock.now() > until { return }
+        let w = LandWire.open(x.seat.land)?
+        let ran = try { for (name, left) in off { w.place_output(name, left, until)? } }
+        w.close()
+        ran?
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Reads what KWin says on the connections of our displays, and drops it, because KWin ends a connection on which too much waits. True when
+/// it said something: that a display came, went or changed.
+pub fn hear_kwin_displays(all: Vec<Virtual>) -> bool needs { Wires } {
+    let (trash, some) = (Vec.filled(4096, 0u8), false)
+    for one in all { let fd = (one.handle - 1).to_i32(); if land_waits(fd, 0) { let _ = std.os.Libc.read(fd, mut trash) ?? 0; some = true } }
+    some
+}

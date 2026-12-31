@@ -1,0 +1,633 @@
+namespace drive
+
+// Draws the cursors on the screen. Everything here runs on the main thread.
+//
+// Each cursor has one window of its own: it is transparent, it covers the display of the target, and it lies directly
+// above the target window. So a window that covers the target covers the cursor too. Clicks go through it, and it never
+// becomes the active window. Core Animation gets each move as one list of places and draws it by itself, so this thread
+// sleeps until a cursor changes what it shows. How such a window must behave comes from Cua Driver (MIT, Copyright (c)
+// 2026 Cua AI, Inc.; platform-macos/src/cursor/overlay.rs), which draws all cursors into one window.
+
+/// How long the main thread sleeps when nothing is due. The bell wakes it before that.
+pub const LONG_NAP: f64 = 60.0
+/// Shows on all Spaces, over full screen windows, stays out of the window cycle, and does not move with a Space.
+const EVERYWHERE: u64 = 1 | 16 | 64 | 256
+/// A window that comes back from the Dock changes its frame for half a second, and macOS tells only about the start. The
+/// cursor comes back when two looks, this far apart, see the same frame.
+const SETTLE_MS: f64 = 100.0
+/// macOS draws nothing new in a window of which the person sees no pixel, and a drop that begins its way under another window
+/// then stays away for seconds. So each cursor has this color over the whole display. It is too weak to change a pixel.
+/// A smaller piece, or one that comes only for the move, is not enough (docs/agents/macos.md).
+const VEIL: Ink = Ink { red: 0.0, green: 0.0, blue: 0.0, alpha: 0.001 }
+
+pub struct Stage { open: bool = false, failed: bool = false, art: Option<Art> = .None, app: u64 = 0, watch: Option<Watcher> = .None, views: Vec<View> = [], followed: Vec<u32> = [], crowd: bool = false, recount: bool = false, pointer: Pointer = Pointer {} }
+
+/// The window and the layers of one cursor on one display. A cursor that hides or goes to another display loses its view.
+/// `seen` is the frame of the target at the last look, and `again` is when to look once more.
+struct View {
+    session: str, screen: Rect, window: u64, number: u32, root: u64, world: u64, scale: f64
+    glow: u64, light: u64, beads: Vec<u64>, rings: u64, drop: u64, halo: u64, coats: Vec<u64>, caret: u64, signs: Vec<u64>, tag: Tag
+    version: u64 = 0, moves: u64 = 0, due: u64 = 0, up: bool = false, under: bool = false
+    way: Turning = Turning {}
+    seen: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, again: u64 = NEVER
+}
+
+pub fn Stage.new() -> Stage { Stage {} }
+
+/// Shows what changed and returns how many seconds the main thread may sleep.
+pub fn Stage.step(mut s: Stage, d: Desk) -> f64 needs { Ground } {
+    if s.failed { return LONG_NAP }
+    let (cursors, badges, looks) = d.with { mut st => (st.cursors.clone(), st.badges, st.cursor_looks) }
+    let now = std.sys.Clock.now()
+    let count: u64 = 0
+    for c in cursors { if !(c.scene(now).look is .Hidden) { count += 1 } }
+    if !s.open {
+        if count == 0 { return LONG_NAP }
+        if !s.start(d.with { mut st => st.bell }) {
+            // Without a bell the tools know that nobody draws, and do not wait for a cursor.
+            d.with { mut st => st.bell = 0 }
+            return LONG_NAP
+        }
+    }
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    s.answer_events()
+    let stirred = match s.watch { .Some(w) => w.heard(), .None => false }
+    let all = s.recount
+    s.recount = false
+    let at: u64 = 0
+    while at < s.views.len() {
+        let name = s.views[at].session.clone()
+        if cursors.any({ c => c.session == name }) { at += 1 } else {
+            s.views[at].close()
+            let _ = s.views.remove(at) ?? break
+        }
+    }
+    let due = NEVER
+    let pointer = s.pointer.moved()
+    let named = false
+    let moved = false
+    for c in cursors {
+        let scene = c.scene(now)
+        let old = s.views.find_index({ v => v.session == c.session })
+        if old is .Some(i) { if scene.look is .Hidden || s.views[i].screen != c.screen {
+            s.views[i].leave(d)
+            s.views[i].close()
+            let _ = s.views.remove(i) ?? continue
+            old = .None
+        } }
+        if scene.look is .Hidden { continue }
+        let at = match old {
+            .Some(i) => i
+            .None => {
+                match s.make_view(c.session, c.screen) { .Some(v) => s.views.push(v), .None => continue }
+                s.views.len() - 1
+            }
+        }
+        named = named || (c.label && badges != .Off)
+        // The name shows while the pointer of the person is on the drop.
+        let under = if pointer is .Some(p) { on_drop(c, now, p) } else { s.views[at].under }
+        let turned = under != s.views[at].under
+        s.views[at].under = under
+        let fresh = turned || c.version != s.views[at].version || now >= s.views[at].due || all
+        if fresh || stirred || now >= s.views[at].again {
+            // A window that moved takes its cursor along. The changed cursor is drawn in the next round, which is now.
+            if s.views[at].pin(c, d) { moved = true; continue }
+        }
+        if fresh { s.paint(at, c, scene, now, Company { crowd: s.crowd, badges }, looks) }
+        due = std.num.min(due, std.num.min(s.views[at].due, s.views[at].again))
+    }
+    s.follow(cursors, now)
+    s.pointer.listen(named)
+    // The names of all cursors change when a second one comes on the screen or the last but one leaves it.
+    let crowd = s.views.filter({ v => v.up }).len() > 1
+    if crowd != s.crowd {
+        s.crowd = crowd
+        s.recount = true
+    }
+    if moved || s.recount { return 0.0 }
+    if due == NEVER { LONG_NAP } else { std.f64.clamp(ms_between(std.sys.Clock.now(), due) / 1000.0, 0.0, LONG_NAP) }
+}
+
+/// AppKit ends the program when it starts without a screen, so ask for the login session first.
+priv fn Stage.start(mut s: Stage, bell: u64) -> bool needs { Ground } {
+    let art = try Art.read(DROP)
+    let session = Paint.session()
+    if session == 0 || art.is_err() {
+        s.failed = true
+        return false
+    }
+    Mac.release(session)
+    s.art = art.ok()
+    let pool = Mac.pool()
+    s.app = Mac.send(Mac.class(c"NSApplication"), Mac.sel(c"sharedApplication"))
+    // `open -j` starts the app hidden, and a hidden app shows no window.
+    let _ = Mac.send(s.app, Mac.sel(c"unhideWithoutActivation"))
+    Mac.drain(pool)
+    s.watch = Watcher.start(bell)
+    s.open = true
+    true
+}
+
+/// macOS calls an app that leaves its events alone unresponsive.
+priv fn Stage.answer_events(s: Stage) needs { Mac, Paint } {
+    let mode = cf("kCFRunLoopDefaultMode")
+    for _ in 0..100u64 {
+        let e = Paint.send_event(s.app, Mac.sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), std.u64.MAX, 0, mode, 1)
+        if e == 0 { break }
+        let _ = Mac.send1(s.app, Mac.sel(c"sendEvent:"), e)
+    }
+    Mac.release(mode)
+}
+
+/// Asks for the events of the windows that have a visible cursor.
+priv fn Stage.follow(mut s: Stage, cursors: Vec<Cursor>, now: u64) needs { WindowNews } {
+    let ids: Vec<u32> = []
+    for c in cursors { if c.window != 0 && !(c.scene(now).look is .Hidden) && !ids.contains(c.window) { ids.push(c.window) } }
+    if ids == s.followed { return }
+    if s.watch is .Some(w) { w.follow(ids) }
+    s.followed = ids
+}
+
+// ---- small steps of Objective-C
+
+priv fn set(to: u64, what: std.ffi.CStr, value: u64) needs { Mac } { let _ = Mac.send1(to, Mac.sel(what), value) }
+priv fn set_real(to: u64, what: std.ffi.CStr, value: f64) needs { Mac, Paint } { let _ = Paint.send_real(to, Mac.sel(what), value) }
+priv fn put_at(layer: u64, p: Point) needs { Mac, Paint } { let _ = Paint.send_point(layer, Mac.sel(c"setPosition:"), p) }
+
+/// A new layer in `parent`, which keeps it.
+priv fn layer(kind: std.ffi.CStr, parent: u64, scale: f64) -> u64 needs { Mac, Paint } {
+    let made = Mac.send(Mac.class(kind), Mac.sel(c"layer"))
+    set_real(made, c"setContentsScale:", scale)
+    set(parent, c"addSublayer:", made)
+    made
+}
+
+priv fn set_ink(layer: u64, what: std.ffi.CStr, i: Ink) needs { Mac, Paint } {
+    let c = Paint.ink(i.red, i.green, i.blue, i.alpha)
+    set(layer, what, c)
+    Mac.release(c)
+}
+
+priv fn path_of(shape: Vec<Bend>, pose: Pose) -> u64 needs { Paint } {
+    let out = Paint.path()
+    for b in shape {
+        let (p, q, r) = (pose.of(b.to[0]), pose.of(b.to[1]), pose.of(b.to[2]))
+        match b.kind {
+            'M' => Paint.move_to(out, 0, p.x, p.y)
+            'L' => Paint.line_to(out, 0, p.x, p.y)
+            'C' => Paint.curve_to(out, 0, p.x, p.y, q.x, q.y, r.x, r.y)
+            _ => Paint.close(out)
+        }
+    }
+    out
+}
+
+/// A layer that draws one coat. A soft one is only a shadow, because a shape layer cannot blur.
+priv fn coat_layer(parent: u64, c: Coat, scale: f64) -> u64 needs { Mac, Paint } {
+    if c.blur > 0.0 {
+        let soft = layer(c"CALayer", parent, scale)
+        set_ink(soft, c"setShadowColor:", Ink { alpha: 1.0, ..c.ink })
+        Paint.send_single(soft, Mac.sel(c"setShadowOpacity:"), c.ink.alpha.to_f32())
+        set_real(soft, c"setShadowRadius:", c.blur / 2.0)
+        let _ = Paint.send_point(soft, Mac.sel(c"setShadowOffset:"), Point { x: 0.0, y: 0.0 })
+        put_at(soft, c.offset)
+        return soft
+    }
+    let hard = layer(c"CAShapeLayer", parent, scale)
+    if c.width > 0.0 {
+        set(hard, c"setFillColor:", 0)
+        set_ink(hard, c"setStrokeColor:", c.ink)
+        set_real(hard, c"setLineWidth:", c.width)
+        let round = cf("round")
+        set(hard, c"setLineJoin:", round)
+        Mac.release(round)
+    } else { set_ink(hard, c"setFillColor:", c.ink) }
+    put_at(hard, c.offset)
+    hard
+}
+
+priv fn Coat.key(c: Coat) -> str { if c.blur > 0.0 { "shadowPath" } else { "path" } }
+
+priv fn Coat.dress(c: Coat, layer: u64, pose: Pose) needs { Mac, Paint } {
+    let p = path_of(c.shape, pose)
+    set(layer, if c.blur > 0.0 { c"setShadowPath:" } else { c"setPath:" }, p)
+    Mac.release(p)
+}
+
+priv fn list() -> u64 needs { Mac } { Mac.send(Mac.class(c"NSMutableArray"), Mac.sel(c"array")) }
+priv fn add_point(to: u64, p: Point) needs { Mac, Paint } { set(to, c"addObject:", Paint.send_point(Mac.class(c"NSValue"), Mac.sel(c"valueWithPoint:"), p)) }
+priv fn add_real(to: u64, v: f64) needs { Mac, Paint } { set(to, c"addObject:", Paint.send_real(Mac.class(c"NSNumber"), Mac.sel(c"numberWithDouble:"), v)) }
+/// A list of numbers for a `Play`.
+priv fn reals(all: Vec<f64>) -> u64 needs { Mac, Paint } {
+    let out = list()
+    for one in all { add_real(out, one) }
+    out
+}
+priv fn add_path(to: u64, p: u64) needs { Mac } {
+    set(to, c"addObject:", p)
+    Mac.release(p)
+}
+
+/// Lets the screen play `values` of one property of a layer, evenly spread over `ms` or at the shares in `times`.
+/// `starts` is a time of Core Animation. `held` shows the first value before the start too.
+struct Play { key: str, values: u64, times: u64 = 0, starts: f64, ms: f64, again_ms: f64 = 0.0, slow: bool = false, steps: bool = false, held: bool = false }
+
+pub fn Play.on(p: Play, layer: u64) needs { Mac, Paint } {
+    let key = cf(p.key)
+    let a = Mac.send1(Mac.class(c"CAKeyframeAnimation"), Mac.sel(c"animationWithKeyPath:"), key)
+    set(a, c"setValues:", p.values)
+    if p.times != 0 { set(a, c"setKeyTimes:", p.times) }
+    set_real(a, c"setBeginTime:", p.starts)
+    set_real(a, c"setDuration:", p.ms / 1000.0)
+    if p.again_ms > 0.0 { set_real(a, c"setRepeatDuration:", p.again_ms / 1000.0) }
+    if p.again_ms > 0.0 || p.slow {
+        // What repeats is small and slow, the heart and the caret, so half of the usual pictures are enough.
+        Paint.send_rates(a, Mac.sel(c"setPreferredFrameRateRange:"), 10.0f32, 30.0f32, 24.0f32)
+    }
+    if p.steps {
+        let mode = cf("discrete")
+        set(a, c"setCalculationMode:", mode)
+        Mac.release(mode)
+    }
+    if p.held {
+        let fill = cf("backwards")
+        set(a, c"setFillMode:", fill)
+        Mac.release(fill)
+    }
+    let _ = Mac.send2(layer, Mac.sel(c"addAnimation:forKey:"), a, key)
+    Mac.release(key)
+}
+
+priv fn still(layer: u64) needs { Mac } { let _ = Mac.send(layer, Mac.sel(c"removeAllAnimations")) }
+priv fn hide(layer: u64, yes: bool) needs { Mac } { set(layer, c"setHidden:", if yes { 1 } else { 0 }) }
+
+// ---- one cursor
+
+priv fn Stage.make_view(s: Stage, session: str, screen: Rect) -> Option<View> needs { Ground } {
+    let art = match s.art { .Some(a) => a.clone(), .None => return .None }
+    let blank = Mac.send(Mac.class(c"NSWindow"), Mac.sel(c"alloc"))
+    // AppKit counts up from the bottom of the main display. A window has the scale of the display that it lies on.
+    let high = Paint.bounds(Mac.main_display()).height
+    let w = Paint.window(blank, Mac.sel(c"initWithContentRect:styleMask:backing:defer:"), Rect { y: high - screen.y - screen.height, ..screen }, 0, 2, 0)
+    if w == 0 { return .None }
+    set(w, c"setReleasedWhenClosed:", 0)
+    set(w, c"setOpaque:", 0)
+    set(w, c"setBackgroundColor:", Mac.send(Mac.class(c"NSColor"), Mac.sel(c"clearColor")))
+    set(w, c"setHasShadow:", 0)
+    set(w, c"setIgnoresMouseEvents:", 1)
+    set(w, c"setCollectionBehavior:", EVERYWHERE)
+    // "Hide Others" hides the apps of the person, and not this cursor.
+    set(w, c"setCanHide:", 0)
+    // No animation of its own when it comes and goes.
+    set(w, c"setAnimationBehavior:", 2)
+    let title = cf("Blood Drive cursor")
+    set(w, c"setTitle:", title)
+    Mac.release(title)
+    let scale = Mac.send_f64(w, Mac.sel(c"backingScaleFactor"))
+    let host = Mac.send(Mac.class(c"CALayer"), Mac.sel(c"layer"))
+    let content = Mac.send(w, Mac.sel(c"contentView"))
+    set(content, c"setLayer:", host)
+    set(content, c"setWantsLayer:", 1)
+    let none = Point { x: 0.0, y: 0.0 }
+    // The picture counts down from the top, as all points in this driver do. AppKit turns the layer of a view back, so
+    // the turned one lies inside of it.
+    let root = layer(c"CALayer", host, scale)
+    let _ = Paint.send_point(root, Mac.sel(c"setAnchorPoint:"), none)
+    set(root, c"setGeometryFlipped:", 1)
+    set_ink(root, c"setBackgroundColor:", VEIL)
+    // The layers below use points of the whole desktop, whichever display the window covers.
+    let world = layer(c"CALayer", root, scale)
+    let glow = make_light(world, 72.0, scale)
+    let light = layer(c"CAShapeLayer", world, scale)
+    let beads: Vec<u64> = []
+    for b in art.beads {
+        let one = layer(c"CALayer", world, scale)
+        Paint.send_single(one, Mac.sel(c"setOpacity:"), b.opacity.to_f32())
+        // The ring lies outside of the circle, so its line runs half of its width further out.
+        let rim = coat_layer(one, Coat { shape: [], ink: art.bead_rim, width: art.bead_width, offset: none }, scale)
+        let fill = coat_layer(one, Coat { shape: [], ink: art.bead_fill, offset: none }, scale)
+        set_circle(rim, b.radius + art.bead_width / 2.0)
+        set(rim, c"setFillColor:", 0)
+        set_circle(fill, b.radius)
+        beads.push(one)
+    }
+    // From back to front: the last drops lie behind the first ones.
+    let rings = layer(c"CALayer", world, scale)
+    let drop = layer(c"CALayer", world, scale)
+    let halo = make_halo(drop, art.bead_fill, scale)
+    let caret = layer(c"CALayer", drop, scale)
+    let signs = [coat_layer(caret, m, scale) for m in art.marks]
+    let coats = [coat_layer(drop, b, scale) for b in art.body]
+    for i in 0..signs.len() { art.marks[i].dress(signs[i], AS_DRAWN) }
+    let tag = make_tag(world, name_shown(session), scale)
+    .Some(View { session: session.clone(), screen, window: w, number: Mac.send(w, Mac.sel(c"windowNumber")).to_u32(), root, world, scale, glow, light, beads, rings, drop, halo, coats, caret, signs, tag })
+}
+
+priv fn set_circle(layer: u64, radius: f64) needs { Mac, Paint } {
+    let p = circle(radius)
+    set(layer, c"setPath:", p)
+    Mac.release(p)
+}
+priv fn circle(radius: f64) -> u64 needs { Paint } { Paint.round_rect(Rect { x: -radius, y: -radius, width: 2.0 * radius, height: 2.0 * radius }, radius, radius, 0) }
+
+priv fn View.close(v: View) needs { Mac } {
+    set(v.window, c"orderOut:", 0)
+    let _ = Mac.send(v.window, Mac.sel(c"close"))
+    Mac.release(v.window)
+}
+
+priv fn View.leave(mut v: View, d: Desk) needs { Mac } {
+    if !v.up { return }
+    set(v.window, c"orderOut:", 0)
+    v.up = false
+    v.tell(d, 0)
+}
+
+/// Writes down which window draws this cursor, for whoever takes a picture of the desktop.
+priv fn View.tell(v: View, d: Desk, overlay: u32) { d.with { mut st => for c in mut st.cursors { if c.session == v.session { c.overlay = overlay } } } }
+
+/// Puts the cursor directly above its target, or takes it off the screen when the person does not see the target.
+/// True when the target moved, and the cursor in the memory with it.
+priv fn View.pin(mut v: View, c: Cursor, d: Desk) -> bool needs { Mac, Paint, std.sys.Clock } {
+    v.again = NEVER
+    if c.window == 0 {
+        set(v.window, c"setLevel:", 0)
+        if !v.up { set(v.window, c"orderFrontRegardless", 0) }
+    } else {
+        let w = match window_alone(c.window) { .Some(w) => w, .None => { v.leave(d); return false } }
+        if !w.visible { v.leave(d); return false }
+        if v.moves != c.moves { v.moves = c.moves } else if !v.up && v.seen != w.frame {
+            v.seen = w.frame
+            v.again = after_ms(std.sys.Clock.now(), SETTLE_MS)
+            return false
+        }
+        v.seen = w.frame
+        let (corner, all, now) = (w.frame.corner(), screen_frames(), c.clone())
+        if now.follow(corner, all) {
+            d.with { mut st => for one in mut st.cursors { if one.session == v.session && one.window == w.id { let _ = one.follow(corner, all) } } }
+            return true
+        }
+        let own = Mac.pid()
+        let above = false
+        // The list goes from front to back, so the last one lies directly above the target.
+        for o in windows_above(c.window) { above = o.pid == own && (above || o.id == v.number) }
+        if !v.up || !above {
+            set(v.window, c"setLevel:", w.layer.to_u64())
+            Paint.send_order(v.window, Mac.sel(c"orderWindow:relativeTo:"), 1, w.on_glass().to_i64())
+        }
+    }
+    if !v.up {
+        v.up = true
+        v.tell(d, v.number)
+    }
+    false
+}
+
+priv fn Stage.paint(mut s: Stage, at: u64, c: Cursor, scene: Scene, now: u64, company: Company, looks: CursorLooks) needs { Ground } {
+    let art = match s.art { .Some(a) => a.clone(), .None => return }
+    s.views[at].way = s.views[at].way.next(art, c, looks)
+    let v = s.views[at].clone()
+    let clock = Moment { now, media: Paint.clock() }
+    let change = Mac.class(c"CATransaction")
+    let _ = Mac.send(change, Mac.sel(c"begin"))
+    set(change, c"setDisableActions:", 1)
+    let _ = Paint.send_rect(v.root, Mac.sel(c"setBounds:"), Rect { x: 0.0, y: 0.0, ..v.screen })
+    put_at(v.world, Point { x: -v.screen.x, y: -v.screen.y })
+    v.paint_place(c, clock)
+    v.paint_drop(art, c, scene, clock)
+    v.paint_float(c, scene, clock, looks)
+    v.paint_halo(art, c, scene, clock, looks)
+    v.paint_trail(art, c, scene, clock)
+    v.paint_rings(art, c, clock)
+    v.paint_glow(art, c, scene, clock)
+    v.paint_light(art, c, clock)
+    v.paint_tag(art, c, scene, clock, company)
+    v.paint_end(scene, clock)
+    let _ = Mac.send(change, Mac.sel(c"commit"))
+    let _ = Mac.send(change, Mac.sel(c"flush"))
+    s.views[at].version = c.version
+    s.views[at].due = scene.until
+}
+
+/// The same moment on the clock of the driver and on the one of Core Animation.
+@derive(Copy) struct Moment { now: u64, media: f64 }
+pub fn Moment.of(k: Moment, t: u64) -> f64 { k.media + ms_between(k.now, t) / 1000.0 }
+
+/// The places of a move, one for each step of an even clock, moved by what `f` says about the moment.
+priv fn sampled(c: Cursor, f: (f64) -> Point from { f }) -> u64 needs { Mac, Paint } {
+    let out = list()
+    let n = c.trip.parts()
+    for i in 0..=n { add_point(out, f(c.trip.length() * i.to_f64() / n.to_f64())) }
+    out
+}
+
+priv fn View.paint_place(v: View, c: Cursor, k: Moment) needs { Mac, Paint } {
+    still(v.drop)
+    put_at(v.drop, c.trip.at(c.trip.length()))
+    if c.is_going(k.now) { Play { key: "position", values: sampled(c) { ms => c.trip.at(ms) }, starts: k.of(c.leaves), ms: c.trip.length(), held: true }.on(v.drop) }
+}
+
+priv fn View.paint_drop(v: View, art: Art, c: Cursor, scene: Scene, k: Moment) needs { Mac, Paint } {
+    let pose = match scene.look {
+        .Moving => art.moving
+        .Pressing => if c.motion.squish() && !c.still { art.pressing } else { art.idle }
+        .Typing => art.typing
+        _ => art.idle
+    }
+    for i in 0..v.coats.len() {
+        still(v.coats[i])
+        art.body[i].dress(v.coats[i], pose)
+    }
+    hide(v.caret, !(scene.look is .Typing))
+    for m in v.signs { still(m) }
+    if c.still { return }
+    match scene.look {
+        .Idle => {
+            let times = list()
+            for b in art.beats { add_real(times, b.ms / art.period) }
+            add_real(times, 1.0)
+            let rest = if scene.until == NEVER { HEART_MS } else { ms_between(scene.since, scene.until) }
+            for i in 0..v.coats.len() {
+                let values = list()
+                for b in art.beats { add_path(values, path_of(art.body[i].shape, b.pose)) }
+                add_path(values, path_of(art.body[i].shape, art.beats[art.beats.len() - 1].pose))
+                Play { key: art.body[i].key(), values, times, starts: k.of(scene.since), ms: art.period, again_ms: rest }.on(v.coats[i])
+            }
+        }
+        .Moving => if c.is_going(k.now) {
+            let turns = list()
+            for one in v.way.turns { add_real(turns, one * std.f64.PI / 180.0) }
+            for one in v.coats { Play { key: "transform.rotation.z", values: turns, starts: k.of(c.leaves), ms: c.trip.length() }.on(one) }
+        }
+        .Typing => for i in 0..v.signs.len() {
+            let m = art.marks[i].clone()
+            if m.period > 0.0 {
+                Play { key: "opacity", values: reals([1.0, 0.0]), times: reals([0.0, m.on / m.period, 1.0]), starts: k.of(scene.since), ms: m.period, again_ms: ms_between(scene.since, scene.until), steps: true }.on(v.signs[i])
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The slow swing around the tip, at rest and on the way. The screen plays it, and it ends with the heart.
+priv fn View.paint_float(v: View, c: Cursor, scene: Scene, k: Moment, looks: CursorLooks) needs { Mac, Paint } {
+    if !looks.float || c.still { return }
+    let (swings, sizes) = (list(), list())
+    let (starts, ms) = match scene.look {
+        .Idle => {
+            let rest = if scene.until == NEVER { HEART_MS } else { ms_between(scene.since, scene.until) }
+            let n = std.num.max(std.f64.ceil(rest / 100.0).to_u64(), 1)
+            for i in 0..=n {
+                let at = rest * i.to_f64() / n.to_f64()
+                add_drift(swings, sizes, float_at_rest(at, rest - at))
+            }
+            (scene.since, rest)
+        }
+        .Moving => {
+            if !c.is_going(k.now) { return }
+            let (n, whole, far) = (c.trip.parts(), c.trip.length(), c.trip.at(0.0).far(c.trip.at(c.trip.length())))
+            for i in 0..=n { add_drift(swings, sizes, float_on_way(c.drift, whole * i.to_f64() / n.to_f64(), c.trip.arrival, far)) }
+            (c.leaves, whole)
+        }
+        _ => return
+    }
+    // A cursor that always stands upright on the way does not swing there.
+    if scene.look is .Idle || looks.facing != .Upright { Play { key: "transform.rotation.z", values: swings, starts: k.of(starts), ms, slow: true }.on(v.drop) }
+    Play { key: "transform.scale.y", values: sizes, starts: k.of(starts), ms, slow: true }.on(v.drop)
+}
+
+priv fn add_drift(swings: u64, sizes: u64, d: Drift) needs { Mac, Paint } {
+    add_real(swings, d.swing * std.f64.PI / 180.0)
+    add_real(sizes, 1.0 + d.longer)
+}
+
+/// A round light without its colors.
+priv fn make_light(parent: u64, side: f64, scale: f64) -> u64 needs { Mac, Paint } {
+    let light = layer(c"CAGradientLayer", parent, scale)
+    let radial = cf("radial")
+    set(light, c"setType:", radial)
+    Mac.release(radial)
+    let _ = Paint.send_rect(light, Mac.sel(c"setBounds:"), Rect { x: 0.0, y: 0.0, width: side, height: side })
+    let _ = Paint.send_point(light, Mac.sel(c"setStartPoint:"), Point { x: 0.5, y: 0.5 })
+    let _ = Paint.send_point(light, Mac.sel(c"setEndPoint:"), Point { x: 1.0, y: 1.0 })
+    light
+}
+
+priv fn make_halo(parent: u64, color: Ink, scale: f64) -> u64 needs { Mac, Paint } {
+    let halo = make_light(parent, 2.0 * HALO_RADIUS, scale)
+    let colors = list()
+    for alpha in HALO_STOPS { add_path(colors, Paint.ink(color.red, color.green, color.blue, alpha)) }
+    set(halo, c"setColors:", colors)
+    set(halo, c"setLocations:", reals([0.0, 0.55, 1.0]))
+    halo
+}
+
+/// The soft light behind the drop. Its middle is the middle of the drop, also while the drop turns.
+priv fn View.paint_halo(v: View, art: Art, c: Cursor, scene: Scene, k: Moment, looks: CursorLooks) needs { Mac, Paint } {
+    still(v.halo)
+    hide(v.halo, !looks.halo)
+    if !looks.halo { return }
+    let pose = match scene.look { .Moving => art.moving, .Typing => art.typing, _ => art.idle }
+    put_at(v.halo, pose.of(DROP_MIDDLE))
+    if scene.look is .Moving && c.is_going(k.now) {
+        let places = list()
+        for turn in v.way.turns { add_point(places, art.turned(DROP_MIDDLE, turn)) }
+        Play { key: "position", values: places, starts: k.of(c.leaves), ms: c.trip.length() }.on(v.halo)
+    }
+}
+
+priv fn View.paint_trail(v: View, art: Art, c: Cursor, scene: Scene, k: Moment) needs { Mac, Paint } {
+    let runs = scene.look is .Moving && c.is_going(k.now) && c.motion.trail() && !c.still
+    for i in 0..v.beads.len() {
+        still(v.beads[i])
+        hide(v.beads[i], !runs)
+        if runs {
+            let places = sampled(c) { ms =>
+                let then = std.f64.max(ms - art.beads[i].lag, 0.0)
+                let (tip, tail) = (c.trip.at(then), art.turned(Point { x: 0.0, y: art.bottom }, turn_after(v.way.turns, then, v.way.ms)))
+                Point { x: tip.x + tail.x, y: tip.y + tail.y }
+            }
+            Play { key: "position", values: places, starts: k.of(c.leaves), ms: c.trip.length(), held: true }.on(v.beads[i])
+        }
+    }
+}
+
+priv fn View.paint_rings(v: View, art: Art, c: Cursor, k: Moment) needs { Mac, Paint } {
+    set(v.rings, c"setSublayers:", 0)
+    for r in c.rings {
+        if ms_between(r.since, k.now) >= art.ring_ms { continue }
+        for stroke in art.ring {
+            let one = coat_layer(v.rings, stroke, v.scale)
+            put_at(one, r.at)
+            // It shows only while it plays.
+            Paint.send_single(one, Mac.sel(c"setOpacity:"), 0.0f32)
+            let (shapes, shows) = (list(), list())
+            for i in 0..=16u64 {
+                let left = 1.0 - i.to_f64() / 16.0
+                let radius = art.ring_from + (art.ring_to - art.ring_from) * (1.0 - left * left * left)
+                add_path(shapes, path_of(stroke.shape, Pose { angle: 0.0, length: radius, breadth: radius }))
+                add_real(shows, left)
+            }
+            Play { key: "path", values: shapes, starts: k.of(r.since), ms: art.ring_ms }.on(one)
+            Play { key: "opacity", values: shows, starts: k.of(r.since), ms: art.ring_ms }.on(one)
+        }
+    }
+}
+
+/// A soft light behind the drop that grows with its speed. The numbers of the glow and of the light around the target
+/// follow cua-cursor-motion/src/effects.rs (MIT, Copyright (c) 2025 Cua AI, Inc.); the colors are the ones of the drop.
+priv fn View.paint_glow(v: View, art: Art, c: Cursor, scene: Scene, k: Moment) needs { Mac, Paint } {
+    still(v.glow)
+    Paint.send_single(v.glow, Mac.sel(c"setOpacity:"), 0.0f32)
+    if !c.motion.glow() || c.still || !(scene.look is .Moving) || !c.is_going(k.now) { return }
+    let colors = list()
+    for alpha in [1.0f64, 0.35, 0.0] { add_path(colors, Paint.ink(art.bead_fill.red, art.bead_fill.green, art.bead_fill.blue, alpha)) }
+    set(v.glow, c"setColors:", colors)
+    let shows = list()
+    let n = c.trip.parts()
+    for i in 0..=n {
+        let at = c.trip.speed(c.trip.length() * i.to_f64() / n.to_f64())
+        add_real(shows, std.f64.min(std.f64.hypot(at.x, at.y) * 0.00014, 0.42))
+    }
+    let places = sampled(c) { ms =>
+        let (tip, go) = (c.trip.at(ms), c.trip.speed(ms))
+        let fast = std.f64.hypot(go.x, go.y)
+        let back = if fast > 0.0 { std.f64.min(fast * 0.009, 18.0) / fast } else { 0.0 }
+        let middle = art.turned(DROP_MIDDLE, turn_after(v.way.turns, ms, v.way.ms))
+        Point { x: tip.x + middle.x - go.x * back, y: tip.y + middle.y - go.y * back }
+    }
+    Play { key: "position", values: places, starts: k.of(c.leaves), ms: c.trip.length() }.on(v.glow)
+    Play { key: "opacity", values: shows, starts: k.of(c.leaves), ms: c.trip.length() }.on(v.glow)
+}
+
+/// The light around the target when the magnetic style locks on.
+priv fn View.paint_light(v: View, art: Art, c: Cursor, k: Moment) needs { Mac, Paint } {
+    still(v.light)
+    Paint.send_single(v.light, Mac.sel(c"setOpacity:"), 0.0f32)
+    let lock = c.trip.lock ?? return
+    if !c.motion.magnet() || c.still || ms_between(after_ms(c.leaves, lock), k.now) >= LIGHT_MS { return }
+    let end = c.trip.at(c.trip.length())
+    let t = c.target ?? Rect { x: end.x - 12.0, y: end.y - 12.0, width: 24.0, height: 24.0 }
+    let around = Rect { x: t.x - 6.0, y: t.y - 6.0, width: t.width + 12.0, height: t.height + 12.0 }
+    let p = Paint.round_rect(around, std.f64.min(8.0, around.width / 2.0), std.f64.min(8.0, around.height / 2.0), 0)
+    set(v.light, c"setPath:", p)
+    Mac.release(p)
+    set(v.light, c"setFillColor:", 0)
+    set_ink(v.light, c"setStrokeColor:", art.bead_fill)
+    set_real(v.light, c"setLineWidth:", 2.0)
+    set_ink(v.light, c"setShadowColor:", art.bead_fill)
+    Paint.send_single(v.light, Mac.sel(c"setShadowOpacity:"), 0.9f32)
+    set_real(v.light, c"setShadowRadius:", 6.0)
+    let _ = Paint.send_point(v.light, Mac.sel(c"setShadowOffset:"), Point { x: 0.0, y: 0.0 })
+    Play { key: "opacity", values: reals([1.0, 0.0]), starts: k.of(after_ms(c.leaves, lock)), ms: LIGHT_MS }.on(v.light)
+}
+
+/// The cursor fades out after its rest.
+priv fn View.paint_end(v: View, scene: Scene, k: Moment) needs { Mac, Paint } {
+    still(v.root)
+    let fades = scene.look is .Fading
+    Paint.send_single(v.root, Mac.sel(c"setOpacity:"), if fades { 0.0f32 } else { 1.0f32 })
+    if !fades { return }
+    Play { key: "opacity", values: reals([1.0, 0.0]), starts: k.of(scene.since), ms: ms_between(scene.since, scene.until) }.on(v.root)
+}

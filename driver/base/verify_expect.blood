@@ -1,0 +1,138 @@
+namespace drive
+
+// Whether a window shows what an agent expects, from one look at it. Nothing here asks macOS, so a test can check each rule.
+// The rules, the reasons and what `observed_json` holds follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// cua-driver-core/src/expectation.rs).
+
+/// One look at a window. `frame` is nothing when the window is not there. `controls` holds the records of `elements` and
+/// `observations` as `get_window_state` gives them. `trouble` says why there are none to look at.
+/// `placed` is false on a desktop that tells no program where a window lies. The size counts there all the same.
+pub struct VerifyLook { pub frame: Option<Rect> = .None, pub placed: bool = true, pub controls: Vec<Args> = [], pub trouble: str = "" }
+
+@derive(Copy, Eq)
+pub enum Proof { Satisfied, Unsatisfied, Unknown }
+
+pub fn Proof.word(p: Proof) -> str { match p { .Satisfied => "satisfied", .Unsatisfied => "unsatisfied", .Unknown => "unknown" } }
+
+/// The answer to one predicate. `reason` is empty unless the answer is unknown. `saw` is JSON, or empty.
+pub struct Verdict { pub proof: Proof, pub reason: str = "", pub saw: str = "" }
+
+priv fn unknown_for(reason: str, saw: str) -> Verdict { Verdict { proof: .Unknown, reason: reason.clone(), saw: saw.clone() } }
+
+/// The predicates of a call, or the refusal for one that nobody can ever prove.
+pub fn expected_in(a: Args) -> Vec<Args> fails { Refused } {
+    let out = a.items("expect")
+    if out.is_empty() || out.len() > 8 { fail Refused { reply: refuse("invalid_arguments", "expect needs one to eight predicates, not ${out.len()}.", "Send for example [{\"element\":{\"selector\":{\"role\":\"button\",\"label_contains\":\"Save\"},\"exists\":true}}].") } }
+    for i in 0..out.len() {
+        let e = out[i].part("element")
+        if e.has("exists") && !e.flag("exists", true) { fail Refused { reply: refuse("unsupported_predicate", "expect[$i] asks that a control is absent, and no read of a window can prove that: an app can leave a control out without a word.", "Expect the thing that shows when the control is gone, or read the window with get_window_state and a query.") } }
+        for key in ["role", "label_contains"] {
+            if e.part("selector").has(key) && e.part("selector").text(key).trim().is_empty() { fail Refused { reply: refuse("invalid_arguments", "$key in expect[$i] is empty.", "Name the $key, or leave it out.") } }
+        }
+    }
+    out
+}
+
+/// Whether a predicate has a form that can be true at all.
+pub fn Args.is_predicate(p: Args) -> bool {
+    if p.has("window") == p.has("element") { return false }
+    let (w, s) = (p.part("window"), p.part("element").part("selector"))
+    if p.has("window") { w.has("exists") || w.has("bounds") } else { s.has("role") || s.has("label_contains") }
+}
+
+pub fn VerifyLook.judge(l: VerifyLook, p: Args) -> Verdict {
+    if !p.is_predicate() { return unknown_for("invalid_predicate", "") }
+    if p.has("window") { l.judge_window(p.part("window")) } else { l.judge_element(p.part("element")) }
+}
+
+priv fn VerifyLook.judge_window(l: VerifyLook, p: Args) -> Verdict {
+    let saw = Out.new()
+    saw.object("")
+    saw.flag("exists", l.frame.is_some())
+    if l.frame is .Some(f) { if l.placed { saw.rect("bounds", f) } else { saw.flag("place_known", false); saw.real("width", f.width); saw.real("height", f.height) } }
+    saw.end_object()
+    let seen = saw.done()
+    if p.has("exists") && p.flag("exists", true) != l.frame.is_some() { return Verdict { proof: .Unsatisfied, saw: seen } }
+    let f = match l.frame { .Some(f) => f, .None => return if p.has("exists") && !p.has("bounds") { Verdict { proof: .Satisfied, saw: seen } } else { unknown_for("target_missing", seen) } }
+    let wanted = p.part("bounds")
+    let slack = wanted.real("tolerance_px") ?? 1.0
+    for (key, now) in [("x", f.x), ("y", f.y), ("width", f.width), ("height", f.height)] {
+        if !l.placed && (key == "x" || key == "y") { continue }
+        if wanted.real(key) is .Some(n) { if (now - n).abs() > slack { return Verdict { proof: .Unsatisfied, saw: seen } } }
+    }
+    if !l.placed && (wanted.has("x") || wanted.has("y")) { return unknown_for("observation_unavailable", seen) }
+    Verdict { proof: .Satisfied, saw: seen }
+}
+
+priv fn VerifyLook.judge_element(l: VerifyLook, p: Args) -> Verdict {
+    if l.frame.is_none() { return unknown_for("target_missing", "{\"window_exists\":false}") }
+    if !l.trouble.is_empty() {
+        let o = Out.new()
+        o.object("")
+        o.put("error", l.trouble)
+        o.end_object()
+        return unknown_for("observation_unavailable", o.done())
+    }
+    let wanted = p.part("selector")
+    let some = l.controls.filter({ one => fits_selector(wanted, one) })
+    // The caption of a control is often a text of its own, so a text counts only when no control fits.
+    let usable = some.filter({ one => one.has("element_token") })
+    if !usable.is_empty() { some = move usable }
+    // A page can write whatever it wants into its tree. So what a page shows proves nothing about the app.
+    let sound = some.filter({ one => !one.flag("in_web_content", false) })
+    if some.is_empty() {
+        let pages = l.controls.any({ one => one.flag("in_web_content", false) })
+        return unknown_for(if pages { "untrusted_source" } else { "observation_unavailable" }, "{\"matches\":0,\"elements_complete\":false,\"contains_untrusted_region\":$pages}")
+    }
+    if sound.is_empty() { return unknown_for("untrusted_source", "{\"matches\":${some.len()}}") }
+    let asks = p.has("value_equals") || p.has("enabled") || p.has("selected")
+    if sound.len() > 1 { return if asks { unknown_for("multi_match", "{\"matches\":${sound.len()}}") } else { Verdict { proof: .Satisfied, saw: "{\"matches\":${sound.len()}}" } } }
+    let one = sound[0]
+    let saw = short_json(one.facts())
+    if p.has("value_equals") {
+        if !one.has("value") { return unknown_for("unsupported_predicate", saw) }
+        if one.text("value") != p.text("value_equals") { return Verdict { proof: .Unsatisfied, saw } }
+    }
+    for key in ["enabled", "selected"] {
+        if !p.has(key) { continue }
+        if !one.has(key) { return unknown_for("unsupported_predicate", saw) }
+        if one.flag(key, false) != p.flag(key, false) { return Verdict { proof: .Unsatisfied, saw } }
+    }
+    Verdict { proof: .Satisfied, saw }
+}
+
+priv fn fits_selector(selector: Args, one: Args) -> bool {
+    if selector.has("role") && plain_role(one.text("role")) != plain_role(selector.text("role")) { return false }
+    !selector.has("label_contains") || std.text.lower(one.text("label")).contains(std.text.lower(selector.text("label_contains")))
+}
+
+/// `AXButton`, `button` and `push button` mean the same.
+priv fn plain_role(role: str) -> str {
+    match bare_role(role) { "pushbutton" => "button", "pagetab" | "tabitem" => "tab", word => word }
+}
+
+/// A role in small letters, without its prefix, its spaces and its signs.
+pub fn bare_role(role: str) -> str {
+    let raw = [std.text.ascii_lower(b) for b in std.bytes.of_str(role) if std.text.is_ascii_alnum(b)]
+    let word = std.text.from_utf8(raw) ?? ""
+    if word.starts_with("ax") { word[2..].clone() } else { word }
+}
+
+/// The members of a control that tell an agent what it is and what it shows.
+priv fn Args.facts(one: Args) -> str {
+    let o = Out.new()
+    o.object("")
+    for key in ["element_index", "role", "label", "value", "enabled", "selected", "checked", "expanded", "frame"] { if one.has(key) { o.raw(key, one.json(key)) } }
+    if !one.has("element_token") { o.flag("display_only", true) }
+    o.end_object()
+    o.done()
+}
+
+const SAW_BYTES: u64 = 2000
+
+priv fn short_json(s: str) -> str { if s.len() <= SAW_BYTES { s.clone() } else { "${s[0..s.floor_char_boundary(SAW_BYTES - 3)]}..." } }
+
+/// All answers as one: one that is not satisfied decides, and then one that is unknown.
+pub fn joined(all: Vec<Verdict>) -> Proof {
+    if all.any({ v => v.proof == .Unsatisfied }) { .Unsatisfied } else if all.any({ v => v.proof == .Unknown }) { .Unknown } else { .Satisfied }
+}

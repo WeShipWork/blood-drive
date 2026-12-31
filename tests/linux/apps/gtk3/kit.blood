@@ -1,0 +1,1011 @@
+namespace gtk3_apps
+
+// Shared GTK3 test harness: named controls, ATK accessible IDs, value watches,
+// window lifecycle tracking, clipped visibility bounds, and GDK event interception.
+// Mirrors tests/linux/apps/kit.py 1:1.
+
+/// What a watched control reads on each 50ms poll.
+pub enum WatchKind {
+    ToggleActive,
+    EntryText,
+    LabelText,
+    TextViewText,
+    PartialState { donor_box: u64 },
+    RadioGroup { radios: Vec<u64> },
+    ComboModelText { model: u64 },
+    ComboBoxTextActive,
+    ScaleValue,
+    SpinInt,
+    SwitchActive,
+    CalendarDate,
+    TreeSelectedRows,
+    TreeSelectedCol0,
+    NotebookTabLabel,
+    ListStoreCol0 { model: u64 },
+    DropPaths { donor_box: u64 },
+}
+
+pub struct Watch {
+    pub widget: u64
+    pub id: str
+    pub kind: WatchKind
+    pub last: LogVal
+}
+
+/// Optional side-effect executed after `Kit.on` logs an action.
+pub enum KitAction {
+    None,
+    ShowLater { donor_box: u64 },
+    Hang { donor_box: u64, seconds_entry: u64 },
+    BagsChanged { spin: u64, shown_label: u64 },
+    OpenSheet { donor_box: u64 },
+    AlertLater { donor_box: u64, attach_parent: bool, id: str },
+    OpenPanelLater { donor_box: u64 },
+    SavePanelLater { donor_box: u64 },
+    OpenSecond { donor_box: u64 },
+    OpenPopover { donor_box: u64, button: u64 },
+    SheetEnd { donor_box: u64, dialog: u64, entry: u64, word: str },
+    ToggleDoor { button: u64 },
+    SwapLater { donor_box: u64, choice_button: u64 },
+    OpenInks { donor_box: u64 },
+}
+
+pub struct KitSignalData {
+    pub kit_box: u64
+    pub widget: u64
+    pub id: str
+    pub event: str
+    pub action: KitAction
+}
+
+@derive(Copy)
+pub struct KitWinData {
+    pub kit_box: u64
+    pub win: u64
+}
+
+pub struct LastClick {
+    pub button: u32
+    pub device: str
+    pub time: u32
+    pub x: f64
+    pub y: f64
+    pub clicks: i64
+}
+
+pub struct KitState {
+    pub log: Log
+    pub watches: Vec<Watch>
+    pub drive_ids: Map<u64, str>
+    pub current: u64
+    pub held: Set<i64>
+    pub last_click: Option<LastClick>
+    pub keys: Vec<str>
+    pub due_places: Set<u64>
+    pub windows: Vec<u64>
+    pub win_frames: Map<u64, Vec<i64>>
+    pub win_shows: Map<u64, bool>
+    pub win_focused: Map<u64, str>
+    pub active: bool
+    pub settling: bool
+    pub status_label: u64
+}
+
+/// Maps X11 mouse button numbers (1=left, 2=middle, 3=right) to macOS/log numbering (0=left, 1=right, 2=middle).
+pub fn map_button(btn: u32) -> i64 {
+    match btn {
+        1 => 0,
+        2 => 2,
+        3 => 1,
+        _ => btn.to_i64(),
+    }
+}
+
+/// Maps modifier keyvals (Shift/Control/Alt/Super L/R) to log modifier names.
+pub fn keyval_modifier(kv: u32) -> Option<str> {
+    if kv == GDK_KEY_SHIFT_L || kv == GDK_KEY_SHIFT_R { return .Some("shift") }
+    if kv == GDK_KEY_CONTROL_L || kv == GDK_KEY_CONTROL_R { return .Some("control") }
+    if kv == GDK_KEY_ALT_L || kv == GDK_KEY_ALT_R { return .Some("option") }
+    if kv == GDK_KEY_SUPER_L || kv == GDK_KEY_SUPER_R { return .Some("command") }
+    .None
+}
+
+/// Encodes a Unicode scalar value (> 0) as a UTF-8 Blood `str`.
+pub fn unicode_to_str(cp: u32) -> str {
+    if cp == 0 { return "" }
+    let b: Vec<u8> = []
+    if cp < 0x80 {
+        b.push(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push((0xC0 | (cp >> 6)).to_u8())
+        b.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push((0xE0 | (cp >> 12)).to_u8())
+        b.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        b.push((0xF0 | (cp >> 18)).to_u8())
+        b.push((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push((0x80 | (cp & 0x3F)).to_u8())
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+/// Creates a `KitState` in `std.hot`, installs the GDK event handler and 50ms poll timer.
+pub fn kit_new(log: Log) -> u64 needs { Gdk, GLib, Callbacks } {
+    let st = KitState {
+        log: log.clone(),
+        watches: [],
+        drive_ids: Map.new(),
+        current: 0,
+        held: Set.new(),
+        last_click: .None,
+        keys: [],
+        due_places: Set.new(),
+        windows: [],
+        win_frames: Map.new(),
+        win_shows: Map.new(),
+        win_focused: Map.new(),
+        active: false,
+        settling: false,
+        status_label: 0,
+    }
+    let kit_box = std.hot.box_new(move st)
+    Gdk.event_handler_set(Callbacks.kit_event_fn().raw(), kit_box, 0)
+    let _ = GLib.timeout_add(50, Callbacks.kit_look_fn().raw(), kit_box)
+    kit_box
+}
+
+/// Returns whether any tracked window of this app is currently active.
+pub fn kit_is_active(kit_box: u64) -> bool needs { Gtk } {
+    let wins = std.hot.try_with_box<KitState, Vec<u64>>(kit_box, { st => st.windows.clone() }) ?? []
+    for w in wins {
+        if Gtk.window_is_active(w) != 0 { return true }
+    }
+    false
+}
+
+/// Logs a line through `KitState.log` with live `active` status.
+pub fn kit_log_note(kit_box: u64, kind: str, event: str, fields: Vec<(str, LogVal)>) needs { Gtk, Posix } {
+    let active = kit_is_active(kit_box)
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+        st.log.note(active, kind, event, fields)
+    })
+}
+
+/// Sets `status_label` updated after every `kit_control` call (used by Donor).
+pub fn kit_set_status_label(kit_box: u64, label: u64) {
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+        st.status_label = label
+    })
+}
+
+/// Registers a widget's fixed `drive_id` and ATK accessible ID (and optional spoken name).
+pub fn kit_name(kit_box: u64, widget: u64, id: str, label: str) -> u64 needs { Gtk, Atk } {
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+        st.drive_ids.insert(widget, id.clone())
+    })
+    let spoken = Gtk.widget_get_accessible(widget)
+    if spoken != 0 {
+        Atk.set_accessible_id(spoken, cbytes(id))
+        if !label.is_empty() {
+            Atk.set_name(spoken, cbytes(label))
+        }
+    }
+    widget
+}
+
+/// Walks up from `widget` (through `GtkMenu.get_attach_widget` or `get_parent`) to find the nearest `drive_id`.
+pub fn kit_id(kit_box: u64, widget: u64) -> Option<str> needs { Gtk, GObject } {
+    let cur = widget
+    let menu_type = Gtk.menu_get_type()
+    while cur != 0 {
+        let found = std.hot.try_with_box<KitState, Option<str>>(kit_box, { st => st.drive_ids.lookup(cur) }) ?? .None
+        if found is .Some(id) { return .Some(id) }
+        if is_a(cur, menu_type) {
+            cur = Gtk.menu_get_attach_widget(cur)
+        } else {
+            cur = Gtk.widget_get_parent(cur)
+        }
+    }
+    .None
+}
+
+/// Reads the live value for a `WatchKind`.
+pub fn read_watch_val(kind: WatchKind, widget: u64) -> LogVal needs { Gtk, GObject, GLib, Posix, std.Unsafe } {
+    match kind {
+        .ToggleActive => .Bool(Gtk.toggle_button_get_active(widget) != 0),
+        .EntryText => .Str(cstr_read(Gtk.entry_get_text(widget))),
+        .LabelText => .Str(cstr_read(Gtk.label_get_text(widget))),
+        .TextViewText => .Str(text_view_whole(widget)),
+        .PartialState { donor_box } => .Str(donor_get_partial(donor_box)),
+        .RadioGroup { radios } => {
+            for r in radios {
+                if Gtk.toggle_button_get_active(r) != 0 {
+                    return .Str(cstr_read(Gtk.button_get_label(r)))
+                }
+            }
+            .Str("")
+        },
+        .ComboModelText { model } => {
+            let idx = Gtk.combo_box_get_active(widget)
+            if idx < 0 { return .Str("") }
+            let iter = GtkTreeIter {}
+            if Gtk.tree_model_iter_nth_child(model, mut iter, 0, idx) != 0 {
+                return .Str(tree_model_str(model, iter, 0))
+            }
+            .Str("")
+        },
+        .ComboBoxTextActive => {
+            let p = Gtk.combo_box_text_get_active_text(widget)
+            let s = cstr_read(p)
+            if p != 0 { GLib.free(p) }
+            .Str(s)
+        },
+        .ScaleValue => .Float(Gtk.range_get_value(widget)),
+        .SpinInt => .Int(Gtk.spin_button_get_value_as_int(widget).to_i64()),
+        .SwitchActive => .Bool(Gtk.switch_get_active(widget) != 0),
+        .CalendarDate => {
+            let (y, m, d): (u32, u32, u32) = (0, 0, 0)
+            Gtk.calendar_get_date(widget, mut y, mut m, mut d)
+            let mm = m + 1
+            let ms = if mm < 10 { "0$mm" } else { "$mm" }
+            let ds = if d < 10 { "0$d" } else { "$d" }
+            .Str("$y-$ms-$ds")
+        },
+        .TreeSelectedRows => {
+            let sel = Gtk.tree_view_get_selection(widget)
+            let model_out: u64 = 0
+            let list = Gtk.tree_selection_get_selected_rows(sel, mut model_out)
+            let paths = glist_items(list)
+            let out: Vec<i64> = []
+            for p in paths {
+                let idx_ptr = Gtk.tree_path_get_indices(p)
+                if idx_ptr != 0 {
+                    out.push(raw_read_i32(idx_ptr, 0).to_i64())
+                }
+                Gtk.tree_path_free(p)
+            }
+            if list != 0 { GLib.list_free(list) }
+            .IntList(out)
+        },
+        .TreeSelectedCol0 => {
+            let sel = Gtk.tree_view_get_selection(widget)
+            let model_out: u64 = 0
+            let iter = GtkTreeIter {}
+            if Gtk.tree_selection_get_selected(sel, mut model_out, mut iter) != 0 {
+                return .Str(tree_model_str(model_out, iter, 0))
+            }
+            .Str("")
+        },
+        .NotebookTabLabel => {
+            let cur = Gtk.notebook_get_current_page(widget)
+            if cur < 0 { return .Str("") }
+            let page = Gtk.notebook_get_nth_page(widget, cur)
+            if page == 0 { return .Str("") }
+            .Str(cstr_read(Gtk.notebook_get_tab_label_text(widget, page)))
+        },
+        .ListStoreCol0 { model } => {
+            let out: Vec<str> = []
+            let iter = GtkTreeIter {}
+            if Gtk.tree_model_get_iter_first(model, mut iter) != 0 {
+                loop {
+                    out.push(tree_model_str(model, iter, 0))
+                    if Gtk.tree_model_iter_next(model, mut iter) == 0 { break }
+                }
+            }
+            .StrList(out)
+        },
+        .DropPaths { donor_box } => .StrList(donor_get_drop_paths(donor_box)),
+    }
+}
+
+/// Registers a value watch on `widget` (which must already have a `drive_id`).
+pub fn kit_watch(kit_box: u64, widget: u64, kind: WatchKind) needs { Gtk, GObject, GLib, Posix, std.Unsafe } {
+    let id = std.hot.try_with_box<KitState, str>(kit_box, { st => st.drive_ids.lookup(widget) ?? "" }) ?? ""
+    let initial = read_watch_val(kind, widget)
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+        st.watches.push(Watch { widget: widget, id: id.clone(), kind: kind.clone(), last: initial.clone() })
+    })
+}
+
+/// Removes watches belonging to `root` or any of its descendants.
+pub fn kit_forget(kit_box: u64, root: u64) needs { Gtk } {
+    let all = std.hot.try_with_box<KitState, Vec<Watch>>(kit_box, { st => st.watches.clone() }) ?? []
+    let kept: Vec<Watch> = []
+    for w in all {
+        if w.widget != root && Gtk.widget_is_ancestor(w.widget, root) == 0 {
+            kept.push(w.clone())
+        }
+    }
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+        st.watches = kept.clone()
+    })
+}
+
+/// Reads the live value for the most recently registered watch with `id`.
+pub fn kit_value(kit_box: u64, id: str) -> LogVal needs { Gtk, GObject, GLib, Posix, std.Unsafe } {
+    let found = std.hot.try_with_box<KitState, Option<(u64, WatchKind)>>(kit_box, { st =>
+        let i = st.watches.len()
+        while i > 0 {
+            i -= 1
+            if st.watches[i].id == id {
+                return .Some((st.watches[i].widget, st.watches[i].kind.clone()))
+            }
+        }
+        Option<(u64, WatchKind)>.None
+    }) ?? .None
+    if found is .Some((w, k)) { return read_watch_val(k, w) }
+    .Null
+}
+
+/// Polls all watched widgets and logs `"change"` for every value that changed.
+pub fn kit_look(kit_box: u64) needs { Gtk, Gdk, GObject, GLib, Posix, Callbacks, std.Unsafe } {
+    let snap = std.hot.try_with_box<KitState, Vec<(u64, str, WatchKind, LogVal)>>(kit_box, { st =>
+        let out: Vec<(u64, str, WatchKind, LogVal)> = []
+        for w in st.watches {
+            out.push((w.widget, w.id.clone(), w.kind.clone(), w.last.clone()))
+        }
+        out
+    }) ?? []
+    for item in snap {
+        let (widget, id, kind, prev) = item
+        let now = read_watch_val(kind, widget)
+        if now != prev {
+            let settling = std.hot.try_with_box_mut<KitState, bool>(kit_box, { mut st =>
+                for i in 0..st.watches.len() {
+                    if st.watches[i].widget == widget && st.watches[i].id == id {
+                        st.watches[i].last = now.clone()
+                    }
+                }
+                st.settling
+            }) ?? false
+            if !settling {
+                kit_control(kit_box, "change", id, widget, now, [])
+            }
+        }
+    }
+}
+
+/// Suppresses `"change"` notifications for 100ms while GTK selects initial rows/tabs.
+pub fn kit_settle(kit_box: u64) needs { GLib, Callbacks } {
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st => st.settling = true })
+    let _ = GLib.timeout_add(100, Callbacks.kit_settle_done_fn().raw(), kit_box)
+}
+
+/// Returns `window` and `window_id` fields for the non-popup toplevel GtkWindow of `widget`.
+pub fn kit_window_of(widget: u64) -> Vec<(str, LogVal)> needs { Gtk, Gdk, GObject, Posix } {
+    if widget == 0 { return [] }
+    let w = Gtk.widget_get_toplevel(widget)
+    if w == 0 || !is_a(w, Gtk.window_get_type()) { return [] }
+    let gw = Gtk.widget_get_window(w)
+    if gw == 0 { return [] }
+    if Gtk.window_get_window_type(w) == GTK_WINDOW_POPUP { return [] }
+    let title = cstr_read(Gtk.window_get_title(w))
+    let wid: i64 = if is_a(gw, Gdk.x11_window_get_type()) {
+        Gdk.x11_window_get_xid(gw).to_i64()
+    } else {
+        0
+    }
+    [("window", .Str(title)), ("window_id", .Int(wid))]
+}
+
+/// Returns `[x, y, width, height]` of `w`'s GdkWindow.
+pub fn kit_frame(w: u64) -> Vec<i64> needs { Gtk, Gdk } {
+    let gw = Gtk.widget_get_window(w)
+    if gw == 0 { return [] }
+    let (x, y): (i32, i32) = (0, 0)
+    let _ = Gdk.window_get_origin(gw, mut x, mut y)
+    let wide = Gdk.window_get_width(gw)
+    let high = Gdk.window_get_height(gw)
+    [x.to_i64(), y.to_i64(), wide.to_i64(), high.to_i64()]
+}
+
+/// Returns `(aside, above)` shadow offset when a window has a GtkHeaderBar.
+pub fn kit_corner(w: u64) -> (i32, i32) needs { Gtk, GObject, Callbacks } {
+    if w == 0 || !is_a(w, Gtk.window_get_type()) { return (0, 0) }
+    let hb_type = Gtk.header_bar_get_type()
+    let (aside, above): (i32, i32) = (0, 0)
+    for child in container_forall_children(w) {
+        if is_a(child, hb_type) {
+            let (tx, ty): (i32, i32) = (0, 0)
+            if Gtk.widget_translate_coordinates(child, w, 0, 0, mut tx, mut ty) != 0 {
+                aside = tx
+                above = ty
+            }
+        }
+    }
+    (aside, above)
+}
+
+/// Computes clipped visible rectangles `[left, top, width, height]` for all named controls in `w`.
+pub fn kit_visible(kit_box: u64, w: u64) -> Vec<(str, Vec<i64>)> needs { Gtk, GObject, Callbacks } {
+    let ids = std.hot.try_with_box<KitState, Map<u64, str>>(kit_box, { st => st.drive_ids.clone() }) ?? Map.new()
+    let (aside, above) = kit_corner(w)
+    let out: Vec<(str, Vec<i64>)> = []
+    let seen: Map<str, u64> = Map.new()
+    let sw_type = Gtk.scrolled_window_get_type()
+    let vp_type = Gtk.viewport_get_type()
+    let ct_type = Gtk.container_get_type()
+    let w_wide = Gtk.widget_get_allocated_width(w)
+    let w_high = Gtk.widget_get_allocated_height(w)
+    kit_visit_visible(w, w, ids, aside, above, 0, 0, w_wide, w_high, sw_type, vp_type, ct_type, mut out, mut seen)
+    out
+}
+
+priv fn kit_visit_visible(
+    root: u64,
+    widget: u64,
+    ids: Map<u64, str>,
+    aside: i32,
+    above: i32,
+    s_left: i32,
+    s_top: i32,
+    s_right: i32,
+    s_low: i32,
+    sw_type: u64,
+    vp_type: u64,
+    ct_type: u64,
+    mut out: Vec<(str, Vec<i64>)>,
+    mut seen: Map<str, u64>,
+) needs { Gtk, GObject, Callbacks } {
+    if Gtk.widget_get_mapped(widget) == 0 { return }
+    let alloc = GdkRectangle {}
+    Gtk.widget_get_allocation(widget, mut alloc)
+    let (ax, ay): (i32, i32) = (0, 0)
+    if Gtk.widget_translate_coordinates(widget, root, 0, 0, mut ax, mut ay) == 0 {
+        ax = 0
+        ay = 0
+    }
+    let left = std.num.max(ax, s_left)
+    let top = std.num.max(ay, s_top)
+    let right = std.num.min(ax + alloc.width, s_right)
+    let low = std.num.min(ay + alloc.height, s_low)
+    if widget != root && right > left && low > top {
+        if ids.lookup(widget) is .Some(id) {
+            let rect: Vec<i64> = [(left - aside).to_i64(), (top - above).to_i64(), (right - left).to_i64(), (low - top).to_i64()]
+            if seen.lookup(id) is .Some(idx) {
+                out[idx] = (id, rect)
+            } else {
+                seen.insert(id.clone(), out.len())
+                out.push((id, rect))
+            }
+        }
+    }
+    let (nl, nt, nr, nb) = if is_a(widget, sw_type) || is_a(widget, vp_type) || widget == root {
+        (left, top, right, low)
+    } else {
+        (s_left, s_top, s_right, s_low)
+    }
+    if is_a(widget, ct_type) {
+        for child in container_forall_children(widget) {
+            kit_visit_visible(root, child, ids, aside, above, nl, nt, nr, nb, sw_type, vp_type, ct_type, mut out, mut seen)
+        }
+    }
+}
+
+/// Logs one `"control"` line, attaching pointer context if currently inside a GDK input event, and updates status bar.
+pub fn kit_control(kit_box: u64, event: str, id: str, widget: u64, value: LogVal, more: Vec<(str, LogVal)>) needs { Gtk, Gdk, GObject, Posix, Callbacks } {
+    let cur_ev = std.hot.try_with_box<KitState, u64>(kit_box, { st => st.current }) ?? 0
+    let val = match value {
+        .Float(f) => LogVal.Float(round2(f)),
+        other => other,
+    }
+    let fields: Vec<(str, LogVal)> = [("control", .Str(id.clone()))]
+    for wf in kit_window_of(widget) { fields.push(wf.clone()) }
+    fields.push(("value", val.clone()))
+    if cur_ev != 0 {
+        for pf in kit_pointer_fields(kit_box, cur_ev, true) { fields.push(pf.clone()) }
+    }
+    for mf in more { fields.push(mf.clone()) }
+    kit_log_note(kit_box, "control", event, fields)
+    let status = std.hot.try_with_box<KitState, u64>(kit_box, { st => st.status_label }) ?? 0
+    if status != 0 {
+        let msg = "$event $id${status_value_text(val)}"
+        Gtk.label_set_text(status, cbytes(msg))
+    }
+}
+
+/// Connects `signal` on `widget` to log `event` after `kit_look()`, then run `action`.
+pub fn kit_on(kit_box: u64, widget: u64, signal: str, event: str, action: KitAction) needs { GObject, Callbacks } {
+    let id = std.hot.try_with_box<KitState, str>(kit_box, { st => st.drive_ids.lookup(widget) ?? "" }) ?? ""
+    let data = KitSignalData { kit_box: kit_box, widget: widget, id: id, event: event.clone(), action: action.clone() }
+    let data_box = std.hot.box_new(move data)
+    let cb = if signal.starts_with("notify::") {
+        Callbacks.kit_notify_fn().raw()
+    } else {
+        Callbacks.kit_signal_fn().raw()
+    }
+    let _ = sig_connect(widget, signal, cb, data_box)
+}
+
+/// Creates a named GtkButton (or GtkToggleButton if `toggle=true`) wired to log `"press"` on `"clicked"`.
+pub fn kit_press(kit_box: u64, title: str, id: str, label: str, toggle: bool, action: KitAction) -> u64 needs { Gtk, Atk, GObject, Callbacks } {
+    let b = if toggle {
+        Gtk.toggle_button_new_with_label(cbytes(title))
+    } else if title.is_empty() {
+        Gtk.button_new()
+    } else {
+        Gtk.button_new_with_label(cbytes(title))
+    }
+    let _ = kit_name(kit_box, b, id, label)
+    kit_on(kit_box, b, "clicked", "press", action)
+    b
+}
+
+/// Logs one `"window"` event for `w`.
+pub fn kit_win_note(kit_box: u64, event: str, w: u64) needs { Gtk, Gdk, GObject, Posix } {
+    let fields = kit_window_of(w)
+    if Gtk.widget_get_window(w) != 0 {
+        fields.push(("frame", .IntList(kit_frame(w))))
+    }
+    kit_log_note(kit_box, "window", event, fields)
+}
+
+/// Debounces `"app"` `"places"` logging for `w` by 150ms.
+pub fn kit_places(kit_box: u64, w: u64) needs { GLib, Callbacks } {
+    let already = std.hot.try_with_box_mut<KitState, bool>(kit_box, { mut st =>
+        if st.due_places.contains(w) { return true }
+        let _ = st.due_places.insert(w)
+        false
+    }) ?? true
+    if already { return }
+    let wd = KitWinData { kit_box: kit_box, win: w }
+    let box_id = std.hot.box_new(move wd)
+    let _ = GLib.timeout_add(150, Callbacks.kit_places_write_fn().raw(), box_id)
+}
+
+/// Connects all window lifecycle signals (`map-event`, `unmap`, `configure-event`, `window-state-event`,
+/// `notify::is-active`, `set-focus`, `destroy`) on `w` before it is shown.
+pub fn kit_opened(kit_box: u64, w: u64) needs { GObject, Callbacks } {
+    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+        st.windows.push(w)
+        st.win_shows.insert(w, false)
+    })
+    let wd = KitWinData { kit_box: kit_box, win: w }
+    let data_box = std.hot.box_new(move wd)
+    let _ = sig_connect(w, "map-event", Callbacks.kit_win_map_fn().raw(), data_box)
+    let _ = sig_connect(w, "unmap", Callbacks.kit_win_unmap_fn().raw(), data_box)
+    let _ = sig_connect(w, "configure-event", Callbacks.kit_win_configure_fn().raw(), data_box)
+    let _ = sig_connect(w, "window-state-event", Callbacks.kit_win_state_fn().raw(), data_box)
+    let _ = sig_connect(w, "notify::is-active", Callbacks.kit_win_active_fn().raw(), data_box)
+    let _ = sig_connect(w, "set-focus", Callbacks.kit_win_focus_fn().raw(), data_box)
+    let _ = sig_connect(w, "destroy", Callbacks.kit_win_destroy_fn().raw(), data_box)
+}
+
+/// Computes `(dx, dy)` for a GDK scroll event (including Wayland horizontal inversion).
+pub fn kit_turned(ev: u64) -> (f64, f64) needs { Gdk, GObject } {
+    let dir: i32 = 0
+    let _ = Gdk.event_get_scroll_direction(ev, mut dir)
+    if dir == GDK_SCROLL_SMOOTH {
+        let (dx, dy): (f64, f64) = (0.0, 0.0)
+        let _ = Gdk.event_get_scroll_deltas(ev, mut dx, mut dy)
+        return (-dx, -dy)
+    }
+    let (across, up): (f64, f64) = match dir {
+        0 => (0.0, 1.0),
+        1 => (0.0, -1.0),
+        2 => (1.0, 0.0),
+        3 => (-1.0, 0.0),
+        _ => (0.0, 0.0),
+    }
+    let gw = Gdk.event_get_window(ev)
+    let is_x11 = gw != 0 && is_a(gw, Gdk.x11_window_get_type())
+    if !is_x11 { (-across, up) } else { (across, up) }
+}
+
+/// Returns the device name for a GDK event, or `.None`.
+pub fn kit_device(ev: u64) -> Option<str> needs { Gdk, Posix } {
+    let d = Gdk.event_get_device(ev)
+    if d == 0 { return .None }
+    let p = Gdk.device_get_name(d)
+    if p == 0 { return .None }
+    .Some(cstr_read(p))
+}
+
+/// Returns sorted held mouse button numbers.
+pub fn kit_held_sorted(kit_box: u64) -> Vec<i64> {
+    let out = std.hot.try_with_box<KitState, Vec<i64>>(kit_box, { st =>
+        let v: Vec<i64> = []
+        for b in st.held.items_view() { v.push(b) }
+        v
+    }) ?? []
+    out.sort()
+    out
+}
+
+/// Returns `true` if any mouse button is currently held.
+pub fn kit_has_held(kit_box: u64) -> bool {
+    std.hot.try_with_box<KitState, bool>(kit_box, { st => st.held.len() > 0 }) ?? false
+}
+
+/// Builds pointer/modifier fields for a GDK event (matching `kit.py:pointer`).
+pub fn kit_pointer_fields(kit_box: u64, ev: u64, clicks: bool) -> Vec<(str, LogVal)> needs { Gtk, Gdk, GObject, Callbacks } {
+    let fields: Vec<(str, LogVal)> = []
+    let etype = Gdk.event_get_event_type(ev)
+    if etype != GDK_KEY_PRESS && etype != GDK_KEY_RELEASE {
+        let (rx, ry): (f64, f64) = (0.0, 0.0)
+        let _ = Gdk.event_get_root_coords(ev, mut rx, mut ry)
+        let widget = Gtk.get_event_widget(ev)
+        let toplevel = if widget != 0 { Gtk.widget_get_toplevel(widget) } else { 0 }
+        let top = if toplevel != 0 { Gtk.widget_get_window(toplevel) } else { 0 }
+        if top != 0 {
+            let (left, up): (i32, i32) = (0, 0)
+            let _ = Gdk.window_get_origin(top, mut left, mut up)
+            let (aside, above) = kit_corner(toplevel)
+            fields.push(("x", .Float(round2(rx - left.to_f64() - aside.to_f64()))))
+            fields.push(("y", .Float(round2(ry - up.to_f64() - above.to_f64()))))
+            if !is_a(top, Gdk.x11_window_get_type()) {
+                rx = rx - aside.to_f64()
+                ry = ry - above.to_f64()
+            }
+        }
+        fields.push(("screen_x", .Float(round2(rx))))
+        fields.push(("screen_y", .Float(round2(ry))))
+        if etype == GDK_BUTTON_PRESS || etype == GDK_BUTTON_RELEASE {
+            let btn: u32 = 0
+            let _ = Gdk.event_get_button(ev, mut btn)
+            fields.push(("button", .Int(map_button(btn))))
+            if clicks {
+                let c = std.hot.try_with_box<KitState, Option<i64>>(kit_box, { st =>
+                    if st.last_click is .Some(lc) { .Some(lc.clicks) } else { Option<i64>.None }
+                }) ?? .None
+                if c is .Some(n) { fields.push(("clicks", .Int(n))) }
+            }
+        } else if etype == GDK_MOTION_NOTIFY {
+            let held = kit_held_sorted(kit_box)
+            if !held.is_empty() {
+                fields.push(("button", .Int(held[0])))
+            }
+        }
+    }
+    let state: u32 = 0
+    let _ = Gdk.event_get_state(ev, mut state)
+    fields.push(("modifiers", .StrList(modifiers_from_state(state))))
+    fields
+}
+
+priv fn kit_count(kit_box: u64, ev: u64) needs { Gdk, Posix } {
+    let etype = Gdk.event_get_event_type(ev)
+    if etype == GDK_BUTTON_PRESS {
+        let btn: u32 = 0
+        let _ = Gdk.event_get_button(ev, mut btn)
+        let ev_time = Gdk.event_get_time(ev)
+        let (rx, ry): (f64, f64) = (0.0, 0.0)
+        let _ = Gdk.event_get_root_coords(ev, mut rx, mut ry)
+        let dev = kit_device(ev) ?? ""
+        let mapped = map_button(btn)
+        let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+            let clicks: i64 = 1
+            if st.last_click is .Some(prev) {
+                let dt = if ev_time >= prev.time { ev_time - prev.time } else { 9999u32 }
+                let dx = if prev.x >= rx { prev.x - rx } else { rx - prev.x }
+                let dy = if prev.y >= ry { prev.y - ry } else { ry - prev.y }
+                if prev.button == btn && prev.device == dev && dt < 400 && dx < 6.0 && dy < 6.0 {
+                    clicks = prev.clicks + 1
+                }
+            }
+            st.last_click = .Some(LastClick { button: btn, device: dev.clone(), time: ev_time, x: rx, y: ry, clicks: clicks })
+            let _ = st.held.insert(mapped)
+        })
+    } else if etype == GDK_BUTTON_RELEASE {
+        let btn: u32 = 0
+        let _ = Gdk.event_get_button(ev, mut btn)
+        let mapped = map_button(btn)
+        let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+            let _ = st.held.remove(mapped)
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// @c_fn callbacks for Kit
+// ---------------------------------------------------------------------------
+
+@c_fn("app_kit_event")
+fn app_kit_event(ev: u64, kit_box: u64) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Atk, Gdk, Gtk, Callbacks } {
+            let etype = Gdk.event_get_event_type(ev)
+            let base_event = match etype {
+                4 => "mouse_down",
+                7 => "mouse_up",
+                3 => "mouse_move",
+                31 => "scroll",
+                8 => "key_down",
+                9 => "key_up",
+                _ => "",
+            }
+            if base_event.is_empty() {
+                Gtk.main_do_event(ev)
+                return
+            }
+            let widget = Gtk.get_event_widget(ev)
+            let target = if etype == GDK_KEY_PRESS || etype == GDK_KEY_RELEASE {
+                let top = if widget != 0 { Gtk.widget_get_toplevel(widget) } else { 0 }
+                if top != 0 && is_a(top, Gtk.window_get_type()) { Gtk.window_get_focus(top) } else { widget }
+            } else {
+                widget
+            }
+            kit_count(kit_box, ev)
+            let event = if base_event == "mouse_move" && kit_has_held(kit_box) { "mouse_drag" } else { base_event }
+            let need_clicks = event == "mouse_down" || event == "mouse_up"
+            let pfields = kit_pointer_fields(kit_box, ev, need_clicks)
+            let fields: Vec<(str, LogVal)> = []
+            if kit_id(kit_box, target) is .Some(cid) {
+                fields.push(("control", .Str(cid)))
+            }
+            for wf in kit_window_of(widget) { fields.push(wf.clone()) }
+            for pf in pfields { fields.push(pf.clone()) }
+            if event == "key_down" || event == "key_up" {
+                let kv: u32 = 0
+                let kc: u16 = 0
+                let _ = Gdk.event_get_keyval(ev, mut kv)
+                let _ = Gdk.event_get_keycode(ev, mut kc)
+                let sign = unicode_to_str(Gdk.keyval_to_unicode(kv))
+                if keyval_modifier(kv) is .Some(mname) {
+                    event = "modifiers"
+                    let state: u32 = 0
+                    let _ = Gdk.event_get_state(ev, mut state)
+                    let mods = modifiers_from_state(state)
+                    let next_mods: Vec<str> = []
+                    if etype == GDK_KEY_PRESS {
+                        for m in mods { next_mods.push(m.clone()) }
+                        next_mods.push(mname)
+                    } else {
+                        for m in mods {
+                            if m != mname { next_mods.push(m.clone()) }
+                        }
+                    }
+                    let sorted_mods = sort_modifiers(next_mods)
+                    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+                        st.keys = sorted_mods.clone()
+                    })
+                    fields.push(("modifiers", .StrList(sorted_mods)))
+                }
+                let key_str = if !sign.is_empty() { sign } else { cstr_read(Gdk.keyval_name(kv)) }
+                fields.push(("key", .Str(key_str)))
+                fields.push(("key_code", .Int(kc.to_i64())))
+            } else if event == "scroll" {
+                let (dx, dy) = kit_turned(ev)
+                fields.push(("dx", .Float(dx)))
+                fields.push(("dy", .Float(dy)))
+            } else {
+                fields.push(("buttons", .IntList(kit_held_sorted(kit_box))))
+            }
+            if kit_device(ev) is .Some(dev) {
+                fields.push(("device", .Str(dev)))
+            }
+            kit_log_note(kit_box, "input", event, fields)
+            let copied = Gdk.event_copy(ev)
+            let before = std.hot.try_with_box_mut<KitState, u64>(kit_box, { mut st =>
+                let prev = st.current
+                st.current = copied
+                prev
+            }) ?? 0
+            // Release KitState before dispatching into GTK signals (which re-enter KitState).
+            Gtk.main_do_event(ev)
+            let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+                st.current = before
+            })
+            if copied != 0 { Gdk.event_free(copied) }
+        }
+    }
+}
+
+@c_fn("app_kit_look")
+fn app_kit_look(kit_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            kit_look(kit_box)
+        }
+    }
+    1
+}
+
+@c_fn("app_kit_settle_done")
+fn app_kit_settle_done(kit_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            kit_look(kit_box)
+            let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st => st.settling = false })
+        }
+    }
+    0
+}
+
+priv fn kit_fire_signal(data_box: u64) needs { std.Unsafe, Posix, GLib, GObject, Atk, Gdk, Gtk, Callbacks } {
+    let maybe = std.hot.try_with_box<KitSignalData, (u64, u64, str, str, KitAction)>(data_box, { d =>
+        (d.kit_box, d.widget, d.id.clone(), d.event.clone(), d.action.clone())
+    })
+    let .Some((kit_box, widget, id, event, action)) = maybe else { return }
+    kit_look(kit_box)
+    let val = kit_value(kit_box, id)
+    kit_control(kit_box, event, id, widget, val, [])
+    donor_run_action(action)
+}
+
+@c_fn("app_kit_signal")
+fn app_kit_signal(_widget: u64, data_box: u64) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Atk, Gdk, Gtk, Callbacks } {
+            kit_fire_signal(data_box)
+        }
+    }
+}
+
+@c_fn("app_kit_notify")
+fn app_kit_notify(_widget: u64, _pspec: u64, data_box: u64) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Atk, Gdk, Gtk, Callbacks } {
+            kit_fire_signal(data_box)
+        }
+    }
+}
+
+@c_fn("app_kit_win_map")
+fn app_kit_win_map(_w: u64, ev: u64, data_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return 0 }
+            let ev_win = Gdk.event_get_window(ev)
+            let w_win = Gtk.widget_get_window(w)
+            if ev_win != w_win { return 0 }
+            let shows = std.hot.try_with_box<KitState, bool>(kit_box, { st => st.win_shows.lookup(w) ?? false }) ?? false
+            if shows && !is_a(ev_win, Gdk.x11_window_get_type()) { return 0 }
+            let fr = kit_frame(w)
+            let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+                st.win_shows.insert(w, true)
+                st.win_frames.insert(w, fr.clone())
+            })
+            kit_win_note(kit_box, "open", w)
+        }
+    }
+    0
+}
+
+@c_fn("app_kit_win_unmap")
+fn app_kit_win_unmap(_w: u64, data_box: u64) {
+    if std.os.target() is .Linux {
+        let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return }
+        let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st => st.win_shows.insert(w, false) })
+    }
+}
+
+@c_fn("app_kit_win_configure")
+fn app_kit_win_configure(_w: u64, _ev: u64, data_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return 0 }
+            let now = kit_frame(w)
+            let old = std.hot.try_with_box<KitState, Option<Vec<i64>>>(kit_box, { st => st.win_frames.lookup(w) }) ?? .None
+            if old is .Some(prev) {
+                if prev.len() == 4 && now.len() == 4 && now != prev {
+                    let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st => st.win_frames.insert(w, now.clone()) })
+                    if now[2] != prev[2] || now[3] != prev[3] {
+                        kit_win_note(kit_box, "resize", w)
+                        kit_places(kit_box, w)
+                    }
+                    if now[0] != prev[0] || now[1] != prev[1] {
+                        kit_win_note(kit_box, "move", w)
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+@c_fn("app_kit_win_state")
+fn app_kit_win_state(_w: u64, ev: u64, data_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return 0 }
+            let changed = raw_read_u32(ev, 20)
+            let new_state = raw_read_u32(ev, 24)
+            if (changed & GDK_WINDOW_STATE_ICONIFIED) != 0 {
+                kit_win_note(kit_box, if (new_state & GDK_WINDOW_STATE_ICONIFIED) != 0 { "minimize" } else { "restore" }, w)
+            }
+            if (changed & GDK_WINDOW_STATE_FULLSCREEN) != 0 {
+                kit_win_note(kit_box, if (new_state & GDK_WINDOW_STATE_FULLSCREEN) != 0 { "fullscreen" } else { "leave_fullscreen" }, w)
+            }
+        }
+    }
+    0
+}
+
+@c_fn("app_kit_win_active")
+fn app_kit_win_active(_w: u64, _pspec: u64, data_box: u64) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return }
+            let ev = if Gtk.window_is_active(w) != 0 { "key" } else { "resign_key" }
+            kit_win_note(kit_box, ev, w)
+            let _ = GLib.idle_add(Callbacks.kit_app_active_fn().raw(), kit_box)
+        }
+    }
+}
+
+@c_fn("app_kit_app_active")
+fn app_kit_app_active(kit_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, Gtk } {
+            let now = kit_is_active(kit_box)
+            let changed = std.hot.try_with_box_mut<KitState, bool>(kit_box, { mut st =>
+                if now != st.active {
+                    st.active = now
+                    return true
+                }
+                false
+            }) ?? false
+            if changed {
+                kit_log_note(kit_box, "app", if now { "active" } else { "inactive" }, [])
+            }
+        }
+    }
+    0
+}
+
+@c_fn("app_kit_win_focus")
+fn app_kit_win_focus(_w: u64, widget: u64, data_box: u64) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk } {
+            let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return }
+            let id = kit_id(kit_box, widget) ?? "none"
+            let changed = std.hot.try_with_box_mut<KitState, bool>(kit_box, { mut st =>
+                let prev = st.win_focused.lookup(w) ?? ""
+                if prev != id {
+                    st.win_focused.insert(w, id.clone())
+                    return true
+                }
+                false
+            }) ?? false
+            if changed {
+                let fields: Vec<(str, LogVal)> = [("control", .Str(id))]
+                for wf in kit_window_of(w) { fields.push(wf.clone()) }
+                kit_log_note(kit_box, "control", "focus", fields)
+            }
+        }
+    }
+}
+
+@c_fn("app_kit_win_destroy")
+fn app_kit_win_destroy(_w: u64, data_box: u64) {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, Gtk } {
+            let .Some((kit_box, w)) = std.hot.try_with_box<KitWinData, (u64, u64)>(data_box, { d => (d.kit_box, d.win) }) else { return }
+            let present = std.hot.try_with_box<KitState, bool>(kit_box, { st => st.windows.contains(w) }) ?? false
+            if present {
+                let title = cstr_read(Gtk.window_get_title(w))
+                kit_log_note(kit_box, "window", "close", [("window", .Str(title))])
+                let _ = std.hot.try_with_box_mut<KitState, ()>(kit_box, { mut st =>
+                    let kept: Vec<u64> = []
+                    for one in st.windows {
+                        if one != w { kept.push(one) }
+                    }
+                    st.windows = kept
+                })
+            }
+        }
+    }
+}
+
+@c_fn("app_kit_places_write")
+fn app_kit_places_write(data_box: u64) -> i32 {
+    if std.os.target() is .Linux {
+        provide { std.Unsafe, Posix, GLib, GObject, Gdk, Gtk, Callbacks } {
+            let .Some(wd) = std.hot.try_box_into_inner<KitWinData>(data_box) else { return 0 }
+            let _ = std.hot.try_with_box_mut<KitState, ()>(wd.kit_box, { mut st =>
+                let _ = st.due_places.remove(wd.win)
+            })
+            kit_look(wd.kit_box)
+            if Gtk.widget_get_window(wd.win) != 0 {
+                let fields = kit_window_of(wd.win)
+                fields.push(("controls", .ControlsMap(kit_visible(wd.kit_box, wd.win))))
+                kit_log_note(wd.kit_box, "app", "places", fields)
+            }
+        }
+    }
+    0
+}

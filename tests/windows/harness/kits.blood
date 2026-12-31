@@ -1,0 +1,532 @@
+/// WPF, Windows Forms (`hold-guard`), drag-guard, and Microsoft Store (Calculator) suite.
+/// Ports `tests/windows/guest/kits.py`.
+namespace win_harness
+
+pub const WH_KITS_ANY: str = "__WH_KITS_ANY__"
+
+priv linear struct KitsWork {
+    scene: WhScene,
+    agent: WhAgent,
+    app_pid: u32,
+    app_win: u64,
+    person_front: str,
+    person_ptr: (i32, i32),
+}
+
+priv fn kits_work_new(home: str) -> Result<KitsWork, str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let scene = wh_scene_new(home, wh_empty_obj(), Map.new<str, std.json.Value>())?
+    let doc = std.json.Value.parse(
+        r#"{"apps":[{"name":"Kit","app":"wpf","at":[120,90],"size":[760,620]},{"name":"Cover","app":"cover","at":[100,70],"size":[820,680]}]}"#,
+    ) catch { std.json.Bad { .. } => wh_empty_obj() }
+    if scene.open(doc) is .Err(e) {
+        scene.close()
+        return .Err(e)
+    }
+    let agent = match scene.new_agent("Blood Drive", false) {
+        .Ok(a) => a,
+        .Err(e) => {
+            scene.close()
+            return .Err(e)
+        }
+    }
+    let app_pid = match scene.names.lookup("Kit.pid") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u32(), .None => 0u32 }
+    let app_win = match scene.names.lookup("Kit.window") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+    let person_front = seen_front()
+    let person_ptr = seen_pointer()
+    .Ok(KitsWork {
+        scene: move scene,
+        agent: move agent,
+        app_pid: app_pid,
+        app_win: app_win,
+        person_front: person_front,
+        person_ptr: person_ptr,
+    })
+}
+
+priv fn KitsWork.close(move w: KitsWork) needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    let KitsWork { agent, scene, .. } = move w
+    agent.close()
+    scene.close()
+}
+
+priv fn KitsWork.ask(w: KitsWork, tool: str, args: Map<str, std.json.Value>) -> Result<(bool, std.json.Value), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let reply = w.agent.call_tool(tool, wh_obj_from_map(args))?
+    .Ok((wh_json_bool(reply, "isError", false), wh_told(reply)))
+}
+
+priv fn KitsWork.app_map(w: KitsWork) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("pid", std.json.Value.from_u64(w.app_pid.to_u64()))
+    m.insert("window_id", std.json.Value.from_u64(w.app_win))
+    m
+}
+
+priv fn KitsWork.tree(w: KitsWork, app_override: Option<Map<str, std.json.Value>>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let args = app_override ?? w.app_map()
+    args.insert("include_screenshot", std.json.Value.Bool { value: false })
+    let (failed, said) = w.ask("get_window_state", args)?
+    if failed { return .Err("get_window_state failed: ${wh_py_json_dumps_utf8(said)}") }
+    .Ok(said)
+}
+
+priv fn KitsWork.look(w: KitsWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (failed, said) = w.ask("get_window_state", w.app_map())?
+    if failed { return .Err("look failed: ${wh_py_json_dumps_utf8(said)}") }
+    .Ok(())
+}
+
+priv fn KitsWork.token(w: KitsWork, words: str, app_override: Option<Map<str, std.json.Value>>) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let said = w.tree(app_override)?
+    let tree = wh_json_str(said, "tree_markdown")
+    for line in tree.split("\n") {
+        if line.contains(words) && line.contains("[") {
+            let lb = line.find("[") catch { NotFound => continue }
+            let rest = line[lb + 1..line.len()]
+            let rb = rest.find("]") catch { NotFound => continue }
+            return .Ok("${wh_json_str(said, "snapshot_id")}:${rest[0..rb]}")
+        }
+    }
+    let cut = if tree.len() > 3000 { tree[0..3000].clone() } else { tree }
+    .Err("no row with $words:\n$cut")
+}
+
+priv fn KitsWork.spot(mut w: KitsWork, name: str) -> (i64, i64) needs { std.sys.Fs } {
+    let xv = w.scene.fill_str("$$Kit.$name.x")
+    let yv = w.scene.fill_str("$$Kit.$name.y")
+    ((wh_num_f64(xv) ?? 0.0).to_i64(), (wh_num_f64(yv) ?? 0.0).to_i64())
+}
+
+priv fn KitsWork.stayed(w: KitsWork) -> Result<(), str> needs { WinApi } {
+    let nf = seen_front()
+    let np = seen_pointer()
+    if nf != w.person_front || np.0 != w.person_ptr.0 || np.1 != w.person_ptr.1 {
+        return .Err("the person's window or pointer moved: (${w.person_front}, ${w.person_ptr.0},${w.person_ptr.1}) -> ($nf, ${np.0},${np.1})")
+    }
+    .Ok(())
+}
+
+priv fn kits_line_matches(line: std.json.Value, wanted: Map<str, std.json.Value>) -> bool {
+    if wh_json_str(line, "app") != "Kit" { return false }
+    for k in wanted.keys_view() {
+        let .Some(wv) = wanted.get_view(k) else { continue }
+        let .Some(lv) = line.get_view(k) else { return false }
+        if wv.as_str() == Option<str>.Some(WH_KITS_ANY) { continue }
+        if !wh_json_eq(lv.to_owned(), wv.to_owned()) { return false }
+    }
+    true
+}
+
+priv fn KitsWork.does(
+    w: KitsWork,
+    tool: str,
+    wanted: Map<str, std.json.Value>,
+    effect: str,
+    front: bool,
+    extra_args: Map<str, std.json.Value>,
+) -> Result<std.json.Value, str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mark = w.scene.lines().len()
+    let args = if extra_args.contains("element_token") { Map.new<str, std.json.Value>() } else { w.app_map() }
+    for k in extra_args.keys_view() {
+        if extra_args.get_view(k) is .Some(v) { args.insert(k.clone(), v.to_owned()) }
+    }
+    if front { args.insert("delivery_mode", std.json.Value.Str { value: "foreground" }) }
+    let (failed, said) = w.ask(tool, args)?
+    if failed { return .Err("$tool failed: ${wh_py_json_dumps_utf8(said)}") }
+    let deadline = wh_now_ms() + 3_000
+    let matched = false
+    while wh_now_ms() < deadline {
+        let all = w.scene.lines()
+        if mark < all.len() {
+            for i in mark..all.len() {
+                if kits_line_matches(all[i], wanted) { matched = true; break }
+            }
+        }
+        if matched { break }
+        wh_sleep_ms(30)
+    }
+    if !matched {
+        return .Err("$tool: wanted ${wh_py_json_dumps_utf8(wh_obj_from_map(wanted))}, driver said ${wh_py_json_dumps_utf8(said)}")
+    }
+    if wh_json_str(said, "effect") != effect {
+        return .Err("$tool effect '${wh_json_str(said, "effect")}' != '$effect': ${wh_py_json_dumps_utf8(said)}")
+    }
+    w.stayed()?
+    .Ok(said)
+}
+
+priv fn KitsWork.refuses(
+    w: KitsWork,
+    tool: str,
+    code: str,
+    extra_args: Map<str, std.json.Value>,
+) -> Result<std.json.Value, str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mark = w.scene.lines().len()
+    let args = if extra_args.contains("element_token") { Map.new<str, std.json.Value>() } else { w.app_map() }
+    for k in extra_args.keys_view() {
+        if extra_args.get_view(k) is .Some(v) { args.insert(k.clone(), v.to_owned()) }
+    }
+    let (failed, said) = w.ask(tool, args)?
+    let said_str = wh_py_json_dumps_utf8(said)
+    if !failed || !said_str.contains(code) {
+        return .Err("$tool did not refuse with $code: failed=$failed said=$said_str")
+    }
+    wh_sleep_ms(300)
+    let all = w.scene.lines()
+    if all.len() > mark {
+        return .Err("$tool leaked ${all.len() - mark} events into app")
+    }
+    w.stayed()?
+    .Ok(said)
+}
+
+priv fn kits_kv(pairs: Vec<(str, std.json.Value)>) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    for p in pairs { m.insert(p.0.clone(), p.1.clone()) }
+    m
+}
+
+priv fn kits_s(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+priv fn kits_i(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+priv fn kits_b(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+priv fn kits_part_press(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = w.does("click", kits_kv([("event", kits_s("press")), ("control", kits_s("give"))]), "unverifiable", false, kits_kv([("element_token", kits_s(w.token("\"Give Blood\"", .None)?))]))?
+    let _ = w.does("click", kits_kv([("event", kits_s("change")), ("control", kits_s("agree")), ("value", kits_b(true))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"I agree\"", .None)?))]))?
+    let _ = w.does("click", kits_kv([("event", kits_s("change")), ("control", kits_s("plasma")), ("value", kits_b(true))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Plasma\"", .None)?))]))?
+    let _ = w.does("click", kits_kv([("event", kits_s("change")), ("control", kits_s("tabs")), ("value", kits_s("Tree"))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Tree\"", .None)?))]))?
+    let _ = w.does("click", kits_kv([("event", kits_s("expanded")), ("item", kits_s("Oslo"))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Oslo\"", .None)?)), ("action", kits_s("expand"))]))?
+    let _ = w.does("click", kits_kv([("event", kits_s("change")), ("control", kits_s("tree")), ("value", kits_s("Oslo North"))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Oslo North\"", .None)?))]))?
+    .Ok(())
+}
+
+priv fn kits_part_point(mut w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    w.look()?
+    let (gx, gy) = w.spot("give")
+    let _ = w.does("click", kits_kv([("event", kits_s("press")), ("control", kits_s("give"))]), "unverifiable", false, kits_kv([("x", kits_i(gx)), ("y", kits_i(gy))]))?
+    let (ax, ay) = w.spot("agree")
+    let _ = w.does("click", kits_kv([("event", kits_s("change")), ("control", kits_s("agree")), ("value", kits_b(true))]), "confirmed", false, kits_kv([("x", kits_i(ax)), ("y", kits_i(ay))]))?
+    let (fx, fy) = w.spot("field")
+    let _ = w.refuses("click", "background_unavailable", kits_kv([("x", kits_i(fx)), ("y", kits_i(fy))]))?
+    let _ = w.refuses("drag", "background_unavailable", kits_kv([("from_x", kits_i(fx)), ("from_y", kits_i(fy)), ("to_x", kits_i(60)), ("to_y", kits_i(60))]))?
+    .Ok(())
+}
+
+priv fn kits_part_values(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let items: Vec<(str, str, str, std.json.Value)> = [
+        ("name", "Full name", "Ana Lima", kits_s("Ana Lima")),
+        ("group", "Blood group", "AB", kits_s("AB")),
+        ("liters", "Liters", "42", kits_i(42)),
+        ("day", "Day", "2026-05-20", kits_s("2026-05-20")),
+    ]
+    for it in items {
+        let tok = w.token("\"${it.1}\"", .None)?
+        let _ = w.does("set_value", kits_kv([("event", kits_s("change")), ("control", kits_s(it.0)), ("value", it.3.clone())]), "confirmed", false, kits_kv([("element_token", kits_s(tok)), ("value", kits_s(it.2))]))?
+    }
+    let _ = w.does("set_value", kits_kv([("event", kits_s("change")), ("control", kits_s("secret")), ("value", kits_s("hush"))]), "unverifiable", false, kits_kv([("element_token", kits_s(w.token("\"Secret\"", .None)?)), ("value", kits_s("hush"))]))?
+    .Ok(())
+}
+
+priv fn kits_part_text(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = w.does("type_text", kits_kv([("event", kits_s("change")), ("control", kits_s("name")), ("value", kits_s("Ana"))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Full name\"", .None)?)), ("text", kits_s("Ana"))]))?
+    let _ = w.does("type_text", kits_kv([("event", kits_s("change")), ("control", kits_s("name")), ("value", kits_s("Ana 🩸"))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Full name\"", .None)?)), ("text", kits_s(" 🩸"))]))?
+    let _ = w.does("type_text", kits_kv([("event", kits_s("change")), ("control", kits_s("secret")), ("value", kits_s("hush now"))]), "unverifiable", false, kits_kv([("element_token", kits_s(w.token("\"Secret\"", .None)?)), ("text", kits_s("hush now")), ("delay_ms", kits_i(60))]))?
+    let _ = w.refuses("type_text", "background_unavailable", kits_kv([("element_token", kits_s(w.token("\"Notes\"", .None)?)), ("text", kits_s("x"))]))?
+    let _ = w.refuses("press_key", "background_unavailable", kits_kv([("key", kits_s("return"))]))?
+    .Ok(())
+}
+
+priv fn kits_str_list(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for it in items { out.push(kits_s(it)) }
+    std.json.Value.List { items: out.items }
+}
+
+priv fn kits_part_menus(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = w.does("invoke_menu", kits_kv([("event", kits_s("menu")), ("item", kits_s("Open Bag"))]), "unverifiable", false, kits_kv([("path", kits_str_list(["File", "Open Bag"]))]))?
+    let _ = w.does("invoke_menu", kits_kv([("event", kits_s("menu")), ("item", kits_s("Bag 41"))]), "unverifiable", false, kits_kv([("path", kits_str_list(["File", "Recent", "Bag 41"]))]))?
+    let _ = w.does("invoke_menu", kits_kv([("event", kits_s("menu")), ("item", kits_s("Show Flow")), ("on", kits_b(true))]), "confirmed", false, kits_kv([("path", kits_str_list(["View", "Show Flow"]))]))?
+    let _ = w.refuses("invoke_menu", "disabled", kits_kv([("path", kits_str_list(["View", "Not Now"]))]))?
+    .Ok(())
+}
+
+priv fn kits_part_lists(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = w.does("click", kits_kv([("event", kits_s("change")), ("control", kits_s("donors")), ("value", kits_i(2))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Donor 003\"", .None)?))]))?
+    let _ = w.does("scroll", kits_kv([("event", kits_s("scrolled")), ("control", kits_s("donors")), ("to", kits_s(WH_KITS_ANY))]), "confirmed", false, kits_kv([("element_token", kits_s(w.token("\"Donors\"", .None)?)), ("direction", kits_s("down")), ("amount", kits_i(30))]))?
+    let deadline = wh_now_ms() + 5_000
+    while wh_now_ms() < deadline {
+        let tree = wh_json_str(w.tree(.None)?, "tree_markdown")
+        if !tree.contains("Donor 001") { return .Ok(()) }
+        wh_sleep_ms(30)
+    }
+    .Err("Donor 001 did not disappear after scroll in 5 s")
+}
+
+priv fn kits_part_front(mut w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    w.look()?
+    let (fx, fy) = w.spot("field")
+    let _ = w.does("click", kits_kv([("event", kits_s("press")), ("control", kits_s("field"))]), "unverifiable", true, kits_kv([("x", kits_i(fx)), ("y", kits_i(fy))]))?
+    let _ = w.does("type_text", kits_kv([("event", kits_s("change")), ("control", kits_s("notes")), ("value", kits_s("Hi 🩸"))]), "confirmed", true, kits_kv([("element_token", kits_s(w.token("\"Notes\"", .None)?)), ("text", kits_s("Hi 🩸"))]))?
+    let _ = w.does("press_key", kits_kv([("event", kits_s("key")), ("key", kits_s("F5")), ("held", kits_s("Control, Shift"))]), "unverifiable", true, kits_kv([("key", kits_s("f5")), ("modifiers", kits_str_list(["ctrl", "shift"]))]))?
+    let (sx, sy) = w.spot("liters")
+    let sl_left = (wh_num_f64(w.scene.fill_str("$$Kit.liters.left")) ?? 0.0).to_i64()
+    let _ = w.does("drag", kits_kv([("event", kits_s("change")), ("control", kits_s("liters")), ("value", kits_s(WH_KITS_ANY))]), "confirmed", true, kits_kv([("from_x", kits_i(sl_left + 6)), ("from_y", kits_i(sy)), ("to_x", kits_i(sx)), ("to_y", kits_i(sy))]))?
+    let (dx, dy) = w.spot("donors")
+    let _ = w.does("scroll", kits_kv([("event", kits_s("scrolled")), ("control", kits_s("donors")), ("to", kits_s(WH_KITS_ANY))]), "confirmed", true, kits_kv([("x", kits_i(dx)), ("y", kits_i(dy)), ("direction", kits_s("down")), ("amount", kits_i(3))]))?
+    .Ok(())
+}
+
+priv fn kits_part_frames(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pane = w.app_win
+    let cover_win = match w.scene.names.lookup("Cover.window") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+    let states: Vec<(i32, bool)> = [(3, false), (7, true), (4, false)]
+    for st in states {
+        let state = st.0
+        let down = st.1
+        if std.os.target() is .Windows {
+            let _ = WinUser.show_window(pane, state)
+        }
+        wh_sleep_ms(500)
+        if seen_front() != w.person_front {
+            if std.os.target() is .Windows {
+                let _ = WinUser.set_foreground(cover_win)
+            }
+            let d = wh_now_ms() + 3_000
+            while wh_now_ms() < d && seen_front() != w.person_front { wh_sleep_ms(30) }
+        }
+        let args = w.app_map()
+        args.insert("x", kits_i(260))
+        args.insert("y", kits_i(90))
+        args.insert("width", kits_i(700))
+        args.insert("height", kits_i(500))
+        let (failed, said) = w.ask("set_window_frame", args)?
+        if failed || wh_json_str(said, "effect") != "confirmed" {
+            return .Err("set_window_frame failed in state $state: ${wh_py_json_dumps_utf8(said)}")
+        }
+        if std.os.target() is .Windows {
+            let zoomed = WinUser.is_zoomed(pane) != 0
+            let iconic = WinUser.is_iconic(pane) != 0
+            if zoomed || iconic != down {
+                return .Err("state $state: zoomed=$zoomed iconic=$iconic wanted_down=$down")
+            }
+        }
+        w.stayed()?
+        if down {
+            if std.os.target() is .Windows { let _ = WinUser.show_window(pane, 4) }
+            wh_sleep_ms(500)
+        }
+        if std.os.target() is .Windows {
+            let edges: Vec<i32> = [0, 0, 0, 0]
+            let _ = WinDwm.get_window_attribute(pane, 9, mut edges, 16)
+            if edges[0] != 260 || edges[1] != 90 || edges[2] != 960 || edges[3] != 590 {
+                return .Err("state $state: edges=[${edges[0]}, ${edges[1]}, ${edges[2]}, ${edges[3]}] != [260, 90, 960, 590]")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn kits_key_held(vk: i32) -> bool needs { WinApi } {
+    if std.os.target() is .Windows {
+        (WinUser.async_key_state(vk).to_i64() & 0x8000) != 0
+    } else {
+        false
+    }
+}
+
+priv fn kits_has_subcmd_proc(sub: str) -> bool needs { std.sys.Process } {
+    for p in wh_blood_drive_procs() {
+        if p.1.contains(sub) { return true }
+    }
+    false
+}
+
+priv linear struct KitsDragArg {
+    a: WhAgent,
+    args: std.json.Value,
+}
+
+priv fn kits_drag_worker(move a: WhAgent, args: std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = a.call_tool("drag", args)
+    a.close()
+}
+
+priv fn kits_part_killed(mut w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    w.look()?
+    let (sx, sy) = w.spot("liters")
+    let sl_left = (wh_num_f64(w.scene.fill_str("$$Kit.liters.left")) ?? 0.0).to_i64()
+    let serves = wh_blood_drive_subcmd_pids("serve")
+    if serves.is_empty() { return .Err("no blood-drive serve process found") }
+    let app_pid = serves[0]
+    let drag_args = w.app_map()
+    drag_args.insert("from_x", kits_i(sl_left + 6))
+    drag_args.insert("from_y", kits_i(sy))
+    drag_args.insert("to_x", kits_i(sx))
+    drag_args.insert("to_y", kits_i(sy))
+    drag_args.insert("duration_ms", kits_i(4000))
+    drag_args.insert("modifier", kits_str_list(["shift"]))
+    drag_args.insert("delivery_mode", kits_s("foreground"))
+    let drag_arg = KitsDragArg { a: w.agent.share(), args: wh_obj_from_map(drag_args) }
+    let work = match std.sys.Thread.spawn(move drag_arg, std.sys.Thread.Options {}, { move x =>
+        let KitsDragArg { a, args } = move x
+        kits_drag_worker(move a, args)
+    }) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let KitsDragArg { a, args: _ } = move err.arg
+            a.close()
+            return .Err("spawn drag thread: ${err.error.kind.message()}")
+        }
+    }
+    let d1 = wh_now_ms() + 5_000
+    while wh_now_ms() < d1 && !(kits_key_held(1) && kits_key_held(16)) { wh_sleep_ms(20) }
+    if !(kits_key_held(1) && kits_key_held(16)) {
+        let _ = std.sys.Thread.join(move work)
+        seen_let_go()
+        return .Err("button and key did not go down in 5 s")
+    }
+    let _ = wh_terminate_pid(app_pid)
+    let d2 = wh_now_ms() + 2_000
+    while wh_now_ms() < d2 && (kits_key_held(1) || kits_key_held(16)) { wh_sleep_ms(20) }
+    let released = !kits_key_held(1) && !kits_key_held(16)
+    seen_let_go()
+    if !released {
+        let _ = std.sys.Thread.join(move work)
+        return .Err("button and key did not come up within 2 s after kill")
+    }
+    let d3 = wh_now_ms() + 5_000
+    while wh_now_ms() < d3 && kits_has_subcmd_proc("drag-guard") { wh_sleep_ms(30) }
+    let _ = std.sys.Thread.join(move work)
+    if kits_has_subcmd_proc("drag-guard") {
+        return .Err("drag-guard helper stayed alive after 5 s")
+    }
+    .Ok(())
+}
+
+priv fn kits_cover_heard(scene: WhScene, mark: u64, event: str) -> bool needs { std.sys.Fs } {
+    let all = scene.lines()
+    if mark >= all.len() { return false }
+    for i in mark..all.len() {
+        if wh_json_str(all[i], "app") == "Cover" && wh_json_str(all[i], "event") == event { return true }
+    }
+    false
+}
+
+priv fn kits_part_held(mut w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    w.look()?
+    let (fx, fy) = w.spot("field")
+    let _ = w.refuses("click", "background_unavailable", kits_kv([("x", kits_i(fx)), ("y", kits_i(fy)), ("hold", kits_s("down"))]))?
+    let cover = Map.new<str, std.json.Value>()
+    cover.insert("pid", w.scene.names.lookup("Cover.pid") ?? kits_i(0))
+    cover.insert("window_id", w.scene.names.lookup("Cover.window") ?? kits_i(0))
+    let (cf, cs) = w.ask("get_window_state", cover)?
+    if cf { return .Err("Cover get_window_state failed: ${wh_py_json_dumps_utf8(cs)}") }
+    let serves = wh_blood_drive_subcmd_pids("serve")
+    if serves.is_empty() { return .Err("no blood-drive serve process") }
+    let app_pid = serves[0]
+    let mark = w.scene.lines().len()
+    let click_args = cover.clone()
+    click_args.insert("x", kits_i(320))
+    click_args.insert("y", kits_i(230))
+    click_args.insert("hold", kits_s("down"))
+    let (hf, hs) = w.ask("click", click_args)?
+    if hf { return .Err("hold click failed: ${wh_py_json_dumps_utf8(hs)}") }
+    let d1 = wh_now_ms() + 3_000
+    while wh_now_ms() < d1 && !kits_cover_heard(w.scene, mark, "mouse_down") { wh_sleep_ms(30) }
+    if !kits_cover_heard(w.scene, mark, "mouse_down") { return .Err("no mouse_down in Cover in 3 s") }
+    wh_sleep_ms(500)
+    if kits_cover_heard(w.scene, mark, "mouse_up") { return .Err("the button came up while Blood Drive kept it down") }
+    if kits_key_held(1) { return .Err("the button of the person counts as down") }
+    if !kits_has_subcmd_proc("hold-guard") { return .Err("hold-guard not running") }
+    w.stayed()?
+    let _ = wh_terminate_pid(app_pid)
+    let d2 = wh_now_ms() + 3_000
+    while wh_now_ms() < d2 && !kits_cover_heard(w.scene, mark, "mouse_up") { wh_sleep_ms(30) }
+    if !kits_cover_heard(w.scene, mark, "mouse_up") { return .Err("no mouse_up in Cover in 3 s after kill") }
+    let d3 = wh_now_ms() + 5_000
+    while wh_now_ms() < d3 && kits_has_subcmd_proc("hold-guard") { wh_sleep_ms(30) }
+    if kits_has_subcmd_proc("hold-guard") { return .Err("hold-guard helper stayed alive") }
+    .Ok(())
+}
+
+priv fn kits_part_calculator(w: KitsWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (failed, said) = w.ask("launch_app", kits_kv([("name", kits_s("Calculator"))]))?
+    if failed { return .Err("launch Calculator failed: ${wh_py_json_dumps_utf8(said)}") }
+    defer { wh_taskkill_image("CalculatorApp.exe") }
+    let d1 = wh_now_ms() + 15_000
+    let calc_win: Option<SeenWindow> = .None
+    while wh_now_ms() < d1 && calc_win.is_none() {
+        for win in seen_windows() {
+            if win.shown && win.title == "Calculator" { calc_win = .Some(win.clone()); break }
+        }
+        if calc_win.is_none() { wh_sleep_ms(30) }
+    }
+    let .Some(cw) = calc_win else { return .Err("no window of Calculator in 15 s") }
+    wh_sleep_ms(1000)
+    w.stayed()?
+    let app = Map.new<str, std.json.Value>()
+    let pid_val = match said.get_view("pid") { .Some(v) => v.to_owned(), .None => kits_i(cw.pid.to_i64()) }
+    app.insert("pid", pid_val)
+    app.insert("window_id", std.json.Value.from_u64(cw.id))
+    for name in ["Seven", "Multiply by", "Six", "Equals"] {
+        let tok = w.token("\"$name\"", .Some(app.clone()))?
+        let (cf, cs) = w.ask("click", kits_kv([("element_token", kits_s(tok))]))?
+        if cf { return .Err("click $name failed: ${wh_py_json_dumps_utf8(cs)}") }
+        w.stayed()?
+    }
+    let d2 = wh_now_ms() + 5_000
+    while wh_now_ms() < d2 {
+        let tree = wh_json_str(w.tree(.Some(app.clone()))?, "tree_markdown")
+        if wh_regex_search("Display is\\s+42", tree) { return .Ok(()) }
+        wh_sleep_ms(30)
+    }
+    .Err("Calculator did not display 42 in 5 s")
+}
+
+/// CLI entrypoint for `kits [PART..]`.
+pub fn kits_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let parts: Vec<str> = [
+        "press", "point", "values", "text", "menus", "lists",
+        "front", "frames", "killed", "held", "calculator",
+    ]
+    if wh_known(args, parts) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let home = wh_home_dir()
+    let good = true
+    for part in parts {
+        if !args.is_empty() && !args.contains(part) { continue }
+        match kits_work_new(home) {
+            .Err(e) => {
+                good = false
+                wh_println("FAIL  $part: $e")
+            }
+            .Ok(w) => {
+                let res: Result<(), str> = match part {
+                    "press" => kits_part_press(w),
+                    "point" => kits_part_point(mut w),
+                    "values" => kits_part_values(w),
+                    "text" => kits_part_text(w),
+                    "menus" => kits_part_menus(w),
+                    "lists" => kits_part_lists(w),
+                    "front" => kits_part_front(mut w),
+                    "frames" => kits_part_frames(w),
+                    "killed" => kits_part_killed(mut w),
+                    "held" => kits_part_held(mut w),
+                    "calculator" => kits_part_calculator(w),
+                    _ => .Err("unknown part $part"),
+                }
+                w.close()
+                match res {
+                    .Ok(_) => wh_println("pass  $part"),
+                    .Err(e) => {
+                        good = false
+                        let cut = if e.len() > 2500 { e[0..2500].clone() } else { e }
+                        wh_println("FAIL  $part: $cut")
+                    }
+                }
+            }
+        }
+    }
+    if good { 0 } else { 1 }
+}

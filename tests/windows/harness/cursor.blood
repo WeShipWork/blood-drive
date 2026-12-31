@@ -1,0 +1,780 @@
+/// Port of tests/windows/guest/cursor.py + tests/vm/guest/drops.py:
+/// verifies agent cursor rendering, tracking, z-order, hiding, click-through, multi-session, badges, and resource cost.
+namespace win_harness
+
+priv struct CursorShot {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    raw: Vec<u8>,
+}
+
+priv fn cursor_shot_color(shot: CursorShot, x: i64, y: i64) -> u32 {
+    let rx = x - shot.left.to_i64()
+    let ry = y - shot.top.to_i64()
+    if rx < 0 || ry < 0 || rx >= shot.width.to_i64() || ry >= shot.height.to_i64() { return 0 }
+    let at = (ry.to_u64() * shot.width.to_u64() + rx.to_u64()) * 4
+    if at + 2 >= shot.raw.len() { return 0 }
+    // BGRA -> 0xRRGGBB
+    (shot.raw[at + 2].to_u32() << 16) | (shot.raw[at + 1].to_u32() << 8) | shot.raw[at].to_u32()
+}
+
+priv struct CursorScreen {
+    folder: str,
+}
+
+priv fn CursorScreen.keep(sc: CursorScreen, shot: CursorShot, name: str) needs { std.sys.Fs } {
+    let _ = wh_save_bgra_png(wh_join_path(sc.folder, "$name.png"), shot.raw.view_of(), shot.width, shot.height)
+}
+
+priv fn CursorScreen.look(sc: CursorScreen, name: str) -> CursorShot needs { WinApi, std.sys.Fs } {
+    let (raw, w, h) = seen_screen(.None)
+    let shot = CursorShot { left: 0, top: 0, width: w, height: h, raw: raw }
+    if !name.is_empty() { sc.keep(shot, name) }
+    shot
+}
+
+priv fn CursorScreen.film(part: (i32, i32, i32, i32), seconds: f64) -> Vec<CursorShot> needs { WinApi, std.sys.Clock } {
+    let shots: Vec<CursorShot> = []
+    let end = wh_now_ms() + (seconds * 1000.0).to_u64()
+    while wh_now_ms() < end {
+        let (raw, w, h) = seen_screen(.Some(part))
+        shots.push(CursorShot { left: part.0, top: part.1, width: w, height: h, raw: raw })
+        wh_sleep_ms(10)
+    }
+    shots
+}
+
+priv fn CursorScreen.order() -> Vec<(u64, bool)> needs { WinApi } {
+    let wins = seen_windows()
+    let out: Vec<(u64, bool)> = []
+    let i = wins.len()
+    while i > 0 {
+        i -= 1
+        if wins[i].shown {
+            out.push((wins[i].id, wins[i].class_name == "BloodDriveCursor"))
+        }
+    }
+    out
+}
+
+priv fn CursorScreen.active() -> str needs { WinApi } {
+    let parts = seen_front().split(" ")
+    if parts.len() >= 2 { parts[1].clone() } else { "" }
+}
+
+// --- Board window child (`board.exe`) ---
+
+priv linear struct WhBoard {
+    title: str,
+    at_x: i64,
+    at_y: i64,
+    pid: u32,
+    window: u64,
+    child: std.sys.IoChild,
+    buf: std.bytes.Bytes,
+    queued: Vec<str>,
+}
+
+priv fn board_drain_lines(mut b: WhBoard) {
+    loop {
+        let v = b.buf.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl >= v.len() { break }
+        let piece = v[0..nl].to_vec()
+        let rest = v[nl + 1..v.len()].to_vec()
+        b.buf.clear()
+        b.buf.push_bytes(rest.view_of())
+        let s = wh_vec_to_str(piece).trim()
+        b.queued.push(s)
+    }
+}
+
+priv fn board_next_line(mut b: WhBoard, timeout_ms: u64) -> Result<str, str> needs { std.sys.Clock } {
+    let deadline = wh_now_ms() + timeout_ms
+    loop {
+        board_drain_lines(mut b)
+        if !b.queued.is_empty() {
+            let first = b.queued[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..b.queued.len() { rest.push(b.queued[i].clone()) }
+            b.queued = rest
+            return .Ok(first)
+        }
+        let now = wh_now_ms()
+        if now >= deadline { return .Err("board ${b.title} timed out") }
+        let n = b.child.read_stdout_within(mut b.buf, (deadline - now) * 1_000_000) catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { 0 } else { return .Err("board ${b.title} closed") },
+        }
+        if n == 0 && b.buf.is_empty() { wh_sleep_ms(10) }
+    }
+}
+
+priv fn wh_board_start(
+    home: str,
+    env: Map<str, str>,
+    title: str,
+    at_x: i64,
+    at_y: i64,
+    w: i64,
+    h: i64,
+    color: u32,
+) -> Result<WhBoard, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(wh_join_path(wh_join_path(home, "apps"), "board.exe"))
+    cmd.args = [title.clone(), "$at_x,$at_y", "$w,$h", wh_hex6(color)]
+    cmd.env = .Some(wh_env_vec(env))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn $path: ${kind.message()}"),
+    }
+    let pid = child.pid()
+    let b = WhBoard {
+        title: title.clone(),
+        at_x: at_x,
+        at_y: at_y,
+        pid: pid,
+        window: 0,
+        child: move child,
+        buf: std.bytes.Bytes.new(),
+        queued: [],
+    }
+    let line = match board_next_line(mut b, 20_000) {
+        .Ok(l) => l,
+        .Err(e) => { b.close(); return .Err(e) }
+    }
+    let parts = line.split(" ")
+    if parts.len() >= 2 {
+        b.window = wh_parse_u64_or(parts[1], 0u64)
+    }
+    wh_sleep_ms(500)
+    .Ok(move b)
+}
+
+priv fn WhBoard.tell(mut b: WhBoard, line: str, settle_ms: u64) -> Result<(), str> needs { WinApi, std.sys.Clock } {
+    b.child.write_all(std.bytes.of_str("$line\n").view_of()) catch {
+        std.sys.IoError { kind, .. } => return .Err("write board: ${kind.message()}"),
+    }
+    loop {
+        let l = board_next_line(mut b, 20_000)?
+        if l == "ok" { break }
+        b.queued.push(l)
+    }
+    wh_sleep_ms(settle_ms)
+    if !line.starts_with("minimize") && !line.starts_with("close") {
+        let (x, y, _, _) = seen_frame_of(b.window)
+        b.at_x = x.to_i64()
+        b.at_y = y.to_i64()
+    }
+    .Ok(())
+}
+
+priv fn WhBoard.presses(mut b: WhBoard) -> Vec<(i64, i64)> {
+    loop {
+        let n_opt: Option<u64> = try b.child.read_stdout_within(mut b.buf, 10_000_000)
+        let n = n_opt ?? 0u64
+        if n == 0 { break }
+    }
+    board_drain_lines(mut b)
+    let out: Vec<(i64, i64)> = []
+    for line in b.queued {
+        if line.starts_with("down ") {
+            let parts = line.split(" ")
+            if parts.len() >= 3 {
+                let x = wh_parse_i64_or(parts[1], 0i64)
+                let y = wh_parse_i64_or(parts[2], 0i64)
+                out.push((x, y))
+            }
+        }
+    }
+    b.queued = []
+    out
+}
+
+priv fn WhBoard.close(move b: WhBoard) needs { std.sys.Process } {
+    let WhBoard { title: _, at_x: _, at_y: _, pid: _, window: _, child, buf: _, queued: _ } = move b
+    child.abort()
+}
+
+// --- Stage ---
+
+priv linear struct CursorStage {
+    name: str,
+    home: str,
+    scene: WhScene,
+    screen: CursorScreen,
+    agent: WhAgent,
+    person: WhBoard,
+    bad: Vec<str>,
+}
+
+priv fn cursor_stage_new(home: str, name: str) -> Result<CursorStage, str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let scene = wh_scene_new(home, wh_empty_obj(), Map.new<str, std.json.Value>())?
+    if scene.open(wh_empty_obj()) is .Err(e) { scene.close(); return .Err(e) }
+    let folder = wh_join_path(wh_join_path(wh_join_path(home, "out"), "cursor"), name)
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    let agent = match scene.new_agent("Blood Drive", true) {
+        .Ok(a) => move a,
+        .Err(e) => { scene.close(); return .Err(e) }
+    }
+    let person = match wh_board_start(home, scene.env, "Person", 900, 580, 300, 160, 0x3060C0) {
+        .Ok(b) => move b,
+        .Err(e) => { agent.close(); scene.close(); return .Err(e) }
+    }
+    scene.spawned_pids.push(person.pid)
+    seen_bring(person.window)
+    .Ok(CursorStage {
+        name: name.clone(),
+        home: home.clone(),
+        scene: move scene,
+        screen: CursorScreen { folder: folder },
+        agent: move agent,
+        person: move person,
+        bad: [],
+    })
+}
+
+priv fn CursorStage.check(mut s: CursorStage, what: str, good: bool, said: str) needs { std.sys.Stdio } {
+    let prefix = if good { "ok    " } else { "FAIL  " }
+    let tail = if good || said.is_empty() {
+        ""
+    } else {
+        let cut = if said.len() > 900 { said[0..900].clone() } else { said }
+        "\n      $cut"
+    }
+    wh_println("$prefix${s.name}: $what$tail")
+    if !good { s.bad.push(what.clone()) }
+}
+
+priv fn CursorStage.call(mut s: CursorStage, tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    match s.agent.call_tool(tool, args) {
+        .Ok(reply) => {
+            if wh_json_bool(reply, "isError", false) {
+                s.check("$tool ${wh_py_json_dumps(args)}", false, wh_py_json_dumps_utf8(reply))
+            }
+            match reply.get_view("structuredContent") {
+                .Some(sc) => sc.to_owned(),
+                .None => wh_empty_obj(),
+            }
+        }
+        .Err(e) => {
+            s.check("$tool", false, e)
+            wh_empty_obj()
+        }
+    }
+}
+
+priv fn CursorStage.sees(mut s: CursorStage, shot_name: str, what: str, wanted: Vec<(i64, i64, u32, bool)>) needs { WinApi, std.sys.Fs, std.sys.Stdio } {
+    let shot = s.screen.look(shot_name)
+    let wrong: Vec<str> = []
+    for item in wanted {
+        let px = cursor_shot_color(shot, item.0, item.1)
+        let absent = item.3
+        if wh_drop_alike(px, item.2) == absent {
+            wrong.push("(${item.0},${item.1})=${wh_hex6(px)} want${if absent { " not " } else { " " }}${wh_hex6(item.2)}")
+        }
+    }
+    s.check(what, wrong.is_empty(), std.text.join(wrong, "; "))
+}
+
+priv fn CursorStage.drive(mut s: CursorStage, board_pid: u32, board_win: u64, script: str, session: str, pause_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let start = "const app = await drive.getApp({pid: $board_pid, windowId: $board_win}); await app.getState({include_accessibility_tree: false});\n"
+    let args = Map.new<str, std.json.Value>()
+    args.insert("session", std.json.Value.Str { value: session.clone() })
+    args.insert("script", std.json.Value.Str { value: "$start$script" })
+    let _ = s.call("run_script", wh_obj_from_map(args))
+    wh_sleep_ms(pause_ms)
+}
+
+priv fn CursorStage.press(mut s: CursorStage, b: WhBoard, x: i64, y: i64, session: str, pause_ms: u64) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    s.drive(b.pid, b.window, "await app.click([$x, $y]);", session, pause_ms)
+    (b.at_x + x, b.at_y + y)
+}
+
+priv fn CursorStage.board(mut s: CursorStage, title: str, x: i64, y: i64, w: i64, h: i64, color: u32) -> Result<WhBoard, str> needs { std.sys.Process, std.sys.Clock } {
+    let b = wh_board_start(s.home, s.scene.env, title, x, y, w, h, color)?
+    s.scene.spawned_pids.push(b.pid)
+    .Ok(move b)
+}
+
+priv fn CursorStage.above(window_id: u64) -> bool needs { WinApi } {
+    let order = CursorScreen.order()
+    let at = order.len()
+    for i in 0..order.len() {
+        if order[i].0 == window_id { at = i; break }
+    }
+    at + 1 < order.len() && order[at + 1].1
+}
+
+priv fn CursorStage.drawn() -> bool needs { WinApi } {
+    for item in CursorScreen.order() {
+        if item.1 { return true }
+    }
+    false
+}
+
+priv fn CursorStage.point(x: i32, y: i32, press: bool) needs { WinApi } {
+    seen_park(x, y)
+    if press && std.os.target() is .Windows {
+        WinUser.mouse_event(2u32, 0, 0, 0u32, 0u64)
+        WinUser.mouse_event(4u32, 0, 0, 0u32, 0u64)
+    }
+}
+
+priv fn CursorStage.app_pid() -> Result<u32, str> needs { std.sys.Process } {
+    let pids = wh_blood_drive_subcmd_pids("serve")
+    if pids.is_empty() { return .Err("no blood-drive serve process") }
+    .Ok(pids[0])
+}
+
+priv fn CursorStage.close(move s: CursorStage) needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    let CursorStage { person, agent, scene, .. } = move s
+    person.close()
+    agent.close()
+    scene.close()
+}
+
+priv fn cursor_call_script_bg(move ag: WhAgent, pid: u32, win: u64, script: str, session: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let start = "const app = await drive.getApp({pid: $pid, windowId: $win}); await app.getState({include_accessibility_tree: false});\n"
+    let args = Map.new<str, std.json.Value>()
+    args.insert("session", std.json.Value.Str { value: session.clone() })
+    args.insert("script", std.json.Value.Str { value: "$start$script" })
+    let _ = ag.call_tool("run_script", wh_obj_from_map(args))
+    ag.close()
+}
+
+priv fn cursor_set_motion(mut s: CursorStage, session: str, json_body: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let v = std.json.Value.parse(json_body) catch { std.json.Bad { .. } => wh_empty_obj() }
+    let m = wh_obj_map(v)
+    m.insert("session", std.json.Value.Str { value: session.clone() })
+    let _ = s.call("set_agent_cursor", wh_obj_from_map(m))
+}
+
+// --- The 9 cursor parts ---
+
+priv linear struct CursorBgArg {
+    ag: WhAgent,
+    pid: u32,
+    win: u64,
+    script: str,
+    session: str,
+}
+
+priv fn cursor_spawn_script_bg(
+    move ag: WhAgent,
+    pid: u32,
+    win: u64,
+    script: str,
+    session: str,
+) -> Option<std.sys.Thread<()>> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let arg = CursorBgArg { ag: move ag, pid: pid, win: win, script: script.clone(), session: session.clone() }
+    match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a =>
+        let CursorBgArg { ag: agent, pid: p, win: w, script: sc, session: sess } = move a
+        cursor_call_script_bg(move agent, p, w, sc, sess)
+    }) {
+        .Ok(t) => .Some(move t),
+        .Err(err) => {
+            let CursorBgArg { ag: agent, pid: _, win: _, script: _, session: _ } = move err.arg
+            agent.close()
+            .None
+        }
+    }
+}
+
+priv fn cursor_part_moves(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let dark = s.board("Dark", 40, 60, 460, 420, WH_DROP_DARK)?
+    let light = match s.board("Light", 540, 60, 460, 420, WH_DROP_LIGHT) {
+        .Ok(b) => move b,
+        .Err(e) => { dark.close(); return .Err(e) }
+    }
+    let _ = s.person.tell("front", 500)
+    let first_act = CursorScreen.active()
+    let first_ptr = seen_pointer()
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"glide_duration_ms":900,"idle_hide_ms":0}}"#)
+
+    for idx in 0..2u64 {
+        let title = if idx == 0 { dark.title.clone() } else { light.title.clone() }
+        let b_pid = if idx == 0 { dark.pid } else { light.pid }
+        let b_win = if idx == 0 { dark.window } else { light.window }
+        let bx = if idx == 0 { dark.at_x } else { light.at_x }
+        let by = if idx == 0 { dark.at_y } else { light.at_y }
+        s.drive(b_pid, b_win, "await app.click([60, 60]);", "scout", 1400)
+        let ag_bg = s.agent.share()
+        let work = cursor_spawn_script_bg(move ag_bg, b_pid, b_win, "await app.click([380, 330]);", "scout")
+        let shots = CursorScreen.film((bx.to_i32(), by.to_i32(), 460, 420), 2.0)
+        if move work is .Some(t) { let _ = std.sys.Thread.join(move t) }
+        let tip = (bx + 380, by + 330)
+        let flies: Vec<u64> = []
+        let alone: Vec<u64> = []
+        for si in 0..shots.len() {
+            let sh = shots[si]
+            let hit5 = false
+            let y5 = by + 30
+            while y5 < by + 310 && !hit5 {
+                let x5 = bx + 85
+                while x5 < bx + 360 {
+                    if wh_drop_alike(cursor_shot_color(sh, x5, y5), WH_DROP_RED) { hit5 = true; break }
+                    x5 += 5
+                }
+                y5 += 5
+            }
+            if hit5 {
+                flies.push(si)
+            } else {
+                let hit2 = false
+                let y2 = by + 30
+                while y2 < by + 310 && !hit2 {
+                    let x2 = bx + 85
+                    while x2 < bx + 360 {
+                        if wh_drop_alike(cursor_shot_color(sh, x2, y2), WH_DROP_RED) { hit2 = true; break }
+                        x2 += 2
+                    }
+                    y2 += 2
+                }
+                if hit2 {
+                    let any_big = false
+                    let yb = by
+                    while yb < by + 415 && !any_big {
+                        let xb = bx
+                        while xb < bx + 455 {
+                            if wh_drop_alike(cursor_shot_color(sh, xb, yb), WH_DROP_RED) { any_big = true; break }
+                            xb += 5
+                        }
+                        yb += 5
+                    }
+                    if !any_big { alone.push(si) }
+                }
+            }
+        }
+        let saved: u64 = 0
+        let fi: u64 = 0
+        while fi < flies.len() && saved < 12 {
+            let k = flies[fi]
+            s.screen.keep(shots[k], "moves-$title-$k")
+            fi += 3
+            saved += 1
+        }
+        for k in alone {
+            if saved >= 12 { break }
+            s.screen.keep(shots[k], "moves-$title-$k")
+            saved += 1
+        }
+        s.check("pictures show the drop on its way over $title", flies.len() > 2, "${flies.len()} of ${shots.len()}")
+        s.check("the drop never leaves its trail alone, on $title", alone.is_empty(), "${alone.len()} alone")
+        wh_sleep_ms(1200)
+        let bp = wh_drop_off(tip, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+        s.sees("moves-$title-rest", "the drop rests where the agent pressed, on $title", [(bp.0, bp.1, WH_DROP_RED, false)])
+        s.check("the cursor lies directly above $title", CursorStage.above(b_win), "")
+        let got_presses = if idx == 0 { dark.presses() } else { light.presses() }
+        s.check("$title got both presses", got_presses.len() == 2 && got_presses[0] == (60i64, 60i64) && got_presses[1] == (380i64, 330i64), "")
+    }
+    let end_act = CursorScreen.active()
+    let end_ptr = seen_pointer()
+    s.check("the front window and the pointer stay", end_act == first_act && end_ptr == first_ptr, "$first_act -> $end_act")
+    dark.close()
+    light.close()
+    .Ok(())
+}
+
+priv fn cursor_part_pictures(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 40, 60, 460, 420, WH_DROP_DARK)?
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":0}}"#)
+    let tip = s.press(dark, 200, 150, "scout", 1500)
+    let desk_pt = wh_drop_off(tip, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    let desk_args = wh_parse_json_or_empty(r#"{"max_image_dimension":0}"#)
+    let win_args = wh_parse_json_or_empty("{\"pid\":${dark.pid},\"window_id\":${dark.window}}")
+    for spec in [("get_desktop_state", desk_pt.0, desk_pt.1, desk_args), ("get_window_state", 200 + WH_DROP_BODY_X, 150 + WH_DROP_BODY_Y, win_args)] {
+        let tool = spec.0
+        let reply = match s.agent.call_tool(tool, spec.3) {
+            .Ok(r) => r,
+            .Err(e) => { dark.close(); return .Err(e) }
+        }
+        if reply.get_view("content") is .Some(cv) {
+            for item in wh_list_items(cv.to_owned()) {
+                if wh_json_str(item, "type") == "image" {
+                    if (try std.enc.base64_decode_vec(std.bytes.of_str(wh_json_str(item, "data")).view_of(), .Standard)) is .Ok(raw) {
+                        std.sys.Fs.write(wh_join_path(s.screen.folder, "pictures-$tool.png"), raw) ?? ()
+                    }
+                    break
+                }
+            }
+        }
+        if wh_decode_reply_image(reply) is .Some(img) {
+            let bmp = WhBitmap.from_rgba_image(img)
+            let rgb = bmp.at(spec.1, spec.2)
+            let px = (rgb.r.to_u32() << 16) | (rgb.g.to_u32() << 8) | rgb.b.to_u32()
+            s.check("the picture of $tool has no drop", wh_drop_alike(px, WH_DROP_DARK), wh_hex6(px))
+        } else {
+            s.check("the picture of $tool has no drop", false, "no image decoded")
+        }
+        if tool == "get_desktop_state" {
+            let st = wh_py_str(wh_reach(reply, "structuredContent.agent_overlay_capture.status"))
+            s.check("the answer says that a cursor was left out", st == "excluded", st)
+        }
+    }
+    wh_sleep_ms(600)
+    s.sees("pictures-after", "a picture after that one has the drop again", [(desk_pt.0, desk_pt.1, WH_DROP_RED, false)])
+    let listed = s.call("list_windows", wh_empty_obj())
+    let app = match CursorStage.app_pid() { .Ok(p) => p, .Err(e) => { dark.close(); return .Err(e) } }
+    let has_cursor = false
+    if listed.get_view("windows") is .Some(wv) {
+        for item in wh_list_items(wv.to_owned()) {
+            if wh_json_i64(item, "pid", -1) == app.to_i64() { has_cursor = true }
+        }
+    }
+    s.check("no list of windows names a cursor", !has_cursor, "")
+    dark.close()
+    .Ok(())
+}
+
+priv fn cursor_part_follows(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 40, 60, 400, 300, WH_DROP_DARK)?
+    let light = match s.board("Light", 480, 400, 400, 300, WH_DROP_LIGHT) {
+        .Ok(b) => move b,
+        .Err(e) => { dark.close(); return .Err(e) }
+    }
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":0}}"#)
+    let old = s.press(dark, 200, 150, "scout", 1500)
+    let _ = dark.tell("move 100,200", 500)
+    let new_p = (dark.at_x + 200, dark.at_y + 150)
+    let nb = wh_drop_off(new_p, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    let ob = wh_drop_off(old, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("follows-moved", "the cursor moves along with its window", [(nb.0, nb.1, WH_DROP_RED, false), (ob.0, ob.1, WH_DROP_RED, true)])
+    let st_args = wh_parse_json_or_empty(r#"{"session":"scout"}"#)
+    let state = s.call("get_agent_cursor_state", st_args)
+    let wx = wh_json_i64(wh_reach(state, "position"), "x", -999)
+    let wy = wh_json_i64(wh_reach(state, "position"), "y", -999)
+    s.check("the state says the new place", wx == new_p.0 && wy == new_p.1, "($wx,$wy) vs (${new_p.0},${new_p.1})")
+    let _ = light.tell("move 200,250", 500)
+    let _ = light.tell("front", 500)
+    s.sees("follows-covered", "a window over the target covers the cursor", [(nb.0, nb.1, WH_DROP_LIGHT, false)])
+    let _ = dark.tell("front", 500)
+    s.sees("follows-raised", "the cursor comes back with its window", [(nb.0, nb.1, WH_DROP_RED, false)])
+    s.check("the cursor lies directly above its raised window", CursorStage.above(dark.window), "")
+    let _ = dark.tell("minimize", 1000)
+    s.check("a minimized window has no cursor on the screen", !CursorStage.drawn(), "")
+    let _ = dark.tell("restore", 1000)
+    let rest_p = (dark.at_x + 200, dark.at_y + 150)
+    let rb = wh_drop_off(rest_p, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("follows-restored", "the cursor comes back with the window", [(rb.0, rb.1, WH_DROP_RED, false)])
+    let _ = dark.tell("close", 500)
+    s.check("a closed window takes its cursor along", !CursorStage.drawn(), "")
+    dark.close()
+    light.close()
+    .Ok(())
+}
+
+priv fn cursor_part_topmost(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 40, 60, 400, 300, WH_DROP_DARK)?
+    let light = match s.board("Light", 480, 60, 400, 300, WH_DROP_LIGHT) {
+        .Ok(b) => move b,
+        .Err(e) => { dark.close(); return .Err(e) }
+    }
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":0}}"#)
+    let tip = s.press(dark, 200, 150, "scout", 1500)
+    let tb = wh_drop_off(tip, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    let _ = light.tell("topmost", 500)
+    let _ = light.tell("move 200,150", 500)
+    s.sees("topmost-covers", "a window that is always on top covers the drop", [(tb.0, tb.1, WH_DROP_LIGHT, false)])
+    s.check("the cursor lies directly above its own window", CursorStage.above(dark.window), "")
+    let _ = dark.tell("front", 500)
+    s.sees("topmost-front", "it covers the drop also when the target comes to the front of the plain ones", [(tb.0, tb.1, WH_DROP_LIGHT, false)])
+    let high = s.press(light, 300, 200, "scout", 1500)
+    let hb = wh_drop_off(high, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("topmost-own", "an agent that works in it has its drop above it", [(hb.0, hb.1, WH_DROP_RED, false)])
+    dark.close()
+    light.close()
+    .Ok(())
+}
+
+priv fn cursor_part_hides(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 40, 60, 400, 300, WH_DROP_DARK)?
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":0}}"#)
+    let old = s.press(dark, 200, 150, "scout", 1500)
+    let ob = wh_drop_off(old, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    cursor_set_motion(mut s, "scout", r#"{"enabled":false}"#)
+    wh_sleep_ms(300)
+    s.sees("hides-off", "a cursor that is off shows nothing", [(ob.0, ob.1, WH_DROP_DARK, false)])
+    let _ = dark.tell("move 500,300", 500)
+    cursor_set_motion(mut s, "scout", r#"{"enabled":true}"#)
+    wh_sleep_ms(600)
+    let nb = wh_drop_off((dark.at_x + 200, dark.at_y + 150), WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("hides-on", "it comes back at the right place", [(nb.0, nb.1, WH_DROP_RED, false), (ob.0, ob.1, WH_DROP_RED, true)])
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":500}}"#)
+    let tip = s.press(dark, 100, 100, "scout", 2500)
+    let tb = wh_drop_off(tip, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("hides-rest", "the drop hides after its rest", [(tb.0, tb.1, WH_DROP_DARK, false)])
+    s.check("a cursor that hides has no window", !CursorStage.drawn(), "")
+    dark.close()
+    .Ok(())
+}
+
+priv fn cursor_part_through(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 200, 200, 400, 300, WH_DROP_DARK)?
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":0}}"#)
+    let first = seen_pointer()
+    let tip = s.press(dark, 200, 150, "scout", 1000)
+    let nm = wh_drop_off(tip, WH_DROP_NAME_X, WH_DROP_NAME_Y)
+    let bd = wh_drop_off(tip, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("through-named", "the name shows for a moment after the first arrival", [(nm.0, nm.1, WH_DROP_PILL, false)])
+    wh_sleep_ms(3000)
+    let _ = dark.presses()
+    s.sees("through-before", "the name is gone after a while", [(bd.0, bd.1, WH_DROP_RED, false), (nm.0, nm.1, WH_DROP_DARK, false)])
+    CursorStage.point(bd.0.to_i32(), bd.1.to_i32(), true)
+    wh_sleep_ms(600)
+    let got = dark.presses()
+    let want = (bd.0 - dark.at_x, bd.1 - dark.at_y)
+    s.check("the window gets the press on the drop", got.len() == 1 && got[0] == want, "")
+    s.sees("through-after", "the name shows while the pointer is on the drop", [(nm.0, nm.1, WH_DROP_PILL, false)])
+    CursorStage.point(first.0, first.1, false)
+    dark.close()
+    .Ok(())
+}
+
+priv fn cursor_part_many(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 40, 60, 440, 400, WH_DROP_DARK)?
+    let light = match s.board("Light", 520, 60, 440, 400, WH_DROP_LIGHT) {
+        .Ok(b) => move b,
+        .Err(e) => { dark.close(); return .Err(e) }
+    }
+    for sess in ["scout", "helper", "third"] {
+        cursor_set_motion(mut s, sess, r#"{"motion":{"idle_hide_ms":0}}"#)
+    }
+    let t0 = s.press(dark, 100, 100, "scout", 0)
+    let t1 = s.press(light, 100, 100, "helper", 0)
+    let t2 = s.press(dark, 250, 200, "third", 4000)
+    let check_all: Vec<(i64, i64, u32, bool)> = []
+    for t in [t0, t1, t2] {
+        let b = wh_drop_off(t, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+        check_all.push((b.0, b.1, WH_DROP_RED, false))
+    }
+    for t in [t0, t1, t2] {
+        let n = wh_drop_off(t, WH_DROP_NAME_X, WH_DROP_NAME_Y)
+        check_all.push((n.0, n.1, WH_DROP_PILL, false))
+    }
+    s.sees("many", "three cursors and three names", check_all)
+    let _ = dark.tell("move 60,300", 800)
+    let m0 = wh_drop_off((dark.at_x + 100, dark.at_y + 100), WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    let m2 = wh_drop_off((dark.at_x + 250, dark.at_y + 200), WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("many-moved", "both cursors of a window go along", [(m0.0, m0.1, WH_DROP_RED, false), (m2.0, m2.1, WH_DROP_RED, false)])
+    cursor_set_motion(mut s, "third", r#"{"enabled":false}"#)
+    wh_sleep_ms(400)
+    let t1b = wh_drop_off(t1, WH_DROP_BODY_X, WH_DROP_BODY_Y)
+    s.sees("many-off", "one is off and the others stay", [(m0.0, m0.1, WH_DROP_RED, false), (t1b.0, t1b.1, WH_DROP_RED, false), (m2.0, m2.1, WH_DROP_DARK, false)])
+    dark.close()
+    light.close()
+    .Ok(())
+}
+
+priv fn cursor_part_marks(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let light = s.board("Light", 300, 200, 460, 420, WH_DROP_LIGHT)?
+    cursor_set_motion(mut s, "scout", r#"{"theme":{"theme_id":"blood.drop","reduced_motion":"on"}}"#)
+    for word in ["verbose", "minimal"] {
+        let cfg = Map.new<str, std.json.Value>()
+        cfg.insert("cursor.badges", std.json.Value.Str { value: word.clone() })
+        let _ = s.call("set_config", wh_obj_from_map(cfg))
+        let script = "await drive.call(\"click\", {window_id: ${light.window}, x: 100, y: 100, delivery_mode: \"background\"});"
+        let ag_bg = s.agent.share()
+        let b_pid = light.pid
+        let b_win = light.window
+        let tip = (light.at_x + 100, light.at_y + 100)
+        let seen_hits: u64 = 0
+        let work = cursor_spawn_script_bg(move ag_bg, b_pid, b_win, script, "scout")
+        let end = wh_now_ms() + 1200
+        while wh_now_ms() < end {
+            let shot = s.screen.look("")
+            let p1 = wh_drop_off(tip, 32, 13)
+            let p2 = wh_drop_off(tip, 54, 7)
+            let both = wh_drop_alike(cursor_shot_color(shot, p1.0, p1.1), WH_DROP_RED)
+                && wh_drop_alike(cursor_shot_color(shot, p2.0, p2.1), WH_DROP_PILL)
+            if both && seen_hits == 0 {
+                s.screen.keep(shot, "marks-$word")
+            }
+            if both { seen_hits += 1 }
+        }
+        if move work is .Some(t) { let _ = std.sys.Thread.join(move t) }
+        let desc = if word == "verbose" { "two tiles" } else { "no tile" }
+        s.check("the badge $word has $desc", (seen_hits > 0) == (word == "verbose"), "$seen_hits")
+    }
+    light.close()
+    .Ok(())
+}
+
+priv fn cursor_part_cost(mut s: CursorStage) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let dark = s.board("Dark", 40, 60, 400, 300, WH_DROP_DARK)?
+    let app = match CursorStage.app_pid() { .Ok(p) => p, .Err(e) => { dark.close(); return .Err(e) } }
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":6000}}"#)
+    let _ = s.press(dark, 200, 150, "scout", 1000)
+    let b1 = wh_process_cpu_seconds(app) ?? 0.0
+    wh_sleep_ms(4000)
+    let a1 = wh_process_cpu_seconds(app) ?? 0.0
+    let rests = (a1 - b1) / 4.0 * 100.0
+    let _ = s.press(dark, 100, 150, "scout", 8000)
+    let b2 = wh_process_cpu_seconds(app) ?? 0.0
+    wh_sleep_ms(5000)
+    let a2 = wh_process_cpu_seconds(app) ?? 0.0
+    let gone = (a2 - b2) / 5.0 * 100.0
+    cursor_set_motion(mut s, "scout", r#"{"motion":{"idle_hide_ms":0,"glide_duration_ms":50}}"#)
+    s.drive(dark.pid, dark.window, "for (let i = 0; i < 20; i++) await app.click([100 + i % 200, 100 + i % 100]);", "scout", 0)
+    let first = wh_gui_resources(app) ?? (0u32, 0u32)
+    for _ in 0..4u64 {
+        s.drive(dark.pid, dark.window, "for (let i = 0; i < 50; i++) await app.click([100 + i % 200, 100 + i % 100]);", "scout", 0)
+    }
+    let last = wh_gui_resources(app) ?? (0u32, 0u32)
+    wh_println("      $rests % of a processor at rest, $gone % without a cursor; GDI and USER objects (${first.0}, ${first.1}) and after 200 clicks (${last.0}, ${last.1})")
+    s.check("a cursor at rest costs little", rests < 12.0, "$rests")
+    s.check("a cursor that is gone costs nothing more", gone < 2.5, "$gone")
+    let gdi_diff = last.0.to_i64() - first.0.to_i64()
+    let usr_diff = last.1.to_i64() - first.1.to_i64()
+    s.check("no object stays after a click", gdi_diff < 12 && usr_diff < 12, "delta=($gdi_diff,$usr_diff)")
+    dark.close()
+    .Ok(())
+}
+
+/// CLI entrypoint for `cursor [PART..]`.
+pub fn cursor_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let home = wh_home_dir()
+    let parts: Vec<str> = ["moves", "pictures", "follows", "topmost", "hides", "through", "many", "marks", "cost"]
+    if wh_known(args, parts) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let total_bad: u64 = 0
+    for part in parts {
+        if !args.is_empty() && !args.contains(part) { continue }
+        match cursor_stage_new(home, part) {
+            .Err(e) => {
+                wh_println("FAIL  $part: $e")
+                total_bad += 1
+            }
+            .Ok(s) => {
+                let res: Result<(), str> = match part {
+                    "moves" => cursor_part_moves(mut s),
+                    "pictures" => cursor_part_pictures(mut s),
+                    "follows" => cursor_part_follows(mut s),
+                    "topmost" => cursor_part_topmost(mut s),
+                    "hides" => cursor_part_hides(mut s),
+                    "through" => cursor_part_through(mut s),
+                    "many" => cursor_part_many(mut s),
+                    "marks" => cursor_part_marks(mut s),
+                    "cost" => cursor_part_cost(mut s),
+                    _ => .Err("unknown part $part"),
+                }
+                if res is .Err(e) {
+                    wh_println("FAIL  $part: $e")
+                    total_bad += 1
+                }
+                total_bad += s.bad.len()
+                s.close()
+            }
+        }
+    }
+    wh_println(if total_bad == 0 { "the cursors are right" } else { "the cursors are not right" })
+    if total_bad == 0 { 0 } else { 1 }
+}

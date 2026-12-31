@@ -1,0 +1,634 @@
+/// Finds windows and controls by description, through tool calls only. The words of a target ({role, name, text, nth})
+/// and the order of the search match Cua Driver 0.85 (MIT, Cua AI, Inc.; batch_tools/locate.rs).
+namespace drive
+
+/// Why a lookup did not succeed. `code` is stable. One that `ends` the script is no error that the script can catch.
+/// `asks` names a dialog that is open in the window and waits for an answer.
+pub struct ScriptMiss { pub code: str, pub why: str, pub ends: bool = false, pub way: Option<ScriptWay> = .None, pub asks: str = "" }
+
+/// The way to a cell that a sheet does not show: the box with the address of the chosen cell goes there.
+pub struct ScriptWay { pub window: ScriptWindow, pub token: str, pub cell: str }
+
+/// A miss that another read can turn into a hit. A refused read or an unclear target stays as it is.
+pub fn ScriptMiss.can_change(m: ScriptMiss) -> bool {
+    m.code == "not_found" || m.code == "app_not_found" || m.code == "window_not_found" || m.code == "still_present" || m.code == "unexpected_state" || is_blind(m.code)
+}
+
+/// The codes of a read that may miss controls, so it proves nothing about a control that it does not show.
+priv fn is_blind(code: str) -> bool { code == "read_incomplete" || code == "app_unresponsive" || code == "ax_app_launching" || code == "screen_locked" }
+
+/// Which window: any mix of these. With `app` or `pid` alone, the frontmost window of that app counts first.
+pub struct ScriptPlace { pub pid: Option<i64> = .None, pub window: Option<i64> = .None, pub app: str = "", pub title: str = "" }
+
+pub fn ScriptPlace.of(a: Args) -> ScriptPlace {
+    ScriptPlace { pid: a.int("pid"), window: a.int("window_id"), app: a.text("app").trim(), title: a.text("window").trim() }
+}
+
+pub fn ScriptPlace.is_empty(p: ScriptPlace) -> bool { p.pid.is_none() && p.window.is_none() && p.app.is_empty() && p.title.is_empty() }
+
+pub fn ScriptPlace.words(p: ScriptPlace) -> str {
+    let out: Vec<str> = []
+    if !p.app.is_empty() { out.push("app \"${p.app}\"") }
+    if !p.title.is_empty() { out.push("window \"${p.title}\"") }
+    if p.pid is .Some(n) { out.push("pid $n") }
+    if p.window is .Some(n) { out.push("window_id $n") }
+    std.text.join(out, ", ")
+}
+
+pub struct ScriptWindow { pub pid: i64, pub id: i64, pub app: str, pub title: str, pub visible: bool, pub order: i64 }
+
+pub fn ScriptWindow.words(w: ScriptWindow) -> str {
+    let s = if w.app.is_empty() { "window ${w.id}" } else { "${w.app} window ${w.id}" }
+    if !w.title.is_empty() { s.push(" \"${script_clip(w.title, 60)}\"") }
+    s
+}
+
+pub fn ScriptWindow.json(w: ScriptWindow) -> str {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", w.pid)
+    o.int("window_id", w.id)
+    if w.app.is_empty() { o.none("app") } else { o.put("app", w.app) }
+    if w.title.is_empty() { o.none("title") } else { o.put("title", w.title) }
+    o.end_object()
+    o.done()
+}
+
+/// Which control: a role and a name, or any text that the window shows. A name and a text can be a pattern: `/^Save/`.
+pub struct ScriptWant { pub role: str = "", pub name: str = "", pub text: str = "", pub nth: Option<i64> = .None, pub name_like: Option<ScriptPattern> = .None, pub text_like: Option<ScriptPattern> = .None }
+
+/// A pattern of a script, as JavaScript writes it.
+pub struct ScriptPattern { pub source: str, pub flags: str }
+
+pub fn ScriptPattern.words(p: ScriptPattern) -> str { "/${p.source}/${p.flags}" }
+
+/// Reads `{"pattern":…,"flags":…}`, which the prelude makes of a RegExp.
+priv fn ScriptPattern.of(a: Args, key: str) -> Result<Option<ScriptPattern>, str> {
+    let given = a.part(key)
+    if !given.has("pattern") { return .Ok(.None) }
+    let p = ScriptPattern { source: given.text("pattern"), flags: given.text("flags") }
+    match (try p.ready()) { .Ok(_) => .Ok(.Some(p)), .Err(no) => .Err("the pattern ${p.words()} in `$key` cannot be used: ${no.why}. Give a text") }
+}
+
+priv fn ScriptPattern.ready(p: ScriptPattern) -> regex.Matcher fails { regex.Refused } {
+    let marks = ""
+    for one in ["i", "m", "s"] { if p.flags.contains(one) { marks.push(one) } }
+    regex.Matcher.compile(if marks.is_empty() { p.source.clone() } else { "(?$marks)${p.source}" }, regex.CompileOptions { budget: .Runtime })?
+}
+
+/// What finds a pattern in the texts of a read. It is made once for all rows.
+pub struct ScriptSieve { by: Option<regex.Matcher> }
+
+pub fn script_sieve(p: Option<ScriptPattern>) -> ScriptSieve { ScriptSieve { by: match p { .Some(one) => (try one.ready()).ok(), .None => .None } } }
+
+pub fn ScriptSieve.finds(s: ScriptSieve, text: str) -> bool { match s.by { .Some(m) => m.is_match_bytes_at(text, 0), .None => false } }
+
+pub fn ScriptWant.of(a: Args) -> Result<ScriptWant, str> {
+    let name_like = match ScriptPattern.of(a, if a.has("name") { "name" } else { "label" }) { .Ok(p) => p, .Err(why) => return .Err(why) }
+    let text_like = match ScriptPattern.of(a, "text") { .Ok(p) => p, .Err(why) => return .Err(why) }
+    for key in ["role", "name", "label", "text", "app", "window"] {
+        if a.has(key) && a.text(key).trim().is_empty() && !a.part(key).has("pattern") { return .Err("`$key` must be a text that is not empty") }
+    }
+    if a.has("name") && a.has("label") { return .Err("give `name` or `label`, not both") }
+    let nth = a.int("nth")
+    if a.has("nth") && (nth ?? -1) < 0 { return .Err("`nth` must be a whole number; 0 is the first match") }
+    .Ok(ScriptWant { role: a.text("role").trim(), name: if a.has("name") { a.text("name").trim() } else { a.text("label").trim() }, text: a.text("text").trim(), nth, name_like, text_like })
+}
+
+pub fn ScriptWant.is_empty(w: ScriptWant) -> bool { w.role.is_empty() && w.name.is_empty() && w.text.is_empty() && w.name_like.is_none() && w.text_like.is_none() }
+
+pub fn ScriptWant.words(w: ScriptWant) -> str {
+    let s = if w.role.is_empty() { "element" } else { w.role.clone() }
+    if !w.name.is_empty() { s.push(" \"${w.name}\"") }
+    if w.name_like is .Some(p) { s.push(" ${p.words()}") }
+    if !w.text.is_empty() { s.push(" with text \"${w.text}\"") }
+    if w.text_like is .Some(p) { s.push(" with text ${p.words()}") }
+    if w.nth is .Some(n) { s.push(" (nth $n)") }
+    s
+}
+
+/// One control of a read, or one row that only shows text. `json` is what `app.query` gives to the script.
+pub struct ScriptItem {
+    pub index: Option<i64> = .None
+    pub token: str = ""
+    pub role: str
+    pub label: str = ""
+    pub value: Option<str> = .None
+    pub enabled: Option<bool> = .None
+    pub selected: Option<bool> = .None
+    pub checked: Option<bool> = .None
+    pub has_area: bool = true
+    /// The whole row, in small letters, for a search by text.
+    pub row: str = ""
+    pub json: str = "{}"
+}
+
+pub fn ScriptItem.words(i: ScriptItem) -> str {
+    let s = if i.index is .Some(n) { "[$n] ${i.role}" } else { i.role.clone() }
+    if !i.label.is_empty() { s.push(" \"${script_clip(i.label, 60)}\"") }
+    if i.value is .Some(v) { if v != i.label { s.push(" value=\"${script_clip(v, 60)}\"") } }
+    if i.enabled == .Some(false) { s.push(" disabled") }
+    if i.selected == .Some(true) { s.push(" selected") }
+    s
+}
+
+/// On or off. A checkbox tells it in its value; `selected` there means that a list has it selected.
+priv fn ScriptItem.is_on(i: ScriptItem) -> bool {
+    let said: Option<bool> = match i.value {
+        .Some(v) => match std.text.lower(v.trim()) {
+            "1" | "true" | "on" | "checked" => .Some(true)
+            "0" | "false" | "off" | "unchecked" => .Some(false)
+            _ => .None
+        }
+        .None => .None
+    }
+    let kind = script_role(i.role)
+    let toggle = kind == "checkbox" || kind == "radiobutton" || kind == "switch"
+    if toggle && i.checked.is_some() { return i.checked ?? false }
+    if toggle && said.is_some() { return said ?? false }
+    i.selected ?? i.checked ?? said ?? false
+}
+
+/// Why a read may miss controls: a code, and the reason in words. `more` says that a read with higher limits can show the rest.
+pub struct ScriptBlind { pub code: str = "", pub why: str = "", pub more: bool = false }
+
+priv fn ScriptBlind.of(state: Args) -> ScriptBlind {
+    let lost = state.text("degraded_reason")
+    if !lost.is_empty() {
+        let end = lost.find(": ") ?? 0
+        let code = lost[0..end].clone()
+        return ScriptBlind { code: if is_blind(code) { code } else { "read_incomplete" }, why: if end == 0 { lost.clone() } else { lost[end + 2..].clone() } }
+    }
+    if !state.flag("truncated", false) { return ScriptBlind {} }
+    match state.text("truncation_reason") {
+        "app_unresponsive" | "app_lookup_timeout" => ScriptBlind { code: "app_unresponsive", why: "The app does not answer: it is busy or it hangs." }
+        "timeout" => ScriptBlind { code: "read_incomplete", why: "The time was over before the read had every control.", more: true }
+        "node_budget" => ScriptBlind { code: "read_incomplete", why: "The window has more controls than one read takes.", more: true }
+        _ => ScriptBlind { code: "read_incomplete", why: "Some controls lie deeper than one read goes.", more: true }
+    }
+}
+
+/// One read of one window: controls that a tool can act on, then rows that only show text. A deep read shows only what it searched
+/// for, so `near` has the controls of the read before it. They help to explain a miss and never answer a question.
+pub struct ScriptRead { pub window: ScriptWindow, pub items: Vec<ScriptItem>, pub shown: Vec<ScriptItem>, pub blind: ScriptBlind = ScriptBlind {}, pub near: Vec<ScriptItem> = [], pub asks: str = "" }
+
+pub fn ScriptRead.around(r: ScriptRead) -> Vec<ScriptItem> { if r.near.is_empty() { r.items.clone() } else { r.near.clone() } }
+
+/// What a miss adds when the read may have left the control out.
+priv fn ScriptRead.doubt(r: ScriptRead) -> str { if r.blind.code.is_empty() { "" } else { ". The control can still be there: ${r.blind.why}" } }
+
+pub fn ScriptRead.of(window: ScriptWindow, state: Args) -> ScriptRead {
+    let items: Vec<ScriptItem> = []
+    let shown: Vec<ScriptItem> = []
+    let where_json = "{\"window_id\":${window.id},\"title\":${std.json.encode<str>(window.title)}}"
+    let snapshot = state.text("snapshot_id")
+    for line in state.text("tree_markdown").lines() {
+        let row = line.trim()
+        if !row.starts_with("- ") { continue }
+        let item = script_row(row[2..].clone(), snapshot, where_json)
+        if item.index.is_some() { items.push(move item) } else { shown.push(move item) }
+    }
+    // The records carry frames and states that the text rows leave out, so they win when the tool sends them.
+    let records = state.items("elements")
+    if !records.is_empty() { items = [script_record(a, where_json) for a in records if !a.flag("display_only", false)] }
+    ScriptRead { window: window.clone(), items, shown, blind: ScriptBlind.of(state), asks: open_question(state.text("tree_markdown"), false) }
+}
+
+/// The largest number of rows of a dialog that only asks something. A panel that saves or opens a file has more.
+const QUESTION_ROWS: u64 = 14
+
+/// The text and the buttons of a dialog inside of a window, when it waits for an answer. Empty when there is none, or when the
+/// dialog shows how some work goes on: such a one closes by itself. With `whole`, the window itself is the dialog.
+pub fn open_question(tree: str, whole: bool) -> str {
+    let texts: Vec<str> = []
+    let buttons: Vec<str> = []
+    let level: Option<u64> = .None
+    let rows: u64 = 0
+    for line in tree.lines() {
+        let row = line.trim()
+        if !row.starts_with("- ") { continue }
+        let depth = line.find("- ") ?? 0
+        if level is .Some(top) { if depth <= top { break } }
+        let item = script_row(row[2..].clone(), "", "{}")
+        let role = script_role(item.role)
+        if level.is_none() {
+            if whole || depth > 0 && (role == "sheet" || role == "dialog" || role == "alert") { level = .Some(depth) }
+            continue
+        }
+        rows += 1
+        if rows > QUESTION_ROWS || role.contains("progress") || role.contains("busy") { return "" }
+        let said = if item.label.is_empty() { item.value ?? "" } else { item.label.clone() }
+        if said.is_empty() { continue }
+        if role == "button" { if item.enabled != .Some(false) { buttons.push("\"${script_clip(said, 40)}\"") } } else if role == "statictext" { texts.push(script_clip(said, 160)) }
+    }
+    if buttons.is_empty() { return "" }
+    "${if texts.is_empty() { "a dialog" } else { "\"${std.text.join(texts, " ")}\"" }} with ${if buttons.len() == 1 { "the button" } else { "the buttons" }} ${std.text.join(buttons, ", ")}"
+}
+
+priv fn script_record(a: Args, where_json: str) -> ScriptItem {
+    let o = Out.new()
+    o.object("")
+    for key in ["element_token", "role", "label", "value", "enabled", "selected", "frame"] { if a.has(key) { o.raw(key, a.json(key)) } }
+    o.raw("window", where_json)
+    o.end_object()
+    let frame = a.part("frame")
+    let wide = frame.real("w") ?? frame.real("width") ?? 1.0
+    let high = frame.real("h") ?? frame.real("height") ?? 1.0
+    ScriptItem {
+        index: a.int("element_index")
+        token: a.text("element_token")
+        role: a.text("role")
+        label: a.text("label").trim()
+        value: if a.has("value") { .Some(a.text("value")) } else { .None }
+        enabled: script_flag(a, "enabled")
+        selected: script_flag(a, "selected")
+        checked: script_flag(a, "checked")
+        has_area: wide > 0.0 && high > 0.0
+        json: o.done()
+    }
+}
+
+priv fn script_flag(a: Args, key: str) -> Option<bool> { if a.has(key) { .Some(a.flag(key, false)) } else { .None } }
+
+/// Reads one line of the tree: `[3] AXButton "Save" = "1" (label) [enabled=false]`. The index is missing in a row that only shows text.
+priv fn script_row(row: str, snapshot: str, where_json: str) -> ScriptItem {
+    let rest = row.clone()
+    let index: Option<i64> = .None
+    if rest.starts_with("[") {
+        if (try rest.find("]")).ok() is .Some(end) {
+            index = (try std.num.parse_i64(rest[1..end])).ok()
+            if index.is_some() { rest = rest[end + 1..].trim() }
+        }
+    }
+    let role_end = rest.find(" ") ?? rest.len()
+    let role = rest[0..role_end].clone()
+    let after = rest[role_end..].trim()
+    let label = script_quoted(after)
+    let tail = if label is .Some(l) { after[l.len() + 2..].trim() } else { after.clone() }
+    let value: Option<str> = if tail.starts_with("= ") { script_quoted(tail[2..]) } else { .None }
+    if label.is_none() || (label ?? "").is_empty() {
+        // `(label)` stands before the last group in square brackets, or at the end.
+        let named = if tail.ends_with("]") { tail[0..script_last(tail, " [") ?? 0].trim() } else { tail.clone() }
+        if named.ends_with(")") { if script_last(named, "(") is .Some(open) { label = .Some(named[open + 1..named.len() - 1].clone()) } }
+    }
+    let token = if index is .Some(n) { "$snapshot:$n" } else { "" }
+    let o = Out.new()
+    o.object("")
+    if index.is_some() { o.put("element_token", token) }
+    o.put("role", role)
+    if label is .Some(l) { o.put("label", l) } else { o.none("label") }
+    if value is .Some(v) { o.put("value", v) } else { o.none("value") }
+    if index.is_none() {
+        o.put("text", row)
+        o.flag("display_only", true)
+    }
+    o.raw("window", where_json)
+    o.end_object()
+    ScriptItem {
+        index, token, role, label: label ?? "", value, row: script_fold(row), json: o.done()
+        enabled: if tail.contains("enabled=false") { .Some(false) } else { .None }
+    }
+}
+
+/// The text between the quote at the start and the next quote.
+priv fn script_quoted(s: str) -> Option<str> {
+    if !s.starts_with("\"") { return .None }
+    match (try s.find_from("\"", 1)).ok() { .Some(end) => .Some(s[1..end].clone()), .None => .None }
+}
+
+priv fn script_last(s: str, part: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < s.len() {
+        let at = s.find_from(part, from) ?? s.len()
+        if at < s.len() { found = .Some(at) }
+        from = at + 1
+    }
+    found
+}
+
+/// The controls that match. An exact name wins over a name that holds the word, and both over the choice of a pop-up button. A
+/// control with a size wins over one without.
+pub fn ScriptRead.matches(r: ScriptRead, want: ScriptWant) -> Vec<ScriptItem> {
+    let name = script_fold(want.name)
+    let exact: Vec<ScriptItem> = []
+    let near: Vec<ScriptItem> = []
+    let sieve = script_sieve(want.name_like)
+    for i in r.items {
+        if !want.role.is_empty() && script_role(want.role) != script_role(i.role) { continue }
+        if want.name_like.is_some() {
+            if sieve.finds(i.label) || (script_role(i.role) == "popupbutton" && sieve.finds(i.value ?? "")) { exact.push(i.clone()) }
+            continue
+        }
+        let label = script_fold(i.label)
+        if name.is_empty() || label == name { exact.push(i.clone()) } else if script_has_word(label, name) { near.push(i.clone()) }
+    }
+    let named = if exact.is_empty() { near } else { exact }
+    // A pop-up button shows its choice, and that is the name that a person reads on it.
+    if named.is_empty() && !name.is_empty() {
+        named = [i.clone() for i in r.items if script_role(i.role) == "popupbutton" && script_fold(i.value ?? "") == name && (want.role.is_empty() || script_role(want.role) == "popupbutton")]
+    }
+    if !named.any({ i => i.has_area }) { return named }
+    named.filter { i => i.has_area }
+}
+
+/// The rows that only show text and match. A tool cannot act on them.
+pub fn ScriptRead.texts(r: ScriptRead, want: ScriptWant) -> Vec<ScriptItem> {
+    let out: Vec<ScriptItem> = []
+    if want.is_empty() { return out }
+    let name = script_fold(want.name)
+    let text = script_fold(want.text)
+    let (names, texts) = (script_sieve(want.name_like), script_sieve(want.text_like))
+    for i in r.shown {
+        if !want.role.is_empty() && script_role(want.role) != script_role(i.role) { continue }
+        if want.name_like.is_some() && !names.finds(i.label) && !names.finds(i.value ?? "") { continue }
+        if want.text_like.is_some() && !texts.finds(i.label) && !texts.finds(i.value ?? "") { continue }
+        if !name.is_empty() && !script_has_word(i.row, name) { continue }
+        if !text.is_empty() && !i.row.contains(text) { continue }
+        out.push(i.clone())
+    }
+    out
+}
+
+/// The next step for a text without an action. A window without a picture gets another one (`script_dark`).
+pub const SCRIPT_BY_PLACE: str = "Click its position [x, y] from the screenshot"
+
+/// The same miss for a window of which the desktop gives no picture. A position from a screenshot is no next step there, so the miss
+/// says what the read of the window says: why there is no picture, and what works on this desktop.
+pub fn script_dark(m: ScriptMiss, state: Args) -> ScriptMiss {
+    let why = state.part("screenshot_error").text("message")
+    if why.is_empty() || !m.why.ends_with(SCRIPT_BY_PLACE) { return m.clone() }
+    ScriptMiss { why: "${m.why[0..m.why.len() - SCRIPT_BY_PLACE.len()]}Its position is no way either. Hint: ${flat_text(why)}", ..m.clone() }
+}
+
+/// The one control that an action means, or why there is none. `tool` breaks a tie between controls with the same name.
+pub fn ScriptRead.pick(r: ScriptRead, want: ScriptWant, tool: str) -> Result<ScriptItem, ScriptMiss> {
+    let found = r.matches(want)
+    if want.nth is .Some(n) {
+        if n.to_u64() >= found.len() { return .Err(ScriptMiss { code: "not_found", why: "nth $n asked, but there are ${found.len()} of ${ScriptWant { nth: .None, ..want.clone() }.words()} in ${r.window.words()}${r.doubt()}" }) }
+        return script_usable(found[n.to_u64()], r.window)
+    }
+    found = script_narrow(move found, want, tool)
+    if found.len() == 1 && !r.blind.code.is_empty() {
+        return .Err(ScriptMiss { code: "ambiguous", why: "${found[0].words()} matches ${want.words()} in ${r.window.words()}, but another one can be there too: ${r.blind.why} Add nth 0 to take this one" })
+    }
+    if found.len() == 1 { return script_usable(found[0], r.window) }
+    if found.len() > 1 {
+        let list: Vec<str> = []
+        for i in 0..found.len() { if i < 5 { list.push("nth $i: ${found[i].words()}") } }
+        return .Err(ScriptMiss { code: "ambiguous", why: "${found.len()} elements match ${want.words()} in ${r.window.words()}; add `nth` or a more exact name: ${std.text.join(list, "; ")}" })
+    }
+    let shown = r.texts(want)
+    if !shown.is_empty() {
+        return .Err(ScriptMiss { code: "not_addressable", why: "${want.words()} is in ${r.window.words()} as `${script_clip(shown[0].row, 80)}`, but ${system_name()} gives it no actions, so a name or a token cannot reach it. $SCRIPT_BY_PLACE" })
+    }
+    let way = r.way_to_cell(want)
+    let hint = match way { .Some(w) => ". A sheet lists only the cells in view: go there first with app.setValue({role: 'combobox'}, '${w.cell}')", .None => "" }
+    .Err(ScriptMiss { code: "not_found", why: "no ${want.words()} in ${r.window.words()}${r.nearest(want)}$hint${r.doubt()}", way, asks: r.asks.clone() })
+}
+
+priv fn script_usable(i: ScriptItem, w: ScriptWindow) -> Result<ScriptItem, ScriptMiss> {
+    if i.token.is_empty() { return .Err(ScriptMiss { code: "not_addressable", why: "${i.words()} in ${w.words()} has no element_token" }) }
+    .Ok(i.clone())
+}
+
+/// Keeps the controls that the caller most likely means: first the exact role, then, without a role, the ones that the tool can use.
+priv fn script_narrow(move found: Vec<ScriptItem>, want: ScriptWant, tool: str) -> Vec<ScriptItem> {
+    if found.len() < 2 { return found }
+    let kept: Vec<ScriptItem> = []
+    let types = tool == "set_value" || tool == "type_text"
+    for i in found {
+        let kind = script_role(i.role)
+        let good = if !want.role.is_empty() {
+            bare_role(want.role) == bare_role(i.role)
+        } else if types {
+            kind == "textfield" || kind == "popupbutton" || kind == "checkbox" || kind == "slider"
+        } else {
+            kind != "statictext" && kind != "image" && kind != "group"
+        }
+        if good { kept.push(i.clone()) }
+    }
+    if kept.is_empty() { found } else { kept }
+}
+
+/// The way to a cell that a sheet of LibreOffice does not show.
+priv fn ScriptRead.way_to_cell(r: ScriptRead, want: ScriptWant) -> Option<ScriptWay> {
+    if !(std.os.target() is .MacOs) { return .None }
+    let cell = cell_address(want.name) ?? return .None
+    // A paper size such as A4 looks like an address too, so a cell must be there beside the box.
+    let around = r.around()
+    if !around.any({ i => bare_role(i.role) == "textfield" && cell_address(i.label).is_some() }) { return .None }
+    for i in around { if bare_role(i.role) == "combobox" && cell_address(i.label).is_some() { return .Some(ScriptWay { window: r.window.clone(), token: i.token.clone(), cell }) } }
+    .None
+}
+
+/// The first texts and values of a window, for a caller that looked for a text which is not there.
+priv fn ScriptRead.shows(r: ScriptRead) -> str {
+    let out: Vec<str> = []
+    for i in r.shown { if out.len() < 6 { let said = i.value ?? i.label; if !said.is_empty() { out.push("\"${script_clip(said, 60)}\"") } } }
+    if out.is_empty() { "" } else { "; it shows ${std.text.join(out, ", ")}" }
+}
+
+/// The controls that the caller may have meant: the ones that share the most words with the name.
+priv fn ScriptRead.nearest(r: ScriptRead, want: ScriptWant) -> str {
+    let around = r.around()
+    if around.is_empty() { return "; the window has no readable elements" }
+    let words = script_words(want.name)
+    let ranked: Vec<(u64, str)> = []
+    for i in around {
+        if i.label.is_empty() { continue }
+        let shared: u64 = 0
+        let label = script_words(i.label)
+        for w in words { if label.contains(w) { shared += 1 } }
+        let same_role = !want.role.is_empty() && script_role(want.role) == script_role(i.role)
+        if shared > 0 || same_role { ranked.push((shared * 2 + if same_role { 1 } else { 0 }, i.words())) }
+    }
+    if around.all({ i => match bare_role(i.role) { "window" | "menubar" | "menubaritem" => true, "button" => i.label.is_empty() || i.label.ends_with(" window"), _ => false } }) {
+        return ". This window tells ${system_name()} none of its controls: take its picture with app.getState(), and click a place in it with app.click([x, y])"
+    }
+    if ranked.is_empty() { return if want.name.is_empty() && want.role.is_empty() { r.shows() } else { "" } }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    let names: Vec<str> = []
+    for one in ranked { if names.len() < 5 { names.push(one.1.clone()) } }
+    "; nearest: ${std.text.join(names, "; ")}"
+}
+
+/// A condition to wait for.
+pub struct ScriptCheck { pub want: ScriptWant, pub gone: bool, pub value: Option<str>, pub holds: Option<str>, pub enabled: Option<bool>, pub selected: Option<bool> }
+
+pub fn ScriptCheck.of(a: Args) -> Result<ScriptCheck, str> {
+    let want = match ScriptWant.of(a) { .Ok(w) => w, .Err(why) => return .Err(why) }
+    if want.is_empty() { return .Err("a check needs `role`, `name` or `text` to say which element") }
+    for key in ["gone", "enabled", "selected"] { if a.has(key) && !(a.value.get_view(key) is .Some(v) && v.is_bool()) { return .Err("`$key` must be true or false") } }
+    let c = ScriptCheck {
+        want, gone: a.flag("gone", false)
+        value: if a.has("value") { .Some(a.text("value")) } else { .None }
+        holds: if a.has("value_contains") { .Some(a.text("value_contains")) } else { .None }
+        enabled: script_flag(a, "enabled"), selected: script_flag(a, "selected")
+    }
+    if c.gone && c.has_state() { return .Err("`gone:true` cannot be combined with value, enabled or selected") }
+    if c.has_state() && c.want.role.is_empty() && c.want.name.is_empty() && c.want.name_like.is_none() { return .Err("value, enabled and selected need `role` or `name`; `text` alone checks only that the text is shown") }
+    .Ok(c)
+}
+
+pub fn ScriptCheck.has_state(c: ScriptCheck) -> bool { c.value.is_some() || c.holds.is_some() || c.enabled.is_some() || c.selected.is_some() }
+
+pub fn ScriptCheck.words(c: ScriptCheck) -> str {
+    let s = c.want.words()
+    s.push(if c.gone { " is gone" } else { " is shown" })
+    if c.value is .Some(v) { s.push(", value \"$v\"") }
+    if c.holds is .Some(v) { s.push(", value contains \"$v\"") }
+    if c.enabled is .Some(v) { s.push(if v { ", enabled" } else { ", disabled" }) }
+    if c.selected is .Some(v) { s.push(if v { ", selected" } else { ", not selected" }) }
+    s
+}
+
+/// What the read shows for the condition, or why it does not hold.
+pub fn ScriptCheck.holds_in(c: ScriptCheck, r: ScriptRead) -> Result<str, ScriptMiss> {
+    let any = ScriptWant { nth: .None, ..c.want.clone() }
+    let text = script_fold(c.want.text)
+    let found: Vec<ScriptItem> = []
+    let by_name = !any.role.is_empty() || !any.name.is_empty() || any.name_like.is_some()
+    let sieve = script_sieve(any.text_like)
+    for i in if by_name { r.matches(any) } else { r.items.clone() } {
+        // A text also counts inside a control: its label, its value or its row.
+        if any.text_like.is_some() { if sieve.finds(i.label) || sieve.finds(i.value ?? "") { found.push(i.clone()) }; continue }
+        if text.is_empty() || script_fold(i.label).contains(text) || script_fold(i.value ?? "").contains(text) || i.row.contains(text) { found.push(i.clone()) }
+    }
+    let shown = r.texts(any)
+    let first = if !found.is_empty() { found[0].words() } else if !shown.is_empty() { script_clip(shown[0].row, 120) } else { "" }
+    if c.gone {
+        if first.is_empty() { return if r.blind.code.is_empty() { .Ok("") } else { .Err(ScriptMiss { code: r.blind.code.clone(), why: "nobody can say that ${c.want.words()} is gone from ${r.window.words()}: ${r.blind.why}" }) } }
+        return .Err(ScriptMiss { code: "still_present", why: "${c.want.words()} is still shown in ${r.window.words()}: $first" })
+    }
+    if first.is_empty() { return .Err(ScriptMiss { code: "not_found", why: "no ${c.want.words()} in ${r.window.words()}${r.nearest(c.want)}${r.doubt()}", asks: r.asks.clone() }) }
+    if !c.has_state() {
+        if c.want.nth is .Some(n) { if n.to_u64() >= found.len() + shown.len() { return .Err(ScriptMiss { code: "not_found", why: "no ${c.want.words()} in ${r.window.words()}${r.doubt()}" }) } }
+        return .Ok(first)
+    }
+    let list: Vec<str> = []
+    for n in 0..found.len() {
+        if c.want.nth is .Some(only) { if only.to_u64() != n { continue } }
+        if c.state_holds(found[n]) { return .Ok(found[n].words()) }
+        if list.len() < 5 { list.push(found[n].words()) }
+    }
+    .Err(ScriptMiss { code: "unexpected_state", why: "${c.words()} expected in ${r.window.words()}, found ${if list.is_empty() { "no control that matches" } else { std.text.join(list, "; ") }}", asks: r.asks.clone() })
+}
+
+priv fn ScriptCheck.state_holds(c: ScriptCheck, i: ScriptItem) -> bool {
+    let value = i.value ?? ""
+    if c.value is .Some(v) { if value.trim() != v.trim() { return false } }
+    if c.holds is .Some(v) { if !script_fold(value).contains(script_fold(v)) { return false } }
+    if c.enabled is .Some(v) { if (i.enabled ?? true) != v { return false } }
+    if c.selected is .Some(v) { if i.is_on() != v { return false } }
+    true
+}
+
+/// The windows of a `list_windows` result that match, best first: windows on the screen, then the topmost one.
+pub fn script_windows(listed: Args, place: ScriptPlace, pids: Vec<i64>) -> Vec<ScriptWindow> fails { ScriptMiss } {
+    let all: Vec<ScriptWindow> = []
+    let apps: Vec<str> = []
+    for a in listed.items("windows") {
+        let w = ScriptWindow {
+            pid: a.int("pid") ?? 0, id: a.int("window_id") ?? 0, app: a.text("app_name"), title: a.text("title")
+            visible: a.flag("is_on_screen", true), order: a.int("z_index") ?? std.i64.MIN
+        }
+        if !w.app.is_empty() && !apps.contains(w.app) { apps.push(w.app.clone()) }
+        all.push(w)
+    }
+    let found: Vec<ScriptWindow> = []
+    let titles: Vec<str> = []
+    let app_seen = false
+    let by_name = false
+    for w in all { if script_fold(w.app).contains(script_fold(place.app)) { by_name = true } }
+    for w in all {
+        if !place.app.is_empty() && !(if by_name { script_fold(w.app).contains(script_fold(place.app)) } else { pids.contains(w.pid) }) { continue }
+        app_seen = true
+        if place.pid is .Some(p) { if w.pid != p { continue } }
+        if place.window is .Some(id) { if w.id != id { continue } }
+        titles.push("\"${script_clip(w.title, 40)}\"")
+        if !place.title.is_empty() && !script_fold(w.title).contains(script_fold(place.title)) { continue }
+        found.push(w.clone())
+    }
+    if !found.is_empty() {
+        found.sort_by { a, b => if a.visible != b.visible { if a.visible { Ordering.Less } else { Ordering.Greater } } else { b.order.cmp(a.order) } }
+        return found
+    }
+    if !place.app.is_empty() && !app_seen {
+        apps.sort()
+        fail ScriptMiss { code: "app_not_found", why: "no window of app \"${place.app}\" (apps with windows: ${if apps.is_empty() { "none" } else { std.text.join(apps, ", ") }})" }
+    }
+    let hint = if place.title.is_empty() || titles.is_empty() { "" } else { " (titles: ${std.text.join(titles, ", ")})" }
+    fail ScriptMiss { code: "window_not_found", why: "no window for ${place.words()}$hint" }
+}
+
+/// The process ids of a `list_apps` result whose name or bundle id is `app`.
+pub fn script_pids(listed: Args, app: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for a in listed.items("apps") {
+        let pid = a.int("pid") ?? 0
+        if pid > 0 && (script_fold(a.text("bundle_id")) == script_fold(app) || script_fold(a.text("name")).contains(script_fold(app))) { out.push(pid) }
+    }
+    out
+}
+
+pub fn script_fold(s: str) -> str { std.text.lower(s.trim()) }
+
+/// The text on one line with at most `most` characters.
+pub fn script_clip(s: str, most: u64) -> str {
+    let flat = with_breaks(s, " ")
+    let n: u64 = 0
+    let out = ""
+    for c in flat.chars() {
+        if n == most { return "$out…" }
+        out.push_char(c)
+        n += 1
+    }
+    flat
+}
+
+/// Whether `part` is in `s` from the start of a word, so that "ok" is in "Ok, continue" but not in "Bookmark".
+priv fn script_has_word(s: str, part: str) -> bool {
+    if part.is_empty() { return false }
+    let before: std.text.Char = ' '
+    let at: u64 = 0
+    while at + part.len() <= s.len() {
+        if s[at..].starts_with(part) && !std.text.is_alphanumeric(before) { return true }
+        let c = std.text.decode_char(s, at)
+        before = c.c
+        at += c.len
+    }
+    false
+}
+
+/// The words of a text that have two letters or more, in small letters.
+priv fn script_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in "${script_fold(s)} ".chars() {
+        if std.text.is_alphanumeric(c) { word.push_char(c); continue }
+        if word.len() > 1 { out.push(word.clone()) }
+        word = ""
+    }
+    out
+}
+
+/// One name for each kind of control, over the words of macOS, Windows, Linux and the web.
+pub fn script_role(role: str) -> str {
+    let s = bare_role(role)
+    match s {
+        "button" | "pushbutton" | "togglebutton" => "button"
+        "textfield" | "textarea" | "textbox" | "edit" | "entry" | "input" | "searchfield" | "securetextfield" | "passwordtext" | "text" => "textfield"
+        "statictext" | "label" | "static" => "statictext"
+        "link" | "hyperlink" => "link"
+        "checkbox" | "checkbutton" | "check" => "checkbox"
+        "radiobutton" | "radio" => "radiobutton"
+        "popupbutton" | "combobox" | "menubutton" | "dropdown" | "select" => "popupbutton"
+        "menuitem" | "menuitemcheckbox" | "menuitemradio" => "menuitem"
+        "pagetab" | "tabitem" | "tab" => "tab"
+        "image" | "img" | "icon" => "image"
+        "row" | "listitem" | "tablerow" | "outlinerow" => "row"
+        "cell" | "tablecell" | "gridcell" => "cell"
+        _ => s
+    }
+}

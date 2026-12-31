@@ -1,0 +1,460 @@
+/// Port of tests/windows/guest/dense.py: proves the driver on a 150% DPI display across
+/// DPI-aware (`donor`) and DPI-unaware (`donor-old`) apps.
+namespace win_harness
+
+const WH_DENSE_PERCENT: i32 = 150
+
+priv linear struct DenseWork {
+    home: str,
+    ratio: f64,
+    scene: WhScene,
+    agent: WhAgent,
+    donor_pid: u64,
+    donor_win: u64,
+}
+
+priv fn dense_work_new(home: str, kind: str, page: str) -> Result<DenseWork, str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let scene = wh_scene_new(home, wh_empty_obj(), Map.new<str, std.json.Value>())?
+    let open_doc = std.json.Value.parse(
+        "{\"apps\":[{\"name\":\"Donor\",\"app\":\"$kind\",\"at\":[150,90],\"size\":[900,660],\"page\":\"$page\"},{\"name\":\"Cover\",\"app\":\"cover\",\"at\":[1300,700],\"size\":[400,300]}]}",
+    ) catch { std.json.Bad { .. } => wh_empty_obj() }
+    if scene.open(open_doc) is .Err(e) { scene.close(); return .Err(e) }
+    let agent = match scene.new_agent("Blood Drive", true) {
+        .Ok(a) => move a,
+        .Err(e) => { scene.close(); return .Err(e) }
+    }
+    let pid = match scene.names.lookup("Donor.pid") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    let win = match scene.names.lookup("Donor.window") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+    .Ok(DenseWork {
+        home: home.clone(),
+        ratio: if kind == "donor" { 1.0 } else { WH_DENSE_PERCENT.to_f64() / 100.0 },
+        scene: move scene,
+        agent: move agent,
+        donor_pid: pid,
+        donor_win: win,
+    })
+}
+
+priv fn DenseWork.app_args(w: DenseWork) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("pid", std.json.Value.from_u64(w.donor_pid))
+    m.insert("window_id", std.json.Value.from_u64(w.donor_win))
+    m
+}
+
+priv fn DenseWork.call(w: DenseWork, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let reply = w.agent.call_tool(tool, args)?
+    if wh_json_bool(reply, "isError", false) {
+        let txt = wh_py_str(wh_reach(reply, "content.0.text"))
+        return .Err("$tool failed: $txt")
+    }
+    .Ok(reply)
+}
+
+priv fn DenseWork.look(w: DenseWork, tool: str, extra: Map<str, std.json.Value>) -> Result<(std.json.Value, image.Image), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let m = if tool == "get_desktop_state" { Map.new<str, std.json.Value>() } else { w.app_args() }
+    for k in extra.keys_view() {
+        if extra.lookup(k) is .Some(v) { m.insert(k.clone(), v) }
+    }
+    let reply = w.call(tool, wh_obj_from_map(m))?
+    let .Some(img) = wh_decode_reply_image(reply) else { return .Err("$tool returned no image") }
+    .Ok((wh_told(reply), img))
+}
+
+priv fn DenseWork.news(w: DenseWork, event: str, since: u64) -> Result<Vec<std.json.Value>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let d = wh_now_ms() + 5_000
+    while wh_now_ms() < d {
+        let all = w.scene.lines()
+        let out: Vec<std.json.Value> = []
+        if since < all.len() {
+            for i in since..all.len() {
+                if wh_json_str(all[i], "app") == "Donor" && wh_json_str(all[i], "event") == event {
+                    out.push(all[i].clone())
+                }
+            }
+        }
+        if !out.is_empty() { return .Ok(out) }
+        wh_sleep_ms(30)
+    }
+    .Err("no $event in 5 s")
+}
+
+priv fn DenseWork.hits(w: DenseWork, line: std.json.Value, x: i64, y: i64, off: f64) -> Result<(), str> needs { WinApi } {
+    let (left, top, _, _) = seen_frame_of(w.donor_win)
+    let wx = (left.to_f64() + x.to_f64()) / w.ratio
+    let wy = (top.to_f64() + y.to_f64()) / w.ratio
+    let sx = wh_json_f64(line, "screen_x", -9999.0)
+    let sy = wh_json_f64(line, "screen_y", -9999.0)
+    if std.f64.abs(sx - wx) >= off || std.f64.abs(sy - wy) >= off {
+        return .Err("hit ($sx,$sy), wanted ($wx,$wy)")
+    }
+    .Ok(())
+}
+
+priv fn DenseWork.close(move w: DenseWork) needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    let DenseWork { agent, scene, .. } = move w
+    agent.close()
+    scene.close()
+}
+
+priv fn dense_img_rgb(img: image.Image, x: i64, y: i64) -> (i64, i64, i64) {
+    let off = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+    (img.pixels[off].to_i64(), img.pixels[off + 1].to_i64(), img.pixels[off + 2].to_i64())
+}
+
+/// Finds the bounding box of the pink canvas (`rgb(255, 204, 204)`).
+priv fn dense_pink(img: image.Image) -> Result<(i64, i64, i64, i64), str> {
+    let count: u64 = 0
+    let min_x: i64 = img.w.to_i64()
+    let min_y: i64 = img.h.to_i64()
+    let max_x: i64 = 0
+    let max_y: i64 = 0
+    let y: i64 = 0
+    while y < img.h.to_i64() {
+        let x: i64 = 0
+        while x < img.w.to_i64() {
+            let (r, g, b) = dense_img_rgb(img, x, y)
+            if wh_abs_i64(r - 255) < 6 && wh_abs_i64(g - 204) < 6 && wh_abs_i64(b - 204) < 6 {
+                count += 1
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            x += 4
+        }
+        y += 4
+    }
+    if count <= 500 { return .Err("only $count pink pixels found") }
+    .Ok((min_x, min_y, max_x, max_y))
+}
+
+priv fn dense_part_sees(w: DenseWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let extra = Map.new<str, std.json.Value>()
+    extra.insert("include_accessibility_tree", std.json.Value.Bool { value: false })
+    let (_, picture) = w.look("get_window_state", extra)?
+    let (raw, wide, high) = seen_screen(.None)
+    let (left, top, w_wide, w_high) = seen_frame_of(w.donor_win)
+    if picture.w.to_i32() != w_wide || picture.h.to_i32() != w_high {
+        return .Err("picture size (${picture.w}x${picture.h}) != frame (${w_wide}x${w_high})")
+    }
+    let scr = WhBitmap.from_bgra(move raw, wide, high)
+    let total: u64 = 0
+    let good: u64 = 0
+    let y: i64 = 20
+    while y < w_high.to_i64() - 20 {
+        let x: i64 = 20
+        while x < w_wide.to_i64() - 20 {
+            total += 1
+            let (pr, pg, pb) = dense_img_rgb(picture, x, y)
+            let sp = scr.at(left.to_i64() + x, top.to_i64() + y)
+            if wh_abs_i64(pr - sp.r) < 40 && wh_abs_i64(pg - sp.g) < 40 && wh_abs_i64(pb - sp.b) < 40 {
+                good += 1
+            }
+            x += 5
+        }
+        y += 5
+    }
+    let frac = if total > 0 { good.to_f64() / total.to_f64() } else { 0.0 }
+    if frac <= 0.97 { return .Err("only $frac of the picture is that of the screen") }
+    let d_extra = Map.new<str, std.json.Value>()
+    d_extra.insert("max_image_dimension", std.json.Value.from_i64(0))
+    let (_, desktop) = w.look("get_desktop_state", d_extra)?
+    if desktop.w != wide || desktop.h != high {
+        return .Err("desktop size (${desktop.w}x${desktop.h}) != screen (${wide}x${high})")
+    }
+    .Ok(())
+}
+
+priv fn dense_part_clicks(w: DenseWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (_, picture) = w.look("get_window_state", Map.new<str, std.json.Value>())?
+    let (left, top, right, low) = dense_pink(picture)?
+    let x = (left + right) / 2
+    let y = (top + low) / 2
+    for fg in [false, true] {
+        let mark = w.scene.lines().len()
+        let m = w.app_args()
+        m.insert("x", std.json.Value.from_i64(x))
+        m.insert("y", std.json.Value.from_i64(y))
+        if fg { m.insert("delivery_mode", std.json.Value.Str { value: "foreground" }) }
+        let _ = w.call("click", wh_obj_from_map(m))?
+        let evs = w.news("down", mark)?
+        w.hits(evs[0], x, y, 2.5)?
+        let _ = w.look("get_window_state", Map.new<str, std.json.Value>())?
+    }
+    let mark2 = w.scene.lines().len()
+    let reg_args = w.app_args()
+    reg_args.insert("include_accessibility_tree", std.json.Value.Bool { value: false })
+    reg_args.insert("region", wh_parse_json_or_empty("{\"x\":${x - 40},\"y\":${y - 30},\"width\":80,\"height\":60}"))
+    reg_args.insert("coordinate_space", wh_parse_json_or_empty("{\"width\":${picture.w},\"height\":${picture.h}}"))
+    let _ = w.call("get_window_state", wh_obj_from_map(reg_args))?
+    let c2 = w.app_args()
+    c2.insert("x", std.json.Value.from_i64(10))
+    c2.insert("y", std.json.Value.from_i64(10))
+    let _ = w.call("click", wh_obj_from_map(c2))?
+    w.hits(w.news("down", mark2)?[0], x - 40 + 10, y - 30 + 10, 2.5)?
+    let _ = w.look("get_window_state", Map.new<str, std.json.Value>())?
+
+    let mark3 = w.scene.lines().len()
+    let dr = w.app_args()
+    dr.insert("from_x", std.json.Value.from_i64(x - 60))
+    dr.insert("from_y", std.json.Value.from_i64(y))
+    dr.insert("to_x", std.json.Value.from_i64(x + 60))
+    dr.insert("to_y", std.json.Value.from_i64(y + 30))
+    let _ = w.call("drag", wh_obj_from_map(dr))?
+    w.hits(w.news("down", mark3)?[0], x - 60, y, 2.5)?
+    w.hits(w.news("up", mark3)?[0], x + 60, y + 30, 2.5)?
+
+    let d_extra = Map.new<str, std.json.Value>()
+    d_extra.insert("max_image_dimension", std.json.Value.from_i64(0))
+    let _ = w.look("get_desktop_state", d_extra)?
+    let (a, b, _, _) = seen_frame_of(w.donor_win)
+    seen_bring(w.donor_win)
+    let mark4 = w.scene.lines().len()
+    let dc = Map.new<str, std.json.Value>()
+    dc.insert("scope", std.json.Value.Str { value: "desktop" })
+    dc.insert("x", std.json.Value.from_i64(a.to_i64() + x))
+    dc.insert("y", std.json.Value.from_i64(b.to_i64() + y))
+    dc.insert("delivery_mode", std.json.Value.Str { value: "foreground" })
+    let _ = w.call("click", wh_obj_from_map(dc))?
+    w.hits(w.news("down", mark4)?[0], x, y, 2.5)
+}
+
+priv fn dense_part_controls(w: DenseWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (said, _) = w.look("get_window_state", Map.new<str, std.json.Value>())?
+    let tree = wh_json_str(said, "tree_markdown")
+    let snap = wh_json_str(said, "snapshot_id")
+    let row_id = ""
+    for line in tree.split("\n") {
+        if line.contains("Edit \"Full name\"") {
+            if (try line.find("[")) is .Ok(lb) {
+                if (try line.find_from("]", lb)) is .Ok(rb) {
+                    row_id = line[lb + 1..rb].clone()
+                    break
+                }
+            }
+        }
+    }
+    if row_id.is_empty() { return .Err("no Edit Full name in tree") }
+    let mark = w.scene.lines().len()
+    let args = Map.new<str, std.json.Value>()
+    args.insert("element_token", std.json.Value.Str { value: "$snap:$row_id" })
+    args.insert("text", std.json.Value.Str { value: "Ana" })
+    let _ = w.call("type_text", wh_obj_from_map(args))?
+    let d = wh_now_ms() + 5_000
+    while wh_now_ms() < d {
+        let lines = w.scene.lines()
+        if mark < lines.len() {
+            for i in mark..lines.len() {
+                if wh_json_str(lines[i], "value") == "Ana" { return .Ok(()) }
+            }
+        }
+        wh_sleep_ms(30)
+    }
+    .Err("no text Ana in 5 s")
+}
+
+priv fn dense_part_frames(w: DenseWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let m = w.app_args()
+    m.insert("x", std.json.Value.from_i64(300))
+    m.insert("y", std.json.Value.from_i64(200))
+    m.insert("width", std.json.Value.from_i64(720))
+    m.insert("height", std.json.Value.from_i64(600))
+    let _ = w.call("set_window_frame", wh_obj_from_map(m))?
+    wh_sleep_ms(500)
+    let (x, y, wi, hi) = seen_frame_of(w.donor_win)
+    if wh_abs_i64(x.to_i64() - 300) > 2 || wh_abs_i64(y.to_i64() - 200) > 2 || wh_abs_i64(wi.to_i64() - 720) > 2 || wh_abs_i64(hi.to_i64() - 600) > 2 {
+        return .Err("frame is ($x,$y,$wi,$hi), wanted (300,200,720,600)")
+    }
+    .Ok(())
+}
+
+priv fn dense_part_drop(w: DenseWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let size_hi = (0i64, 0i64)
+    let size_lo = (0i64, 0i64)
+    for pct in [WH_DENSE_PERCENT, 100i32] {
+        density_set_percent(pct)?
+        let (_, picture) = w.look("get_window_state", Map.new<str, std.json.Value>())?
+        let (left, top, right, low) = dense_pink(picture)?
+        let x = (left + right) / 2
+        let y = (top + low) / 2
+        let cm = w.app_args()
+        cm.insert("x", std.json.Value.from_i64(x))
+        cm.insert("y", std.json.Value.from_i64(y))
+        let _ = w.call("click", wh_obj_from_map(cm))?
+        wh_sleep_ms(1200)
+        let (a, b, _, _) = seen_frame_of(w.donor_win)
+        let (raw, wide, high) = seen_screen(.None)
+        let scr = WhBitmap.from_bgra(move raw, wide, high)
+        let min_i: i64 = 999
+        let min_j: i64 = 999
+        let max_i: i64 = -999
+        let max_j: i64 = -999
+        let j: i64 = -20
+        while j < 80 {
+            let i: i64 = -20
+            while i < 80 {
+                let rgb = scr.at(a.to_i64() + x + i, b.to_i64() + y + j)
+                if rgb.r >= 0 {
+                    let px = (rgb.r.to_u32() << 16) | (rgb.g.to_u32() << 8) | rgb.b.to_u32()
+                    if wh_drop_alike(px, WH_DROP_RED) {
+                        if i < min_i { min_i = i }
+                        if j < min_j { min_j = j }
+                        if i > max_i { max_i = i }
+                        if j > max_j { max_j = j }
+                    }
+                }
+                i += 1
+            }
+            j += 1
+        }
+        if min_i < 0 || min_i > 3 || min_j < 0 || min_j > 3 {
+            return .Err("drop tip off at $pct%: ($min_i, $min_j)")
+        }
+        let sz = (max_i - min_i + 1, max_j - min_j + 1)
+        if pct == WH_DENSE_PERCENT { size_hi = sz } else { size_lo = sz }
+    }
+    density_set_percent(WH_DENSE_PERCENT)?
+    wh_println("      the drop: 150%=(${size_hi.0},${size_hi.1}), 100%=(${size_lo.0},${size_lo.1})")
+    let want_r = WH_DENSE_PERCENT.to_f64() / 100.0
+    if size_lo.0 <= 0 || size_lo.1 <= 0 { return .Err("empty drop at 100%") }
+    let rw = size_hi.0.to_f64() / size_lo.0.to_f64()
+    let rh = size_hi.1.to_f64() / size_lo.1.to_f64()
+    if std.f64.abs(rw - want_r) >= 0.12 || std.f64.abs(rh - want_r) >= 0.12 {
+        return .Err("drop scale ratio ($rw,$rh) != $want_r")
+    }
+    .Ok(())
+}
+
+priv fn dense_part_film(w: DenseWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let folder = wh_join_path(wh_join_path(w.home, "out"), "dense_film")
+    wh_remove_tree_retry(folder, 10)
+    let st_args = Map.new<str, std.json.Value>()
+    st_args.insert("output_dir", std.json.Value.Str { value: folder.clone() })
+    st_args.insert("record_video", std.json.Value.Bool { value: true })
+    let _ = w.call("start_recording", wh_obj_from_map(st_args))?
+    let (_, picture) = w.look("get_window_state", Map.new<str, std.json.Value>())?
+    let (left, top, right, low) = dense_pink(picture)?
+    let x = (left + right) / 2
+    let y = (top + low) / 2
+    let cm = w.app_args()
+    cm.insert("x", std.json.Value.from_i64(x))
+    cm.insert("y", std.json.Value.from_i64(y))
+    let _ = w.call("click", wh_obj_from_map(cm))?
+    wh_sleep_ms(2000)
+    let _ = w.call("stop_recording", wh_empty_obj())?
+    let .Some(sess) = wh_parse_json_file(wh_join_path(folder, "session.json")) else { return .Err("missing session.json") }
+    let vid = wh_reach(sess, "video")
+    if !wh_json_bool(vid, "finalized", false) || wh_json_i64(vid, "width", 0) != 1920 || wh_json_i64(vid, "height", 0) != 1200 {
+        return .Err("unexpected video metadata: ${wh_py_json_dumps_utf8(vid)}")
+    }
+    let click_turn = ""
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with("turn-") { continue }
+        let tdir = wh_join_path(folder, e.name)
+        if wh_parse_json_file(wh_join_path(tdir, "action.json")) is .Some(act) {
+            if wh_json_str(act, "tool") == "click" { click_turn = tdir; break }
+        }
+    }
+    if click_turn.is_empty() { return .Err("no click turn found") }
+    let caps = image.Caps { max_pixels: 200_000_000, max_chunks: 65536 }
+    let b_raw = std.sys.Fs.read(wh_join_path(click_turn, "before.png")) catch { _ => return .Err("read before.png") }
+    let m_raw = std.sys.Fs.read(wh_join_path(click_turn, "click.png")) catch { _ => return .Err("read click.png") }
+    let before = image.decode(b_raw.view_of(), caps) catch { _ => return .Err("decode before.png") }
+    let marked = image.decode(m_raw.view_of(), caps) catch { _ => return .Err("decode click.png") }
+    if before.w != marked.w || before.h != marked.h || before.w != picture.w || before.h != picture.h {
+        return .Err("before/click/picture sizes differ")
+    }
+    let min_x: i64 = before.w.to_i64()
+    let max_x: i64 = 0
+    let min_y: i64 = before.h.to_i64()
+    let max_y: i64 = 0
+    let found_any = false
+    let j: i64 = 0
+    while j < before.h.to_i64() {
+        let i: i64 = 0
+        while i < before.w.to_i64() {
+            if dense_img_rgb(before, i, j) != dense_img_rgb(marked, i, j) {
+                found_any = true
+                if i < min_x { min_x = i }
+                if i > max_x { max_x = i }
+                if j < min_y { min_y = j }
+                if j > max_y { max_y = j }
+            }
+            i += 2
+        }
+        j += 2
+    }
+    if !found_any { return .Err("no click mark found") }
+    let mx = (min_x + max_x).to_f64() / 2.0
+    let my = (min_y + max_y).to_f64() / 2.0
+    if std.f64.abs(mx - x.to_f64()) >= 5.0 || std.f64.abs(my - y.to_f64()) >= 5.0 {
+        return .Err("mark center ($mx,$my) != click ($x,$y)")
+    }
+    .Ok(())
+}
+
+/// CLI entrypoint for `dense [PART..]`.
+pub fn dense_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let home = wh_home_dir()
+    let specs: Vec<(str, str)> = [
+        ("sees", "canvas"),
+        ("clicks", "canvas"),
+        ("controls", "text"),
+        ("frames", "canvas"),
+        ("drop", "canvas"),
+        ("film", "canvas"),
+    ]
+    let part_names: Vec<str> = []
+    for sp in specs { part_names.push(sp.0.clone()) }
+    if wh_known(args, part_names) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    if density_set_size(1920, 1200) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let good = true
+    if density_set_percent(WH_DENSE_PERCENT) is .Err(e) {
+        wh_eprintln(e)
+        good = false
+    } else {
+        for sp in specs {
+            let pname = sp.0
+            let page = sp.1
+            if !args.is_empty() && !args.contains(pname) { continue }
+            for kind in ["donor", "donor-old"] {
+                match dense_work_new(home, kind, page) {
+                    .Err(e) => {
+                        good = false
+                        wh_println("FAIL  $pname $kind: $e")
+                    }
+                    .Ok(w) => {
+                        let res: Result<(), str> = match pname {
+                            "sees" => dense_part_sees(w),
+                            "clicks" => dense_part_clicks(w),
+                            "controls" => dense_part_controls(w),
+                            "frames" => dense_part_frames(w),
+                            "drop" => dense_part_drop(w),
+                            "film" => dense_part_film(w),
+                            _ => .Err("unknown part $pname"),
+                        }
+                        w.close()
+                        match res {
+                            .Ok(_) => wh_println("pass  $pname $kind"),
+                            .Err(e) => {
+                                good = false
+                                let cut = if e.len() > 900 { e[0..900].clone() } else { e }
+                                wh_println("FAIL  $pname $kind: $cut")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = density_set_percent(100)
+    let _ = density_set_size(0, 0)
+    if good { 0 } else { 1 }
+}

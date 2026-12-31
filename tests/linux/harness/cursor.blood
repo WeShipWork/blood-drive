@@ -1,0 +1,1062 @@
+/// Proves what the person sees of the agents' cursors on Linux
+/// (port of `tests/linux/guest/cursor.py` and `tests/vm/guest/drops.py`).
+namespace linux_harness
+
+// ============================================================================
+// Shared drop colors, geometry, and script builders (port of `drops.py`)
+// ============================================================================
+
+pub const DROPS_DARK: u32 = 0x202428u32
+pub const DROPS_LIGHT: u32 = 0xF4F4F0u32
+pub const DROPS_RED: u32 = 0xD30A1Eu32
+pub const DROPS_PILL: u32 = 0x221529u32
+pub const DROPS_MIXED: u32 = 0x3F3445u32
+
+pub const DROPS_BODY_DX: i64 = 9
+pub const DROPS_BODY_DY: i64 = 11
+pub const DROPS_NAME_DX: i64 = 6
+pub const DROPS_NAME_DY: i64 = 43
+
+priv fn drops_abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+/// Checks whether two 24-bit RGB colors (`0xRRGGBB`) are within 28 on each channel
+/// (accepting `DROPS_MIXED` when `DROPS_PILL` is expected under translucency).
+pub fn drops_alike(a: u32, b: u32) -> bool {
+    if b == DROPS_PILL && drops_alike(a, DROPS_MIXED) {
+        return true
+    }
+    let ar = ((a >> 16u32) & 255u32).to_i64()
+    let ag = ((a >> 8u32) & 255u32).to_i64()
+    let ab = (a & 255u32).to_i64()
+    let br = ((b >> 16u32) & 255u32).to_i64()
+    let bg = ((b >> 8u32) & 255u32).to_i64()
+    let bb = (b & 255u32).to_i64()
+    drops_abs_i64(ar - br) < 28 && drops_abs_i64(ag - bg) < 28 && drops_abs_i64(ab - bb) < 28
+}
+
+pub fn drops_off(tip: (i64, i64), by: (i64, i64)) -> (i64, i64) {
+    (tip.0 + by.0, tip.1 + by.1)
+}
+
+pub fn drops_hex_rgb(rgb: u32) -> str {
+    let r = ((rgb >> 16u32) & 255u32).to_i64()
+    let g = ((rgb >> 8u32) & 255u32).to_i64()
+    let b = (rgb & 255u32).to_i64()
+    "#${drops_hex2(r)}${drops_hex2(g)}${drops_hex2(b)}"
+}
+
+priv fn drops_hex2(v: i64) -> str {
+    let digits = "0123456789abcdef"
+    let hi = ((v >> 4) & 15).to_u64()
+    let lo = (v & 15).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(digits.byte(hi))
+    out.push_byte(digits.byte(lo))
+    out.to_str() ?? "00"
+}
+
+/// Builds the Psychoscript wrapper for `drops.Stage.drive`.
+pub fn drops_drive_script(pid: i64, window: u64, body: str) -> str {
+    "const app = await drive.getApp({pid: $pid, windowId: $window}); await app.getState({include_accessibility_tree: false});\n$body"
+}
+
+/// Builds the Psychoscript click snippet for `drops.Stage.press`.
+pub fn drops_press_script(pid: i64, window: u64, x: i64, y: i64) -> str {
+    drops_drive_script(pid, window, "await app.click([$x, $y]);")
+}
+
+/// Builds the Psychoscript click snippet for `drops.marks`.
+pub fn drops_marks_script(pid: i64, window: u64) -> str {
+    drops_drive_script(
+        pid,
+        window,
+        "await drive.call(\"click\", {window_id: $window, x: 100, y: 100, delivery_mode: \"background\"});",
+    )
+}
+
+// ============================================================================
+// Argument parsing & board app resolution
+// ============================================================================
+
+@derive(std.Eq)
+pub struct CursorArgs {
+    pub built: bool
+    pub managers: Vec<str>
+    pub parts: Vec<str>
+}
+
+pub fn cursor_all_parts() -> Vec<str> {
+    ["moves", "pictures", "follows", "hides", "through", "many", "marks", "cost"]
+}
+
+/// Parses `[--built] [--wm NAME,...] [PART...]` for `linux-harness cursor`.
+pub fn cursor_parse_args(args: Vec<str>) -> Result<CursorArgs, str> {
+    let built = false
+    let managers: Vec<str> = ["xfwm4", "openbox", "mutter", "kwin"]
+    let i: u64 = 0u64
+    if i < args.len() && args[i] == "--built" {
+        built = true
+        i += 1u64
+    }
+    if i < args.len() && args[i] == "--wm" {
+        if i + 1u64 >= args.len() {
+            return .Err("--wm requires a comma-separated window manager list")
+        }
+        let split_m: Vec<str> = []
+        for m in args[i + 1u64].split(",") {
+            let t = m.trim()
+            if !t.is_empty() { split_m.push(t.clone()) }
+        }
+        if split_m.is_empty() {
+            return .Err("--wm list cannot be empty")
+        }
+        managers = split_m
+        i += 2u64
+    }
+    let known = cursor_all_parts()
+    let rest = args.slice(i, args.len())
+    let parts: Vec<str> = if rest.is_empty() {
+        known
+    } else {
+        for r in rest {
+            if !known.contains(r) {
+                return .Err("unknown cursor part: $r")
+            }
+        }
+        let sel: Vec<str> = []
+        for k in known {
+            if rest.contains(k) { sel.push(k.clone()) }
+        }
+        sel
+    }
+    .Ok(CursorArgs { built, managers, parts })
+}
+
+/// Resolves the Blood `board` test-app binary command (never hardcodes `python3`).
+pub fn cursor_resolve_board_cmd(home: str, env: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
+    rc_resolve_app_cmd(home, "board", env)
+}
+
+// ============================================================================
+// X11 Screen capture & Board window client
+// ============================================================================
+
+priv struct CursorShot {
+    left: i64
+    top: i64
+    wide: i64
+    high: i64
+    data: Vec<u8>
+}
+
+priv fn CursorShot.color_at(shot: CursorShot, p: (i64, i64)) -> u32 {
+    let x = p.0 - shot.left
+    let y = p.1 - shot.top
+    if x < 0 || x >= shot.wide || y < 0 || y >= shot.high {
+        return 0u32
+    }
+    let at = ((y * shot.wide + x) * 4).to_u64()
+    if at + 2u64 >= shot.data.len() { return 0u32 }
+    let b = shot.data[at].to_u32()
+    let g = shot.data[at + 1u64].to_u32()
+    let r = shot.data[at + 2u64].to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv struct CursorScreen {
+    xd: XDisplay
+    folder: str
+    wide: i64
+    high: i64
+}
+
+priv fn CursorScreen.open(desk: Session, folder: str) -> CursorScreen needs { HarnessSys } fails { HarnessFault } {
+    let xd = XDisplay.open(lh_env_get(desk.env, "DISPLAY"))?
+    let (wide, high) = xd.screen_size()
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { .. } => {
+            xd.close()
+            fail HarnessFault { code: "mkdir", message: "could not create $folder" }
+        }
+    }
+    CursorScreen { xd, folder: folder.clone(), wide, high }
+}
+
+priv fn CursorScreen.close(mut s: CursorScreen) needs { LinuxX11 } {
+    s.xd.close()
+}
+
+priv fn CursorScreen.shoot(s: CursorScreen, left: i64, top: i64, wide: i64, high: i64) -> CursorShot needs { LinuxX11, LinuxPosix } fails { HarnessFault } {
+    if s.xd.handle == 0u64 || !(std.os.target() is .Linux) {
+        fail HarnessFault { code: "no_display", message: "cannot capture X11 screen without display" }
+    }
+    let img = LinuxX11.get_image(s.xd.handle, s.xd.root, left.to_i32(), top.to_i32(), wide.to_u32(), high.to_u32(), 0xFFFF_FFFFu64, 2i32)
+    if img == 0u64 {
+        fail HarnessFault { code: "no_image", message: "XGetImage returned NULL for $left,$top ${wide}x$high" }
+    }
+    let hdr: Vec<u8> = Vec.filled(56u64, 0u8)
+    let _ = LinuxPosix.memcpy_from(mut hdr, img, 56u64)
+    let data_ptr = std.bytes.load_u64_le(hdr.view_of(), 16u64)
+    let stride = std.bytes.load_u32_le(hdr.view_of(), 44u64).to_u64()
+    let bpp = std.bytes.load_u32_le(hdr.view_of(), 48u64).to_u64()
+    let out: Vec<u8> = Vec.filled((wide * high * 4).to_u64(), 0u8)
+    if data_ptr != 0u64 && bpp == 32u64 {
+        let row_bytes = (wide * 4).to_u64()
+        let row: Vec<u8> = Vec.filled(row_bytes, 0u8)
+        for y in 0..high.to_u64() {
+            let _ = LinuxPosix.memcpy_from(mut row, data_ptr + y * stride, row_bytes)
+            for i in 0..row_bytes {
+                out[y * row_bytes + i] = row[i]
+            }
+        }
+    }
+    let _ = LinuxX11.destroy_image(img)
+    CursorShot { left, top, wide, high, data: out }
+}
+
+priv fn CursorScreen.keep(s: CursorScreen, shot: CursorShot, name: str) needs { std.sys.Fs } fails { HarnessFault } {
+    let bmp = JcBitmap.from_bgrx(shot.data.clone(), shot.wide, shot.high)
+    jc_save_bgrx_png(bmp, std.path.join(s.folder, "$name.png"))?
+}
+
+priv fn CursorScreen.look(s: CursorScreen, name: str) -> CursorShot needs { HarnessSys } fails { HarnessFault } {
+    let shot = s.shoot(0, 0, s.wide, s.high)?
+    if !name.is_empty() {
+        s.keep(shot, name)?
+    }
+    shot
+}
+
+priv fn CursorScreen.film(s: CursorScreen, left: i64, top: i64, wide: i64, high: i64, seconds: f64) -> Vec<CursorShot> needs { HarnessSys } fails { HarnessFault } {
+    let shots: Vec<CursorShot> = []
+    let end_ms = lh_now_ms() + std.f64.round_ties_even(seconds * 1000.0).to_u64()
+    while lh_now_ms() < end_ms {
+        shots.push(s.shoot(left, top, wide, high)?)
+        lh_sleep_ms(20u64)
+    }
+    shots
+}
+
+priv fn CursorScreen.order(mut s: CursorScreen) -> Vec<(u64, bool)> needs { LinuxX11, LinuxPosix } {
+    let (_, children) = s.xd.query_children(s.xd.root)
+    let out: Vec<(u64, bool)> = []
+    for wid in children {
+        let ms = s.xd.get_map_state(wid) ?? 0i32
+        if ms == 2i32 {
+            let cls_raw = s.xd.get_text_prop(wid, "WM_CLASS")
+            let parts = cls_raw.split("\0")
+            let is_cursor = parts.len() > 1u64 && parts[1] == "blood-drive-cursor"
+            out.push((wid, is_cursor))
+        }
+    }
+    out
+}
+
+priv fn CursorScreen.outermost(s: CursorScreen, id: u64) -> u64 needs { LinuxX11, LinuxPosix } {
+    let cur = id
+    for _ in 0..32u64 {
+        let (parent, _) = s.xd.query_children(cur)
+        if parent == 0u64 || parent == s.xd.root { return cur }
+        cur = parent
+    }
+    cur
+}
+
+priv fn CursorScreen.pointer(s: CursorScreen) -> (i64, i64) needs { LinuxX11 } {
+    s.xd.query_pointer()
+}
+
+priv fn CursorScreen.active(mut s: CursorScreen) -> u64 needs { LinuxX11, LinuxPosix } {
+    let vals = s.xd.get_u64_prop(s.xd.root, "_NET_ACTIVE_WINDOW")
+    if vals.is_empty() { 0u64 } else { vals[0] }
+}
+
+priv struct CursorBoard {
+    title: str
+    at: (i64, i64)
+    pid: i64
+    window: u64
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+    pending_presses: Vec<(i64, i64)>
+}
+
+priv fn CursorBoard.open(
+    home: str,
+    mut desk: Session,
+    screen: CursorScreen,
+    title: str,
+    at: (i64, i64),
+    size: (i64, i64),
+    color: u32,
+) -> CursorBoard needs { HarnessSys } fails { HarnessFault } {
+    let base = cursor_resolve_board_cmd(home, desk.env)
+    let args: Vec<str> = []
+    for i in 1..base.len() { args.push(base[i].clone()) }
+    args.push(title.clone())
+    args.push("${at.0},${at.1}")
+    args.push("${size.0},${size.1}")
+    args.push(drops_hex_rgb(color))
+    let child = std.sys.spawn_io(lh_make_cmd(base[0], args, desk.env, .None), std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "board_spawn", message: "could not spawn board (${base[0]})" },
+    }
+    let pid = child.pid().to_i64()
+    desk.running_pids.push(pid.to_i32())
+    let buf = std.bytes.Bytes.new()
+    let first = rc_read_child_line(mut child, mut buf, 20u64) catch {
+        e => {
+            child.abort()
+            fail e
+        }
+    }
+    let parts = first.trim().split(" ")
+    if parts.len() < 2u64 {
+        child.abort()
+        fail HarnessFault { code: "board_init", message: "unexpected board line: $first" }
+    }
+    let wid = std.num.parse_u64(parts[1]) catch {
+        std.Malformed => { child.abort(); fail HarnessFault { code: "board_id", message: "bad window id in $first" } },
+        std.Overflow => { child.abort(); fail HarnessFault { code: "board_id", message: "overflow window id in $first" } },
+    }
+    lh_sleep_ms(700u64)
+    let real_at = screen.xd.translate_to_root(wid) ?? at
+    CursorBoard {
+        title: title.clone(),
+        at: real_at,
+        pid,
+        window: wid,
+        child,
+        buf,
+        pending_presses: [],
+    }
+}
+
+priv fn CursorBoard.close(move b: CursorBoard) needs { std.sys.Process } {
+    b.child.abort()
+}
+
+priv fn CursorBoard.find(mut b: CursorBoard, screen: CursorScreen) needs { LinuxX11 } {
+    if screen.xd.translate_to_root(b.window) is .Some(pos) {
+        b.at = pos
+    }
+}
+
+priv fn cursor_parse_down_line(line: str) -> Option<(i64, i64)> {
+    let t = line.trim()
+    if !t.starts_with("down ") { return .None }
+    let ps = t.split(" ")
+    if ps.len() < 3u64 { return .None }
+    let x = std.num.parse_i64(ps[1]) catch { std.Malformed => return .None, std.Overflow => return .None }
+    let y = std.num.parse_i64(ps[2]) catch { std.Malformed => return .None, std.Overflow => return .None }
+    .Some((x, y))
+}
+
+priv fn CursorBoard.tell(mut b: CursorBoard, screen: CursorScreen, line: str, settle_ms: u64) needs { HarnessSys } fails { HarnessFault } {
+    b.child.write_all(std.bytes.of_str("$line\n").view_of()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "board_write", message: "could not write '$line' to board ${b.title}" },
+    }
+    loop {
+        let got = rc_read_child_line(mut b.child, mut b.buf, 20u64)?.trim().clone()
+        if got == "ok" { break }
+        if cursor_parse_down_line(got) is .Some(pt) {
+            b.pending_presses.push(pt)
+        }
+    }
+    lh_sleep_ms(settle_ms)
+    if !line.starts_with("minimize") && !line.starts_with("close") {
+        b.find(screen)
+    }
+}
+
+priv fn CursorBoard.presses(mut b: CursorBoard) -> Vec<(i64, i64)> needs { std.sys.Clock } {
+    // Non-blocking drain of any buffered stdout lines.
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let n = b.child.read_stdout_within(mut chunk, 20_000_000u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        b.buf.push_bytes(chunk.view_of())
+    }
+    loop {
+        let bv = b.buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..bv.len() {
+            if bv[i] == 10u8 { nl = .Some(i); break }
+        }
+        let .Some(pos) = nl else { break }
+        let line = std.text.from_utf8_lossy(bv[0..pos])
+        b.buf.consume(pos + 1u64)
+        if cursor_parse_down_line(line) is .Some(pt) {
+            b.pending_presses.push(pt)
+        }
+    }
+    let out = b.pending_presses.clone()
+    b.pending_presses.clear()
+    out
+}
+
+// ============================================================================
+// Stage + non-blocking MCP send/recv helpers
+// ============================================================================
+
+priv struct CursorStage {
+    home: str
+    name: str
+    bad: Vec<str>
+    desk: Session
+    screen: CursorScreen
+    agent: McpAgent
+    person: CursorBoard
+}
+
+priv fn CursorStage.open(home: str, move desk: Session, name: str) -> CursorStage needs { HarnessSys } fails { HarnessFault } {
+    let out_dir = std.path.join(std.path.join(home, "out/cursor"), name)
+    let screen = CursorScreen.open(desk, out_dir)?
+    let agent = McpAgent.start(mut desk, home, "Blood Drive", true) catch {
+        e => {
+            screen.close()
+            desk.close()
+            fail e
+        }
+    }
+    let person = CursorBoard.open(home, mut desk, screen, "Person", (1040, 640), (300, 180), 0x3060C0u32) catch {
+        e => {
+            agent.close()
+            screen.close()
+            desk.close()
+            fail e
+        }
+    }
+    CursorStage { home: home.clone(), name: name.clone(), bad: [], desk, screen, agent, person }
+}
+
+priv fn CursorStage.close(move s: CursorStage) needs { HarnessSys } {
+    let CursorStage { home, desk, screen, person, agent, .. } = move s
+    person.close()
+    agent.close()
+    screen.close()
+    let stop_env = desk.env.clone()
+    stop_env.insert("HOME", desk.folder.clone())
+    let _ = std.sys.Process.run(lh_make_cmd(std.path.join(home, "out/blood-drive"), ["stop"], stop_env, .None)) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output, .. } => output,
+    }
+    desk.close()
+}
+
+priv fn CursorStage.check(mut s: CursorStage, what: str, good: bool, said: str) needs { std.sys.Stdio } {
+    let prefix = if good { "ok    " } else { "FAIL  " }
+    let detail = if good {
+        ""
+    } else {
+        let lim = if said.len() > 900u64 { 900u64 } else { said.len() }
+        let safe = said.floor_char_boundary(lim)
+        "\n      ${said[0..safe]}"
+    }
+    lh_println("$prefix${s.name}: $what$detail")
+    if !good { s.bad.push(what.clone()) }
+}
+
+priv fn CursorStage.call_raw(mut s: CursorStage, tool: str, args: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let pm = Map.new<str, std.json.Value>()
+    pm.insert("name", std.json.Value.Str { value: tool.clone() })
+    pm.insert("arguments", args.clone())
+    s.agent.ask("tools/call", jc_obj_from_map(pm))?
+}
+
+priv fn CursorStage.call(mut s: CursorStage, tool: str, args: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let reply = s.call_raw(tool, args.clone())?
+    let is_err = match reply.get_view("isError") { .Some(v) => v.as_bool() ?? false, .None => false }
+    if is_err {
+        s.check("$tool ${jc_py_json_dumps_utf8(args)}", false, jc_py_json_dumps_utf8(jc_reach(reply, "content")))
+    }
+    match reply.get_view("structuredContent") {
+        .Some(sc) => sc.to_owned()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn CursorStage.send_tool_async(mut s: CursorStage, tool: str, args: std.json.Value) -> i64 needs { HarnessSys } fails { HarnessFault } {
+    s.agent.next_id += 1
+    let rid = s.agent.next_id
+    let pm = Map.new<str, std.json.Value>()
+    pm.insert("name", std.json.Value.Str { value: tool.clone() })
+    pm.insert("arguments", args.clone())
+    let req_m = Map.new<str, std.json.Value>()
+    req_m.insert("jsonrpc", std.json.Value.Str { value: "2.0" })
+    req_m.insert("id", std.json.Value.from_i64(rid))
+    req_m.insert("method", std.json.Value.Str { value: "tools/call" })
+    req_m.insert("params", jc_obj_from_map(pm))
+    let line = "${jc_py_json_dumps_utf8(jc_obj_from_map(req_m))}\n"
+    s.agent.child.write_all(std.bytes.of_str(line).view_of()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "agent_write", message: "could not write async $tool" },
+    }
+    rid
+}
+
+priv fn CursorStage.recv_tool_async(mut s: CursorStage, want_id: i64) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let deadline = lh_now_ms() + 40_000u64
+    loop {
+        let line = rc_read_child_line(mut s.agent.child, mut s.agent.buf, 40u64)?
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            if lh_now_ms() >= deadline {
+                fail HarnessFault { code: "agent_timeout", message: "async tool reply timed out" }
+            }
+            continue
+        }
+        let reply = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => continue }
+        let rid = match reply.get_view("id") { .Some(v) => lh_json_i64(v.to_owned()), .None => -1 }
+        if rid == want_id {
+            if reply.get_view("error") is .Some(ev) {
+                fail HarnessFault { code: "agent_error", message: jc_py_json_dumps_utf8(ev.to_owned()) }
+            }
+            return match reply.get_view("result") { .Some(rv) => rv.to_owned(), .None => std.json.Value.Null }
+        }
+    }
+}
+
+/// Checks colors on screen: `(point, expected_rgb, must_be_present)`.
+priv fn CursorStage.sees(mut s: CursorStage, name: str, what: str, wanted: Vec<((i64, i64), u32, bool)>) needs { HarnessSys } fails { HarnessFault } {
+    let shot = s.screen.look(name)?
+    let wrongs: Vec<str> = []
+    for w in wanted {
+        let actual = shot.color_at(w.0)
+        let is_alike = drops_alike(actual, w.1)
+        if is_alike != w.2 {
+            let neg = if w.2 { "" } else { " (absent)" }
+            wrongs.push("(${w.0.0},${w.0.1})=${drops_hex_rgb(actual)} wanted ${drops_hex_rgb(w.1)}$neg")
+        }
+    }
+    s.check(what, wrongs.is_empty(), std.text.join(wrongs, "; "))
+}
+
+priv fn CursorStage.drive(mut s: CursorStage, b: CursorBoard, body: str, session: str, pause_ms: u64) needs { HarnessSys } fails { HarnessFault } {
+    let sc = drops_drive_script(b.pid, b.window, body)
+    let am = Map.new<str, std.json.Value>()
+    am.insert("session", std.json.Value.Str { value: session.clone() })
+    am.insert("script", std.json.Value.Str { value: sc })
+    let _ = s.call("run_script", jc_obj_from_map(am))?
+    if pause_ms > 0u64 { lh_sleep_ms(pause_ms) }
+}
+
+priv fn CursorStage.press(mut s: CursorStage, b: CursorBoard, x: i64, y: i64, session: str, pause_ms: u64) -> (i64, i64) needs { HarnessSys } fails { HarnessFault } {
+    s.drive(b, "await app.click([$x, $y]);", session, pause_ms)?
+    drops_off(b.at, (x, y))
+}
+
+priv fn CursorStage.drawn(mut s: CursorStage) -> bool needs { LinuxX11, LinuxPosix } {
+    for one in s.screen.order() {
+        if one.1 { return true }
+    }
+    false
+}
+
+priv fn CursorStage.above(mut s: CursorStage, b: CursorBoard) -> bool needs { LinuxX11, LinuxPosix } {
+    let ord = s.screen.order()
+    let top = s.screen.outermost(b.window)
+    let at = ord.len()
+    for i in 0..ord.len() {
+        if ord[i].0 == top { at = i; break }
+    }
+    if s.name == "mutter" || s.name == "kwin" {
+        for j in (at + 1u64)..ord.len() {
+            if ord[j].1 { return true }
+        }
+        return false
+    }
+    at + 1u64 < ord.len() && ord[at + 1u64].1
+}
+
+priv fn CursorStage.point(s: CursorStage, at: (i64, i64), press: bool) needs { std.sys.Process } fails { HarnessFault } {
+    let args: Vec<str> = ["mousemove", "${at.0}", "${at.1}"]
+    if press {
+        args.push("click")
+        args.push("1")
+    }
+    let _ = std.sys.Process.run(lh_make_cmd("xdotool", args, s.desk.env, .None)) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "xdotool", message: "xdotool failed" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "xdotool", message: output.stderr },
+    }
+}
+
+priv fn cursor_set_args(session: str, enabled_opt: Option<bool>, glide_ms: Option<i64>, idle_hide_ms: Option<i64>, reduced_motion: bool) -> std.json.Value {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("session", std.json.Value.Str { value: session.clone() })
+    if enabled_opt is .Some(en) {
+        m.insert("enabled", std.json.Value.Bool { value: en })
+    }
+    if glide_ms.is_some() || idle_hide_ms.is_some() {
+        let mot = Map.new<str, std.json.Value>()
+        if glide_ms is .Some(g) { mot.insert("glide_duration_ms", std.json.Value.from_i64(g)) }
+        if idle_hide_ms is .Some(h) { mot.insert("idle_hide_ms", std.json.Value.from_i64(h)) }
+        m.insert("motion", jc_obj_from_map(mot))
+    }
+    if reduced_motion {
+        let th = Map.new<str, std.json.Value>()
+        th.insert("theme_id", std.json.Value.Str { value: "blood.drop" })
+        th.insert("reduced_motion", std.json.Value.Str { value: "on" })
+        m.insert("theme", jc_obj_from_map(th))
+    }
+    jc_obj_from_map(m)
+}
+
+// ============================================================================
+// The 8 cursor proof parts
+// ============================================================================
+
+priv fn cursor_part_moves(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (40, 60), (460, 420), DROPS_DARK)?
+    defer { dark.close() }
+    let light = CursorBoard.open(s.home, mut s.desk, s.screen, "Light", (540, 60), (460, 420), DROPS_LIGHT)?
+    defer { light.close() }
+    s.person.tell(s.screen, "front", 500u64)?
+    let first_active = s.screen.active()
+    let first_ptr = s.screen.pointer()
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .Some(900), .Some(0), false))?
+
+    for is_light in [false, true] {
+        let b_title = if is_light { light.title.clone() } else { dark.title.clone() }
+        let b_at = if is_light { light.at } else { dark.at }
+        let b_pid = if is_light { light.pid } else { dark.pid }
+        let b_win = if is_light { light.window } else { dark.window }
+        if is_light {
+            let _ = s.press(light, 60, 60, "scout", 1400u64)?
+        } else {
+            let _ = s.press(dark, 60, 60, "scout", 1400u64)?
+        }
+        let sc = drops_press_script(b_pid, b_win, 380, 330)
+        let am = Map.new<str, std.json.Value>()
+        am.insert("session", std.json.Value.Str { value: "scout" })
+        am.insert("script", std.json.Value.Str { value: sc })
+        let rid = s.send_tool_async("run_script", jc_obj_from_map(am))?
+        let tip = drops_off(b_at, (380, 330))
+        let shots = s.screen.film(b_at.0, b_at.1, 460, 420, 2.0)?
+        let _ = s.recv_tool_async(rid)?
+
+        let flies: Vec<u64> = []
+        let alone: Vec<u64> = []
+        for idx in 0..shots.len() {
+            let shot = shots[idx].clone()
+            let has_fly = false
+            let wx = b_at.0 + 85
+            while wx < b_at.0 + 360 && !has_fly {
+                let wy = b_at.1 + 30
+                while wy < b_at.1 + 310 {
+                    if drops_alike(shot.color_at((wx, wy)), DROPS_RED) { has_fly = true; break }
+                    wy += 5
+                }
+                wx += 5
+            }
+            if has_fly {
+                flies.push(idx)
+            } else {
+                let has_fine = false
+                let fx = b_at.0 + 85
+                while fx < b_at.0 + 360 && !has_fine {
+                    let fy = b_at.1 + 30
+                    while fy < b_at.1 + 310 {
+                        if drops_alike(shot.color_at((fx, fy)), DROPS_RED) { has_fine = true; break }
+                        fy += 2
+                    }
+                    fx += 2
+                }
+                if has_fine {
+                    let has_big = false
+                    let bx = b_at.0
+                    while bx < b_at.0 + 455 && !has_big {
+                        let by = b_at.1
+                        while by < b_at.1 + 415 {
+                            if drops_alike(shot.color_at((bx, by)), DROPS_RED) { has_big = true; break }
+                            by += 5
+                        }
+                        bx += 5
+                    }
+                    if !has_big { alone.push(idx) }
+                }
+            }
+        }
+        let saved: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < flies.len() && saved < 12u64 {
+            let si = flies[fi]
+            let tag = if si < 10u64 { "0$si" } else { "$si" }
+            s.screen.keep(shots[si], "moves-$b_title-$tag")?
+            saved += 1u64
+            fi += 3u64
+        }
+        for si in alone {
+            if saved >= 12u64 { break }
+            let tag = if si < 10u64 { "0$si" } else { "$si" }
+            s.screen.keep(shots[si], "moves-$b_title-$tag")?
+            saved += 1u64
+        }
+        s.check("pictures show the drop on its way over $b_title", flies.len() > 2u64, "${flies.len()} of ${shots.len()}")
+        s.check("the drop never leaves its trail alone, on $b_title", alone.is_empty(), "${alone.len()} alone, ${flies.len()} flying")
+        lh_sleep_ms(1200u64)
+        s.sees("moves-$b_title-rest", "the drop rests where the agent pressed, on $b_title", [(drops_off(tip, (DROPS_BODY_DX, DROPS_BODY_DY)), DROPS_RED, true)])?
+        let is_above = if is_light { s.above(light) } else { s.above(dark) }
+        s.check("the cursor lies directly above $b_title", is_above, "order check")
+        let ps = if is_light { light.presses() } else { dark.presses() }
+        let ok_p = ps.len() == 2u64 && ps[0] == (60, 60) && ps[1] == (380, 330)
+        s.check("$b_title got both presses", ok_p, "${ps.len()} presses")
+    }
+    let now_active = s.screen.active()
+    let now_ptr = s.screen.pointer()
+    s.check(
+        "the front window and the pointer stay",
+        now_active == first_active && now_ptr == first_ptr,
+        "was ($first_active, ${first_ptr.0},${first_ptr.1}) now ($now_active, ${now_ptr.0},${now_ptr.1})",
+    )
+}
+
+priv fn cursor_part_pictures(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (40, 60), (460, 420), DROPS_DARK)?
+    defer { dark.close() }
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .Some(0), false))?
+    let tip = s.press(dark, 200, 150, "scout", 1500u64)?
+    let ds_args = std.json.Value.parse("{\"max_image_dimension\":0}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    let ws_m = Map.new<str, std.json.Value>()
+    ws_m.insert("pid", std.json.Value.from_i64(dark.pid))
+    ws_m.insert("window_id", std.json.Value.from_u64(dark.window))
+    let checks: Vec<(str, (i64, i64), std.json.Value)> = [
+        ("get_desktop_state", drops_off(tip, (DROPS_BODY_DX, DROPS_BODY_DY)), ds_args),
+        ("get_window_state", (200 + DROPS_BODY_DX, 150 + DROPS_BODY_DY), jc_obj_from_map(ws_m)),
+    ]
+    for item in checks {
+        let reply = s.call_raw(item.0, item.2)?
+        let b64 = ""
+        if reply.get_view("content") is .Some(cv) {
+            for c in jc_list_items(cv.to_owned()) {
+                if jc_reach(c, "type").as_str() == Option<str>.Some("image") {
+                    b64 = jc_reach(c, "data").as_str() ?? ""
+                    break
+                }
+            }
+        }
+        let png = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+            std.Malformed { .. } => []
+        }
+        std.sys.Fs.write(std.path.join(s.screen.folder, "pictures-${item.0}.png"), png) ?? ()
+        let dec = image.decode(png.view_of(), image.Caps {}) catch {
+            _ => fail HarnessFault { code: "decode", message: "could not decode PNG from ${item.0}" },
+        }
+        let px_idx = ((item.1.1.to_u64() * dec.w.to_u64()) + item.1.0.to_u64()) * 4u64
+        let rgb: u32 = if px_idx + 2u64 < dec.pixels.len() {
+            (dec.pixels[px_idx].to_u32() << 16u32) | (dec.pixels[px_idx + 1u64].to_u32() << 8u32) | dec.pixels[px_idx + 2u64].to_u32()
+        } else {
+            0u32
+        }
+        s.check("the picture of ${item.0} has no drop", drops_alike(rgb, DROPS_DARK), drops_hex_rgb(rgb))
+        if item.0 == "get_desktop_state" {
+            let st = jc_reach(reply, "structuredContent.agent_overlay_capture.status").as_str() ?? ""
+            s.check("the answer says that a cursor was left out", st == "excluded", st)
+        }
+    }
+    lh_sleep_ms(400u64)
+    s.sees("pictures-after", "the drop is back after the picture", [(drops_off(tip, (DROPS_BODY_DX, DROPS_BODY_DY)), DROPS_RED, true)])?
+}
+
+priv fn cursor_part_follows(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (40, 60), (400, 300), DROPS_DARK)?
+    defer { dark.close() }
+    let light = CursorBoard.open(s.home, mut s.desk, s.screen, "Light", (480, 400), (400, 300), DROPS_LIGHT)?
+    defer { light.close() }
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .Some(0), false))?
+    let old = s.press(dark, 200, 150, "scout", 1500u64)?
+    dark.tell(s.screen, "move 100,200", 500u64)?
+    let cur = drops_off(dark.at, (200, 150))
+    let body = (DROPS_BODY_DX, DROPS_BODY_DY)
+    s.sees("follows-moved", "the cursor moves along with its window", [(drops_off(cur, body), DROPS_RED, true), (drops_off(old, body), DROPS_RED, false)])?
+    let st_args = std.json.Value.parse("{\"session\":\"scout\"}") catch { std.json.Bad { .. } => std.json.Value.Null }
+    let st = s.call("get_agent_cursor_state", st_args)?
+    let wx = lh_json_i64(jc_reach(st, "position.x"))
+    let wy = lh_json_i64(jc_reach(st, "position.y"))
+    s.check("the state says the new place", wx == cur.0 && wy == cur.1, "got ($wx,$wy), wanted (${cur.0},${cur.1})")
+    light.tell(s.screen, "move 200,250", 500u64)?
+    light.tell(s.screen, "front", 500u64)?
+    s.sees("follows-covered", "a window over the target covers the cursor", [(drops_off(cur, body), DROPS_LIGHT, true)])?
+    dark.tell(s.screen, "front", 500u64)?
+    s.sees("follows-raised", "the cursor comes back with its window", [(drops_off(cur, body), DROPS_RED, true)])?
+    let is_above = s.above(dark)
+    s.check("the cursor lies directly above its raised window", is_above, "order")
+    dark.tell(s.screen, "minimize", 1000u64)?
+    let dr1 = s.drawn()
+    s.check("a minimized window has no cursor on the screen", !dr1, "drawn")
+    dark.tell(s.screen, "restore", 1000u64)?
+    let cur2 = drops_off(dark.at, (200, 150))
+    s.sees("follows-restored", "the cursor comes back with the window", [(drops_off(cur2, body), DROPS_RED, true)])?
+    dark.tell(s.screen, "close", 500u64)?
+    let dr2 = s.drawn()
+    s.check("a closed window takes its cursor along", !dr2, "drawn")
+}
+
+priv fn cursor_part_hides(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (40, 60), (400, 300), DROPS_DARK)?
+    defer { dark.close() }
+    let body = (DROPS_BODY_DX, DROPS_BODY_DY)
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .Some(0), false))?
+    let old = s.press(dark, 200, 150, "scout", 1500u64)?
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .Some(false), .None, .None, false))?
+    lh_sleep_ms(300u64)
+    s.sees("hides-off", "a cursor that is off shows nothing", [(drops_off(old, body), DROPS_DARK, true)])?
+    dark.tell(s.screen, "move 500,300", 500u64)?
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .Some(true), .None, .None, false))?
+    lh_sleep_ms(600u64)
+    let moved_tip = drops_off(dark.at, (200, 150))
+    s.sees("hides-on", "it comes back at the right place", [(drops_off(moved_tip, body), DROPS_RED, true), (drops_off(old, body), DROPS_RED, false)])?
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .Some(500), false))?
+    let tip = s.press(dark, 100, 100, "scout", 2500u64)?
+    s.sees("hides-rest", "the drop hides after its rest", [(drops_off(tip, body), DROPS_DARK, true)])?
+    let dr = s.drawn()
+    s.check("a cursor that hides has no window", !dr, "drawn")
+}
+
+priv fn cursor_part_through(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (200, 200), (400, 300), DROPS_DARK)?
+    defer { dark.close() }
+    let body = (DROPS_BODY_DX, DROPS_BODY_DY)
+    let name_off = (DROPS_NAME_DX, DROPS_NAME_DY)
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .Some(0), false))?
+    let first = s.screen.pointer()
+    let tip = s.press(dark, 200, 150, "scout", 1000u64)?
+    s.sees("through-named", "the name shows for a moment after the first arrival", [(drops_off(tip, name_off), DROPS_PILL, true)])?
+    lh_sleep_ms(3000u64)
+    let _ = dark.presses()
+    s.sees("through-before", "the name is gone after a while", [(drops_off(tip, body), DROPS_RED, true), (drops_off(tip, name_off), DROPS_DARK, true)])?
+    let hit = drops_off(tip, body)
+    s.point(hit, true)?
+    lh_sleep_ms(600u64)
+    let got = dark.presses()
+    let want_pt = (hit.0 - dark.at.0, hit.1 - dark.at.1)
+    s.check("the window gets the press on the drop", got.len() == 1u64 && got[0] == want_pt, "${got.len()} presses")
+    s.sees("through-after", "the name shows while the pointer is on the drop", [(drops_off(tip, name_off), DROPS_PILL, true)])?
+    s.point(first, false)?
+}
+
+priv fn cursor_part_many(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (40, 60), (440, 400), DROPS_DARK)?
+    defer { dark.close() }
+    let light = CursorBoard.open(s.home, mut s.desk, s.screen, "Light", (520, 60), (440, 400), DROPS_LIGHT)?
+    defer { light.close() }
+    let body = (DROPS_BODY_DX, DROPS_BODY_DY)
+    let name_off = (DROPS_NAME_DX, DROPS_NAME_DY)
+    for one in ["scout", "helper", "third"] {
+        let _ = s.call("set_agent_cursor", cursor_set_args(one, .None, .None, .Some(0), false))?
+    }
+    let t0 = s.press(dark, 100, 100, "scout", 0u64)?
+    let t1 = s.press(light, 100, 100, "helper", 0u64)?
+    let t2 = s.press(dark, 250, 200, "third", 4000u64)?
+    s.sees("many", "three cursors and three names", [
+        (drops_off(t0, body), DROPS_RED, true),
+        (drops_off(t1, body), DROPS_RED, true),
+        (drops_off(t2, body), DROPS_RED, true),
+        (drops_off(t0, name_off), DROPS_PILL, true),
+        (drops_off(t1, name_off), DROPS_PILL, true),
+        (drops_off(t2, name_off), DROPS_PILL, true),
+    ])?
+    dark.tell(s.screen, "move 60,300", 800u64)?
+    s.sees("many-moved", "both cursors of a window go along", [
+        (drops_off(drops_off(dark.at, (100, 100)), body), DROPS_RED, true),
+        (drops_off(drops_off(dark.at, (250, 200)), body), DROPS_RED, true),
+    ])?
+    let _ = s.call("set_agent_cursor", cursor_set_args("third", .Some(false), .None, .None, false))?
+    lh_sleep_ms(400u64)
+    s.sees("many-off", "one is off and the others stay", [
+        (drops_off(drops_off(dark.at, (100, 100)), body), DROPS_RED, true),
+        (drops_off(t1, body), DROPS_RED, true),
+        (drops_off(drops_off(dark.at, (250, 200)), body), DROPS_DARK, true),
+    ])?
+}
+
+priv fn cursor_part_marks(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let light = CursorBoard.open(s.home, mut s.desk, s.screen, "Light", (300, 200), (460, 420), DROPS_LIGHT)?
+    defer { light.close() }
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .None, true))?
+    for word in ["verbose", "minimal"] {
+        let cm = Map.new<str, std.json.Value>()
+        cm.insert("cursor.badges", std.json.Value.Str { value: word.clone() })
+        let _ = s.call("set_config", jc_obj_from_map(cm))?
+        let sc = drops_marks_script(light.pid, light.window)
+        let am = Map.new<str, std.json.Value>()
+        am.insert("session", std.json.Value.Str { value: "scout" })
+        am.insert("script", std.json.Value.Str { value: sc })
+        let rid = s.send_tool_async("run_script", jc_obj_from_map(am))?
+        let tip = drops_off(light.at, (100, 100))
+        let end_ms = lh_now_ms() + 1200u64
+        let seen: u64 = 0u64
+        while lh_now_ms() < end_ms {
+            let shot = s.screen.look("")?
+            let both = drops_alike(shot.color_at(drops_off(tip, (32, 13))), DROPS_RED)
+                && drops_alike(shot.color_at(drops_off(tip, (54, 7))), DROPS_PILL)
+            if both && seen == 0u64 {
+                let _ = s.screen.look("marks-$word")?
+            }
+            if both { seen += 1u64 }
+        }
+        let _ = s.recv_tool_async(rid)?
+        let desc = if word == "verbose" { "two tiles" } else { "no tile" }
+        s.check("the badge $word has $desc", (seen > 0u64) == (word == "verbose"), "$seen")
+    }
+}
+
+/// Parses `(utime + stime)` clock ticks from `/proc/<pid>/stat`.
+pub fn cursor_parse_proc_ticks(stat_txt: str) -> Option<u64> {
+    let bs = std.bytes.of_str(stat_txt)
+    let rp: Option<u64> = .None
+    let i = bs.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 41u8 { rp = .Some(i); break }
+    }
+    let .Some(pos) = rp else { return .None }
+    let tail = stat_txt[pos + 1u64..stat_txt.len()].trim()
+    let fields: Vec<str> = []
+    for tok in tail.split(" ") {
+        if !tok.is_empty() { fields.push(tok.clone()) }
+    }
+    if fields.len() < 13u64 { return .None }
+    let u = std.num.parse_u64(fields[11]) catch { std.Malformed => return .None, std.Overflow => return .None }
+    let s = std.num.parse_u64(fields[12]) catch { std.Malformed => return .None, std.Overflow => return .None }
+    .Some(u + s)
+}
+
+priv fn cursor_clk_tck(env: Map<str, str>) -> f64 needs { std.sys.Process } {
+    let res = std.sys.Process.run(lh_make_cmd("getconf", ["CLK_TCK"], env, .None)) catch {
+        std.sys.IoError { .. } => return 100.0,
+        std.sys.Nonzero { .. } => return 100.0,
+    }
+    let v = std.num.parse_f64(res.stdout.trim()) catch { std.Malformed => 100.0 }
+    if v > 0.0 { v } else { 100.0 }
+}
+
+priv fn cursor_part_cost(mut s: CursorStage) needs { HarnessSys } fails { HarnessFault } {
+    let dark = CursorBoard.open(s.home, mut s.desk, s.screen, "Dark", (40, 60), (400, 300), DROPS_DARK)?
+    defer { dark.close() }
+    let pid_txt = lh_read_text_lossy(std.path.join(s.desk.folder, "blood-drive/app.lock")).trim().clone()
+    let hz = cursor_clk_tck(s.desk.env)
+    let _ = s.call("set_agent_cursor", cursor_set_args("scout", .None, .None, .Some(6000), false))?
+    let _ = s.press(dark, 200, 150, "scout", 1000u64)?
+    let t0 = (cursor_parse_proc_ticks(lh_read_text_lossy("/proc/$pid_txt/stat")) ?? 0u64).to_f64() / hz
+    lh_sleep_ms(4000u64)
+    let t1 = (cursor_parse_proc_ticks(lh_read_text_lossy("/proc/$pid_txt/stat")) ?? 0u64).to_f64() / hz
+    let _ = s.press(dark, 100, 150, "scout", 8000u64)?
+    let t2 = (cursor_parse_proc_ticks(lh_read_text_lossy("/proc/$pid_txt/stat")) ?? 0u64).to_f64() / hz
+    lh_sleep_ms(5000u64)
+    let t3 = (cursor_parse_proc_ticks(lh_read_text_lossy("/proc/$pid_txt/stat")) ?? 0u64).to_f64() / hz
+    let rests = (t1 - t0) / 4.0 * 100.0
+    let gone = (t3 - t2) / 5.0 * 100.0
+    lh_println("      ${s.name}: $rests % of a processor at rest, $gone % without a cursor")
+    s.check("a cursor at rest costs little", rests < 12.0, "$rests")
+    s.check("a cursor that is gone costs nothing more", gone < 2.5, "$gone")
+}
+
+/// CLI entrypoint for `linux-harness cursor [--built] [--wm NAME,...] [PART...]`
+/// (port of `tests/linux/guest/cursor.py` + `tests/vm/guest/drops.py`).
+pub fn cmd_cursor(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let parsed = match cursor_parse_args(args) {
+        .Ok(p) => p
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    if !parsed.built {
+        let _ = rc_build_blood_drive(home, base_env, self_exe) catch {
+            HarnessFault { message, .. } => {
+                lh_eprintln("build failed: $message")
+                return 1u8
+            }
+        }
+    }
+    let bad: Vec<str> = []
+    let remaining_parts = parsed.parts.clone()
+    if parsed.managers.len() > 1u64 {
+        let side: Vec<str> = []
+        let cost_only: Vec<str> = []
+        for p in parsed.parts {
+            if p == "cost" { cost_only.push(p.clone()) } else { side.push(p.clone()) }
+        }
+        if !side.is_empty() {
+            let mgrs = parsed.managers.clone()
+            let sub_results = std.tasks.for_n_bounded(mgrs.len(), mgrs.len(), { idx =>
+                let m = mgrs[idx].clone()
+                let sub_args: Vec<str> = ["cursor", "--built", "--wm", m.clone()]
+                for sp in side { sub_args.push(sp.clone()) }
+                let cmd = lh_make_cmd(self_exe, sub_args, base_env, .None)
+                let out = std.sys.Process.run(cmd) catch {
+                    std.sys.IoError { .. } => return (m, 127i32, "failed to launch cursor worker\n"),
+                    std.sys.Nonzero { output, .. } => {
+                        let code = match output.status {
+                            .Code { code } => code.to_i32()
+                            .Signal { number } => 128i32 + number.to_i32()
+                            .Unknown => 1i32
+                        }
+                        return (m, code, "${output.stdout}${output.stderr}")
+                    }
+                }
+                (m, 0i32, "${out.stdout}${out.stderr}")
+            })
+            for sr in sub_results {
+                lh_write_out(sr.2)
+                if sr.1 != 0i32 {
+                    lh_println("      ${sr.0} ended with ${sr.1}")
+                    bad.push(sr.0.clone())
+                }
+            }
+        }
+        remaining_parts = cost_only
+    }
+    for mgr in parsed.managers {
+        for part in remaining_parts {
+            let desk = Session.start_with_env(SessionConfig { manager: mgr.clone() }, base_env, home, self_exe) catch {
+                HarnessFault { code, message } => {
+                    lh_println("FAIL  $mgr: $part: $code: $message")
+                    bad.push(part.clone())
+                    continue
+                }
+            }
+            let inst_r = try rc_install_desktop_files(home, mut desk)
+            if inst_r is .Err(HarnessFault { code, message }) {
+                desk.close()
+                lh_println("FAIL  $mgr: $part: $code: $message")
+                bad.push(part.clone())
+                continue
+            }
+            let st = CursorStage.open(home, move desk, mgr) catch {
+                HarnessFault { code, message } => {
+                    lh_println("FAIL  $mgr: $part: $code: $message")
+                    bad.push(part.clone())
+                    continue
+                }
+            }
+            let r = try {
+                match part {
+                    "moves" => cursor_part_moves(mut st)?
+                    "pictures" => cursor_part_pictures(mut st)?
+                    "follows" => cursor_part_follows(mut st)?
+                    "hides" => cursor_part_hides(mut st)?
+                    "through" => cursor_part_through(mut st)?
+                    "many" => cursor_part_many(mut st)?
+                    "marks" => cursor_part_marks(mut st)?
+                    "cost" => cursor_part_cost(mut st)?
+                    _ => {}
+                }
+            }
+            if r is .Err(HarnessFault { code, message }) {
+                lh_println("FAIL  $mgr: $part: $code: $message")
+                bad.push(part.clone())
+            }
+            for b in st.bad { bad.push(b.clone()) }
+            st.close()
+        }
+    }
+    if !parsed.built {
+        lh_println(if bad.is_empty() { "the cursors are right" } else { "the cursors are not right" })
+    }
+    if bad.is_empty() { 0u8 } else { 1u8 }
+}

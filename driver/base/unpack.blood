@@ -1,0 +1,70 @@
+namespace drive
+
+// Takes the files out of an archive in the format ZIP, so that no program of the system has to: macOS has `ditto`, and Linux has none that
+// is always there. The archive comes from another place, so each number in it is a claim. A caller names the files that it wants and
+// their sizes, and nothing else comes out.
+
+/// Why an archive cannot be read, as the middle of a sentence.
+pub struct BadArchive { pub why: str }
+
+/// One file in the list of an archive.
+priv struct Packed { name: str, at: u64, size: u64, method: u64, link: bool }
+
+priv fn small_of(b: [u8], at: u64) -> u64 fails { BadArchive } {
+    if at + 2 > b.len() { fail BadArchive { why: "it is cut" } }
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+
+priv fn large_of(b: [u8], at: u64) -> u64 fails { BadArchive } { small_of(b, at)? | (small_of(b, at + 2)? << 16) }
+
+/// The list at the end of an archive. Folders stay out.
+priv fn packed_list(b: [u8]) -> Vec<Packed> fails { BadArchive } {
+    // The last record has 22 bytes and a remark of any length behind them.
+    if b.len() < 22 { fail BadArchive { why: "it is cut" } }
+    let end = b.len() - 22
+    while large_of(b, end)? != 0x06054B50 {
+        if end == 0 || b.len() - end > 65_557 { fail BadArchive { why: "it has no list of its files" } }
+        end -= 1
+    }
+    let out: Vec<Packed> = []
+    let at = large_of(b, end + 16)?
+    for _ in 0..small_of(b, end + 10)? {
+        if large_of(b, at)? != 0x02014B50 { fail BadArchive { why: "the list of its files is broken" } }
+        let long = small_of(b, at + 28)?
+        if at + 46 + long > b.len() { fail BadArchive { why: "it is cut" } }
+        let name = std.text.from_utf8_lossy(b[at + 46..at + 46 + long])
+        // The upper half holds what kind of file Unix calls it.
+        let link = ((large_of(b, at + 38)? >> 28) & 0xF) == 0xA
+        if !name.ends_with("/") { out.push(Packed { name, at: large_of(b, at + 42)?, size: large_of(b, at + 20)?, method: small_of(b, at + 10)?, link }) }
+        at += 46 + long + small_of(b, at + 30)? + small_of(b, at + 32)?
+    }
+    out
+}
+
+/// The content of one file, which must have `size` bytes.
+priv fn Packed.open(p: Packed, b: [u8], size: u64) -> Vec<u8> fails { BadArchive } {
+    if large_of(b, p.at)? != 0x04034B50 { fail BadArchive { why: "${p.name} is not where the list says" } }
+    let from = p.at + 30 + small_of(b, p.at + 26)? + small_of(b, p.at + 28)?
+    if from + p.size > b.len() { fail BadArchive { why: "it is cut" } }
+    let body = b[from..from + p.size]
+    let raw = match p.method {
+        0 => [one for one in body]
+        8 => std.compress.deflate.inflate_raw(body, size) catch { _ => fail BadArchive { why: "${p.name} cannot be unpacked" } }
+        _ => fail BadArchive { why: "${p.name} is packed in a way that Blood Drive does not know" }
+    }
+    if raw.len() != size { fail BadArchive { why: "${p.name} has another size" } }
+    raw
+}
+
+/// Gives each file that `wanted` names to `put`, with its content. The archive must hold exactly these files.
+pub fn unpack_files(b: [u8], wanted: Vec<AddonFile>, put: (str, Vec<u8>) -> () fails E) fails { BadArchive, E } {
+    let list = packed_list(b)?
+    for p in list {
+        if p.link { fail BadArchive { why: "${p.name} is a link or no file" } }
+        if !wanted.any({ f => f.path == p.name }) { fail BadArchive { why: "${p.name} is not in the card" } }
+    }
+    for f in wanted {
+        let at = list.find_index({ p => p.name == f.path }) ?? fail BadArchive { why: "${f.path} is missing" }
+        put(f.path, list[at].open(b, f.size)?)?
+    }
+}

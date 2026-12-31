@@ -1,0 +1,103 @@
+namespace drive
+
+// One key or one shortcut on Windows, for press_key.
+
+pub fn press_on_windows(a: Args, d: Desk, c: Caller, wish: KeyWish) -> Reply needs { World } {
+    if (wish.flags & KEY_FN) != 0 { return refuse("invalid_arguments", "Keyboards on Windows tell apps nothing about the key ${wish.words()}. Nothing was sent.", "Use ${modifier_names(false)} as modifier keys. Most shortcuts on Windows use ctrl.") }
+    let k = key_aim(a, d, c) catch { Refused { reply } => return reply }
+    defer { k.t.close() }
+    let key = win_key(wish, if k.t.desktop { Win.front() } else { k.t.id.to_u64() }) ?? return refuse("invalid_arguments", "The keyboard of the person has no key for ${wish.words()}. Nothing was sent.", "Send the sign with type_text.")
+    if k.way == .Behind {
+        // Windows itself takes a shortcut with its own key, whichever window is in front.
+        if key.flags & KEY_CMD != 0 || key.code == 0x5B { return refuse("background_unavailable", "${wish.words()} goes to Windows itself and to no window. Nothing was sent.", "Use ctrl for the shortcuts of an app, or send this one to the desktop with target {\"kind\":\"desktop\"} if the person agrees.") }
+        let kit = deaf_kit(pane_class(k.t.id.to_u64()))
+        if !kit.is_empty() { return refuse("background_unavailable", "$kit drew this window, and it hears only the person's own keyboard. Nothing was sent.", "Press a button with its element_token, write with type_text, or send the key again with delivery_mode \"foreground\" if the person agrees that the window comes to the front.") }
+    }
+    let seen = d.watch(a, c, k.t.pid)
+    let job = windows_writer(d, mut k, .Key, RING_MS, 0) catch { Refused { reply } => return k.told(reply) }
+    defer { job.close() }
+    // One with a text field, such as the search field of a page, sends its text at a Return and takes a space as a sign.
+    if k.way == .Behind && wish.flags == 0 && opens_list(wish.code ?? 0) && wish.code != .Some(125) && wish.code != .Some(126) && job.field.node.kind == "ComboBox" && !(job.field.is_web() && job.field.takes_text()) { return k.told(refuse("background_unavailable", "${wish.words()} would open the list of ${job.field.who()} above the windows of the person. Nothing was sent.", "Choose the item with set_value.")) }
+    if !job.press(d, key) {
+        return k.told(match job.out.fault { .Some(no) => no.clone(), .None => refuse("target_focus_unconfirmed", "The keyboard left ${job.field.who()} before ${wish.words()} went out. Nothing was sent.", "Read the window, then send the key with the element_token of the control.") })
+    }
+    let done = Done { effect: .Unverifiable, route: if k.way == .Behind { .Events } else { .Global }, foreground: k.way == .InFront, summary: "Pressed ${wish.words()}", delivered: .Some(1) }
+    let draft = job.field.draft_hint()
+    done.evidence = job.change(k.look(ANSWER_WAIT) / 1_000_000)
+    finish_press(mut done, if done.evidence.starts_with(TEXT_CHANGED) { draft } else { "" })
+    done.aimed(k.t, a)
+    d.report(seen, move done)
+}
+
+/// The key of Windows for a wish. `window` is the one that gets it: each thread has a layout of its own, and the app reads the key with
+/// that one. The names of keys mean the same as on macOS, so "delete" is the key that deletes backwards.
+pub fn win_key(wish: KeyWish, window: u64) -> Option<WinKey> needs { Win } {
+    if wish.code is .Some(code) { return match win_code(code) { .Some(one) => .Some(WinKey { code: one, flags: wish.flags }), .None => .None } }
+    if wish.letter > 0xFFFF { return .None }
+    let layout = layout_of(window)
+    let typed = typed_key(Win.key_of(wish.letter.to_u16(), layout))
+    // A layout for Greek or Russian types no "a".
+    let latin = typed_key(Win.key_of('a', layout)) is .Some(a) && a.flags == 0
+    chord_key(wish, typed, latin)
+}
+
+/// The key that types a sign, from the answer of `VkKeyScanExW`. Its high byte holds the keys around it.
+pub fn typed_key(found: i16) -> Option<WinKey> {
+    if found == -1 { return .None }
+    let word = found.to_i64().to_u64() & 0xFFFF
+    let around = word >> 8
+    .Some(WinKey { code: word & 0xFF, flags: (if around & 1 != 0 { KEY_SHIFT } else { 0 }) | (if around & 2 != 0 { KEY_CTRL } else { 0 }) | (if around & 4 != 0 { KEY_OPTION } else { 0 }) })
+}
+
+/// The key for a sign alone or in a shortcut. `typed` is the key that types it in the layout of the app, and `latin` says whether that
+/// layout types Latin letters.
+///
+/// A shortcut names a key and not a text. Apps compare the number of the key, and the keys that a layout needs around a sign would make
+/// another shortcut of it: "/" is Shift and 7 on a German keyboard, and "[" is AltGr and 8. So a letter and a digit have the number that
+/// they have on each layout, and another sign has the key that types it without Shift. Where no key does so, it is the key of the American
+/// keyboard, whose numbers the shortcuts of apps mean. That a sign goes first by the layout and then by the American keyboard follows
+/// Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; pull request 10369).
+pub fn chord_key(wish: KeyWish, typed: Option<WinKey>, latin: bool) -> Option<WinKey> {
+    let c = wish.letter
+    let plain: Option<WinKey> = match typed { .Some(one) => .Some(WinKey { code: one.code, flags: one.flags | wish.flags }), .None => .None }
+    if wish.flags & (KEY_CTRL | KEY_OPTION | KEY_CMD) == 0 || c > 126 { return plain }
+    if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return .Some(WinKey { code: if c >= 'a' { (c - 32).to_u64() } else { c.to_u64() }, flags: wish.flags }) }
+    if c >= 'A' && c <= 'Z' { return .Some(WinKey { code: c.to_u64(), flags: wish.flags | KEY_SHIFT }) }
+    let (code, high) = american_key(c) ?? return plain
+    // Shift alone still types the sign, so a person presses "?" and "+" with it. AltGr is Control and Alt for the app.
+    if latin { if typed is .Some(one) { if one.flags == 0 || (high && one.flags == KEY_SHIFT) { return plain } } }
+    .Some(WinKey { code, flags: wish.flags | (if high { KEY_SHIFT } else { 0 }) })
+}
+
+/// The key of a sign on the American keyboard, and whether Shift belongs to it.
+priv fn american_key(c: u32) -> Option<(u64, bool)> {
+    let signs = std.bytes.of_str(";=,-./`[\\]':+<_>?~{|}\")!@#$%^&*(")
+    let codes: Vec<u64> = [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE]
+    for i in 0..signs.len() {
+        if signs[i].to_u32() != c { continue }
+        if i < 22 { return .Some((codes[i % 11], i >= 11)) }
+        // The row of digits with Shift, from ")" over 0 on.
+        return .Some((0x30 + (i - 22), true))
+    }
+    .None
+}
+
+/// The layout of the thread that a window belongs to, or our own one when Windows names none.
+pub fn layout_of(window: u64) -> u64 needs { Win } {
+    let pid: u32 = 0
+    let one = Win.layout(Win.owner(window, mut pid))
+    if one != 0 { one } else { Win.layout(0) }
+}
+
+/// The number of Windows for the code of a named key.
+pub fn win_code(code: u16) -> Option<u64> {
+    match code {
+        36 => .Some(13), 48 => .Some(9), 49 => .Some(32), 51 => .Some(8), 53 => .Some(27), 117 => .Some(0x2E)
+        55 => .Some(0x5B), 56 => .Some(0x10), 57 => .Some(0x14), 58 => .Some(0x12), 59 => .Some(0x11)
+        115 => .Some(0x24), 119 => .Some(0x23), 116 => .Some(0x21), 121 => .Some(0x22)
+        123 => .Some(0x25), 126 => .Some(0x26), 124 => .Some(0x27), 125 => .Some(0x28)
+        122 => .Some(0x70), 120 => .Some(0x71), 99 => .Some(0x72), 118 => .Some(0x73), 96 => .Some(0x74), 97 => .Some(0x75)
+        98 => .Some(0x76), 100 => .Some(0x77), 101 => .Some(0x78), 109 => .Some(0x79), 103 => .Some(0x7A), 111 => .Some(0x7B)
+        _ => .None
+    }
+}

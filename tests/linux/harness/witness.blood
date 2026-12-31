@@ -1,0 +1,219 @@
+/// Person-side witness CLI: `state`, `watch`, `park`, and `holes` (port of `tests/linux/guest/witness.py`).
+namespace linux_harness
+
+/// Formats the single-line front-window/active/focus/pointer witness string.
+pub fn witness_front(mut desk: Desk, env: Map<str, str>) -> str needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    if !lh_env_get(env, "WAYLAND_DISPLAY").is_empty() {
+        desk.once()?
+    }
+    let top = desk.top()?
+    let active = desk.active()?
+    let (px, py) = desk.pointer()?
+    let focus = desk.focus()?
+    let named = match top {
+        .Some(w) => "app=${w.app} pid=${w.pid} window=${w.id}"
+        .None => "app= pid=0 window=0"
+    }
+    "$named active=$active focus=$focus pointer=$px,$py"
+}
+
+@derive(Copy)
+priv struct PropChangeEv {
+    serial: u64
+    time_ms: u64
+}
+
+/// Checks whether `ev_serial` precedes `req_serial` modulo 65536 (identical to `(ev - req) % 65536 >= 32768`).
+pub fn witness_serial_before(ev_serial: u64, req_serial: u64) -> bool {
+    let diff = (ev_serial + 65536u64 - (req_serial % 65536u64)) % 65536u64
+    diff >= 32768u64
+}
+
+priv fn witness_changes(mut desk: Desk, mark: u64, mut waiting: Vec<PropChangeEv>) needs { LinuxX11, LinuxPosix, std.sys.Stdio } {
+    if !(std.os.target() is .Linux) || desk.x.handle == 0u64 { return }
+    let req_serial = LinuxX11.next_request(desk.x.handle)
+    let active = match desk.x.get_property(desk.x.root, mark) {
+        .Some(p) => {
+            let items = p.u64_items()
+            if items.is_empty() { 0u64 } else { items[0] }
+        }
+        .None => 0u64
+    }
+    let ev_buf: Vec<u8> = Vec.filled(192u64, 0u8)
+    while LinuxX11.pending(desk.x.handle) > 0i32 {
+        let _ = LinuxX11.next_event(desk.x.handle, mut ev_buf)
+        let ev_type = std.bytes.load_u32_le(ev_buf.view_of(), 0u64)
+        // PropertyNotify = 28. On 64-bit Xlib: +8 serial(u64), +32 window(u64), +40 atom(u64), +48 time(u64).
+        if ev_type == 28u32 {
+            let atom = std.bytes.load_u64_le(ev_buf.view_of(), 40u64)
+            if atom == mark {
+                let serial = std.bytes.load_u64_le(ev_buf.view_of(), 8u64)
+                let time_ms = std.bytes.load_u64_le(ev_buf.view_of(), 48u64)
+                waiting.push(PropChangeEv { serial, time_ms })
+            }
+        }
+    }
+    let times: Vec<u64> = []
+    let remaining: Vec<PropChangeEv> = []
+    for ev in waiting {
+        if witness_serial_before(ev.serial, req_serial) {
+            times.push(ev.time_ms)
+        } else {
+            remaining.push(ev)
+        }
+    }
+    waiting.clear()
+    for ev in remaining { waiting.push(ev) }
+    if !times.is_empty() {
+        lh_println("changed ${times[0]} ${times[times.len() - 1u64]} $active")
+    }
+}
+
+priv fn witness_holes_json(desk: Desk, env: Map<str, str>) -> std.json.Value needs { WireSys, LinuxX11 } {
+    let display = lh_env_get(env, "DISPLAY")
+    let authority = lh_env_get(env, "XAUTHORITY")
+    let (_, children) = desk.x.query_children(desk.x.root)
+    let out_items: Vec<std.json.Value> = []
+    for wid in children {
+        let map_state = desk.x.get_map_state(wid) ?? 0i32
+        if map_state == 0i32 { continue }
+        let bounding = lh_x11_shape_rects(display, authority, wid.to_u32(), 0u8) catch { HarnessFault { .. } => [] }
+        let input = lh_x11_shape_rects(display, authority, wid.to_u32(), 2u8) catch { HarnessFault { .. } => [] }
+        if bounding != input {
+            let b_json = rects_to_json(bounding)
+            let i_json = rects_to_json(input)
+            let kinds: Vec<std.json.Value> = [b_json, i_json]
+            let entry: Vec<std.json.Value> = [std.json.Value.from_u64(wid), std.json.Value.List { items: kinds.items }]
+            out_items.push(std.json.Value.List { items: entry.items })
+        }
+    }
+    std.json.Value.List { items: out_items.items }
+}
+
+priv fn rects_to_json(rects: Vec<Vec<i64>>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for r in rects {
+        let nums: Vec<std.json.Value> = []
+        for n in r { nums.push(std.json.Value.from_i64(n)) }
+        out.push(std.json.Value.List { items: nums.items })
+    }
+    std.json.Value.List { items: out.items }
+}
+
+/// CLI entrypoint for `linux-harness witness <state|holes|park|watch> ...`.
+pub fn run_witness(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
+    if args.is_empty() {
+        lh_eprintln("usage: linux-harness witness <state [pointer]|holes|park X Y|watch>")
+        return 2u8
+    }
+    let env = lh_env_map()
+    let land_here = !lh_env_get(env, "WAYLAND_DISPLAY").is_empty()
+    let desk = Desk.open(env) catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("witness desk open failed: $message")
+            return 1u8
+        }
+    }
+    defer { desk.close() }
+
+    match args[0] {
+        "state" => {
+            let front_s = witness_front(mut desk, env) catch {
+                HarnessFault { message, .. } => { lh_eprintln("witness state failed: $message"); return 1u8 }
+            }
+            let ptr_val = if land_here && args.len() > 1u64 {
+                match (land_pointer(env) catch { HarnessFault { .. } => .None }) {
+                    .Some((px, py)) => {
+                        let pts: Vec<std.json.Value> = [std.json.Value.from_i64(px), std.json.Value.from_i64(py)]
+                        std.json.Value.List { items: pts.items }
+                    }
+                    .None => std.json.Value.Null
+                }
+            } else {
+                let (px, py) = desk.pointer() catch { HarnessFault { .. } => (0i64, 0i64) }
+                let pts: Vec<std.json.Value> = [std.json.Value.from_i64(px), std.json.Value.from_i64(py)]
+                std.json.Value.List { items: pts.items }
+            }
+            let ws = desk.windows() catch { HarnessFault { .. } => [] }
+            let w_items: Vec<std.json.Value> = []
+            for w in ws { w_items.push(w.to_json()) }
+            let (sw, sh) = desk.screen_size()
+            let scr: Vec<std.json.Value> = [std.json.Value.from_i64(sw), std.json.Value.from_i64(sh)]
+            let ks: Vec<str> = ["front", "pointer", "windows", "screen"]
+            let vs: Vec<std.json.Value> = [
+                std.json.Value.Str { value: front_s },
+                ptr_val,
+                std.json.Value.List { items: w_items.items },
+                std.json.Value.List { items: scr.items },
+            ]
+            lh_println(jc_py_json_dumps_utf8(std.json.Value.Object { keys: ks.items, values: vs.items }))
+            0u8
+        }
+        "holes" => {
+            let h = witness_holes_json(desk, env)
+            lh_println(jc_py_json_dumps_utf8(h))
+            0u8
+        }
+        "park" => {
+            if args.len() < 3u64 {
+                lh_eprintln("usage: linux-harness witness park X Y")
+                return 2u8
+            }
+            let x = std.num.parse_i64(args[1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            let y = std.num.parse_i64(args[2]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if land_here {
+                land_park(env, x, y, 1440, 900) catch {
+                    HarnessFault { message, .. } => { lh_eprintln("witness park failed: $message"); return 1u8 }
+                }
+            }
+            desk.x.warp_pointer(x, y)
+            0u8
+        }
+        "watch" => {
+            let last: Option<str> = .None
+            let mark: u64 = if land_here { 0u64 } else { desk.x.intern("_NET_ACTIVE_WINDOW") }
+            let waiting: Vec<PropChangeEv> = []
+            if mark != 0u64 && (std.os.target() is .Linux) {
+                // PropertyChangeMask = 1 << 22 = 0x400000
+                let _ = LinuxX11.select_input(desk.x.handle, desk.x.root, 0x40_0000i64)
+                let _ = LinuxX11.sync(desk.x.handle, 0i32)
+            }
+            let one_byte: Vec<u8> = [0u8]
+            loop {
+                let now = witness_front(mut desk, env) catch {
+                    HarnessFault { message, .. } => { lh_eprintln("witness watch error: $message"); return 1u8 }
+                }
+                let changed = match last {
+                    .Some(prev) => prev != now
+                    .None => true
+                }
+                if changed {
+                    lh_println(now)
+                    last = .Some(now)
+                }
+                if mark != 0u64 {
+                    witness_changes(mut desk, mark, mut waiting)
+                }
+                let until = std.sys.Clock.now() + 10_000_000u64
+                if lh_poll_until(0i32, until) {
+                    let n = if std.os.target() is .Linux {
+                        LinuxPosix.read_fd(0i32, mut one_byte, 1u64)
+                    } else {
+                        0i64
+                    }
+                    if n <= 0i64 {
+                        if mark != 0u64 {
+                            witness_changes(mut desk, mark, mut waiting)
+                        }
+                        return 0u8
+                    }
+                }
+            }
+            0u8
+        }
+        _ => {
+            lh_eprintln("unknown witness command: ${args[0]}")
+            2u8
+        }
+    }
+}

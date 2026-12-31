@@ -1,0 +1,357 @@
+namespace drive
+
+// Writes a text where the keyboard of a window is. A person's text cannot get between, because nothing here uses the
+// keyboard of the whole Mac unless the agent asks for the foreground. The order of the ways, the text before a final Return
+// and the limit of the time follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/tools/type_text.rs).
+// Cua Driver sends a text in one go. This sends it in slices and looks before each one whether the keyboard is still in
+// the same field, so that the rest of a text never lands somewhere else.
+
+/// How long one slice holds the input of all agents, in milliseconds.
+const SLICE_MS: u64 = 300
+
+/// One thing that goes out in one turn.
+pub enum Load { Pieces(Vec<str>), Stroke(KeyStroke), Held(KeyStroke), Insert(str), Drip(Vec<str>), Select(TextRange), Clear, Leave(u64) }
+
+/// The work of writing one text, and what came of it.
+pub struct Writer {
+    pub t: Aim
+    pub way: Way
+    pub room: KeyRoom
+    pub door: KeyDoor
+    /// The process with the keyboard. For the desktop, the app that was in front at the start.
+    pub pid: i32
+    /// True for a browser: it needs one character for each key.
+    pub single: bool = false
+    pub delay: i64 = 0
+    /// True for a terminal: the program in it need not show what it reads.
+    pub terminal: bool = false
+    /// The name of an app that shows another computer, or nothing.
+    pub relay: str = ""
+    /// True when the click that gives the target the keyboard went out. The person can leave before it.
+    pub clicked: bool = false
+    /// True while an open or save panel of macOS has the keyboard.
+    pub panel: bool = false
+    /// True while one turn of `Desk.deliver` holds the whole text.
+    pub inside: bool = false
+    pub out: Typed = Typed {}
+}
+
+/// Turns the keys to the process that takes them now. An open or save panel has one of its own, also in front.
+pub fn Writer.aim_door(mut w: Writer) needs { Ground } {
+    let panel = if w.room.blind || w.door.post == 0 { 0 } else { panel_keys(w.room.app, w.pid) }
+    w.panel = panel != 0
+    w.door.pid = if panel != 0 { panel } else if w.way == .Behind { w.pid } else { 0 }
+}
+
+/// The keyboard is where it must be, and no password prompt waits for keys. The front comes last, because the person can change
+/// it at any moment.
+pub fn Writer.may_go(w: Writer, el: u64) -> bool needs { Ground } {
+    if w.room.blind { return true }
+    if el != 0 && !has_focus(w.pid, el, 0) { return false }
+    w.way == .Behind || (any_prompt().is_none() && front_pid() == w.pid)
+}
+
+priv fn Writer.raw(mut w: Writer, el: u64, load: Load) -> bool needs { Ground } {
+    if !w.may_go(el) { return false }
+    match load {
+        .Pieces(all) => for i in 0..all.len() {
+            // On the keyboard of the whole Mac the person can go to another app in the middle of a text, and the next letter would
+            // land there. A password prompt comes up more slowly than one letter.
+            if w.way != .Behind && i > 0 { if !(if i % 8 == 0 { w.may_go(el) } else { front_pid() == w.pid }) { return false } }
+            w.door.write(all[i], if w.delay > 0 { w.delay } else { LETTER_GAP })
+            w.out.sent += std.text.char_count(all[i])
+        }
+        .Stroke(s) => w.door.stroke(s)
+        // With real modifier keys around it, because another computer sees keys and no marks on them.
+        .Held(s) => { let door = w.door; hold_and_press(door, s.flags, s); if w.delay > KEY_GAP { std.sys.Clock.sleep(std.time.millis(w.delay - KEY_GAP)) } }
+        .Insert(text) => return set_text(el, "AXSelectedText", text) == 0
+        .Drip(all) => for one in all {
+            if set_text(el, "AXSelectedText", one) != 0 { return false }
+            w.out.sent += std.text.char_count(one)
+            std.sys.Clock.sleep(std.time.millis(w.delay))
+        }
+        .Select(r) => return select_text(el, r)
+        .Clear => return set_text(el, "AXSelectedText", "") == 0
+        // Another control gets the keyboard, and the field it leaves ends its work.
+        .Leave(to) => return set_flag(to, "AXFocused", true) == 0
+    }
+    true
+}
+
+/// Sends one load in a turn of its own. False when the keyboard was somewhere else, or when the target went away.
+pub fn Writer.push(mut w: Writer, d: Desk, el: u64, load: Load) -> bool needs { Ground } {
+    if w.inside { return w.raw(el, load) }
+    // Accessibility reaches a field also when its app knows of no keyboard.
+    let by_hand = match load { .Insert(_) | .Drip(_) | .Select(_) | .Clear | .Leave(_) => true, _ => false }
+    if !(w.room.quiet && by_hand) && !w.room.take(d) { w.ask_app(); return false }
+    let t = w.t.clone()
+    let way = w.way
+    let ok = false
+    let _ = d.deliver(t, way, false) { ok = w.raw(el, load) } catch { Refused { reply } => { w.out.fault = .Some(reply); w.ask_app(); return false } }
+    // This step can change the tree that the agent planned on, and the next one must follow.
+    w.t = w.t.under_way()
+    if !ok { w.ask_app() }
+    ok
+}
+
+/// Sends pieces of a text in turns of at most `most`. With `quiet` they go in through accessibility. False when it ended early.
+pub fn Writer.push_all(mut w: Writer, d: Desk, c: Caller, el: u64, all: Vec<str>, most: u64, quiet: bool) -> bool needs { Ground } {
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min(at + std.num.max(most, 1), all.len())
+        let some = all.slice(at, end)
+        if d.over(c) || !w.push(d, el, if quiet { .Drip(some) } else { .Pieces(some) }) { return false }
+        at = end
+    }
+    true
+}
+
+/// After a step that did not work: an app that hangs, and a window or a control that is gone, have their own words.
+priv fn Writer.ask_app(mut w: Writer) needs { Ground } {
+    let app = Mac.ax_app(w.t.pid)
+    defer { Mac.release(app) }
+    if is_silent(app) { w.out.hangs = true }
+    if w.out.fault.is_none() { if w.t.unreachable() is .Some(no) { w.out.fault = .Some(no) } }
+}
+
+/// Writes `text` into the control `first`, or into the window when `first` is 0. Tab goes to the next field, and the text goes on there.
+pub fn Writer.run(mut w: Writer, d: Desk, c: Caller, first: u64, text: str) needs { Ground } {
+    let rest = text.replace("\r\n", "\n").replace("\r", "\n")
+    let el = if first == 0 { 0u64 } else { Mac.retain(first) }
+    while !rest.is_empty() && w.out.fault.is_none() {
+        let f = Field.of(el)
+        // An open cell of a sheet is an area of text too. Only the keys Tab and Return go on to the next cell.
+        if f.multi && !f.web && is_libreoffice(w.pid) { f.multi = false }
+        w.out.who = f.who()
+        if f.secret { w.out.secret = true }
+        let last = f.web && rest.ends_with("\n") && rest.len() > 1 && !rest[0..rest.len() - 1].contains("\n")
+        let (part, tail, key) = split_run(rest, f.multi && !last, f.multi)
+        if !part.is_empty() && !w.put(d, c, f, part) { break }
+        w.out.draft = w.draft_of(f)
+        w.out.commit = if f.panel && !part.is_empty() && w.out.effect == .Confirmed { "committed" } else { "" }
+        if key == 0 { rest = ""; break }
+        let seen = KeySeen.of(w.room.app, w.t.id)
+        if !w.push(d, el, .Stroke(KeyStroke { code: key })) { seen.close(); w.out.stop("the keyboard was in another place before ${key_word(key)}"); break }
+        w.out.sent += 1
+        let draft = !w.out.draft.is_empty()
+        w.out.draft = ""
+        rest = tail
+        let change = if w.room.blind { "" } else { seen.change(if rest.is_empty() { 400_000_000 } else { 600_000_000 }) }
+        seen.close()
+        // A field lets the keyboard go only when the app took its text.
+        w.out.commit = if !draft { w.out.commit.clone() } else if change.starts_with(KEYS_MOVED) { "committed" } else { "unproven" }
+        if rest.is_empty() {
+            if change.is_empty() { w.out.lower(.Unverifiable); w.out.hint = "Read the window to see what ${key_word(key)} did." } else { w.out.add(change) }
+            break
+        }
+        if el != 0 { Mac.release(el) }
+        el = keyed_control(w.room.app, w.t.id)
+        w.aim_door()
+        if !w.room.blind && !takes_keys(w.room.app, w.pid, w.t.id, el) { w.out.stop("after ${key_word(key)} the keyboard is in no text field"); break }
+    }
+    if el != 0 { Mac.release(el) }
+}
+
+/// The next step for a field that shows the text as a draft. Chromium's own field is the address bar.
+pub fn Writer.draft_of(w: Writer, f: Field) -> str {
+    if w.single && !f.web && !f.multi && !f.draft_hint().is_empty() { "The browser opens this when you press return with press_key and the element_token of this field." } else { f.draft_hint() }
+}
+
+/// The same for a text that ended early, which also happens when the agent cancels the call.
+priv fn Writer.stop_in(mut w: Writer, d: Desk, c: Caller, why: str) needs { Ground } {
+    w.out.stop(if d.over(c) { "the call was cancelled" } else if w.way != .Behind && front_pid() != w.pid { "another app came to the front" } else { why })
+}
+
+/// Writes one part into one field, and looks whether it came. False when the rest must not follow.
+priv fn Writer.put(mut w: Writer, d: Desk, c: Caller, f: Field, part: str) -> bool needs { Ground } {
+    // The quiet way: the app puts the text into its own field. A field that hides its text and a page need keys,
+    // and the address bar of Chromium only shows a text that did not come by keys: Return does not open it. A save panel does the
+    // same, and then saves under the old name. A cell of Calc says yes to the text and does nothing with it.
+    let cell = f.value.is_some() && !f.web && sheet_place(w.pid, f.el, "AXTextField") is .Some(.Cell(_))
+    if !cell && !w.inside && !w.single && !w.terminal && !f.panel && !w.room.blind && f.el != 0 && !f.web && !f.secret && f.value.is_some() && can_set(f.el, "AXSelectedText") {
+        let sent_before = w.out.sent
+        let took = if w.delay == 0 { w.push(d, f.el, .Insert(part.clone())) } else { w.drip(d, c, f, part) }
+        // Only the first characters of a slow text can be there.
+        if !took && w.out.sent > sent_before { w.stop_in(d, c, "${f.who()} took no more"); return false }
+        w.out.sent = sent_before
+        if w.out.fault.is_some() { w.out.stop("the target went away"); return false }
+        let (how, now) = w.settle(f, part)
+        if how != .Nothing && (took || how != .Unknown) {
+            w.out.route = .Accessibility
+            return w.out.judge(part, how, now, w.terminal)
+        }
+    }
+    if !w.relay.is_empty() && w.way == .Behind { w.out.fault = .Some(relay_refusal(w.relay, "text")); w.out.stop("${w.relay} takes no more text behind other windows"); return false }
+    let loads = if w.relay.is_empty() { w.loads_for(f, part) } else {
+        match american_strokes(part) {
+            .Ok(all) => [Load.Held(s) for s in all]
+            .Err(letter) => {
+                w.out.fault = .Some(refuse("unsupported_character", "${w.relay} takes keys and no text, and an American keyboard has no key for ${quoted(letter)}. Nothing of this text was typed.", "Put the text on the clipboard with clipboard_write, then send the key v with the modifier cmd through press_key, with delivery_mode \"foreground\"."))
+                w.out.stop("the other screen has no key for $letter")
+                return false
+            }
+        }
+    }
+    let pause = (if w.delay > 0 { w.delay } else { LETTER_GAP }).to_u64() + 3
+    let cost: u64 = 0
+    for one in loads { cost += match one { .Pieces(all) => all.len() * pause, .Held(s) => (if s.flags == 0 { 18 } else { 45 }) + (if w.delay > KEY_GAP { (w.delay - KEY_GAP).to_u64() } else { 0u64 }), _ => 18 } }
+    if w.out.is_too_long(part, cost) {
+        w.out.stop("the text is too long for one call")
+        return false
+    }
+    w.out.route = if w.way == .Behind || w.panel { .Events } else { .Global }
+    let sent_before = w.out.sent
+    for one in loads {
+        let went = match one {
+            .Pieces(all) => w.push_all(d, c, f.el, all, SLICE_MS / pause, false)
+            .Held(_) => !d.over(c) && w.push(d, f.el, one)
+            _ => w.push(d, f.el, one)
+        }
+        if !went { w.stop_in(d, c, "the keyboard left ${f.who()}"); return false }
+        if one is .Pieces(_) { continue }
+        w.out.sent += 1
+    }
+    // The keys open the chosen cell of a sheet, and the text then stands in an area of its own until the next key takes it over.
+    let open = if cell { w.opened_cell(f.el) } else { 0u64 }
+    defer { if open != 0 { Mac.release(open) } }
+    let landed = w.settle(if open == 0 { f.clone() } else { Field { value: .Some(""), range: .Some(TextRange { at: 0, len: 0 }), ..Field.of(open) } }, part)
+    if w.single && !f.web && !f.multi && w.drops_completion(d, f.el, part) { landed = w.settle(f, part) }
+    let (how, now) = landed
+    // `judge` counts the part itself: WebKit gets some tabs twice, and writes one of them.
+    w.out.sent = sent_before
+    w.out.judge(part, how, now, w.terminal)
+}
+
+/// Takes away what the address bar added to a text by itself. A browser completes an address to one of an earlier visit, and Return would
+/// open that one. False when it added nothing.
+priv fn Writer.drops_completion(mut w: Writer, d: Desk, el: u64, part: str) -> bool needs { Ground } {
+    let added = comes_true(200_000_000, 25) { is_completed(attribute_text(el, "AXValue"), part, selection_of(el)) }
+    added && w.push(d, el, .Stroke(KeyStroke { code: 51 }))
+}
+
+/// Whether a field shows more than was typed, and the rest behind it is selected.
+pub fn is_completed(shown: str, part: str, chosen: Option<TextRange>) -> bool {
+    let .Some(r) = chosen else { return false }
+    if r.len <= 0 || r.at + r.len != utf16_units(shown).len().to_i64() { return false }
+    match put_text(shown, r, "") { .Some(typed) => typed.ends_with(part), .None => false }
+}
+
+/// The area with the text of the cell that is open now, kept for the caller, or 0.
+priv fn Writer.opened_cell(w: Writer, cell: u64) -> u64 needs { Ground } {
+    let el: u64 = 0
+    let _ = comes_true(SHEET_WAIT, 20) {
+        if el != 0 { Mac.release(el) }
+        el = keyed_control(w.room.app, w.t.id)
+        el != 0 && attribute_text(el, "AXRole") == "AXTextArea"
+    }
+    if el != 0 && el != cell && attribute_text(el, "AXRole") == "AXTextArea" { return el }
+    if el != 0 { Mac.release(el) }
+    0
+}
+
+/// Writes a text in the quiet way, one character after the other. False when it ended early.
+priv fn Writer.drip(mut w: Writer, d: Desk, c: Caller, f: Field, part: str) -> bool needs { Ground } {
+    let all = text_pieces(part, true)
+    let cost = all.len() * (w.delay.to_u64() + 3)
+    !w.out.is_too_long(part, cost) && w.push_all(d, c, f.el, all, SLICE_MS / (w.delay.to_u64() + 3), true)
+}
+
+priv fn Writer.loads_for(w: Writer, f: Field, part: str) -> Vec<Load> { loads_of(part, w.single || w.delay > 0, if !f.web { TabWay.Key } else if w.single { .Letter } else { .Inside }) }
+
+/// How a tab goes into a field: as its key, as a character, or in the middle of a piece of text.
+@derive(Copy, Eq) enum TabWay { Key, Letter, Inside }
+
+/// Cuts a part of a text into presses. A Return and a Tab are keys. In a page the key Tab always leaves the field, so there a
+/// tab inside of an area goes as a character. Of a piece of text that starts with a tab, WebKit writes only the second
+/// character, so there such a tab goes as a piece of two tabs.
+priv fn loads_of(part: str, single: bool, tabs: TabWay) -> Vec<Load> {
+    let out: Vec<Load> = []
+    let rest = part.clone()
+    while !rest.is_empty() {
+        let (one, tail, key) = split_run(rest, false, tabs == .Inside)
+        for piece in if one.contains("\t") { text_pieces(one, single) } else { [] } {
+            let left = piece.clone()
+            while left.starts_with("\t") { out.push(.Pieces(["\t\t"])); left = left[1..left.len()].clone() }
+            if !left.is_empty() { out.push(.Pieces([left])) }
+        }
+        if !one.is_empty() && !one.contains("\t") { out.push(.Pieces(if single { with_spaces(text_pieces(one, true)) } else { text_pieces(one, false) })) }
+        if key == KEY_TAB && tabs == .Letter { out.push(.Pieces(text_pieces("\t", true))) } else if key != 0 { out.push(.Stroke(KeyStroke { code: key })) }
+        rest = tail
+    }
+    out
+}
+
+/// Puts each space into one piece with the character after it, or at the end with the one before. A lone space can turn the
+/// space before it into a period, because macOS ends a sentence for a person who types two. Chromium looks for that space in a
+/// copy of the text that comes late on a busy Mac, so it also hit two spaces with a word between them.
+priv fn with_spaces(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let held = ""
+    for one in all {
+        if one == " " && held.len() + 1 < PIECE_UNITS { held.push(" "); continue }
+        if utf16_units(one).len() + held.len() > PIECE_UNITS { out.push(held.clone()); held = "" }
+        out.push("$held$one")
+        held = ""
+    }
+    if held.is_empty() { return out }
+    let n = out.len()
+    let last = if n > 0 { out[n - 1].clone() } else { "" }
+    if n > 0 && utf16_units(last).len() + held.len() <= PIECE_UNITS { out[n - 1] = "$last$held" } else { out.push(held) }
+    out
+}
+
+/// Waits until a field shows what came of a text. An app that works through a long text gets time as long as something moves.
+priv fn Writer.settle(w: Writer, f: Field, part: str) -> (Landing, Option<str>) needs { Ground } {
+    if w.room.blind || f.el == 0 { return (.Unknown, .None) }
+    // A busy page shows nothing new for seconds and then takes all of it. An agent that hears "part" too early sends the rest twice.
+    let quiet: u64 = if f.web { 3_000_000_000 } else { 400_000_000 }
+    let began = std.sys.Clock.now()
+    let moved = began
+    let last = f.value.clone()
+    // A page that works through the keys shows nothing new until that work is done, so its work counts as a move.
+    let toil = Toiling.of(if f.web { w.pid } else { 0 })
+    while true {
+        if f.web { wake_point(w.room.app, f.el) }
+        let now = f.read()
+        let how = if f.secret { hidden_landing(f.value, now, part) } else { landing(f.value, now, part, f.range) }
+        if how == .Whole || (f.secret && how == .Unknown) {
+            // A page can take a text back right after it came.
+            std.sys.Clock.sleep(std.time.millis(60))
+            let again = f.read()
+            if again == now { return (how, now) }
+            continue
+        }
+        // The same text in the place of itself changes nothing but the text cursor, which stands behind it then.
+        if now == f.value && is_same_again(now, f.range, part) { if selection_of(f.el) is .Some(r) { if r.len == 0 { return (how, now) } } }
+        if now != last { last = now.clone(); moved = std.sys.Clock.now() } else if toil.goes_on() { moved = std.sys.Clock.now() }
+        if now.is_none() || std.sys.Clock.now() - moved > quiet || std.sys.Clock.now() - began > 10_000_000_000 { return (how, now) }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    (.Unknown, .None)
+}
+
+/// Whether a part stood in the selected place of a text already.
+priv fn is_same_again(text: Option<str>, place: Option<TextRange>, part: str) -> bool {
+    let .Some(r) = place else { return false }
+    match text { .Some(old) => r.len > 0 && put_text(old, r, part) == .Some(old.clone()), .None => false }
+}
+
+/// Whether the control with the keyboard takes a text. Elsewhere, typed letters select items or run commands. The roles
+/// follow Cua Driver: a text field, a sheet of cells, a drawn document, or a window that shows nothing but its buttons and its title.
+pub fn takes_keys(app: u64, pid: i32, window: u32, el: u64) -> bool needs { Mac } {
+    let program = program_of(pid)
+    let browses = program.contains("/Finder.app/") || program.contains("/Dock.app/")
+    if el == 0 { return !browses }
+    let role = attribute_text(el, "AXRole")
+    if takes_text(role) { return true }
+    // An editor inside a page, whatever its role.
+    if can_set(el, "AXSelectedText") && role != "AXWebArea" { return true }
+    if browses { return false }
+    if role == "AXWindow" {
+        let kids = children(el, "AXChildren")
+        defer { for k in kids { Mac.release(k) } }
+        let title = attribute_text(el, "AXTitle")
+        return kids.all({ k => match attribute_text(k, "AXSubrole") { "AXCloseButton" | "AXMinimizeButton" | "AXZoomButton" | "AXFullScreenButton" => true, _ => attribute_text(k, "AXRole") == "AXStaticText" && attribute_text(k, "AXValue") == title } })
+    }
+    match role { "AXLayoutArea" | "AXLayoutItem" | "AXScrollArea" | "AXTable" | "AXCell" | "AXGroup" | "AXUnknown" => true, _ => false }
+}

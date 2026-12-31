@@ -1,0 +1,117 @@
+namespace drive
+
+// Messages for an app that others cover. Windows puts them into the queue of the app, and the person's pointer and keys stay where they
+// are. An app asks Windows, and not the message, whether Shift is down. So the thread of Blood Drive shares the state of the keys with the
+// thread of the app for a moment, and that state says it. AutoHotkey found this way; Cua Driver refuses such a click.
+
+/// The innermost part of a window at a point, the point as a message says it, and what kind of window the part is.
+pub struct Pane { pub id: u64, pub at: u64, pub class: str }
+
+pub fn pane_under(top: u64, p: Point) -> Pane needs { Win } {
+    let now = top
+    loop {
+        let (x, y) = inside_pane(now, p)
+        // Without the parts that nobody sees, that are disabled, and that let the pointer through: Windows leaves them out too.
+        let one = Win.child_at(now, half_word(x) | (half_word(y) << 32), 7)
+        if one == 0 || one == now {
+            // HTTRANSPARENT: this part gives the pointer to what lies below it, and that is a part beside it or the window that holds both.
+            let hit = if now != top && pane_part(now, p) == -1 {
+                if pane_below(now, p) is .Some(next) { return pane_under(next, p) }
+                Win.above(now, 1)
+            } else { now }
+            let (left, down) = inside_pane(hit, p)
+            return Pane { id: hit, at: point_word(left, down), class: pane_class(hit) }
+        }
+        now = one
+    }
+}
+
+/// The part beside `w` that lies below it at a point, in the same window. `GetWindow` with 2 goes one part down.
+priv fn pane_below(w: u64, p: Point) -> Option<u64> needs { Win } {
+    let next = Win.beside(w, 2)
+    while next != 0 {
+        if Win.seen(next) != 0 && Win.enabled(next) != 0 && Win.long(next, -20) & 0x20 == 0 && pane_edges(next).has(p) && pane_part(next, p) != -1 { return .Some(next) }
+        next = Win.beside(next, 2)
+    }
+    .None
+}
+
+/// A point of the screen, counted from the inside of a window.
+pub fn inside_pane(w: u64, p: Point) -> (i64, i64) needs { Win } {
+    let at: Vec<i32> = [p.x.round().to_i32(), p.y.round().to_i32()]
+    let _ = Win.inside(w, mut at)
+    (at[0].to_i64(), at[1].to_i64())
+}
+
+/// Two numbers of two bytes, x first.
+pub fn point_word(x: i64, y: i64) -> u64 { (half_word(x) & 0xFFFF) | ((half_word(y) & 0xFFFF) << 16) }
+
+/// Which toolkit drew a window when it takes no pointer from messages, or nothing. The list follows Cua Driver 0.85 (MIT, Copyright (c)
+/// 2026 Cua AI, Inc.; platform-windows/src/input/delivery.rs), but for Chromium, which takes them.
+pub fn deaf_kit(class: str) -> str {
+    if class.starts_with("HwndWrapper") { return "WPF" }
+    if class == "WinUIDesktopWin32WindowClass" || class == "ApplicationFrameWindow" || class.starts_with("Windows.UI.") || class.starts_with("Microsoft.UI.") { return "WinUI" }
+    if class.starts_with("gdkWindow") || class.starts_with("gdkSurface") { return "GTK" }
+    if class.starts_with("TkTopLevel") { return "Tk" }
+    ""
+}
+
+/// Whether a part is a button, a check box or a radio button of Windows Forms. It looks which window lies under the person's pointer when
+/// a click ends, and does nothing when that is another one.
+pub fn is_forms_button(class: str) -> bool { class.starts_with("WindowsForms") && class.contains(".BUTTON.") }
+
+/// The virtual keys that stand for the modifier keys: the plain one, and the left one.
+pub fn held_keys(flags: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if flags & KEY_CTRL != 0 { out.push(0x11); out.push(0xA2) }
+    if flags & KEY_OPTION != 0 { out.push(0x12); out.push(0xA4) }
+    if flags & KEY_SHIFT != 0 { out.push(0x10); out.push(0xA0) }
+    if flags & KEY_CMD != 0 { out.push(0x5B) }
+    out
+}
+
+/// Runs `f`, which posts `n` messages to an app, while modifier keys count as held for the thread of that app. False when the app did not
+/// take the messages in time. Nothing in here may leave the thread, so it waits with `nap`.
+pub fn with_keys(w: u64, flags: u64, n: u64, f: () -> bool from { f }) -> bool needs { Win, WinCore } {
+    if flags == 0 { return f() && drained(w, n) }
+    let pid: u32 = 0
+    let (me, it) = (WinCore.thread(), Win.owner(w, mut pid))
+    if it == 0 || Win.join(me, it, 1) == 0 { return false }
+    defer { let _ = Win.join(me, it, 0) }
+    let old: Vec<u8> = Vec.filled(256, 0u8)
+    let _ = Win.keys(mut old)
+    let now = old.clone()
+    for one in held_keys(flags) { now[one] = 0x80 }
+    let _ = Win.put_keys(now)
+    let good = f() && drained(w, n)
+    let _ = Win.put_keys(old)
+    good
+}
+
+/// The words for an app that Windows does not let Blood Drive send anything to.
+pub fn walled_refusal(t: Aim) -> Refused {
+    Refused { reply: refuse("background_uipi_blocked", "Windows let nothing through to window ${t.id}: its app runs as an administrator, and Blood Drive does not. Nothing was sent.", "Ask the person to do this step, or to start the app without the rights of an administrator.") }
+}
+
+/// Clicks at a point of a window that others can cover.
+pub fn post_click(pane: Pane, button: Button, count: u64, flags: u64) -> bool needs { Win, WinCore } {
+    let (down, held): (u32, u64) = match button { .Left => (0x201, 1), .Right => (0x204, 2), .Middle => (0x207, 16) }
+    let around: u64 = (if flags & KEY_SHIFT != 0 { 4u64 } else { 0 }) | (if flags & KEY_CTRL != 0 { 8u64 } else { 0 })
+    // Windows itself tells a double click only to a window whose class asks for it.
+    let twice = Win.class_fact(pane.id, -26) & 8 != 0
+    with_keys(pane.id, flags, count * 2) {
+        let good = true
+        for i in 0..count {
+            good = good && Win.post(pane.id, if twice && i % 2 == 1 { down + 2 } else { down }, held | around, pane.at) != 0
+            good = good && Win.post(pane.id, down + 1, around, pane.at) != 0
+        }
+        good
+    }
+}
+
+/// What lies at a point of a window by the word of the window: 1 is its inside, 2 the title bar, 8, 9 and 20 the buttons there.
+pub fn pane_part(w: u64, p: Point) -> i64 needs { Win } {
+    let answer: u64 = 1
+    if Win.ask(w, 0x84, 0, point_word(p.x.round().to_i64(), p.y.round().to_i64()), 2, 500, mut answer) == 0 { return 1 }
+    small_number(answer & 0xFFFF_FFFF)
+}

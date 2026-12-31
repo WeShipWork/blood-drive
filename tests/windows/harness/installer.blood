@@ -1,0 +1,590 @@
+/// Windows installer end-to-end suite.
+/// Ports `tests/windows/guest/installer.py`.
+namespace win_harness
+
+pub const WH_LOGINS_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+
+priv struct InstConfig {
+    version: str,
+    place: str,
+    install_cmd: str,
+    remove_cmd: str,
+    address: str,
+    named: str,
+    out_dir: str,
+}
+
+priv fn inst_parse_script(script: str) -> Result<(str, str, str, str), str> {
+    let version = ""
+    let place = ""
+    let cmds: Vec<str> = []
+    for raw_line in script.split("\n") {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1] } else { raw_line }
+        if line.starts_with(r"    $version = '") && line.ends_with("'") && version.is_empty() {
+            version = line[16..line.len() - 1].clone()
+        } else if line.starts_with(r"    $place = '") && line.ends_with("'") && place.is_empty() {
+            place = line[14..line.len() - 1].clone()
+        } else if line.starts_with("#   powershell -c ") {
+            cmds.push(line[4..line.len()].clone())
+        }
+    }
+    if version.is_empty() || place.is_empty() || cmds.len() < 2 {
+        return .Err("could not parse install.ps1 headers (version='$version', place='$place', cmds=${cmds.len()})")
+    }
+    .Ok((version, place, cmds[0].clone(), cmds[1].clone()))
+}
+
+priv fn inst_path() -> Result<Option<WhRegVal>, str> needs { WinApi } {
+    let vals = wh_reg_values("Environment")?
+    for k in vals.keys_view() {
+        if std.text.ascii_lower_str(k) == "path" {
+            return .Ok(vals.lookup(k))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn inst_lives() -> u64 needs { std.sys.Process } {
+    let args: Vec<str> = ["/FI", "IMAGENAME eq blood-drive.exe", "/FO", "CSV", "/NH"]
+    let out = match wh_run_cmd("tasklist", args, .None, 15_000) { .Ok(o) => o, .Err(_) => return 0 }
+    let count: u64 = 0
+    for line in out.stdout.split("\n") {
+        if line.contains("blood-drive.exe") { count += 1 }
+    }
+    count
+}
+
+priv fn inst_shown() -> Set<str> needs { WinApi } {
+    let out = Set.new<str>()
+    for w in seen_windows() {
+        if w.shown {
+            let _ = out.insert("${w.id}:${w.pid}:${w.class_name}")
+        }
+    }
+    out
+}
+
+priv fn inst_set_subset(a: Set<str>, b: Set<str>) -> bool {
+    for k in a.items_view() {
+        if !b.contains(k) { return false }
+    }
+    true
+}
+
+priv fn inst_set_diff(a: Set<str>, b: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in a.items_view() {
+        if !b.contains(k) { out.push(k.clone()) }
+    }
+    out
+}
+
+priv fn inst_reg_map_eq(a: Map<str, WhRegVal>, b: Map<str, WhRegVal>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(av) = a.lookup(k) else { return false }
+        let .Some(bv) = b.lookup(k) else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+priv fn inst_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat(a) catch { std.sys.IoError { .. } => return false }
+    let sb = std.sys.Fs.stat(b) catch { std.sys.IoError { .. } => return false }
+    sa.dev == sb.dev && sa.inode == sb.inode && sa.inode_hi == sb.inode_hi
+}
+
+priv fn inst_file_id(p: str) -> Option<(u64, u64, u64)> needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => return .None }
+    .Some((s.dev, s.inode, s.inode_hi))
+}
+
+priv struct InstPerson {
+    cfg: InstConfig,
+    local: str,
+    bin: str,
+    program: str,
+    env: Map<str, str>,
+}
+
+priv fn inst_person_new(cfg: InstConfig, name: str) -> Result<InstPerson, str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let parent = wh_join_path(cfg.out_dir, "Jürgen Åström $name")
+    wh_remove_tree_retry(parent, 5)
+    let local = wh_join_path(parent, "Local")
+    std.sys.Fs.make_dir_all(local) catch { std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}") }
+    let bin = wh_join_path(local, "Programs\\blood-drive")
+    let program = wh_join_path(bin, "blood-drive.exe")
+    let env = wh_env_map()
+    wh_env_set_ci(mut env, "LOCALAPPDATA", local)
+    wh_env_set_ci(mut env, "BLOOD_DRIVE_DOWNLOADS", cfg.address)
+    wh_env_set_ci(mut env, "BLOOD_DRIVE_RELEASES", "${cfg.address}/list")
+    wh_env_remove_ci(mut env, "PSExecutionPolicyPreference")
+    .Ok(InstPerson {
+        cfg: cfg.clone(),
+        local: local,
+        bin: bin,
+        program: program,
+        env: env,
+    })
+}
+
+priv fn InstPerson.install_cmd(
+    me: InstPerson,
+    line_override: Option<str>,
+    options: str,
+    extra_env: Map<str, str>,
+) -> Result<(i32, str), str> needs { std.sys.Process } {
+    let line = if !options.is_empty() {
+        me.cfg.remove_cmd.replace(me.cfg.place, me.cfg.named).replace("-Uninstall", options)
+    } else {
+        let base = line_override ?? me.cfg.install_cmd.clone()
+        base.replace(me.cfg.place, me.cfg.named)
+    }
+    let env = me.env.clone()
+    for k in extra_env.keys_view() {
+        if extra_env.lookup(k) is .Some(v) {
+            wh_env_set_ci(mut env, k, v)
+        }
+    }
+    let cmd = if line.starts_with("powershell ") {
+        let c = std.sys.command("powershell")
+        c.raw_win_args = .Some(line[11..line.len()].clone())
+        c
+    } else {
+        let c = std.sys.command("cmd.exe")
+        c.raw_win_args = .Some("/d /s /c \"$line\"")
+        c
+    }
+    cmd.env = .Some(wh_env_vec(env))
+    cmd.timeout_ns = 180_000 * 1_000_000
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => return .Err("run $path: ${kind.message()}"),
+    }
+    let code: i32 = match out.status { .Code { code: c } => c.to_i32(), _ => 1i32 }
+    .Ok((code, "${out.stdout}${out.stderr}"))
+}
+
+priv fn InstPerson.run(me: InstPerson, words: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    wh_run_cmd(me.program, words, .Some(wh_env_vec(me.env)), 60_000)
+}
+
+priv fn InstPerson.run_with_env(me: InstPerson, words: Vec<str>, extra: Map<str, str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let env = me.env.clone()
+    for k in extra.keys_view() {
+        if extra.lookup(k) is .Some(v) { wh_env_set_ci(mut env, k, v) }
+    }
+    wh_run_cmd(me.program, words, .Some(wh_env_vec(env)), 60_000)
+}
+
+priv fn InstPerson.files(me: InstPerson) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for rel in wh_walk_files(me.local) {
+        if !rel.starts_with("Microsoft/") {
+            out.push(rel.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn InstPerson.close(me: InstPerson) needs { std.sys.Fs, std.sys.Process } {
+    if std.sys.Fs.exists(me.program) ?? false {
+        let _ = me.run(["stop"])
+    }
+}
+
+priv linear struct InstAgent {
+    child: std.sys.IoChild,
+    buf: std.bytes.Bytes,
+}
+
+priv fn inst_agent_start(me: InstPerson) -> Result<InstAgent, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(me.program)
+    cmd.args = ["mcp"]
+    cmd.env = .Some(wh_env_vec(me.env))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch { std.sys.IoError { kind, path } => return .Err("spawn $path: ${kind.message()}") }
+    let a = InstAgent { child: move child, buf: std.bytes.Bytes.new() }
+    let _ = a.ask()
+    .Ok(move a)
+}
+
+priv fn InstAgent.ask(mut a: InstAgent) -> str needs { std.sys.Clock } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"drive-windows\",\"version\":\"1\"}}}\n"
+    a.child.write_all(std.bytes.of_str(req).view_of()) catch { std.sys.IoError { .. } => return "" }
+    let deadline = wh_now_ms() + 15_000
+    loop {
+        let v = a.buf.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl < v.len() {
+            let line = wh_vec_to_str(v[0..nl].to_vec())
+            let rest = v[nl + 1..v.len()].to_vec()
+            a.buf.clear()
+            a.buf.push_bytes(rest.view_of())
+            return line
+        }
+        let now = wh_now_ms()
+        if now >= deadline { return "" }
+        let n = a.child.read_stdout_within(mut a.buf, (deadline - now) * 1_000_000) catch { std.sys.IoError { .. } => return "" }
+        if n == 0 { return "" }
+    }
+}
+
+priv fn InstAgent.wait_closed(mut a: InstAgent, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let deadline = wh_now_ms() + timeout_ms
+    while wh_now_ms() < deadline {
+        let n = a.child.read_stdout_within(mut a.buf, 100_000_000) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { continue }
+                return true
+            }
+        }
+        if n == 0 { return true }
+    }
+    false
+}
+
+priv fn InstAgent.close(move a: InstAgent) needs { std.sys.Process } {
+    let InstAgent { child, buf: _ } = move a
+    child.abort()
+}
+
+priv fn inst_count_substr(hay: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let idx = hay.find_from(needle, pos) catch { NotFound => break }
+        count += 1
+        pos = idx + needle.len()
+    }
+    count
+}
+
+priv fn inst_extract_mcp_block(said: str) -> Option<std.json.Value> {
+    let start = said.find("{\"mcpServers\"") catch { NotFound => return .None }
+    let rest = said[start..said.len()]
+    let end = rest.find("\n") catch { NotFound => rest.len() }
+    let line = rest[0..end].trim()
+    let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+priv fn inst_check(mut bad: u64, what: str, good: bool, said: str) needs { std.sys.Stdio } {
+    if !good { bad += 1 }
+    let tail = if said.len() > 900 { said[said.len() - 900..said.len()].clone() } else { said }
+    if good {
+        wh_println("pass  $what")
+    } else {
+        wh_println("FAIL  $what: $tail")
+    }
+}
+
+priv fn inst_part_first_time(me: InstPerson, mut bad: u64) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let before = inst_path()?
+    let logins = wh_reg_values(WH_LOGINS_KEY)?
+    let windows = inst_shown()
+    let (code, said) = me.install_cmd(.None, "", Map.new<str, str>())?
+    let ver_out = me.run(["version"])?
+    inst_check(mut bad, "one command puts the program in its place", code == 0 && ver_out.stdout.trim() == "blood-drive ${me.cfg.version}", said)
+    inst_check(mut bad, "it says that the desktop works, in words for a person", inst_count_substr(said, "they work") == 3 && !said.contains("Then run this once"), said)
+    let wrote: Vec<str> = []
+    for f in me.files() { if !f.starts_with("Blood Drive/") { wrote.push(f.clone()) } }
+    let want_wrote: Vec<str> = ["Programs/blood-drive/LICENSES.txt", "Programs/blood-drive/blood-drive.exe"]
+    inst_check(mut bad, "it writes only what its first lines name", wrote == want_wrote, std.text.join(wrote, ", "))
+    let now_path = inst_path()?
+    let want_path: Option<WhRegVal> = match before {
+        .Some(b) => .Some(WhRegVal { text: "${me.bin};${b.text}", kind: b.kind }),
+        .None => .Some(WhRegVal { text: "${me.bin};", kind: WH_REG_EXPAND_SZ }),
+    }
+    inst_check(mut bad, "the Path has one entry more, and each other letter stayed", now_path == want_path, match now_path { .Some(v) => v.text, .None => "None" })
+
+    let login_path = match wh_path_of_login() { .Ok(p) => p, .Err(_) => "" }
+    let found = ""
+    for folder in login_path.split(";") {
+        let cand = wh_join_path(folder, "blood-drive.exe")
+        if std.sys.Fs.exists(cand) ?? false {
+            found = cand
+            break
+        }
+    }
+    inst_check(mut bad, "a new terminal knows the command", !found.is_empty() && inst_same_file(found, me.program), found)
+
+    let now_logins = wh_reg_values(WH_LOGINS_KEY)?
+    let logins_ok = now_logins.contains("Blood Drive") && now_logins.len() == logins.len() + 1
+    if logins_ok {
+        for k in logins.keys_view() {
+            if now_logins.lookup(k) != logins.lookup(k) { logins_ok = false }
+        }
+    }
+    inst_check(mut bad, "the list of the login has one entry more", logins_ok, "count=${now_logins.len()}")
+    let shown_now = inst_shown()
+    inst_check(mut bad, "no window came up", inst_set_subset(shown_now, windows), std.text.join(inst_set_diff(shown_now, windows), ", "))
+
+    let listed = me.run(["call", "list_windows"])?
+    inst_check(mut bad, "the program answers", listed.status is .Code { code: 0 }, "${listed.stdout}${listed.stderr}")
+
+    let block_ok = match inst_extract_mcp_block(said) {
+        .Some(blk) => wh_json_str(wh_reach(blk, "mcpServers.blood-drive"), "command") == me.program,
+        .None => false,
+    }
+    inst_check(mut bad, "the block for the agent names the program", block_ok, said)
+
+    let offer_out = me.run(["call", "check_for_update"])?
+    let offer_v = std.json.Value.parse(offer_out.stdout) catch { std.json.Bad { .. } => wh_empty_obj() }
+    let want_inst = me.cfg.install_cmd.replace("/v${me.cfg.version}/", "/v9.0.0/")
+    inst_check(mut bad, "a newer release comes with the command of this script", wh_json_str(offer_v, "install_command") == want_inst, offer_out.stdout)
+
+    // Update while running with connected agent
+    let agent = inst_agent_start(me)?
+    let old_id = inst_file_id(me.program)
+    let entries = match inst_path() {
+        .Ok(v) => v,
+        .Err(e) => { agent.close(); return .Err(e) }
+    }
+    let (u_code, u_said) = match me.install_cmd(.None, "", Map.new<str, str>()) {
+        .Ok(pair) => pair,
+        .Err(e) => { agent.close(); return .Err(e) }
+    }
+    let new_id = inst_file_id(me.program)
+    inst_check(mut bad, "an update changes the file and stops the old app", u_code == 0 && u_said.contains("it has stopped") && new_id != old_id, u_said)
+    let closed_ok = agent.wait_closed(15_000)
+    agent.close()
+    inst_check(mut bad, "the agent sees that its connection is closed", closed_ok, "agent stayed open")
+    inst_check(mut bad, "an update adds nothing to the Path", inst_path()? == entries, "path changed")
+    let wrote2: Vec<str> = []
+    for f in me.files() { if !f.starts_with("Blood Drive/") { wrote2.push(f.clone()) } }
+    inst_check(mut bad, "the old program is gone", wrote2 == want_wrote, std.text.join(wrote2, ", "))
+    let report = me.run(["call", "health_report"])?
+    let rep_v = std.json.Value.parse(report.stdout) catch { std.json.Bad { .. } => wh_empty_obj() }
+    inst_check(mut bad, "the health report finds nothing broken after it", wh_json_str(rep_v, "overall") == "ok", "${report.stdout}${report.stderr}")
+
+    wh_write_text(wh_join_path(me.bin, "mine.txt"), "mine")?
+    let (r_code, r_said) = me.install_cmd(.Some(me.cfg.remove_cmd.clone()), "", Map.new<str, str>())?
+    let left: Vec<str> = []
+    for f in me.files() { if !f.starts_with("Blood Drive/") { left.push(f.clone()) } }
+    let want_left: Vec<str> = ["Programs/blood-drive/mine.txt"]
+    inst_check(mut bad, "the uninstall takes the program and leaves a file of the person", r_code == 0 && left == want_left, "$r_said | ${std.text.join(left, ", ")}")
+    inst_check(mut bad, "the Path is the old one, with its kind", inst_path()? == before, "path mismatch")
+    inst_check(mut bad, "the list of the login is the old one", inst_reg_map_eq(wh_reg_values(WH_LOGINS_KEY)?, logins), "logins mismatch")
+    let l_now = inst_lives()
+    inst_check(mut bad, "no program of it still runs", l_now == 0, "$l_now")
+    let (p_code, p_said) = me.install_cmd(.None, "-Uninstall -Purge", Map.new<str, str>())?
+    inst_check(mut bad, "-Purge takes the settings too", p_code == 0 && !(std.sys.Fs.exists(wh_join_path(me.local, "Blood Drive")) ?? false), p_said)
+    .Ok(())
+}
+
+priv fn inst_part_refusals(me: InstPerson, mut bad: u64) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let before_path = inst_path()?
+    let before_logins = wh_reg_values(WH_LOGINS_KEY)?
+    let cut_env = Map.new<str, str>()
+    cut_env.insert("BLOOD_DRIVE_DOWNLOADS", "${me.cfg.address}/cut")
+    let (c1, s1) = me.install_cmd(.None, "", cut_env)?
+    inst_check(
+        mut bad,
+        "a cut archive changes nothing",
+        c1 == 1 && s1.contains("cut or changed") && me.files().is_empty() && inst_path()? == before_path && inst_reg_map_eq(wh_reg_values(WH_LOGINS_KEY)?, before_logins),
+        s1,
+    )
+    let nowh_env = Map.new<str, str>()
+    nowh_env.insert("BLOOD_DRIVE_DOWNLOADS", "${me.cfg.address}/nowhere")
+    let (c2, s2) = me.install_cmd(.None, "", nowh_env)?
+    inst_check(mut bad, "a download that fails says so", c2 == 1 && s2.contains("download failed") && me.files().is_empty(), s2)
+    let (c3, s3) = me.install_cmd(.None, "-Purge", Map.new<str, str>())?
+    inst_check(mut bad, "-Purge alone does nothing", c3 == 1 && s3.contains("goes with -Uninstall"), s3)
+    for wrong in ["-Unistall", "--uninstall"] {
+        let (cw, sw) = me.install_cmd(.None, wrong, Map.new<str, str>())?
+        inst_check(mut bad, "$wrong installs nothing", cw == 1 && sw.contains("There is no option $wrong") && me.files().is_empty(), sw)
+    }
+    let (c4, s4) = me.install_cmd(.None, "-NoAutostart -NoModifyPath", Map.new<str, str>())?
+    inst_check(
+        mut bad,
+        "the options leave the login and the Path alone",
+        c4 == 0 && (std.sys.Fs.exists(me.program) ?? false) && inst_path()? == before_path && inst_reg_map_eq(wh_reg_values(WH_LOGINS_KEY)?, before_logins) && s4.contains("Your Path did not change"),
+        s4,
+    )
+    let agent = inst_agent_start(me)?
+    let old_id = inst_file_id(me.program)
+    let (c5, s5) = match me.install_cmd(.None, "", cut_env) {
+        .Ok(pair) => pair,
+        .Err(e) => { agent.close(); return .Err(e) }
+    }
+    let reply = agent.ask()
+    agent.close()
+    inst_check(mut bad, "a cut archive leaves the old app and its agents at work", c5 == 1 && inst_file_id(me.program) == old_id && reply.contains("serverInfo"), s5)
+    let (c6, s6) = me.install_cmd(.None, "-NoModifyPath", Map.new<str, str>())?
+    inst_check(mut bad, "an update does not turn the start at the login on again", c6 == 0 && inst_reg_map_eq(wh_reg_values(WH_LOGINS_KEY)?, before_logins), s6)
+    let _ = me.run(["stop"])
+    let half = wh_join_path(me.bin, ".blood-drive.12345678")
+    std.sys.Fs.make_dir_all(half) catch { std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}") }
+    std.sys.Fs.rename(me.program, wh_join_path(half, "old.exe")) catch { std.sys.IoError { kind, path } => return .Err("rename $path: ${kind.message()}") }
+    let (c7, s7) = me.install_cmd(.None, "", nowh_env)?
+    let ver_ok = match me.run(["version"]) {
+        .Ok(o) => o.status is .Code { code: 0 },
+        .Err(_) => false,
+    }
+    inst_check(
+        mut bad,
+        "a run after a broken update brings the old program back",
+        c7 == 1 && (std.sys.Fs.exists(me.program) ?? false) && ver_ok && !(std.sys.Fs.exists(half) ?? false),
+        s7,
+    )
+    let _ = me.install_cmd(.Some(me.cfg.remove_cmd.clone()), "", Map.new<str, str>())
+    .Ok(())
+}
+
+priv fn inst_part_at_login(me: InstPerson, mut bad: u64) -> Result<(), str> needs { WinApi, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let _ = me.install_cmd(.None, "", Map.new<str, str>())?
+    let _ = me.run(["stop"])?
+    let l0 = inst_lives()
+    inst_check(mut bad, "the app does not run before the login", l0 == 0, "$l0")
+    let logins = wh_reg_values(WH_LOGINS_KEY)?
+    let .Some(entry) = logins.lookup("Blood Drive") else { return .Err("missing Blood Drive Run entry") }
+    let line = entry.text
+    let windows = inst_shown()
+    let new_wins = Set.new<str>()
+    let cmd = std.sys.command("cmd.exe")
+    cmd.raw_win_args = .Some("/d /s /c \"$line\"")
+    cmd.env = .Some(wh_env_vec(me.env))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }) catch { std.sys.IoError { kind, path } => return .Err("spawn login $path: ${kind.message()}") }
+    let end = wh_now_ms() + 5_000
+    while wh_now_ms() < end {
+        for w in inst_set_diff(inst_shown(), windows) {
+            let _ = new_wins.insert(w.clone())
+        }
+        wh_sleep_ms(20)
+    }
+    let exit_ok = (try child.close_exit()) is .Ok(.Code { code: 0 })
+    let l1 = inst_lives()
+    inst_check(mut bad, "the entry of the login starts the app and ends", exit_ok && l1 == 1, "$line lives=$l1")
+    inst_check(mut bad, "nobody sees a window of it", new_wins.is_empty(), "new=${new_wins.len()}")
+    let told = me.run(["permissions"])?
+    let l2 = inst_lives()
+    inst_check(mut bad, "an agent finds the app that the login started", inst_count_substr(told.stdout, "they work") == 3 && l2 == 1, told.stdout)
+    let _ = me.install_cmd(.Some(me.cfg.remove_cmd.clone()), "", Map.new<str, str>())
+    .Ok(())
+}
+
+priv fn inst_part_own_home(me: InstPerson, mut bad: u64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let _ = me.install_cmd(.None, "-NoAutostart -NoModifyPath", Map.new<str, str>())?
+    let new_home = wh_join_path(me.local, "new home")
+    let old_home = wh_join_path(me.local, "old home")
+    let env_new = Map.new<str, str>()
+    env_new.insert("BLOOD_DRIVE_HOME", new_home.clone())
+    let done1 = me.run_with_env(["call", "list_windows"], env_new)?
+    let rules1 = (wh_run_cmd("icacls", [new_home.clone()], .None, 15_000)?).stdout
+    inst_check(
+        mut bad,
+        "the app makes a folder that no other user can open",
+        (done1.status is .Code { code: 0 }) && inst_count_substr(rules1, "(F)") == 3 && !rules1.contains("(I)"),
+        "${done1.stderr}\n$rules1",
+    )
+    let _ = me.run_with_env(["stop"], env_new)
+
+    std.sys.Fs.make_dir_all(old_home) catch { std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}") }
+    let _ = wh_run_cmd("icacls", [wh_parent_path(old_home), "/grant", "*S-1-5-11:(OI)(CI)M"], .None, 15_000)
+    let env_old = Map.new<str, str>()
+    env_old.insert("BLOOD_DRIVE_HOME", old_home.clone())
+    let done2 = me.run_with_env(["call", "list_windows"], env_old)?
+    let old_entries = std.sys.Fs.list(old_home) ?? []
+    inst_check(
+        mut bad,
+        "the app does not use a folder that others can open",
+        (done2.status is .Code { code: 1 }) && done2.stderr.contains("open for other users") && old_entries.is_empty(),
+        "${done2.stdout}${done2.stderr}",
+    )
+    let ic_pos = done2.stderr.find("icacls") catch { NotFound => 0 }
+    let fix_line = done2.stderr[ic_pos..done2.stderr.len()].trim()
+    let _ = wh_run_cmd("powershell", ["-NoProfile", "-Command", fix_line.clone()], .None, 30_000)
+    let done3 = me.run_with_env(["call", "list_windows"], env_old)?
+    inst_check(mut bad, "the command that it names closes the folder", done3.status is .Code { code: 0 }, "$fix_line\n${done3.stderr}")
+    let _ = me.run_with_env(["stop"], env_old)
+    let _ = me.install_cmd(.Some(me.cfg.remove_cmd.clone()), "", Map.new<str, str>())
+    .Ok(())
+}
+
+/// CLI entrypoint for `installer [PART..]`.
+pub fn installer_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let parts: Vec<str> = ["first_time", "refusals", "at_login", "own_home"]
+    if wh_known(args, parts) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let home = wh_home_dir()
+    let site_dir = wh_join_path(home, "site")
+    let out_dir = wh_join_path(wh_join_path(home, "out"), "installer")
+    let script = std.sys.Fs.read_text(wh_join_path(site_dir, "install.ps1")) catch {
+        std.sys.IoError { kind, path } => { wh_eprintln("read $path: ${kind.message()}"); return 1 }
+        std.Malformed { .. } => { wh_eprintln("install.ps1 is not valid UTF-8"); return 1 }
+    }
+    let (version, place, install_cmd, remove_cmd) = match inst_parse_script(script) {
+        .Ok(v) => v,
+        .Err(e) => { wh_eprintln(e); return 1 }
+    }
+    let srv = match wh_http_start(.GitHubSite { site_dir: site_dir }) {
+        .Ok(s) => s,
+        .Err(e) => { wh_eprintln(e); return 1 }
+    }
+    let cfg = InstConfig {
+        version: version,
+        place: place,
+        install_cmd: install_cmd,
+        remove_cmd: remove_cmd,
+        address: "http://127.0.0.1:${srv.port}",
+        named: "http://localhost:${srv.port}",
+        out_dir: out_dir,
+    }
+    let kept: Option<WhRegVal> = match inst_path() { .Ok(v) => v, .Err(_) => .None }
+    let logins_before = match wh_reg_values(WH_LOGINS_KEY) { .Ok(m) => m, .Err(_) => Map.new<str, WhRegVal>() }
+    let login_kept = logins_before.lookup("Blood Drive")
+    let path_seed = match kept {
+        .Some(k) => WhRegVal { text: "%USERPROFILE%\\bin;;C:\\Other Tools\\;${k.text}", kind: k.kind },
+        .None => WhRegVal { text: "%USERPROFILE%\\bin;;C:\\Other Tools\\;", kind: WH_REG_EXPAND_SZ },
+    }
+    let _ = wh_reg_put("Environment", "Path", .Some(path_seed))
+    let _ = wh_reg_put(WH_LOGINS_KEY, "Blood Drive", .None)
+    let bad: u64 = 0
+    for part in parts {
+        if !args.is_empty() && !args.contains(part) { continue }
+        match inst_person_new(cfg, part) {
+            .Err(e) => inst_check(mut bad, part, false, e),
+            .Ok(me) => {
+                let res: Result<(), str> = match part {
+                    "first_time" => inst_part_first_time(me, mut bad),
+                    "refusals" => inst_part_refusals(me, mut bad),
+                    "at_login" => inst_part_at_login(me, mut bad),
+                    "own_home" => inst_part_own_home(me, mut bad),
+                    _ => .Err("unknown part $part"),
+                }
+                if res is .Err(e) {
+                    inst_check(mut bad, part, false, e)
+                }
+                me.close()
+            }
+        }
+    }
+    let _ = wh_reg_put("Environment", "Path", kept)
+    let _ = wh_reg_put(WH_LOGINS_KEY, "Blood Drive", login_kept)
+    srv.close()
+    if bad == 0 {
+        wh_println("the installer works")
+        0
+    } else {
+        wh_println("$bad checks failed")
+        1
+    }
+}

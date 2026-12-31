@@ -1,0 +1,1323 @@
+/// Generates driver/base/registry.blood and driver/base/drop_data.blood from contract/ and driver/.
+namespace tools
+
+priv struct CbFail {
+    msg: str,
+}
+
+priv struct CbToolEntry {
+    name: str,
+    kind: str,
+    texts: Vec<(str, str, str)>,
+    unread: str,
+    given: str,
+    only: str,
+}
+
+priv struct CbForeign {
+    where_name: str,
+    pattern: str,
+}
+
+priv struct CbSystemSpec {
+    key: str,
+    title: str,
+    foreign: Vec<CbForeign>,
+}
+
+priv const CB_OF_THE_MAC: str = r#"macOS|\bMac\b|\b[Cc]md\+|"cmd"|cmd/|\bAX[A-Z]?\w*|\.app\b|Finder|Safari|TextEdit|\bNS[A-Z]\w+|(?:current|other)[ -]Space|System Settings|TCC|\bfn\b|\boption/|/option|\bCG[A-Z]\w+|bundle identifier|Retina|(?<!UI )Automation|⌘"#
+
+priv const CB_OF_LINUX: str = r#"Linux|\bX11\b|\bX server\b|Wayland|GNOME|gnome|\bKDE\b|\bSway\b|labwc|[Cc]ompositor|\b[Ww]orkspace|[Ww]indow manager|\bsuper\b|desktop file|\.desktop\b|\bXDG_|AT-SPI|atspi|accessibility bus|D-Bus|WebKitGTK|/home/|/usr/|/tmp\b|~/\.config|\bapt\b|Text Editor"#
+
+pub const CB_EVERYWHERE_LIST: str = "end_session get_agent_cursor_state get_config get_session list_sessions list_windows set_config start_session get_window_state get_desktop_state verify_state list_apps click type_text press_key set_value scroll drag invoke_menu bring_to_front set_window_frame launch_app kill_app clipboard_read clipboard_write apps computer run_steps run_script get_guide check_permissions health_report check_for_update hover set_agent_cursor start_recording stop_recording get_recording_state parse_visual_regions agent_display parallel_mouse_drag debug_window_info active_context screen_lock"
+
+priv const CB_UPFRONT_LIST: str = "list_windows get_window_state run_script"
+
+priv fn cb_is_through_call(name: str) -> bool {
+    match name {
+        "run_steps" | "run_script" | "apps" | "computer" => true
+        _ => false
+    }
+}
+
+priv fn cb_is_everywhere(name: str) -> bool {
+    for w in CB_EVERYWHERE_LIST.split(" ") {
+        if w == name { return true }
+    }
+    false
+}
+
+priv fn cb_is_upfront(name: str) -> bool {
+    for w in CB_UPFRONT_LIST.split(" ") {
+        if w == name { return true }
+    }
+    false
+}
+
+priv fn cb_target_enum(system: str) -> str {
+    match system {
+        "mac" => ".MacOs"
+        "linux" => ".Linux"
+        "windows" => ".Windows"
+        _ => ".Linux"
+    }
+}
+
+priv fn cb_system_specs() -> Vec<CbSystemSpec> {
+    let mac_foreign: Vec<CbForeign> = [CbForeign { where_name: "macOS", pattern: CB_OF_THE_MAC }]
+    let win_foreign: Vec<CbForeign> = [
+        CbForeign { where_name: "macOS", pattern: CB_OF_THE_MAC },
+        CbForeign { where_name: "Linux", pattern: CB_OF_LINUX },
+    ]
+    [
+        CbSystemSpec { key: "linux", title: "Linux", foreign: mac_foreign },
+        CbSystemSpec { key: "windows", title: "Windows", foreign: win_foreign },
+    ]
+}
+
+priv fn cb_system_spec(system: str) -> CbSystemSpec fails { CbFail } {
+    for spec in cb_system_specs() {
+        if spec.key == system { return spec.clone() }
+    }
+    fail CbFail { msg: "unknown system: $system" }
+}
+
+priv fn cb_repo_root() -> str needs { std.sys.Fs } fails { CbFail } {
+    let cur = std.sys.Fs.resolve(".") ?? "."
+    loop (dir: str = cur) {
+        if (std.sys.Fs.exists("$dir/contract/tools") ?? false) && (std.sys.Fs.exists("$dir/driver/tools") ?? false) {
+            return dir
+        }
+        let parent = std.path.parent(dir) catch { NotFound => break }
+        if parent == dir || parent.is_empty() { break }
+        continue(parent)
+    }
+    if (std.sys.Fs.exists("contract/tools") ?? false) && (std.sys.Fs.exists("driver/tools") ?? false) {
+        return "."
+    }
+    if (std.sys.Fs.exists("../contract/tools") ?? false) && (std.sys.Fs.exists("../driver/tools") ?? false) {
+        return ".."
+    }
+    fail CbFail { msg: "cannot locate repository root containing contract/tools and driver/tools" }
+}
+
+priv fn cb_repo_root_with_env() -> str needs { std.sys.Fs, std.sys.Env } fails { CbFail } {
+    if std.sys.Env.var("BLOOD_DRIVE_ROOT") is .Some(env_root) {
+        if !env_root.is_empty() && (std.sys.Fs.exists("$env_root/contract/tools") ?? false) {
+            return env_root
+        }
+    }
+    cb_repo_root()?
+}
+
+priv fn cb_read_text(path: str) -> str needs { std.sys.Fs } fails { CbFail } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail CbFail { msg: "failed to read $path" }
+        std.Malformed { .. } => fail CbFail { msg: "invalid UTF-8 in $path" }
+    }
+}
+
+priv fn cb_parse_json(text: str, where_at: str) -> std.json.Value fails { CbFail } {
+    std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail CbFail { msg: "invalid JSON in $where_at" }
+    }
+}
+
+priv fn cb_pcre(pattern: str) -> regex.PcreMatcher fails { CbFail } {
+    regex.compile_pcre(pattern) catch {
+        regex.Refused { .. } => fail CbFail { msg: "invalid regex: $pattern" }
+    }
+}
+
+priv fn cb_splitlines(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b == '\n' {
+            out.push(s[start..i].clone())
+            i += 1
+            start = i
+        } else if b == '\r' {
+            out.push(s[start..i].clone())
+            if i + 1 < n && bytes[i + 1] == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n {
+        out.push(s[start..n].clone())
+    }
+    out
+}
+
+priv fn cb_lstrip(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    s[i..bytes.len()].clone()
+}
+
+priv fn cb_code_of(text: str) -> str {
+    let kept: Vec<str> = []
+    for line in cb_splitlines(text) {
+        if !cb_lstrip(line).starts_with("//") {
+            kept.push(line.clone())
+        }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn cb_json_str(text: str, escape_non_ascii: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: false, escape_non_ascii: escape_non_ascii })
+    out.to_str() ?? "\"\""
+}
+
+priv fn cb_blood_string(text: str) -> str {
+    cb_json_str(text, false).replace(r"$", r"$$")
+}
+
+priv fn cb_json_encode_into(v: std.json.Value, escape_non_ascii: bool, sep_item: str, sep_kv: str, indent: u64, depth: u64, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => std.json.push_str_with(mut out, value, std.json.PutStrOptions { escape_del: false, escape_non_ascii: escape_non_ascii })
+        .List { items } => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push_byte('[')
+            let next_depth = depth + 1
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(sep_item) }
+                if indent > 0 {
+                    out.push_byte('\n')
+                    cb_push_spaces(mut out, next_depth * indent)
+                }
+                cb_json_encode_into(items[i], escape_non_ascii, sep_item, sep_kv, indent, next_depth, mut out)
+            }
+            if indent > 0 {
+                out.push_byte('\n')
+                cb_push_spaces(mut out, depth * indent)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            if keys.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_byte('{')
+            let next_depth = depth + 1
+            for i in 0..keys.len() {
+                if i > 0 { out.push_str(sep_item) }
+                if indent > 0 {
+                    out.push_byte('\n')
+                    cb_push_spaces(mut out, next_depth * indent)
+                }
+                std.json.push_str_with(mut out, keys[i], std.json.PutStrOptions { escape_del: false, escape_non_ascii: escape_non_ascii })
+                out.push_str(sep_kv)
+                cb_json_encode_into(values[i], escape_non_ascii, sep_item, sep_kv, indent, next_depth, mut out)
+            }
+            if indent > 0 {
+                out.push_byte('\n')
+                cb_push_spaces(mut out, depth * indent)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn cb_push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count {
+        out.push_byte(' ')
+    }
+}
+
+priv fn cb_packed(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    cb_json_encode_into(v, false, ",", ":", 0, 0, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn cb_packed_ascii(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    cb_json_encode_into(v, true, ",", ":", 0, 0, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn cb_dumps_py(v: std.json.Value, ensure_ascii: bool, indent: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let sep_item = if indent > 0 { "," } else { ", " }
+    cb_json_encode_into(v, ensure_ascii, sep_item, ": ", indent, 0, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn cb_empty_obj() -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    .Object { keys: keys.items, values: values.items }
+}
+
+priv fn cb_obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    found = .Some(values[i].clone())
+                }
+            }
+            found
+        }
+        _ => .None
+    }
+}
+
+priv fn cb_obj_has(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn cb_obj_set(v: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let new_keys: Vec<str> = []
+    let new_values: Vec<std.json.Value> = []
+    let replaced = false
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                if !replaced {
+                    new_keys.push(keys[i].clone())
+                    new_values.push(val.clone())
+                    replaced = true
+                }
+            } else {
+                new_keys.push(keys[i].clone())
+                new_values.push(values[i].clone())
+            }
+        }
+    }
+    if !replaced {
+        new_keys.push(key.clone())
+        new_values.push(val.clone())
+    }
+    .Object { keys: new_keys.items, values: new_values.items }
+}
+
+priv fn cb_obj_remove(v: std.json.Value, key: str) -> (std.json.Value, Option<std.json.Value>) {
+    let new_keys: Vec<str> = []
+    let new_values: Vec<std.json.Value> = []
+    let removed: Option<std.json.Value> = .None
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                removed = .Some(values[i].clone())
+            } else {
+                new_keys.push(keys[i].clone())
+                new_values.push(values[i].clone())
+            }
+        }
+    }
+    (.Object { keys: new_keys.items, values: new_values.items }, removed)
+}
+
+priv fn cb_joined(rules: std.json.Value, more: std.json.Value) -> std.json.Value {
+    if !(rules is .Object { .. }) || !(more is .Object { .. }) {
+        return more.clone()
+    }
+    let out = rules.clone()
+    if more is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let mv = values[i].clone()
+            if cb_obj_get(out, k) is .Some(rv) {
+                if rv is .Object { .. } && mv is .Object { .. } {
+                    out = cb_obj_set(out, k, cb_joined(rv, mv))
+                } else {
+                    out = cb_obj_set(out, k, mv)
+                }
+            } else {
+                out = cb_obj_set(out, k, mv)
+            }
+        }
+    }
+    out
+}
+
+priv fn cb_shape(rules: std.json.Value) -> std.json.Value {
+    match rules {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(cb_shape(items[i]))
+            }
+            .List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let new_keys: Vec<str> = []
+            let new_values: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let val = values[i].clone()
+                if k == "description" && val is .Str { .. } {
+                    continue
+                }
+                new_keys.push(k)
+                new_values.push(cb_shape(val))
+            }
+            .Object { keys: new_keys.items, values: new_values.items }
+        }
+        _ => rules.clone()
+    }
+}
+
+priv fn cb_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value: av } => if b is .Bool { value: bv } { av == bv } else { false }
+        .Number { value: av } => if b is .Number { value: bv } {
+            if av.text == bv.text { return true }
+            let af = std.num.parse_f64(av.text) catch {
+                std.Malformed { .. } => return false
+            }
+            let bf = std.num.parse_f64(bv.text) catch {
+                std.Malformed { .. } => return false
+            }
+            af == bf
+        } else { false }
+        .Str { value: av } => if b is .Str { value: bv } { av == bv } else { false }
+        .List { items: ai } => if b is .List { items: bi } {
+            if ai.len() != bi.len() { return false }
+            for i in 0..ai.len() {
+                if !cb_json_eq(ai[i], bi[i]) { return false }
+            }
+            true
+        } else { false }
+        .Object { keys: ak, values: av } => if b is .Object { keys: bk, .. } {
+            let a_seen = Set.new<str>()
+            for i in 0..ak.len() {
+                a_seen.insert(ak[i].clone())
+            }
+            let b_seen = Set.new<str>()
+            for i in 0..bk.len() {
+                b_seen.insert(bk[i].clone())
+            }
+            if a_seen.len() != b_seen.len() { return false }
+            for i in 0..ak.len() {
+                let k = ak[i].clone()
+                if cb_obj_get(a, k) is .Some(va) {
+                    if cb_obj_get(b, k) is .Some(vb) {
+                        if !cb_json_eq(va, vb) { return false }
+                    } else {
+                        return false
+                    }
+                }
+            }
+            let _ = av
+            true
+        } else { false }
+    }
+}
+
+priv fn cb_num_is_whole(text: str) -> bool {
+    let ok_i64 = try {
+        let _ = std.num.parse_i64(text)?
+        true
+    } catch {
+        std.Malformed { .. } => false
+        std.Overflow { .. } => false
+    }
+    if ok_i64 { return true }
+    let f = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => return false
+    }
+    if f != f { return false }
+    if f >= -9007199254740992.0 && f <= 9007199254740992.0 {
+        f.to_i64().to_f64() == f
+    } else {
+        false
+    }
+}
+
+priv fn cb_schema_is_kind(value: std.json.Value, kind: str) -> bool {
+    match kind {
+        "integer" => if value is .Number { value: n } { cb_num_is_whole(n.text) } else { false }
+        "number" => value is .Number { .. }
+        "object" => value is .Object { .. }
+        "array" => value is .List { .. }
+        "string" => value is .Str { .. }
+        "boolean" => value is .Bool { .. }
+        "null" => value is .Null
+        _ => false
+    }
+}
+
+priv fn cb_schema_type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "NoneType"
+        .Bool { .. } => "bool"
+        .Number { value: n } => if cb_num_is_whole(n.text) { "int" } else { "float" }
+        .Str { .. } => "str"
+        .List { .. } => "list"
+        .Object { .. } => "dict"
+    }
+}
+
+priv fn cb_schema_faults(value: std.json.Value, schema: std.json.Value, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    if cb_obj_get(schema, "type") is .Some(tv) {
+        match tv {
+            .Str { value: s } => kinds.push(s.clone())
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items[i] is .Str { value: s } { kinds.push(s.clone()) }
+                }
+            }
+            _ => ()
+        }
+    }
+    if !kinds.is_empty() {
+        let ok = false
+        for k in kinds {
+            if cb_schema_is_kind(value, k) { ok = true }
+        }
+        if !ok {
+            out.push("$at is ${cb_schema_type_name(value)}, not ${std.text.join(kinds, " or ")}")
+            return out
+        }
+    }
+    if cb_obj_get(schema, "const") is .Some(cv) {
+        if !cb_json_eq(value, cv) {
+            out.push("$at is not ${cb_packed(cv)}")
+        }
+    }
+    if cb_obj_get(schema, "enum") is .Some(ev) {
+        if ev is .List { items } {
+            let found = false
+            for i in 0..items.len() {
+                if cb_json_eq(value, items[i]) { found = true }
+            }
+            if !found {
+                out.push("$at is ${cb_packed(value)}, not one of ${cb_packed(ev)}")
+            }
+        }
+    }
+    for word in ["anyOf", "oneOf"] {
+        if cb_obj_get(schema, word) is .Some(opts_val) {
+            if opts_val is .List { items } {
+                let all_bad = true
+                let summary: Vec<str> = []
+                for i in 0..items.len() {
+                    let t = cb_schema_faults(value, items[i], at)
+                    if t.is_empty() {
+                        all_bad = false
+                    } else {
+                        let first3: Vec<str> = []
+                        let lim = if t.len() < 3 { t.len() } else { 3 }
+                        for j in 0..lim { first3.push(t[j].clone()) }
+                        summary.push(std.text.join(first3, "; "))
+                    }
+                }
+                if all_bad && items.len() > 0 {
+                    out.push("$at fits no option: ${std.text.join(summary, " | ")}")
+                }
+            }
+        }
+    }
+    if value is .Str { value: s } {
+        if cb_obj_get(schema, "pattern") is .Some(pv) {
+            if pv is .Str { value: pat } {
+                let matched = try {
+                    let re = regex.compile_pcre(pat)?
+                    re.is_match(std.bytes.of_str(s))
+                } catch {
+                    regex.Refused { .. } => false
+                }
+                if !matched {
+                    out.push("$at does not match $pat")
+                }
+            }
+        }
+    }
+    if value is .Number { value: n } {
+        let num = std.num.parse_f64(n.text) catch {
+            std.Malformed { .. } => 0.0
+        }
+        let low = num
+        let high = num
+        if cb_obj_get(schema, "minimum") is .Some(mv) {
+            if mv is .Number { value: mn } {
+                low = std.num.parse_f64(mn.text) catch {
+                    std.Malformed { .. } => num
+                }
+            }
+        }
+        if cb_obj_get(schema, "maximum") is .Some(mv) {
+            if mv is .Number { value: mx } {
+                high = std.num.parse_f64(mx.text) catch {
+                    std.Malformed { .. } => num
+                }
+            }
+        }
+        if num < low || num > high {
+            out.push("$at is out of range")
+        }
+    }
+    if value is .Object { keys, values } {
+        let known = cb_obj_get(schema, "properties") ?? cb_empty_obj()
+        if cb_obj_get(schema, "required") is .Some(rv) {
+            if rv is .List { items } {
+                for i in 0..items.len() {
+                    if items[i] is .Str { value: req } {
+                        if !cb_obj_has(value, req) {
+                            out.push("$at lacks $req")
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let item = values[i].clone()
+            if cb_obj_get(known, name) is .Some(prop_schema) {
+                for f in cb_schema_faults(item, prop_schema, "$at.$name") { out.push(f.clone()) }
+            } else if cb_obj_get(schema, "additionalProperties") is .Some(ap) {
+                match ap {
+                    .Bool { value: false } => out.push("$at has an unknown member $name")
+                    .Object { .. } => {
+                        for f in cb_schema_faults(item, ap, "$at.$name") { out.push(f.clone()) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    if value is .List { items } {
+        if cb_obj_get(schema, "items") is .Some(is_val) {
+            if is_val is .Object { .. } {
+                for i in 0..items.len() {
+                    for f in cb_schema_faults(items[i], is_val, "$at[$i]") { out.push(f.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cb_meta(name: str, kind: str) -> std.json.Value {
+    if kind == "combined" || cb_is_upfront(name) {
+        let inner = cb_obj_set(cb_empty_obj(), "anthropic/alwaysLoad", .Bool { value: true })
+        cb_obj_set(cb_empty_obj(), "_meta", inner)
+    } else {
+        cb_empty_obj()
+    }
+}
+
+priv fn cb_collect_input_names(rules: std.json.Value, mut out: Set<str>) {
+    match rules {
+        .List { items } => {
+            for i in 0..items.len() {
+                cb_collect_input_names(items[i], mut out)
+            }
+        }
+        .Object { keys, values } => {
+            if cb_obj_get(rules, "properties") is .Some(props) {
+                if props is .Object { keys: pkeys, .. } {
+                    for i in 0..pkeys.len() {
+                        out.insert(pkeys[i].clone())
+                    }
+                }
+            }
+            for i in 0..values.len() {
+                let _ = keys[i]
+                cb_collect_input_names(values[i], mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cb_input_names(rules: std.json.Value) -> Set<str> {
+    let out = Set.new<str>()
+    cb_collect_input_names(rules, mut out)
+    out
+}
+
+priv fn cb_for_system(system: str, name: str, tool: std.json.Value, rules: std.json.Value, theirs: std.json.Value) -> (str, str) fails { CbFail } {
+    let spec = cb_system_spec(system)?
+    if theirs is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k != "description" && k != "inputSchema" {
+                fail CbFail { msg: "contract/$system.json changes more than the words of $name, or names an input that it does not have" }
+            }
+        }
+    }
+    let their_schema = cb_obj_get(theirs, "inputSchema") ?? cb_empty_obj()
+    let merged_rules = cb_joined(rules, their_schema)
+    if !cb_json_eq(cb_shape(merged_rules), cb_shape(rules)) {
+        fail CbFail { msg: "contract/$system.json changes more than the words of $name, or names an input that it does not have" }
+    }
+    let names = cb_input_names(rules)
+    if cb_obj_get(tool, "outputSchema") is .Some(out_s) {
+        cb_collect_input_names(out_s, mut names)
+    }
+    let desc_val = cb_obj_get(theirs, "description") ?? (cb_obj_get(tool, "description") ?? .Str { value: "" })
+    let tool_with_desc = cb_obj_set(tool, "description", desc_val)
+    let packed_tool = cb_packed(tool_with_desc)
+    let about = if packed_tool.len() >= 2 { packed_tool[1..packed_tool.len() - 1].clone() } else { "" }
+    let rules_str = cb_packed(merged_rules)
+    for f in spec.foreign {
+        let re = cb_pcre(f.pattern)?
+        for text in [about.clone(), rules_str.clone()] {
+            let hay = std.bytes.of_str(text)
+            let pos: u64 = 0
+            while pos <= hay.len() {
+                if re.find_at(hay, pos) is .Some(sp) {
+                    let word = text[sp.lo..sp.hi].clone()
+                    if !names.contains(word) {
+                        let lo = if sp.lo > 60 { std.text.floor_char_boundary(text, sp.lo - 60) } else { 0 }
+                        let hi_raw = sp.hi + 40
+                        let hi = if hi_raw < text.len() { std.text.floor_char_boundary(text, hi_raw) } else { text.len() }
+                        let snippet = text[lo..hi].clone()
+                        fail CbFail { msg: "The words of $name for ${spec.title} name a part of ${f.where_name}: …$snippet… Write them in contract/$system.json." }
+                    }
+                    pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    (about, rules_str)
+}
+
+priv fn cb_list_sorted_files(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } fails { CbFail } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail CbFail { msg: "failed to list $dir" }
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(suffix) {
+            out.push(e.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn cb_readers(root: str) -> Map<str, str> needs { std.sys.Fs } fails { CbFail } {
+    let out = Map.new<str, str>()
+    let fn_re = cb_pcre(r"(?ms)^(?:pub |priv )?fn (?:\w+\.)?(\w+)(?:<[^>]*>)?\(([^)]*)\).*?(?=^\S*(?:pub |priv )?(?:fn|struct|enum|const|bundle|shareable|linear|test|@)|\z)")?
+    for folder in ["base", "mac"] {
+        let dir = "$root/driver/$folder"
+        let files = cb_list_sorted_files(dir, ".blood")?
+        for fname in files {
+            let stem = fname[0..fname.len() - 6].clone()
+            if stem == "args" || stem == "vet" || stem == "registry" || stem.ends_with("_tests") {
+                continue
+            }
+            let src = cb_code_of(cb_read_text("$dir/$fname")?)
+            let hay = std.bytes.of_str(src)
+            let pos: u64 = 0
+            while pos < hay.len() {
+                if fn_re.captures_at(hay, pos) is .Some(caps) {
+                    let full_sp = caps[0] ?? regex.Span { lo: pos, hi: pos }
+                    let name_sp = caps[1] ?? regex.Span { lo: pos, hi: pos }
+                    let params_sp = caps[2] ?? regex.Span { lo: pos, hi: pos }
+                    let params = src[params_sp.lo..params_sp.hi].clone()
+                    if params.contains("a: Args") {
+                        let fn_name = src[name_sp.lo..name_sp.hi].clone()
+                        let body = src[full_sp.lo..full_sp.hi].clone()
+                        let prev = if out.get_view(fn_name) is .Some(v) { v.to_owned() } else { "" }
+                        out.insert(fn_name, "$prev$body")
+                    }
+                    pos = if full_sp.hi > pos { full_sp.hi } else { pos + 1 }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cb_named(code: str, shared: Map<str, str>) -> Set<str> fails { CbFail } {
+    let quoted_re = cb_pcre(r#""([\w.]+)""#)?
+    let call_re = cb_pcre(r"\b(\w+)\((?:\w+, )*a[,)]")?
+    let todo: Vec<str> = [code.clone()]
+    let seen = Set.new<str>()
+    let words = Set.new<str>()
+    while !todo.is_empty() {
+        let text = todo.pop() catch { NotFound => break }
+        let hay = std.bytes.of_str(text)
+        let pos: u64 = 0
+        while pos < hay.len() {
+            if quoted_re.captures_at(hay, pos) is .Some(caps) {
+                let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+                if caps[1] is .Some(sp1) {
+                    words.insert(text[sp1.lo..sp1.hi].clone())
+                }
+                pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+            } else {
+                break
+            }
+        }
+        let pos2: u64 = 0
+        while pos2 < hay.len() {
+            if call_re.captures_at(hay, pos2) is .Some(caps) {
+                let sp0 = caps[0] ?? regex.Span { lo: pos2, hi: pos2 }
+                if caps[1] is .Some(sp1) {
+                    let fn_name = text[sp1.lo..sp1.hi].clone()
+                    if !seen.contains(fn_name) {
+                        if shared.get_view(fn_name) is .Some(body) {
+                            let next_body = body.to_owned()
+                            seen.insert(fn_name.clone())
+                            todo.push(next_body)
+                        }
+                    }
+                }
+                pos2 = if sp0.hi > pos2 { sp0.hi } else { pos2 + 1 }
+            } else {
+                break
+            }
+        }
+    }
+    words
+}
+
+priv fn cb_is_ident_or_dot(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn cb_calls_directly(code: str, other: str) -> bool {
+    if code.contains("fn $other(") { return false }
+    let needle = "$other("
+    let bytes = std.bytes.of_str(code)
+    let from: u64 = 0
+    while from < bytes.len() {
+        let idx = code.find_from(needle, from) catch { NotFound => return false }
+        if idx == 0 || !cb_is_ident_or_dot(bytes[idx - 1]) {
+            return true
+        }
+        from = idx + 1
+    }
+    false
+}
+
+priv fn cb_set_target_required_empty(rules: std.json.Value) -> std.json.Value {
+    let .Some(props) = cb_obj_get(rules, "properties") else { return rules.clone() }
+    let .Some(target) = cb_obj_get(props, "target") else { return rules.clone() }
+    let .Some(req) = cb_obj_get(target, "required") else { return rules.clone() }
+    if req is .List { items } {
+        if items.len() == 1 {
+            if items[0] is .Str { value: s } {
+                if s == "kind" {
+                    let empty_list: Vec<std.json.Value> = []
+                    let new_target = cb_obj_set(target, "required", .List { items: empty_list.items })
+                    let new_props = cb_obj_set(props, "target", new_target)
+                    return cb_obj_set(rules, "properties", new_props)
+                }
+            }
+        }
+    }
+    rules.clone()
+}
+
+priv fn cb_tools(root: str) -> Vec<CbToolEntry> needs { std.sys.Fs } fails { CbFail } {
+    let shared = cb_readers(root)?
+    let ours = cb_parse_json(cb_read_text("$root/contract/more.json")?, "contract/more.json")?
+    let own_linux = cb_parse_json(cb_read_text("$root/contract/linux.json")?, "contract/linux.json")?
+    let own_windows = cb_parse_json(cb_read_text("$root/contract/windows.json")?, "contract/windows.json")?
+    let contract_files = cb_list_sorted_files("$root/contract/tools", ".json")?
+    let single = Map.new<str, str>()
+    let all_others: Vec<str> = ["run_tool"]
+    for cf in contract_files {
+        let stem = cf[0..cf.len() - 5].clone()
+        all_others.push(stem.clone())
+        let cval = cb_parse_json(cb_read_text("$root/contract/tools/$cf")?, "contract/tools/$cf")?
+        let only_s = if cb_obj_get(cval, "only") is .Some(ov) {
+            if ov is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        single.insert(stem, only_s)
+    }
+    all_others.sort()
+    for pair in [("linux", own_linux.clone()), ("windows", own_windows.clone())] {
+        let sys_name = pair.0.clone()
+        let own_obj = pair.1.clone()
+        let strange: Vec<str> = []
+        if own_obj is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let tname = keys[i].clone()
+                let only_s = if single.get_view(tname) is .Some(v) { v.to_owned() } else { "__missing__" }
+                if !cb_is_everywhere(tname) || (only_s != "" && only_s != sys_name) {
+                    strange.push(tname)
+                }
+            }
+        }
+        if !strange.is_empty() {
+            strange.sort()
+            fail CbFail { msg: "contract/$sys_name.json has tools that do not run there: ${std.text.join(strange, ", ")}" }
+        }
+    }
+    let said_linux = own_linux
+    let said_windows = cb_joined(said_linux, own_windows)
+    let rule_re = cb_pcre(r"(?m)^pub fn (\w+)\(\w+: Args, \w+: Desk, \w+: Caller\) -> Reply needs \{ World \}")?
+    let tool_files = cb_list_sorted_files("$root/driver/tools", ".blood")?
+    let made: Vec<CbToolEntry> = []
+    for tf in tool_files {
+        let name = tf[0..tf.len() - 6].clone()
+        if name.ends_with("_tests") { continue }
+        let contract_path = "$root/contract/tools/$name.json"
+        if !(std.sys.Fs.exists(contract_path) ?? false) {
+            fail CbFail { msg: "driver/tools/$tf has no contract/tools/$name.json. Shared code belongs in driver/base or driver/mac." }
+        }
+        let path_text = cb_read_text("$root/driver/tools/$tf")?
+        let hay = std.bytes.of_str(path_text)
+        let has_sig = false
+        let pos: u64 = 0
+        while pos < hay.len() {
+            if rule_re.captures_at(hay, pos) is .Some(caps) {
+                let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+                if caps[1] is .Some(sp1) {
+                    if path_text[sp1.lo..sp1.hi] == name {
+                        has_sig = true
+                    }
+                }
+                pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+            } else {
+                break
+            }
+        }
+        if !has_sig {
+            fail CbFail { msg: "driver/tools/$tf needs: pub fn $name(a: Args, d: Desk, c: Caller) -> Reply needs { World }" }
+        }
+        let tool = cb_parse_json(cb_read_text(contract_path)?, "contract/tools/$name.json")?
+        let kind = if cb_obj_get(tool, "list") is .Some(lv) {
+            if lv is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        let meta_obj = cb_meta(name, kind)
+        if meta_obj is .Object { keys: mkeys, values: mvals } {
+            for i in 0..mkeys.len() {
+                tool = cb_obj_set(tool, mkeys[i].clone(), mvals[i].clone())
+            }
+        }
+        let (tool_no_in, in_opt) = cb_obj_remove(tool, "inputSchema")
+        tool = tool_no_in
+        let base_in = in_opt ?? cb_empty_obj()
+        let more_in = cb_obj_get(ours, name) ?? cb_empty_obj()
+        let rules = cb_set_target_required_empty(cb_joined(base_in, more_in))
+        let code_src = cb_code_of(path_text)
+        let words = cb_named(code_src, shared)?
+        let unread_list: Vec<str> = []
+        if cb_obj_get(rules, "properties") is .Some(props) {
+            if props is .Object { keys: pkeys, .. } {
+                for i in 0..pkeys.len() {
+                    let k = pkeys[i].clone()
+                    if k != "session" && !words.contains(k) {
+                        unread_list.push(k)
+                    }
+                }
+            }
+        }
+        if cb_is_through_call(name) {
+            let around: Vec<str> = []
+            for other in all_others {
+                if cb_calls_directly(code_src, other) {
+                    around.push(other.clone())
+                }
+            }
+            if !around.is_empty() {
+                fail CbFail { msg: "driver/tools/$tf calls ${std.text.join(around, ", ")} directly. Run a tool with call(\"${around[0]}\", args, d, c), so that the limits of the person hold." }
+            }
+        }
+        let given = if path_text.contains("pub fn ${name}_args(") { "${name}_args(a)" } else { "a" }
+        let (tool_no_list, _) = cb_obj_remove(tool, "list")
+        let (tool_clean, only_opt) = cb_obj_remove(tool_no_list, "only")
+        let only = if only_opt is .Some(ov) {
+            if ov is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        let texts: Vec<(str, str, str)> = []
+        if only.is_empty() {
+            let pt = cb_packed(tool_clean)
+            let about = if pt.len() >= 2 { pt[1..pt.len() - 1].clone() } else { "" }
+            texts.push(("mac", about, cb_packed(rules)))
+        }
+        if cb_is_everywhere(name) {
+            if only.is_empty() || only == "linux" {
+                let theirs = cb_obj_get(said_linux, name) ?? cb_empty_obj()
+                let (about, rstr) = cb_for_system("linux", name, tool_clean, rules, theirs)?
+                texts.push(("linux", about, rstr))
+            }
+            if only.is_empty() || only == "windows" {
+                let theirs = cb_obj_get(said_windows, name) ?? cb_empty_obj()
+                let (about, rstr) = cb_for_system("windows", name, tool_clean, rules, theirs)?
+                texts.push(("windows", about, rstr))
+            }
+        }
+        made.push(CbToolEntry {
+            name: name,
+            kind: kind,
+            texts: texts,
+            unread: std.text.join(unread_list, ","),
+            given: given,
+            only: only,
+        })
+    }
+    made
+}
+
+priv fn cb_stored(name: str, texts: Vec<(str, str, str)>) -> (Vec<(str, str)>, Vec<str>) {
+    let upper_name = std.text.ascii_upper_str(name)
+    let consts: Vec<(str, str)> = []
+    let const_seen = Set.new<str>()
+    let chosen: Vec<str> = []
+    for at in 0u64..2 {
+        let part = if at == 0 { "TOOL" } else { "INPUT" }
+        let of_list: Vec<(str, str, str)> = []
+        for entry in texts {
+            let system = entry.0.clone()
+            let val = if at == 0 { entry.1.clone() } else { entry.2.clone() }
+            let twin_const: Option<str> = .None
+            for prev in of_list {
+                if prev.2 == val {
+                    twin_const = .Some(prev.1.clone())
+                    break
+                }
+            }
+            let cname = match twin_const {
+                .Some(c) => c
+                .None => if of_list.is_empty() { "${upper_name}_$part" } else { "${upper_name}_${part}_${std.text.ascii_upper_str(system)}" }
+            }
+            of_list.push((system, cname.clone(), val.clone()))
+            if !const_seen.contains(cname) {
+                const_seen.insert(cname.clone())
+                consts.push((cname, val))
+            }
+        }
+        let distinct = Set.new<str>()
+        for o in of_list { distinct.insert(o.1.clone()) }
+        if distinct.len() == 1 {
+            chosen.push("${upper_name}_$part")
+        } else {
+            let linux_const = ""
+            let mac_const = ""
+            let win_const = ""
+            for o in of_list {
+                if o.0 == "linux" { linux_const = o.1.clone() }
+                if o.0 == "mac" { mac_const = o.1.clone() }
+                if o.0 == "windows" { win_const = o.1.clone() }
+            }
+            let arms: Vec<(str, Vec<str>)> = []
+            for spair in [("mac", mac_const), ("windows", win_const)] {
+                let s = spair.0.clone()
+                let c = spair.1.clone()
+                if !c.is_empty() && c != linux_const {
+                    let found_idx: Option<u64> = .None
+                    for i in 0..arms.len() {
+                        if arms[i].0 == c {
+                            found_idx = .Some(i)
+                            break
+                        }
+                    }
+                    match found_idx {
+                        .Some(idx) => {
+                            let who = arms[idx].1.clone()
+                            who.push(cb_target_enum(s))
+                            arms[idx] = (c, who)
+                        }
+                        .None => {
+                            let who: Vec<str> = [cb_target_enum(s)]
+                            arms.push((c, who))
+                        }
+                    }
+                }
+            }
+            let pieces: Vec<str> = []
+            for arm in arms {
+                pieces.push("${std.text.join(arm.1, " | ")} => ${arm.0}, ")
+            }
+            chosen.push("match std.os.target() { ${std.text.join(pieces, "")}_ => $linux_const }")
+        }
+    }
+    (consts, chosen)
+}
+
+priv fn cb_walk_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { CbFail } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail CbFail { msg: "failed to list $dir" }
+    }
+    for e in entries {
+        let full = "$dir/${e.name}"
+        if e.kind == .Dir {
+            if e.name != ".blood" {
+                cb_walk_blood_files(full, mut out)?
+            }
+        } else if e.kind == .File && e.name.ends_with(".blood") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn cb_services(root: str) -> Vec<str> needs { std.sys.Fs } fails { CbFail } {
+    let paths: Vec<str> = []
+    cb_walk_blood_files("$root/driver", mut paths)?
+    let re = cb_pcre(r"(?m)^(?:pub )?shareable extern service (\w+)")?
+    let found = Set.new<str>()
+    for path in paths {
+        let text = cb_read_text(path)?
+        let hay = std.bytes.of_str(text)
+        let pos: u64 = 0
+        while pos < hay.len() {
+            if re.captures_at(hay, pos) is .Some(caps) {
+                let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+                if caps[1] is .Some(sp1) {
+                    found.insert(text[sp1.lo..sp1.hi].clone())
+                }
+                pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+            } else {
+                break
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for s in found.items_view() {
+        out.push(s.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn cb_quote_or_list(items: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for x in items { quoted.push("\"$x\"") }
+    std.text.join(quoted, " | ")
+}
+
+priv fn cb_registry(root: str) -> (str, Vec<CbToolEntry>) needs { std.sys.Fs } fails { CbFail } {
+    let made = cb_tools(root)?
+    let out: Vec<str> = [
+        "namespace drive",
+        "",
+        "// Made by contract/build.py from the files in driver/ and contract/tools/. Run ./drive contract.",
+        "",
+        "/// Every call of macOS and of Windows, and some of Linux. `main` provides it once.",
+        "pub bundle Native = {",
+    ]
+    for s in cb_services(root)? {
+        out.push("    $s,")
+    }
+    out.push("}")
+    out.push("")
+    out.push("/// The refusal of a call that its tool cannot take, or nothing. No tool runs for it.")
+    out.push("pub fn misfit(name: str, a: Args) -> Option<Reply> {")
+    out.push("    match name {")
+    for t in made {
+        let up = std.text.ascii_upper_str(t.name)
+        out.push("        \"${t.name}\" => vet(\"${t.name}\", ${up}_INPUT, \"${t.unread}\", ${t.given})")
+    }
+    out.push("        _ => .Some(no_such_tool(name))")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+    out.push("/// A name that Blood Drive does not know stays out of the answer, as in `said_name`.")
+    out.push("priv fn no_such_tool(name: str) -> Reply {")
+    let made_names: Vec<str> = []
+    for t in made { made_names.push(t.name.clone()) }
+    out.push("    let near = nearest_name(name, \"${std.text.join(made_names, " ")}\".split(\" \"))")
+    out.push("    refuse(\"unknown_tool\", \"Blood Drive has no tool $${if is_tool(name) { \"named $$name\" } else { \"with this name\" }}.\", \"$${if near.is_empty() { \"\" } else { \"Perhaps $$near. \" }}Call tools/list for the names.\")")
+    out.push("}")
+    out.push("")
+    out.push("/// Runs one tool. Only `call` in gate.blood uses this: it checks what the person allows and which session the call may use.")
+    out.push("pub fn run_tool(name: str, a: Args, d: Desk, c: Caller) -> Reply needs { World } {")
+    out.push("    if misfit(name, a) is .Some(no) { return no }")
+    out.push("    match name {")
+    for t in made {
+        if cb_is_everywhere(t.name) && t.only.is_empty() {
+            out.push("        \"${t.name}\" => ${t.name}(${t.given}, d, c)")
+        }
+    }
+    for t in made {
+        if !t.only.is_empty() {
+            let spec = cb_system_spec(t.only)?
+            out.push("        \"${t.name}\" => if std.os.target() is ${cb_target_enum(t.only)} { ${t.name}(${t.given}, d, c) } else { refuse(\"unsupported_platform\", \"The tool $$name runs on ${spec.title} alone.\", OTHER_TOOLS) }")
+        }
+    }
+    out.push("        _ => if std.os.target() is .MacOs { run_on_mac(name, a, d, c) } else { not_here(name) }")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+    out.push("priv fn run_on_mac(name: str, a: Args, d: Desk, c: Caller) -> Reply needs { World } {")
+    out.push("    match name {")
+    for t in made {
+        if !cb_is_everywhere(t.name) {
+            out.push("        \"${t.name}\" => ${t.name}(${t.given}, d, c)")
+        }
+    }
+    out.push("        _ => no_such_tool(name)")
+    out.push("    }")
+    out.push("}")
+    let contract_files = cb_list_sorted_files("$root/contract/tools", ".json")?
+    let names: Vec<str> = []
+    let reads: Vec<str> = []
+    let input_set = Set.new<str>()
+    for cf in contract_files {
+        let stem = cf[0..cf.len() - 5].clone()
+        names.push(stem.clone())
+        let cval = cb_parse_json(cb_read_text("$root/contract/tools/$cf")?, "contract/tools/$cf")?
+        if cb_obj_get(cval, "annotations") is .Some(ann) {
+            if cb_obj_get(ann, "readOnlyHint") is .Some(rh) {
+                if rh is .Bool { value: true } {
+                    reads.push(stem.clone())
+                }
+            }
+        }
+        if cb_obj_get(cval, "inputSchema") is .Some(ins) {
+            cb_collect_input_names(ins, mut input_set)
+        }
+    }
+    names.sort()
+    reads.sort()
+    let inputs: Vec<str> = []
+    for k in input_set.items_view() { inputs.push(k.clone()) }
+    inputs.sort()
+    out.push("")
+    out.push("/// Whether the contract has a tool with this name, also when it is not made yet.")
+    out.push("pub fn is_tool(name: str) -> bool {")
+    out.push("    match name {")
+    out.push("        ${cb_quote_or_list(names)} => true")
+    out.push("        _ => false")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+    out.push("/// Whether the contract says that a tool only reads. A recording leaves such a call out.")
+    out.push("pub fn only_reads(name: str) -> bool {")
+    out.push("    match name {")
+    out.push("        ${cb_quote_or_list(reads)} => true")
+    out.push("        _ => false")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+    out.push("/// Whether an input of the contract has this name, at any depth.")
+    out.push("pub fn is_input_name(name: str) -> bool {")
+    out.push("    match name {")
+    out.push("        ${cb_quote_or_list(inputs)} => true")
+    out.push("        _ => false")
+    out.push("    }")
+    out.push("}")
+    out.push("")
+    out.push("/// The tools that an agent sees, each as JSON: the single tools when `full`, else the combined ones.")
+    out.push("pub fn listed(full: bool) -> Vec<str> {")
+    out.push("    let out: Vec<str> = []")
+    let all_consts: Vec<(str, str)> = []
+    let all_const_idx = Map.new<str, u64>()
+    for t in made {
+        let (more, chosen) = cb_stored(t.name, t.texts)
+        for pair in more {
+            if all_const_idx.lookup(pair.0) is .Some(idx) {
+                all_consts[idx] = pair.clone()
+            } else {
+                all_const_idx.insert(pair.0.clone(), all_consts.len())
+                all_consts.push(pair.clone())
+            }
+        }
+        let about = chosen[0].clone()
+        let rules = chosen[1].clone()
+        let here = if !t.only.is_empty() {
+            " && std.os.target() is ${cb_target_enum(t.only)}"
+        } else if cb_is_everywhere(t.name) {
+            ""
+        } else {
+            " && std.os.target() is .MacOs"
+        }
+        let cond = if t.kind == "full" { "full" } else { "!full" }
+        out.push("    if $cond$here { out.push(\"{$${$about},\\\"inputSchema\\\":$${$rules}}\") }")
+    }
+    out.push("    out")
+    out.push("}")
+    out.push("")
+    out.push("priv const OTHER_TOOLS: str = \"Call tools/list for the tools that do.\"")
+    out.push("")
+    out.push("priv fn not_here(name: str) -> Reply { refuse(\"unsupported_platform\", \"The tool $$name does not run on $${system_name()} yet.\", OTHER_TOOLS) }")
+    for pair in all_consts {
+        out.push("")
+        out.push("priv const ${pair.0}: str = ${cb_blood_string(pair.1)}")
+    }
+    ("${std.text.join(out, "\n")}\n", made)
+}
+
+priv fn cb_drop_data(root: str) -> str needs { std.sys.Fs } fails { CbFail } {
+    let art = cb_parse_json(cb_read_text("$root/art/cursor/drop.json")?, "art/cursor/drop.json")?
+    let encoded = cb_blood_string(cb_packed_ascii(art))
+    "namespace drive\n\n/// The drop of art/cursor/drop.json. Made by contract/build.py: change the drop there, then run ./drive contract.\npub const DROP: str = $encoded\n"
+}
+
+pub fn run_contract_build(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let check_only = false
+    for a in args {
+        if a == "--check" { check_only = true }
+    }
+    let res: Result<u8, CbFail> = try {
+        let root = cb_repo_root_with_env()?
+        let (reg_text, made) = cb_registry(root)?
+        let drop_text = cb_drop_data(root)?
+        let pairs: Vec<(str, str, str)> = [
+            ("$root/driver/base/registry.blood", "driver/base/registry.blood", reg_text),
+            ("$root/driver/base/drop_data.blood", "driver/base/drop_data.blood", drop_text),
+        ]
+        for item in pairs {
+            let path = item.0.clone()
+            let rel = item.1.clone()
+            let now = item.2.clone()
+            let same = if std.sys.Fs.exists(path) ?? false {
+                let old = cb_read_text(path)?
+                old == now
+            } else { false }
+            if same { continue }
+            if check_only {
+                fail CbFail { msg: "$rel is old: run ./drive contract" }
+            }
+            std.sys.write_text(path, now) catch {
+                std.sys.IoError { .. } => fail CbFail { msg: "failed to write $path" }
+            }
+        }
+        let names: Vec<str> = []
+        for t in made { names.push(t.name.clone()) }
+        println_out("${made.len()} tools in the registry: ${std.text.join(names, ", ")}")
+        0
+    }
+    match res {
+        .Ok(code) => code
+        .Err(CbFail { msg }) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}

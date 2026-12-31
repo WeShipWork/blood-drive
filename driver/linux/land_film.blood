@@ -1,0 +1,153 @@
+namespace drive
+
+// The pictures of a video under Wayland. `ffmpeg` sees no screen there, so a small program of ours takes the pictures from the compositor
+// and writes them into the standard way in of ffmpeg, a pipe. It ends together with ffmpeg, and ffmpeg together with the app.
+
+/// What a feeder films: the socket of the compositor, and the number of the output in the order in which the compositor tells them.
+pub struct LandCamera { pub socket: str = "", pub output: u64 = 0, pub wide: u64 = 0, pub tall: u64 = 0, pub form: str = "" }
+
+/// How ffmpeg names the order of the colors that the compositor writes.
+fn land_form(form: u32) -> str { match form { 0 | 1 => "bgr0", 0x34324241 | 0x34324258 => "rgb0", _ => "" } }
+
+/// Looks what the compositor gives for one screen.
+pub fn XWire.land_camera(mut x: XWire, screen: Rect) -> LandCamera needs { Wires } fails { WireFault } {
+    if x.seat.teller == TELLER_KDE { return x.kwin_camera(screen)? }
+    if x.seat.is_told() { return x.shell_camera(screen)? }
+    x.on_land()?
+    if x.land.is_cosmic() { return x.cosmic_camera(screen)? }
+    let camera = x.land.bind(LAND_CAMERA, 1)?
+    let (output, at) = x.output_at(screen)?
+    let frame = x.land.new_id()
+    x.land.ask_frame(camera, frame, output.id)
+    let told = x.land.await(frame, 0, 2_000_000_000)?
+    x.land.put(frame, 1, [])
+    let form = land_form(land_number_at(told.body, 0))
+    if form.is_empty() { fail WireFault { code: "unsupported_screen", message: "The compositor gives pictures in a form that Blood Drive cannot read." } }
+    LandCamera { socket: x.seat.land.clone(), output: at, wide: land_number_at(told.body, 4).to_u64(), tall: land_number_at(told.body, 8).to_u64(), form }
+}
+
+const LAND_CAMERA: str = "zwlr_screencopy_manager_v1"
+
+/// Asks for a picture of a whole output, with the pointer of the person in it.
+priv fn LandWire.ask_frame(mut w: LandWire, camera: u32, frame: u32, output: u32) {
+    let b = land_word(frame)
+    b.push_u32_le(1)
+    b.push_u32_le(output)
+    w.put(camera, 0, b)
+}
+
+/// What ffmpeg reads: rows of pixels, each picture with the time at which it comes. The rate is only how fine the time is.
+pub fn land_film_input(c: LandCamera) -> Vec<str> {
+    ["-use_wallclock_as_timestamps", "1", "-f", "rawvideo", "-pixel_format", c.form.clone(), "-framerate", "60", "-video_size", "${c.wide}x${c.tall}", "-i", "pipe:"]
+}
+
+/// Starts the feeder as a child of this process, which becomes ffmpeg after that. Returns the end of the pipe that ffmpeg reads.
+pub fn start_feeder(socket: str, output: i64) -> Option<i32> needs { LandTie, std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let ends: Vec<u8> = Vec.filled(8, 0u8)
+    if LandTie.pipe(mut ends, 0) != 0 { return .None }
+    let (from, to) = (std.bytes.load_u32_le(ends, 0).to_i32(), std.bytes.load_u32_le(ends, 4).to_i32())
+    let me = std.sys.Process.pid()
+    let work = std.sys.command(linux_program(me.to_i32()))
+    work.args = ["film-feed", "$me", socket.clone(), "$output", "$from $to"]
+    let child = std.sys.spawn_io(work, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) catch { std.sys.IoError { .. } => return .None }
+    match child.detach() { .Ok(_) => (), .Err(error) => { let std.sys.IoDetachError { child: still, .. } = move error; still.abort(); return .None } }
+    // Without this ffmpeg would hold the way in open itself, and never see its end.
+    std.sys.Net.close_quiet(std.os.from_raw(to))
+    .Some(from)
+}
+
+/// Not for people: ffmpeg's process runs `blood-drive film-feed`. The kernel ends it together with ffmpeg.
+pub fn feed_film(parent: str, socket: str, output: str, ends: str) needs { LinuxTie, Wires } {
+    let _ = LinuxTie.prctl(1, FILM_KILL.to_u64(), 0, 0, 0)
+    if "${LinuxTie.parent()}" != parent { return }
+    let both = [std.num.parse_i64(w) ?? -1 for w in ends.split(" ")]
+    if both.len() != 2 || both[1] < 0 { return }
+    std.sys.Net.close_quiet(std.os.from_raw(both[0].to_i32()))
+    if feed_from_teller(socket, both[1].to_i32()) { return }
+    let w = LandWire.open(socket) catch { WireFault { .. } => return }
+    let at = (std.num.parse_i64(output) ?? 0).to_u64()
+    let _ = try { if w.is_cosmic() { w.feed_copies(at, both[1].to_i32())? } else { w.feed(at, both[1].to_i32())? } }
+    w.close()
+}
+
+/// Takes a picture 15 times a second until somebody ends this process, or until the output changes its size, which a video cannot do.
+priv fn LandWire.feed(mut w: LandWire, output: u64, to: i32) needs { Wires } fails { WireFault } {
+    let (camera, memory) = (w.bind(LAND_CAMERA, 1)?, w.bind("wl_shm", 1)?)
+    let all = w.globals.filter({ g => g.kind == "wl_output" })
+    if output >= all.len() { return }
+    let screen = w.bind_one(all[output], 2)
+    let (fd, picture) = (-1i32, 0u32)
+    let look: Vec<u8> = []
+    let raw: Vec<u8> = []
+    let due = std.sys.Clock.now()
+    loop {
+        let frame = w.new_id()
+        w.ask_frame(camera, frame, screen)
+        let told = w.await(frame, 0, 2_000_000_000)?
+        let (tall, stride) = (land_number_at(told.body, 8), land_number_at(told.body, 12))
+        if picture == 0 {
+            look = told.body.clone()
+            let size = stride.to_u64() * tall.to_u64()
+            if size == 0 || size > 1 << 30 { return }
+            raw = Vec.filled(size, 0u8)
+            fd = land_memory(size, [])?
+            let pool = w.new_id()
+            picture = w.new_id()
+            let p = land_word(pool)
+            p.push_u32_le(size.to_u32())
+            w.put_file(memory, 0, p, fd)?
+            let cut = land_word(picture)
+            for v in [0u32, land_number_at(told.body, 4), tall, stride, land_number_at(told.body, 0)] { cut.push_u32_le(v) }
+            w.put(pool, 0, cut)
+        } else if told.body != look { return }
+        w.put(frame, 0, land_word(picture))
+        w.flush()?
+        let (upside, ready) = (false, false)
+        while !ready {
+            for n in w.take(frame) {
+                if n.op == 3 { fail WireFault { code: "no_picture", message: "The compositor gave no picture." } }
+                if n.op == 1 { upside = land_number_at(n.body, 0) & 1 == 1 }
+                if n.op == 2 { ready = true }
+            }
+            if !ready { let _ = w.hear(std.sys.Clock.now() + 2_000_000_000)? }
+        }
+        w.put(frame, 1, [])
+        w.flush()?
+        if (std.os.Libc.pread(fd, mut raw, 0) ?? 0) < raw.len().to_i64() { return }
+        let row = land_number_at(told.body, 4).to_u64() * 4
+        // ffmpeg wants the rows without a gap, and from the top.
+        if upside || row != stride.to_u64() {
+            for y in 0..tall.to_u64() {
+                let at = (if upside { tall.to_u64() - 1 - y } else { y }) * stride.to_u64()
+                std.os.write_raw_all(to, raw[at..at + row]) catch { std.os.Errno { .. } => return }
+            }
+        } else { std.os.write_raw_all(to, raw) catch { std.os.Errno { .. } => return } }
+        due += 1_000_000_000 / FILM_RATE
+        let now = std.sys.Clock.now()
+        if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) } else { due = now }
+    }
+}
+
+/// Looks at each new content of the clipboard while somebody records, as `follow_clip` does with the X server.
+pub fn Desk.follow_land_clip(d: Desk, seat: LinuxSeat) needs { Ground, Wires } fails { WireFault } {
+    let w = LandWire.open(seat.land)?
+    let ran = try {
+        let (_, device) = w.clip_place(!seat.sway.is_empty())?
+        w.sync()?
+        let _ = w.take(device)
+        // What came before the first news.
+        let _ = d.watch_clip()
+        while !d.with({ mut st => st.tapes.live.is_empty() }) {
+            let _ = w.hear(std.sys.Clock.now() + 200_000_000)?
+            let news = false
+            for n in w.take(device) {
+                if n.op == 1 { news = true }
+                if n.op == 0 { let one = land_number_at(n.body, 0); let _ = w.take(one); w.put(one, 1, []) }
+            }
+            w.flush()?
+            if news { let _ = d.watch_clip() }
+        }
+    }
+    w.close()
+    ran?
+}

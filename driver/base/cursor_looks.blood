@@ -1,0 +1,140 @@
+namespace drive
+
+// What the person chooses for the look of every cursor with set_config: the float, the halo and the turn on the way. This
+// file holds the numbers of all three as functions of the time, and stage.blood draws them. What they mean and most of the
+// times follow Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; cursor-overlay/src/cursor_pose.rs), because the contract
+// describes them. One thing differs: the drop floats around its tip, so its hot spot never leaves the point.
+
+/// Where the tip points on the way: along it, a little toward it, or always up as at rest.
+@derive(Copy, Eq) pub enum Facing { Heading, Lean, Upright }
+
+@derive(Copy, Eq) pub struct CursorLooks { pub float: bool = true, pub halo: bool = true, pub facing: Facing = .Heading }
+
+pub fn Settings.cursor_looks(s: Settings) -> CursorLooks {
+    CursorLooks {
+        float: s.word("cursor.float", "on") == "on"
+        halo: s.word("cursor.halo", "on") == "on"
+        facing: match s.word("cursor.rotate", "heading") { "lean" => .Lean, "off" => .Upright, _ => .Heading }
+    }
+}
+
+/// How far the drop hangs away from its pose: the swing in degrees, clockwise, and how much longer it is, as a share.
+@derive(Copy, Eq) pub struct Drift { pub swing: f64 = 0.0, pub longer: f64 = 0.0 }
+
+/// One round of the float.
+pub const FLOAT_MS: f64 = 4000.0
+const FLOAT_SWING: f64 = 6.0
+const FLOAT_LONGER: f64 = 0.09
+/// The drop stands still this long after each arrival, and then takes this long until it floats fully.
+const FLOAT_HOLD: f64 = 500.0
+const FLOAT_IN: f64 = 800.0
+const FLOAT_OUT: f64 = 200.0
+/// The halo is a round light of the color of the blood.
+pub const HALO_RADIUS: f64 = 23.0
+pub const HALO_STOPS: [f64; 3] = [0.34, 0.19, 0.0]
+
+/// From 0 to 1, with a gentle start and end.
+priv fn gently(x: f64) -> f64 {
+    let t = std.f64.clamp(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn float_wave(ms: f64, share: f64) -> Drift {
+    let (sin, cos) = std.f64.sin_cos(ms / FLOAT_MS * 2.0 * std.f64.PI)
+    Drift { swing: FLOAT_SWING * sin * share, longer: FLOAT_LONGER * (1.0 - cos) / 2.0 * share }
+}
+
+/// The float of a drop that rests since `ms` and has `left` until something else happens.
+pub fn float_at_rest(ms: f64, left: f64) -> Drift { float_wave(ms - FLOAT_HOLD, gently((ms - FLOAT_HOLD) / FLOAT_IN) * gently(left / FLOAT_OUT)) }
+
+/// The float on the way. It starts from where the rest left the drop, and it is nothing from the arrival on.
+pub fn float_on_way(from: Drift, ms: f64, arrival: f64, far: f64) -> Drift {
+    let out = std.f64.min(FLOAT_OUT, arrival)
+    let old = if out > 0.0 { 1.0 - gently(ms / out) } else { 0.0 }
+    let new = if far < 30.0 { Drift {} } else { float_wave(ms, gently(ms / 250.0) * gently((arrival - ms) / 350.0)) }
+    Drift { swing: from.swing * old + new.swing, longer: from.longer * old + new.longer }
+}
+
+/// The float of the scene at this moment, for the move that starts now.
+pub fn Scene.float_now(s: Scene, now: u64) -> Drift { if s.look is .Idle { float_at_rest(ms_between(s.since, now), if s.until == NEVER { FLOAT_MS } else { ms_between(now, s.until) }) } else { Drift {} } }
+
+/// The same angle between -180 and 180 degrees.
+priv fn short_turn(angle: f64) -> f64 { angle - 360.0 * std.f64.round(angle / 360.0) }
+
+/// How far the drop is turned out of its moving pose at each step of a way, in degrees, clockwise. `from` is how far it was
+/// turned when the way began. It stands upright at the arrival, also when a spring still swings after that.
+pub fn CursorLooks.turns(l: CursorLooks, art: Art, trip: Trip, from: f64) -> Vec<f64> {
+    let n = trip.parts()
+    let part = trip.length() / n.to_f64()
+    let (start, end) = (trip.at(0.0), trip.at(trip.length()))
+    let far = start.far(end)
+    let ways: Vec<f64> = []
+    if l.facing == .Heading && far >= 40.0 { ways = trip.headings(n, art.moving.angle) }
+    // A long turn takes more time.
+    let more = if ways.is_empty() { 1.0 } else { 1.0 + std.f64.abs(ways[0]) / 180.0 }
+    let (rise, fall) = (150.0 * more, 250.0 * more)
+    let room = std.f64.min(1.0, 0.9 * trip.arrival / (rise + fall))
+    [if i == n { 0.0 } else {
+        let ms = i.to_f64() * part
+        let old = from * (1.0 - gently(ms / std.f64.max(std.f64.min(FLOAT_OUT, trip.arrival), 1.0)))
+        let upright = gently((trip.arrival - ms) / std.f64.max(fall * room, 1.0))
+        old + match l.facing {
+            .Upright => 0.0
+            .Lean => art.lean_at(trip.speed(ms).x) * upright
+            .Heading => if ways.is_empty() { 0.0 } else { ways[i] * gently(ms / std.f64.max(rise * room, 1.0)) * upright }
+        }
+    } for i in 0..=n]
+}
+
+/// How far to turn at each step so that the tip points along the way. It never jumps around the circle.
+priv fn Trip.headings(t: Trip, n: u64, upright: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let (last, known) = (0.0f64, false)
+    for i in 0..=n {
+        let go = t.speed(t.length() * i.to_f64() / n.to_f64())
+        if std.f64.hypot(go.x, go.y) > 20.0 {
+            let want = std.f64.atan2(go.x, -go.y) * 180.0 / std.f64.PI - upright
+            if known { last += short_turn(want - last) } else {
+                last = short_turn(want)
+                known = true
+                for one in mut out { one = last }
+            }
+        }
+        out.push(last)
+    }
+    out
+}
+
+/// How many even parts a way has for the screen.
+pub fn Trip.parts(t: Trip) -> u64 { std.num.max(std.f64.ceil(t.length() / STEP_MS).to_u64(), 1) }
+
+/// The turn `ms` after the start, out of the list for a way that takes `whole`.
+pub fn turn_after(turns: Vec<f64>, ms: f64, whole: f64) -> f64 {
+    if turns.is_empty() || ms < 0.0 || ms >= whole { return 0.0 }
+    turns[std.f64.round(ms / whole * (turns.len() - 1).to_f64()).to_u64()]
+}
+
+/// The point `at` of the drop in its moving pose, turned by `turn`, seen from the tip.
+pub fn Art.turned(a: Art, at: Point, turn: f64) -> Point { Pose { angle: a.moving.angle + turn, ..a.moving }.of(at) }
+
+/// The middle of the round part of the drop, before its pose.
+pub const DROP_MIDDLE: Point = Point { x: 0.0, y: 13.5 }
+
+/// The heart stops after this time when the cursor never hides, so that a resting cursor costs nothing.
+pub const HEART_MS: f64 = 15000.0
+/// How long the light around a target shows.
+pub const LIGHT_MS: f64 = 700.0
+
+/// Whether the drop is on its way.
+pub fn Cursor.is_going(c: Cursor, now: u64) -> bool { c.trip.length() > 0.0 && now < c.landed() }
+
+/// How the drop turns on the move that the view shows: at each step of the way that starts at `leaves` and takes `ms`.
+/// `first` is how far it was turned when the move began.
+pub struct Turning { pub moves: u64 = 0, pub leaves: u64 = 0, pub ms: f64 = 0.0, pub first: f64 = 0.0, pub turns: Vec<f64> = [] }
+
+/// Plans how the drop turns on its move. A move that begins in the middle of another one goes on from the turn it has.
+pub fn Turning.next(w: Turning, art: Art, c: Cursor, looks: CursorLooks) -> Turning {
+    let first = if c.still { 0.0 } else if w.moves == c.moves { w.first } else { turn_after(w.turns, ms_between(w.leaves, c.leaves), w.ms) }
+    let facing = if c.still { CursorLooks { facing: .Upright, ..looks } } else { looks }
+    Turning { moves: c.moves, leaves: c.leaves, ms: c.trip.length(), first, turns: facing.turns(art, c.trip, first) }
+}

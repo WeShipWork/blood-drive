@@ -1,0 +1,481 @@
+/// What each call of a script does. An action finds its target first; then the call goes to `tool`, the same dispatch
+/// that a direct call uses, so each rule of the driver applies.
+namespace drive
+
+/// What stays the same for all calls of one run.
+pub struct ScriptTurn { pub session: str, pub until: u64 }
+
+/// Why nothing more may go out: "cancelled", "timeout", or nothing. Each action asks right before it goes out, because the search
+/// for its target can take longer than the caller waits.
+pub fn ScriptTurn.over(t: ScriptTurn, stopped: () -> bool from { stopped }) -> str needs { std.sys.Clock } {
+    if stopped() { "cancelled" } else if time_left(t.until) == 0 { "timeout" } else { "" }
+}
+
+/// A call that worked: JSON for the script, the window that Blood Drive picked, and a few words for the call log.
+pub struct ScriptGot { pub json: str, pub window: Option<ScriptWindow> = .None, pub detail: str = "" }
+
+/// The actions that a control named by role and name can take, and every other tool that a script can call. More than in Cua Driver:
+/// models ask for these, and each of them is open to the same agent in a call of its own.
+const SCRIPT_ACTIONS: str = "click, double_click, right_click, set_value, type_text, press_key, hotkey, scroll, drag"
+const SCRIPT_READS: str = "launch_app, list_apps, list_windows, get_window_state, get_desktop_state, verify_state, zoom, hover, move_cursor, invoke_menu, set_window_frame, bring_to_front, clipboard_read, clipboard_write"
+
+/// Pauses after the first reads that found nothing. Later pauses take 100 ms.
+const EARLY_PAUSES: [u64; 3] = [15, 30, 60]
+
+pub fn ScriptTurn.serve(t: ScriptTurn, op: str, a: Args, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    let .Object { keys, .. } = a.value else { fail script_bad("arguments must be an object") }
+    for i in 0..keys.len() { if keys[i].starts_with("_") { fail script_bad("a name that starts with `_` is reserved and cannot be set") } }
+    let named = a.text("session")
+    if !named.is_empty() && named != t.session && !(t.session.is_empty() && named == "default") { fail script_bad("a script runs in the session of its run_script call; drop `session`") }
+    match op {
+        "get_app" => t.get_app(a, tool, stopped)?
+        "find" => t.query(a, tool)?
+        "wait_for" => t.wait_for(a, tool, stopped)?
+        _ => {
+            if SCRIPT_ACTIONS.split(", ").contains(op) { return t.act(op, a, tool, stopped)? }
+            if !SCRIPT_READS.split(", ").contains(op) { fail ScriptMiss { code: "not_allowed", why: "${script_op(op)} is not available to scripts; allowed: $SCRIPT_ACTIONS, $SCRIPT_READS" } }
+            let needs_window = match op { "get_window_state" | "verify_state" | "zoom" | "invoke_menu" | "set_window_frame" => true, _ => false }
+            let place = ScriptPlace.of(a)
+            let picked: Option<ScriptWindow> = if needs_window && !a.has("window_id") && place.pid.is_some() { .Some(t.windows(place, tool)?[0].clone()) } else { .None }
+            t.invoke(op, a, picked, "", tool, stopped)?
+        }
+    }
+}
+
+/// The name of a call for the answer and the log. One that no script can call stays out, as in `said_name`.
+pub fn script_op(op: str) -> str {
+    match op { "get_app" | "find" | "wait_for" => op.clone(), _ => said_name(op, "$SCRIPT_ACTIONS, $SCRIPT_READS".split(", ")) }
+}
+
+priv fn script_bad(why: str) -> ScriptMiss { ScriptMiss { code: "invalid_args", why: why.clone() } }
+
+/// Waits `ms`. The pause ends early when the time of the script is over or its session ends.
+pub fn ScriptTurn.sleep(t: ScriptTurn, a: Args, stopped: () -> bool from { stopped }) -> Result<str, str> needs { std.sys.Clock } {
+    let ms = a.real("ms") ?? 0.0
+    let end = std.sys.Clock.now() + (if ms > 0.0 { ms.min(3_600_000.0) * 1_000_000.0 } else { 0.0 }).to_u64()
+    let left = time_left(end)
+    while left > 0 {
+        if stopped() { return .Err("cancelled") }
+        if !t.pause(left / 1_000_000 + 1) { return .Err("timeout") }
+        left = time_left(end)
+    }
+    .Ok("{\"ok\":true,\"result\":null}")
+}
+
+/// Whether a call shows the app as it is now. A wait for a control and an action look again by themselves; but "it is gone" is true too early.
+pub fn looks_once(op: str, a: Args) -> bool { if op == "wait_for" { a.flag("gone", false) } else { !is_script_action(op) } }
+
+pub fn is_script_action(op: str) -> bool { op == "invoke_menu" || SCRIPT_ACTIONS.split(", ").contains(op) }
+
+/// Sleeps until `end`, and no longer than the script may run.
+pub fn ScriptTurn.wait_until(t: ScriptTurn, end: u64, stopped: () -> bool from { stopped }) needs { std.sys.Clock } {
+    while time_left(end) > 0 && !stopped() && t.pause(time_left(end) / 1_000_000 + 1) {}
+}
+
+/// The time until `end` in ns, or 0 when it has passed. It reads the clock once: `end` can pass between two reads, and a time
+/// below zero would end the app for everybody.
+priv fn time_left(end: u64) -> u64 needs { std.sys.Clock } { end - std.num.min(std.sys.Clock.now(), end) }
+
+/// Sleeps `ms`, at most 100 ms and never past the end of the run. False: the run has no time left.
+priv fn ScriptTurn.pause(t: ScriptTurn, ms: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= t.until { return false }
+    std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(std.num.min(ms, 100) * 1_000_000, t.until - now).to_i64() })
+    std.sys.Clock.now() < t.until
+}
+
+/// One tool call. A refusal of the tool becomes a miss with the tool's code, reason and hint.
+priv fn ScriptTurn.run_tool(t: ScriptTurn, name: str, json: str, tool: (str, str) -> str from { tool }) -> Args fails { ScriptMiss } {
+    let back = Args.parse(tool(name, json)) catch { std.json.Bad { .. } => fail ScriptMiss { code: "tool_error", why: "$name did not return JSON" } }
+    if !back.flag("isError", false) { return back }
+    let data = back.part("structuredContent")
+    let text = script_text(back)
+    let why = script_clip(if text.is_empty() { "failed" } else { text.lines()[0] }, 500)
+    let hint = data.text("hint")
+    if !hint.is_empty() { why.push(" Hint: ${flat_text(hint)}") }
+    let code = data.text("code")
+    fail ScriptMiss { code: if code.is_empty() { "tool_error" } else { code }, why }
+}
+
+/// The text parts of a tool result, in order.
+priv fn script_text(back: Args) -> str {
+    std.text.join([part.text("text") for part in back.items("content") if part.text("type") == "text"], "\n")
+}
+
+/// The members of `a` without `drop`, in an object that is still open.
+pub fn script_copy(a: Args, drop: Vec<str>) -> Out {
+    let o = Out.new()
+    o.object("")
+    if a.value is .Object { keys, values } { for i in 0..keys.len() { if !drop.contains(keys[i]) { o.raw(keys[i], values[i].encode()) } } }
+    o
+}
+
+/// Runs a tool for the script, in the session of the script and on `window` when Blood Drive picked one.
+priv fn ScriptTurn.invoke(t: ScriptTurn, name: str, a: Args, window: Option<ScriptWindow>, token: str, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    let over = t.over(stopped)
+    if !over.is_empty() { fail ScriptMiss { code: over, why: "the script ended before this call went out", ends: true } }
+    let drop: Vec<str> = ["session"]
+    if window.is_some() { drop.push("pid"); drop.push("window_id") }
+    let o = script_copy(a, drop)
+    if window is .Some(w) { o.int("pid", w.pid); o.int("window_id", w.id) }
+    if !token.is_empty() { o.put("element_token", token) }
+    if !t.session.is_empty() { o.put("session", t.session) }
+    o.end_object()
+    let back = t.run_tool(name, o.done(), tool)?
+    let data = back.part("structuredContent")
+    let r = script_copy(data, [])
+    let text = script_text(back)
+    if !text.is_empty() && !data.has("text") { r.put("text", script_long(text, 12_000)) }
+    r.end_object()
+    ScriptGot { json: r.done(), window: window.clone(), detail: if text.is_empty() { "" } else { script_clip(text.lines()[0], 120) } }
+}
+
+/// The text with its lines, cut after `most` characters.
+pub fn script_long(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..std.text.floor_char_boundary(s, most)]}…" } }
+
+/// A read of the driver for a lookup, in the session of the script.
+priv fn ScriptTurn.look(t: ScriptTurn, name: str, o: Out, tool: (str, str) -> str from { tool }) -> Args fails { ScriptMiss } {
+    let all = o.done()
+    let json = if t.session.is_empty() { "$all}" } else { "$all${if all == "{" { "" } else { "," }}\"session\":${std.json.encode<str>(t.session)}}" }
+    let back = t.run_tool(name, json, tool) catch { m => fail ScriptMiss { code: if script_at_limit(m) { m.code.clone() } else { "lookup_failed" }, why: "$name: ${m.why}" } }
+    back.part("structuredContent")
+}
+
+/// Whether the limits of the person refused a read. Such a refusal keeps its code, and it never means that a window is closed.
+priv fn script_at_limit(m: ScriptMiss) -> bool { m.code == "bounded_resource_outside_manifest" || m.code == "permission_denied" }
+
+/// The windows that match, best first. Never empty.
+pub fn ScriptTurn.windows(t: ScriptTurn, place: ScriptPlace, tool: (str, str) -> str from { tool }) -> Vec<ScriptWindow> fails { ScriptMiss } {
+    if place.is_empty() { fail script_bad("no window to look in: give an app, a pid or a window_id") }
+    let o = Out.new()
+    o.object("")
+    o.flag("on_screen_only", false)
+    if place.pid is .Some(p) { o.int("pid", p) }
+    let listed = t.look("list_windows", o, tool)?
+    script_windows(listed, place, []) catch { m => {
+        if place.app.is_empty() || m.code != "app_not_found" { fail m }
+        // No window carries this name: it can be a bundle id.
+        let ask = Out.new()
+        ask.object("")
+        // Without the list, nobody knows whose windows these are.
+        script_windows(listed, place, script_pids(t.look("list_apps", ask, tool)?, place.app))?
+    } }
+}
+
+/// How many windows a lookup reads. A search that must find nothing reads all of them.
+const SCRIPT_WINDOWS: u64 = 4
+
+/// The windows that a lookup can read: one exact window, or the windows of the app that are on the screen.
+priv fn ScriptTurn.places(t: ScriptTurn, place: ScriptPlace, tool: (str, str) -> str from { tool }) -> Vec<ScriptWindow> fails { ScriptMiss } {
+    if place.pid is .Some(pid) { if place.window is .Some(id) { return [ScriptWindow { pid, id, app: "", title: "", visible: true, order: 0 }] } }
+    let all = t.windows(place, tool)?
+    let any = all.any({ w => w.visible })
+    let out: Vec<ScriptWindow> = []
+    for w in all { if w.visible || !any { out.push(w.clone()) } }
+    out
+}
+
+/// The longest deep read in ms, as long as the longest wait. A window with 5000 buttons took more than 5 s on GNOME.
+const SCRIPT_DEEP_MS: u64 = 10_000
+
+/// One fresh read. Its tokens are the ones to act with. A `deep` one goes on where the usual limits stop, and shows only the rows with
+/// `words` when there are some.
+priv fn ScriptTurn.read(t: ScriptTurn, w: ScriptWindow, deep: bool, words: str, tool: (str, str) -> str from { tool }) -> ScriptRead needs { std.sys.Clock } fails { ScriptMiss } {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", w.pid)
+    o.int("window_id", w.id)
+    o.flag("full_output", true)
+    o.flag("include_screenshot", false)
+    if deep {
+        let now = std.sys.Clock.now()
+        o.int("max_elements", 20_000)
+        o.int("max_depth", 200)
+        o.int("timeout_ms", (if now >= t.until { 100u64 } else { std.num.clamp((t.until - now) / 1_000_000, 100u64, SCRIPT_DEEP_MS) }).to_i64())
+        if !words.is_empty() { o.put("query", words) }
+    }
+    let state = t.look("get_window_state", o, tool)?
+    let r = ScriptRead.of(w, state)
+    if r.asks.is_empty() { if state.int("sheet_window_id") is .Some(id) { r.asks = t.question_in(w.pid, id, tool) } }
+    r
+}
+
+/// What the dialog in the window `id` asks. Nothing when it asks nothing, or when nobody can read it.
+priv fn ScriptTurn.question_in(t: ScriptTurn, pid: i64, id: i64, tool: (str, str) -> str from { tool }) -> str {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", pid)
+    o.int("window_id", id)
+    o.flag("include_screenshot", false)
+    let state = t.look("get_window_state", o, tool) catch { ScriptMiss { .. } => return "" }
+    open_question(state.text("tree_markdown"), true)
+}
+
+/// A read that shows every control that `want` means. When the usual read was cut before `enough` of them came, a deep one follows.
+priv fn ScriptTurn.read_for(t: ScriptTurn, w: ScriptWindow, want: ScriptWant, enough: u64, tool: (str, str) -> str from { tool }) -> ScriptRead needs { std.sys.Clock } fails { ScriptMiss } {
+    let r = t.read(w, false, "", tool)?
+    let words = if want.name.is_empty() { want.text.clone() } else { want.name.clone() }
+    if !r.blind.more || (words.is_empty() && r.matches(want).len() >= enough) { return r }
+    let all = t.read(w, true, words, tool)?
+    // The newest read decides. The first one only knows the neighbors of a control that is not there.
+    ScriptRead { near: r.items.clone(), ..all }
+}
+
+/// So long must a dialog stay open and the same until a lookup in its window gives up. Nothing behind it goes on before an answer.
+const QUESTION_NS: u64 = 1_500_000_000
+
+/// Repeats a lookup until it hits, until `ms` passed, or until the answer cannot change.
+priv fn ScriptTurn.retry<R>(t: ScriptTurn, ms: u64, stopped: () -> bool from { stopped }, once: () -> Result<R, ScriptMiss> from { once }) -> Result<R, ScriptMiss> needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    let end = std.num.min(begun + ms * 1_000_000, t.until)
+    let misses: u64 = 0
+    let asks = ""
+    let since = begun
+    while true {
+        let at = std.sys.Clock.now()
+        let miss = match once() { .Ok(r) => return .Ok(r), .Err(m) => m }
+        if !miss.can_change() || miss.way.is_some() || stopped() { return .Err(miss) }
+        if !miss.asks.is_empty() { miss.why.push(". A dialog is open there and waits for an answer: ${miss.asks}") }
+        if miss.asks != asks { asks = miss.asks.clone(); since = at }
+        // A pause is as long as the read took, and the next read must fit before the end.
+        let now = std.sys.Clock.now()
+        let took = now - at
+        if now + took >= end || (!asks.is_empty() && now - since >= QUESTION_NS) {
+            let waited = (now - begun) / 1_000_000
+            if waited > 0 { miss.why.push(" (waited $waited ms)") }
+            return .Err(miss)
+        }
+        let wait = if misses < 3 { std.num.min(std.num.max(EARLY_PAUSES[misses] * 1_000_000, took), 100_000_000) } else { 100_000_000 }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(wait, end - now - took).to_i64() })
+        misses += 1
+    }
+    .Err(ScriptMiss { code: "not_found", why: "" })
+}
+
+/// The wait of a lookup in ms: `timeout_ms`, at most 10 s.
+priv fn script_wait(a: Args, otherwise: u64) -> u64 fails { ScriptMiss } {
+    if !a.has("timeout_ms") { return otherwise }
+    let ms = a.int("timeout_ms") ?? -1
+    if ms < 0 || ms > 10_000 { fail script_bad("`timeout_ms` must be a whole number from 0 to 10000") }
+    ms.to_u64()
+}
+
+priv fn ScriptTurn.get_app(t: ScriptTurn, a: Args, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    let place = ScriptPlace.of(a)
+    if place.is_empty() { fail script_bad("getApp needs an app name, a bundle id, a pid or a windowId") }
+    let ms = script_wait(a, 0)?
+    match (t.retry(ms, stopped) { try t.windows(place, tool) }) {
+        .Ok(list) => ScriptGot { json: list[0].json(), detail: list[0].words() }
+        .Err(m) => fail if m.code == "app_not_found" { ScriptMiss { why: "${m.why}; launch it with drive.launch()", ..m } } else { m }
+    }
+}
+
+/// `app.query`: the controls that match in each window, then the rows that only show text. At most 50.
+priv fn ScriptTurn.query(t: ScriptTurn, a: Args, tool: (str, str) -> str from { tool }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    let want = match ScriptWant.of(a) { .Ok(w) => w, .Err(why) => fail script_bad(why) }
+    let list = t.places(ScriptPlace.of(a), tool)?
+    let o = Out.new()
+    o.list("")
+    let n: u64 = 0
+    let blind = ScriptBlind {}
+    for k in 0..list.len() {
+        // An empty answer says that no window has it, so it needs all of them.
+        if k >= SCRIPT_WINDOWS && n > 0 { break }
+        if k > 0 && time_left(t.until) == 0 { fail script_unread(want, k, list.len()) }
+        let w = list[k].clone()
+        let r = t.read_for(w, want, 50, tool)?
+        if !r.blind.code.is_empty() { blind = r.blind.clone() }
+        let text = script_fold(want.text)
+        let sieve = script_sieve(want.text_like)
+        for i in r.matches(want) { if n < 50 && (want.text_like.is_none() || sieve.finds(i.label) || sieve.finds(i.value ?? "")) && (text.is_empty() || script_fold("${i.label} ${i.value ?? ""}").contains(text)) { o.raw("", i.json); n += 1 } }
+        for i in r.texts(want) { if n < 50 { o.raw("", i.json); n += 1 } }
+    }
+    o.end_list()
+    // An empty list says that nothing is there, so it needs a read that shows everything.
+    if n == 0 && !blind.code.is_empty() { fail ScriptMiss { code: blind.code.clone(), why: "nobody can say whether there is ${want.words()}: ${blind.why}" } }
+    ScriptGot { json: o.done(), detail: "$n item(s)" }
+}
+
+priv fn ScriptTurn.wait_for(t: ScriptTurn, a: Args, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    let check = match ScriptCheck.of(a) { .Ok(c) => c, .Err(why) => fail script_bad(why) }
+    let ms = script_wait(a, 5_000)?
+    let place = ScriptPlace.of(a)
+    let begun = std.sys.Clock.now()
+    let seen = t.check(check, place, ms, tool, stopped) catch { m => fail ScriptMiss { why: "${check.words()} did not hold: ${m.why}", ..m } }
+    let o = Out.new()
+    o.object("")
+    o.flag("ok", true)
+    if seen.is_empty() { o.none("observed") } else { o.put("observed", seen) }
+    o.int("waited_ms", ((std.sys.Clock.now() - begun) / 1_000_000).to_i64())
+    o.end_object()
+    ScriptGot { json: o.done(), detail: check.words() }
+}
+
+/// Waits up to `ms` until a condition holds, and returns what the window shows for it.
+pub fn ScriptTurn.check(t: ScriptTurn, check: ScriptCheck, place: ScriptPlace, ms: u64, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> str needs { std.sys.Clock } fails { ScriptMiss } {
+    match (t.retry(ms, stopped) { try t.check_once(check, place, tool) }) { .Ok(seen) => seen, .Err(m) => fail m }
+}
+
+/// Waits up to `ms` for the control that the tool `name` shall use, and returns it with its window. For a cell that a sheet does
+/// not show, the sheet goes there once.
+pub fn ScriptTurn.find(t: ScriptTurn, place: ScriptPlace, want: ScriptWant, name: str, ms: u64, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> (ScriptWindow, ScriptItem) needs { std.sys.Clock } fails { ScriptMiss } {
+    let miss = match (t.retry(ms, stopped) { try t.find_once(place, want, name, tool) }) { .Ok(found) => return found, .Err(m) => m }
+    let .Some(way) = miss.way.clone() else { fail miss }
+    let _ = t.invoke("set_value", Args.parse("{\"value\":${std.json.encode<str>(way.cell)}}") catch { std.json.Bad { .. } => fail miss.clone() }, .Some(way.window), way.token, tool, stopped) catch { m => fail ScriptMiss { why: "${miss.why}. The driver tried that: ${m.why}", ..miss } }
+    match (t.retry(ms, stopped) { try t.find_once(place, want, name, tool) }) { .Ok(found) => found, .Err(m) => fail m }
+}
+
+/// One look at the windows. A control is there when any window shows it, and gone when none does.
+priv fn ScriptTurn.check_once(t: ScriptTurn, check: ScriptCheck, place: ScriptPlace, tool: (str, str) -> str from { tool }) -> str needs { std.sys.Clock } fails { ScriptMiss } {
+    let list = t.places(place, tool) catch { m => { if check.gone && (m.code == "window_not_found" || m.code == "app_not_found") { return "${place.words()} is closed" }; fail m } }
+    let worst: Option<ScriptMiss> = .None
+    let most: u64 = 0
+    // Another control with the right state can come later in the window.
+    let enough = if check.has_state() { std.u64.MAX } else { (check.want.nth ?? 0).to_u64() + 1 }
+    for k in 0..list.len() {
+        if !check.gone && k >= SCRIPT_WINDOWS { break }
+        if k > 0 && time_left(t.until) == 0 { fail script_unread(check.want, k, list.len()) }
+        let w = list[k].clone()
+        let r = t.read_for(w, check.want, enough, tool) catch { m => { if check.gone && !script_at_limit(m) && t.is_closed(w, tool) { continue }; fail m } }
+        match check.holds_in(r) {
+            .Ok(seen) => if !check.gone { return seen }
+            .Err(m) => {
+                if check.gone { fail m }
+                if worst.is_none() || r.around().len() > most { most = r.around().len(); worst = .Some(m) }
+            }
+        }
+    }
+    if worst is .Some(m) { fail script_searched(m, list.len()) }
+    ""
+}
+
+/// Whether a window is not there any more. A read that fails for another reason proves nothing.
+priv fn ScriptTurn.is_closed(t: ScriptTurn, w: ScriptWindow, tool: (str, str) -> str from { tool }) -> bool {
+    (try t.windows(ScriptPlace { pid: .Some(w.pid), window: .Some(w.id) }, tool)) is .Err(m) && m.code == "window_not_found"
+}
+
+priv fn script_searched(m: ScriptMiss, windows: u64) -> ScriptMiss {
+    if windows < 2 { return m.clone() }
+    let read = if windows > SCRIPT_WINDOWS { "the first $SCRIPT_WINDOWS of $windows" } else { "$windows" }
+    ScriptMiss { code: m.code.clone(), why: "${m.why} (searched $read windows of the app)" }
+}
+
+/// The time was over before every window was read, so nobody can say that something is nowhere.
+priv fn script_unread(want: ScriptWant, read: u64, windows: u64) -> ScriptMiss {
+    ScriptMiss { code: "read_incomplete", why: "nobody can say whether there is ${want.words()}: the time was over after $read of $windows windows. Name one window, or give more time" }
+}
+
+/// An action. A target by role and name becomes a token of a fresh read; without a target, the frontmost window counts.
+priv fn ScriptTurn.act(t: ScriptTurn, name: str, a: Args, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    let ms = script_wait(a, 3_000)?
+    // `text` is what type_text types; it is no part of a target.
+    let plain = Args.parse(script_closed(script_copy(a, ["text"]))) catch { std.json.Bad { .. } => fail script_bad("arguments must be an object") }
+    let want = match ScriptWant.of(plain) { .Ok(w) => w, .Err(why) => fail script_bad(why) }
+    let rest = Args.parse(script_closed(script_copy(a, ["role", "name", "label", "nth", "app", "window", "timeout_ms"]))) catch { std.json.Bad { .. } => fail script_bad("arguments must be an object") }
+    let place = ScriptPlace.of(a)
+    if want.is_empty() {
+        if want.nth.is_some() { fail script_bad("`nth` needs `role` or `name`") }
+        if a.has("element_token") || place.window.is_some() || place.is_empty() { return t.invoke(name, rest, .None, "", tool, stopped)? }
+        return t.invoke(name, rest, .Some(t.windows(place, tool)?[0].clone()), "", tool, stopped)?
+    }
+    if name == "drag" { fail script_bad("drag takes positions, not a role or a name") }
+    for key in ["element_token", "x", "y"] { if a.has(key) { fail script_bad("target by role and name, or by `$key`, not both") } }
+    let (window, item) = t.find(place, want, name, ms, tool, stopped) catch { m => {
+        // A row of a list is often only a text for the system. A person clicks it all the same.
+        if m.code != "not_addressable" { fail m }
+        if !(name == "click" || name == "double_click" || name == "right_click") { fail t.dark_miss(m, place, tool) }
+        return t.click_text(name, rest, place, want, m, tool, stopped)?
+    } }
+    let got = t.invoke(name, rest, .Some(window.clone()), item.token, tool, stopped)?
+    // The script learns which control it reached.
+    let o = script_copy(Args.parse(got.json) catch { std.json.Bad { .. } => { return got } }, ["target"])
+    o.object("target")
+    o.raw("window", window.json())
+    o.put("element", item.words())
+    o.end_object()
+    o.end_object()
+    ScriptGot { json: o.done(), window: .Some(window), detail: "on ${item.words()}" }
+}
+
+/// Clicks the middle of a text that takes no action by itself. `miss` is what to say when nobody can tell where one such text lies.
+priv fn ScriptTurn.click_text(t: ScriptTurn, name: str, rest: Args, place: ScriptPlace, want: ScriptWant, miss: ScriptMiss, tool: (str, str) -> str from { tool }, stopped: () -> bool from { stopped }) -> ScriptGot needs { std.sys.Clock } fails { ScriptMiss } {
+    for w in t.places(place, tool)? {
+        let o = Out.new()
+        o.object("")
+        o.int("pid", w.pid)
+        o.int("window_id", w.id)
+        o.flag("full_output", true)
+        o.flag("_aside", true)
+        let state = t.look("get_window_state", o, tool)?
+        let r = ScriptRead.of(w, state)
+        let found = r.texts(want)
+        if found.is_empty() { continue }
+        let at = (want.nth ?? 0).to_u64()
+        if at >= found.len() { fail ScriptMiss { code: "not_found", why: "nth $at asked, but there are ${found.len()} texts of ${ScriptWant { nth: .None, ..want.clone() }.words()} in ${w.words()}" } }
+        if found.len() > 1 && want.nth.is_none() {
+            let list = [("nth $i: ${found[i].words()}") for i in 0..std.num.min(found.len(), 5)]
+            fail ScriptMiss { code: "ambiguous", why: "${found.len()} texts match ${want.words()} in ${w.words()}; add `nth` or a more exact name: ${std.text.join(list, "; ")}" }
+        }
+        let spots = script_spots(state, found[at])
+        // The same words can stand at two places. Then the tree does not tell which place belongs to which row.
+        if spots.len() != 1 { fail script_dark(miss, state) }
+        let to = script_copy(rest, [])
+        to.real("x", spots[0].x)
+        to.real("y", spots[0].y)
+        to.end_object()
+        let args = Args.parse(to.done()) catch { std.json.Bad { .. } => fail miss.clone() }
+        let got = t.invoke(name, args, .Some(w.clone()), "", tool, stopped)?
+        return ScriptGot { detail: "at the place of ${found[at].words()}", ..got }
+    }
+    fail miss.clone()
+}
+
+/// A miss that tells to click a position, in the words for a window without a picture when the first window of the place is one.
+priv fn ScriptTurn.dark_miss(t: ScriptTurn, m: ScriptMiss, place: ScriptPlace, tool: (str, str) -> str from { tool }) -> ScriptMiss {
+    if !m.why.ends_with(SCRIPT_BY_PLACE) { return m.clone() }
+    let all = t.places(place, tool) catch { ScriptMiss { .. } => return m.clone() }
+    if all.is_empty() { return m.clone() }
+    let o = Out.new()
+    o.object("")
+    o.int("pid", all[0].pid)
+    o.int("window_id", all[0].id)
+    o.flag("include_accessibility_tree", false)
+    o.flag("_aside", true)
+    let state = t.look("get_window_state", o, tool) catch { ScriptMiss { .. } => return m.clone() }
+    script_dark(m, state)
+}
+
+/// The middles of all texts with the role and the words of `i`, in pixels of the picture of the same read.
+pub fn script_spots(state: Args, i: ScriptItem) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let said = script_fold(if i.label.is_empty() { (i.value ?? "").clone() } else { i.label.clone() })
+    for one in state.items("observations") {
+        if script_role(one.text("role")) != script_role(i.role) || (script_fold(one.text("label")) != said && script_fold(one.text("value")) != said) { continue }
+        let box = one.part("screenshot_frame")
+        let (w, h) = (box.real("w") ?? 0.0, box.real("h") ?? 0.0)
+        if w > 0.0 && h > 0.0 { out.push(Point { x: (box.real("x") ?? 0.0) + w / 2.0, y: (box.real("y") ?? 0.0) + h / 2.0 }) }
+    }
+    out
+}
+
+priv fn script_closed(move o: Out) -> str { o.end_object(); o.done() }
+
+/// One pass over the windows. The first window with one match wins; without any, the largest window explains the miss.
+priv fn ScriptTurn.find_once(t: ScriptTurn, place: ScriptPlace, want: ScriptWant, name: str, tool: (str, str) -> str from { tool }) -> (ScriptWindow, ScriptItem) needs { std.sys.Clock } fails { ScriptMiss } {
+    let list = t.places(place, tool)?
+    let worst: Option<ScriptMiss> = .None
+    let most: u64 = 0
+    for k in 0..std.num.min(list.len(), SCRIPT_WINDOWS) {
+        let w = list[k].clone()
+        // One match is not enough to know that it is the only one.
+        let r = t.read_for(w, want, std.num.max((want.nth ?? 0).to_u64() + 1, 2u64), tool)?
+        match r.pick(want, name) {
+            .Ok(item) => return (w.clone(), item)
+            .Err(m) => {
+                if !m.can_change() { fail m }
+                if worst.is_none() || r.around().len() > most { most = r.around().len(); worst = .Some(m) }
+            }
+        }
+    }
+    fail script_searched(worst ?? ScriptMiss { code: "not_found", why: "no ${want.words()}" }, list.len())
+}

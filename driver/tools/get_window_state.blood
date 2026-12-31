@@ -1,0 +1,486 @@
+namespace drive
+
+/// The picture in which a region with coordinate_space or capture_id counts: the one that capture_id names, else the last one.
+priv fn region_sight(a: Args, d: Desk, session: str, w: Window) -> Sight needs { World } fails { Refused } {
+    if a.has("capture_id") { captured(a, d, session, w.id, Point { x: w.frame.width, y: w.frame.height })? } else { last_sight(d, session, w)? }
+}
+
+/// Reads the controls of a window and takes its picture. The members of the reply, and the rules for `since`, follow Cua
+/// Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/window_state_view.rs). With `region` the picture shows a
+/// part of the window, and that part is the last picture of the window from then on.
+pub fn get_window_state(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let ask = Ask.of(a, d.reading(c.session_of(a))) catch { Refused { reply } => return reply }
+    let id = a.window()
+    let w = match System.window(id) { .Some(w) => w, .None => return no_window(a.json("window_id"), a.int("pid") ?? 0) }
+    if a.int("pid") is .Some(p) { if p != w.pid.to_i64() { return wrong_owner(w) } }
+    // The picture shows this window alone, so a filter has nothing to paint black. It only says whether this window may show at all.
+    if (picture_filter(a) catch { Refused { reply } => return reply }) is .Some(f) { let why = f.bars(w.id, w.pid, System.app_of(w.pid)); if !why.is_empty() { return refuse("invalid_arguments", why, "Name a window that capture_filter lets through, or change capture_filter.") } }
+    let session = c.session_of(a)
+    let shape = Shape { limit: ask.side, quality: ask.quality, wait_ms: ask.wait_ms }
+    if ask.part is .Some(r) {
+        if ask.grid {
+            // The region counts pixels of a picture of this window, as the person or a model sees it: the one that capture_id names, else
+            // the last one. A read uses no capture_id up.
+            let sight = region_sight(a, d, session, w) catch { Refused { reply } => return reply }
+            let space = space_of(a) catch { Refused { reply } => return reply }
+            shape.part = match sight.part_of(r, space) { .Some(part) => .Some(part), .None => return no_region() }
+        } else {
+            shape.part = .Some(r)
+            shape.native = true
+        }
+    }
+    let walk = Walk { depth: ask.depth, limit: ask.limit, query: ask.query.clone(), detail: ask.elements, parts: c.brief, finds_focus: !ask.since.is_empty(), every: ask.every }
+    let began = std.sys.Clock.now()
+    let focused = ""
+    let lost = Lost {}
+    if ask.read {
+        if d.shut_out(w.pid) is .Some(no) { return no }
+        let found = System.read(d, w, walk, ask.time_ms)
+        walk = found.walk.clone()
+        lost = found.lost.clone()
+        focused = found.focused.clone()
+    }
+    let took = (std.sys.Clock.now() - began) / 1_000_000
+    let may_see = !ask.see || d.allowed().screen
+    if !may_see && !ask.read { return no_pictures() }
+    // capture_timeout_ms is one limit for every picture of this call. The idea of one limit for the whole attempt comes from Cua
+    // Driver 0.90 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/tool_schema.rs).
+    let shot_began = std.sys.Clock.now()
+    let photo: Option<Photo> = if ask.see && may_see { d.photo(w, shape) } else { .None }
+    if shape.native && ask.see && may_see {
+        // Only a picture tells how many pixels the window has. Without the part, a small picture of the whole window tells it.
+        let full: Option<f64> = match photo { .Some(p) => .Some(p.full), .None => match d.photo(w, Shape { limit: 64, wait_ms: wait_left(ask.wait_ms, shot_began, std.sys.Clock.now()) }) { .Some(p) => .Some(p.full), .None => .None } }
+        if full is .Some(dense) { if ask.part is .Some(r) { if r.x + r.width > whole_pixels(w.frame.width * dense).to_f64() || r.y + r.height > whole_pixels(w.frame.height * dense).to_f64() { walk.drop_rows(); return no_region() } } }
+    }
+    // On Linux and Windows a dialog is a window of its own, so nothing in this tree tells why the window takes no input.
+    let dialog: Option<i64> = if ask.read { dialog_over(w) } else { .None }
+    let fault = if !may_see { "permission_denied" } else if ask.see { photo_fault(w.frame, System.window(w.id), photo.is_some()) } else { "" }
+    // A window that opens in an animation, as a popover does, has another size after its picture, and that picture would point to
+    // wrong places. The window gets a new picture each time it rests, until one fits.
+    if fault == "px_frame_mismatch" && ask.part.is_none() {
+        let id = w.id
+        let taken: Option<Photo> = .None
+        let fit = pictured_at_rest(REST_LOOKS) { step =>
+            match step {
+                .Look(n) => {
+                    if n > 0 { std.sys.Clock.sleep(std.time.millis(REST_STEP_MS)) }
+                    System.window(id)
+                }
+                .Snap(now) => {
+                    taken = d.photo(now, Shape { wait_ms: wait_left(ask.wait_ms, shot_began, std.sys.Clock.now()), ..shape.clone() })
+                    System.window(id)
+                }
+            }
+        }
+        if fit is .Some(now) {
+            w = now.clone()
+            photo = taken
+            fault = if photo.is_some() { "" } else { "px_capture_unavailable" }
+        }
+    }
+    // No picture, and the time that the agent gave is over.
+    let late = ask.wait_ms > 0 && fault == "px_capture_unavailable" && wait_left(ask.wait_ms, shot_began, std.sys.Clock.now()) == 1
+    if !fault.is_empty() {
+        photo = .None
+        if !ask.read {
+            let next = if fault == "px_capture_unavailable" && is_land(w.id) { "Read the window without the picture, or show all of it first." } else { "Read the window again. When it fails again, call check_permissions." }
+            // Cua Driver 0.90 has one code for a picture that it cannot give, and the cause is the reason (MIT, Copyright (c) 2026
+            // Cua AI, Inc.; cua-driver-core/src/os/reading.rs).
+            if late { return refuse("capture_unavailable", late_text(ask.wait_ms), "Call again with a larger capture_timeout_ms, or without it.").because("capture_timed_out") }
+            return if fault == "permission_denied" { refuse(fault, fault_text(fault, w.id), next) } else { refuse("capture_unavailable", fault_text(fault, w.id), next).because(fault) }
+        }
+    }
+    let saved = ""
+    if photo is .Some(p) { if !ask.file.is_empty() { saved = save_picture(d, "screenshot_out_file", ask.file, p.picture) catch { Refused { reply } => { walk.drop_rows(); return reply } } } }
+    let sight: Option<Sight> = match photo { .Some(p) => .Some(p.sight(w.frame)), .None => .None }
+
+    let lines = walk.shown()
+    // A script looks a control up in a wordy read, and there each cell counts.
+    if c.brief { lines = walk.brief(lines) }
+    if !ask.wordy && (ask.query.is_empty() || c.brief) { lines = without_blanks(lines, walk.nodes, c.brief, walk.query) }
+    if !ask.wordy && ask.query.is_empty() { lines = with_sheets(lines, walk.nodes) }
+    let sought = !c.seeks.is_empty() && walk.shows(c.seeks)
+    let out = Out.new()
+    out.object("")
+    if !w.app.is_empty() { out.put("app_name", w.app) }
+    if !w.title.is_empty() { out.put("window_title", w.title) }
+    out.int("pid", w.pid.to_i64())
+    out.int("window_id", w.id.to_i64())
+    out.put("coordinate_frame", "window")
+    if ask.preview { return preview_reply(move out, w, photo, saved, d, ask.wordy, ask.part.is_some()) }
+    let named = flat_text("${w.app} · ${w.title}")
+
+    let kept = d.keep(Snapshot { session: session.clone(), wire: c.wire, pid: w.pid, window: w.id, rows: walk.rows.clone(), sight }, ask.read)
+    let name = "s${hex8(kept.id)}"
+    out.put("snapshot_id", name)
+    let text = "$named · snapshot $name"
+    let cut = !walk.note().is_empty()
+    let rows = walk.rows.len().to_i64()
+    let returned = lines.filter({ l => l.text.starts_with("- [") }).len().to_i64()
+    let change: Option<TreeChange> = .None
+    if ask.read {
+        let whole = [("${"  ".repeat(l.depth)}${l.text}") for l in lines]
+        let controls = [walk.nodes[l.node].clone() for l in lines].filter { n => n.usable }
+        let named = [PastRow { row: n.row, role: n.role.clone(), name: if n.title.is_empty() { n.label.clone() } else { n.title.clone() } } for n in controls]
+        let past = PastRead { id: kept.id, session: session.clone(), window: w.id, view: ask.view(), rows: whole.clone(), named, born: began }
+        let base: Baseline = if ask.since.is_empty() { .Not("") } else { d.with({ mut st => st.reads.baseline(ask.since, session, w.id, ask.view(), began) }) }
+        let wall = std.sys.Clock.wall().ns / 1000
+        let revision = d.with { mut st => st.reads.keep(past.clone(), wall.to_u64()) }
+        out.int("ui_tree_revision", revision.to_i64())
+        text.push(" · revision $revision · $rows controls${if cut { " (partial)" } else { "" }}")
+        if kept.older is .Some(old) {
+            out.list("invalidated_snapshot_ids")
+            out.put("", "s${hex8(old)}")
+            out.end_list()
+        }
+        if !ask.since.is_empty() {
+            let (new, said) = put_change(mut out, ask.since, base, whole, name, focused)
+            change = move new
+            text.push(said)
+        }
+    } else { text.push(" · picture only: the tokens of an earlier read stay valid") }
+
+    // A read without the tree counted no control. It leaves the members about the tree out, because a 0 there would say that the
+    // window is empty. Cua Driver 0.90 does the same.
+    if ask.read {
+        out.int("element_count", rows)
+        out.int("total_element_count", rows)
+        if !walk.query.is_empty() { out.int("filtered_element_count", returned) }
+        // True when no limit cut the walk and the app answered, as in Cua Driver 0.90. An agent reads again with higher limits
+        // when it is false.
+        out.flag("elements_complete", !cut && lost.code.is_empty())
+        out.flag("truncated", cut)
+    }
+    if !c.seeks.is_empty() { out.flag("text_shown", sought) }
+    if cut { out.put("truncation_reason", if walk.stop.is_empty() { "max_depth" } else { walk.stop.clone() }); out.put("truncation_hint", walk.note()) }
+    if dialog is .Some(id) {
+        out.int("sheet_window_id", id)
+        text.push("\nAn open dialog blocks this window. Read window $id, and answer the dialog first.")
+    }
+    if !lost.code.is_empty() {
+        lost.put(mut out)
+        text.push("\n${next_text("No controls (${lost.code}): ${lost.what}", lost.next)}")
+    }
+    if ask.read { out.put("tree_format", ask.format); out.int("timeout_ms", ask.time_ms.to_i64()) }
+    if ask.elements && ask.read {
+        returned = walk.list(Listing { snapshot: name.clone(), picture: sight, corner: Point { x: w.frame.x, y: w.frame.y }, fresh: match change { .Some(new) => .Some(new.fresh.clone()), .None => .None } }, lines, mut out)
+    }
+    if ask.read { out.int("returned_element_count", returned) }
+    let marks = if ask.read && ask.markdown { mark_note(lines) } else { "" }
+    if ask.read && ask.markdown && change.is_none() {
+        let tree = walk.text(lines)
+        out.put("tree_markdown", tree)
+        if !walk.query.is_empty() { text.push(if returned == 0 { "\nNone of them fits the query ${a.json("query")}. Try a shorter word, or read without query." } else { "\n$returned of them show for the query ${a.json("query")}." }) }
+        text.push("\n$tree")
+    } else if ask.read && !ask.markdown { text.push("\nThe controls are in structuredContent.elements. Read with tree_format \"markdown\" for a short text.") }
+    if !marks.is_empty() { text.push("\n$marks") }
+    let notes = if ask.wordy { "elements holds every member of a control, and tree_markdown is the short form. max_elements and max_depth limit the read of a large window. $marks".trim() } else { marks }
+    if !notes.is_empty() { out.put("_note", notes) }
+    if ask.wordy {
+        out.put("frame_note", "x and y of an action on this window are pixels of this picture, from 0,0 to the size in coordinate_space. screenshot_frame of an element is in the same pixels. frame of an element is in points of the screen.")
+        out.int("nodes_visited", walk.seen.to_i64())
+        out.int("nodes_pending", walk.skipped.to_i64())
+        out.int("walk_elapsed_ms", took.to_i64())
+        put_routes(mut out, w, d.trusted(), lost.code)
+    }
+    if !w.visible { for one in System.listed([w.clone()], [w.clone()]) { if !one.spaces.is_empty() && !one.spaces.contains(one.current) { out.flag("on_current_space", false) } } }
+    if ask.part.is_some() && photo.is_some() { text.push("\nThe picture shows a part of the window. x and y of the next action in this window are pixels of this part.") }
+    put_photo(mut out, w, photo, saved, d, session, sight, ask.part.is_some())
+    if !fault.is_empty() {
+        out.flag("screenshot_frame_valid", false)
+        out.object("screenshot_error")
+        out.put("code", fault)
+        out.put("message", if late { late_text(ask.wait_ms) } else { fault_text(fault, w.id) })
+        if late { out.flag("capture_timed_out", true) }
+        out.end_object()
+    }
+    out.end_object()
+    let r = Reply.of(photo_text(if fault.is_empty() { text } else { "$text\nNo picture ($fault): ${if late { late_text(ask.wait_ms) } else { fault_text(fault, w.id) }}" }, photo, saved), out)
+    if photo is .Some(p) { if saved.is_empty() { r.picture = .Some(p.picture.clone()) } }
+    r
+}
+
+/// The window of the dialog that keeps input away from `w`, or nothing.
+priv fn dialog_over(w: Window) -> Option<i64> needs { System } {
+    let no = System.obstacle(Aim { pid: w.pid, id: w.id, window: .Some(w.clone()) }, w) ?? return .None
+    let id = no.facts().int("sheet_window_id") ?? return .None
+    if id > 0 && id != w.id.to_i64() { .Some(id) } else { .None }
+}
+
+/// The reply of `display_only`: a picture whose pixels no action can use.
+priv fn preview_reply(move o: Out, w: Window, photo: Option<Photo>, saved: str, d: Desk, wordy: bool, cut: bool) -> Reply needs { World } {
+    o.flag("display_only", true)
+    if wordy { o.put("frame_note", "This picture is only for display. No action can use its pixels. Read the window without display_only before you act.") }
+    put_photo(mut o, w, photo, saved, d, "", .None, cut)
+    o.end_object()
+    let r = Reply.of(photo_text("${flat_text("${w.app} · ${w.title}")} · only for display", photo, saved), o)
+    if photo is .Some(p) { if saved.is_empty() { r.picture = .Some(p.picture.clone()) } }
+    r
+}
+
+/// Writes what is different since the read that `asked` names, and returns it with its words for the text. Without a change that
+/// says less than the whole tree, the full read follows. `name` is this read, and `whole` its lines.
+priv fn put_change(mut o: Out, asked: str, base: Baseline, whole: Vec<str>, name: str, focused: str) -> (Option<TreeChange>, str) {
+    let since = asked.clone()
+    let status = ""
+    let change: Option<TreeChange> = .None
+    match base {
+        .Not(why) => status = why.clone()
+        .Found(old) => {
+            since = "s${hex8(old.id)}"
+            change = tree_change(old.rows, whole)
+            status = if change.is_none() { "diff_too_large" } else { "diff" }
+        }
+    }
+    let said = ""
+    if change is .Some(new) {
+        said = new.text(since, name, focused)
+        if new.is_empty() { status = "no_change" } else if said.len() * 10 > std.text.join(whole, "\n").len() * 6 { status = "too_much_changed" }
+    }
+    // A long diff says less than the tree itself.
+    if status == "too_much_changed" { change = .None }
+    if change is .Some(new) {
+        o.put("tree_diff", said)
+        o.object("diff_counts")
+        o.int("added", new.added.to_i64())
+        o.int("changed", new.changed.to_i64())
+        o.int("removed", new.removed.to_i64())
+        o.end_object()
+        if new.is_empty() && !focused.is_empty() { o.put("focused_element", focused) }
+        said = "\n\n$said"
+    } else { said = "\nsince=$asked: ${why_full(status)}; the full read follows." }
+    o.put("since", since)
+    o.put("since_status", status)
+    (change, said)
+}
+
+/// The inputs of one read, checked against each other.
+priv struct Ask {
+    read: bool
+    see: bool
+    preview: bool
+    /// Whether the agent asked for everything (`full_output`).
+    every: bool
+    wordy: bool
+    format: str
+    markdown: bool
+    elements: bool
+    query: Vec<str>
+    words: str
+    depth: u64
+    limit: u64
+    time_ms: u64
+    /// The limit of capture_timeout_ms, or 0 without one.
+    wait_ms: u64
+    side: u64
+    quality: i64
+    file: str
+    since: str
+    /// The part of the picture that `region` asks for, and whether it counts pixels of an earlier picture (`coordinate_space`, `capture_id`).
+    part: Option<Rect>
+    grid: bool
+}
+
+/// `usual` has the saved defaults. The saved counts hold for a plain read: a query looks through more, because it returns little.
+priv fn Ask.of(a: Args, usual: Reading) -> Ask fails { Refused } {
+    let all = a.flag("full_output", false)
+    let format = if all { "both" } else if a.has("tree_format") { a.text("tree_format") } else { "markdown" }
+    let jpeg = a.text("screenshot_format") == "jpeg"
+    let words = a.text("query")
+    let file = a.text("screenshot_out_file")
+    let since = match a.text("since").trim() { "null" | "none" => "", other => other.clone() }
+    let query = wanted_texts(words)
+    let k = Ask {
+        read: a.flag("include_accessibility_tree", true)
+        see: a.flag("include_screenshot", true) || !file.is_empty()
+        preview: a.flag("display_only", false)
+        every: all
+        wordy: all || a.flag("verbose", false)
+        format: format.clone()
+        markdown: format != "elements"
+        elements: format != "markdown"
+        depth: (a.int("max_depth") ?? if query.is_empty() && !all { usual.depth ?? READ_DEPTH } else { READ_DEPTH }).to_u64()
+        limit: (a.int("max_elements") ?? if query.is_empty() && !all { usual.elements ?? READ_ELEMENTS } else { 2000 }).to_u64()
+        time_ms: (a.int("timeout_ms") ?? usual.timeout ?? READ_TIMEOUT).to_u64()
+        wait_ms: (a.int("capture_timeout_ms") ?? 0).to_u64()
+        side: (a.int("max_image_dimension") ?? usual.side).to_u64()
+        quality: if jpeg { a.int("screenshot_quality") ?? 85 } else { 0 }
+        query
+        words
+        file
+        since
+        part: region_of(a)?
+        grid: a.has("coordinate_space") || a.has("capture_id")
+    }
+    let wrong = if !k.see && !k.read { ("Without the tree and without the picture there is nothing to return.", "Leave include_accessibility_tree or include_screenshot on.") }
+        else if k.preview && k.read { ("display_only returns only a picture.", "Add include_accessibility_tree false.") }
+        else if a.has("screenshot_quality") && !jpeg { ("screenshot_quality works only with screenshot_format \"jpeg\".", "Add screenshot_format, or leave the quality out.") }
+        else if all && !k.since.is_empty() { ("full_output returns everything, and since returns only what changed.", "Leave one of them out.") }
+        else if k.part.is_some() && !k.see { ("region names a part of the picture, and this read has no picture.", "Leave include_screenshot on, or leave region out.") }
+        else if k.wait_ms > 0 && !k.see { ("capture_timeout_ms limits the wait for the picture, and this read has no picture.", "Leave include_screenshot on, or leave capture_timeout_ms out.") }
+        else if k.grid && k.part.is_none() { ("coordinate_space and capture_id count only together with region.", "Add region, or leave them out.") }
+        else { ("", "") }
+    if !wrong.0.is_empty() { fail Refused { reply: refuse("invalid_arguments", wrong.0, wrong.1) } }
+    if !k.file.is_empty() { check_path("screenshot_out_file", k.file)? }
+    k
+}
+
+/// The part of the picture that `region` names, or nothing. The rule and the words of the refusal follow Cua Driver 0.90 (MIT,
+/// Copyright (c) 2026 Cua AI, Inc.; cua-driver-core/src/region.rs).
+priv fn region_of(a: Args) -> Option<Rect> fails { Refused } {
+    if !a.has("region") { return .None }
+    let r = a.part("region")
+    let (x, y, wide, high) = (r.real("x") ?? -1.0, r.real("y") ?? -1.0, r.real("width") ?? 0.0, r.real("height") ?? 0.0)
+    if !(x >= 0.0 && y >= 0.0 && wide > 0.0 && high > 0.0 && x + wide < 1000000.0 && y + high < 1000000.0) { fail Refused { reply: no_region() } }
+    .Some(Rect { x, y, width: wide, height: high })
+}
+
+priv fn no_region() -> Reply {
+    refuse("invalid_arguments", "region must be a finite rectangle with positive width and height inside the image.", "Give x, y, width and height in pixels of the picture at its full size. With coordinate_space they are pixels of the last picture of this window, and with capture_id of that picture.")
+}
+
+/// What two reads must share, so that a comparison of them says something.
+priv fn Ask.view(k: Ask) -> str { "${k.limit}/${k.depth}/${k.words}" }
+
+priv fn why_full(status: str) -> str {
+    match status {
+        "unknown_snapshot" => "this session has no such snapshot, or it is too old"
+        "other_window" => "that snapshot shows another window"
+        "view_changed" => "that read had another query, max_elements or max_depth"
+        "no_baseline" => "this session has no earlier read of the window with the same query, max_elements and max_depth"
+        "too_much_changed" => "most of the window changed"
+        _ => "both trees are too large to compare"
+    }
+}
+
+/// The members about the picture. With a session, the picture gets a capture_id.
+priv fn put_photo(mut o: Out, w: Window, photo: Option<Photo>, saved: str, d: Desk, session: str, sight: Option<Sight>, cut: bool) needs { World } {
+    // Where the window lies tells an agent which screen and which other windows it shares, also in a read without a picture.
+    if photo.is_some() || w.placed { o.rect("window_bounds", w.frame) }
+    let .Some(p) = photo else { return }
+    o.int("screenshot_width", p.width.to_i64())
+    o.int("screenshot_height", p.height.to_i64())
+    o.put("screenshot_mime_type", p.picture.mime)
+    let scale = p.full
+    o.real("screenshot_scale", scale)
+    o.flag("screenshot_frame_valid", true)
+    let (wide, high) = if cut { (whole_pixels(p.width.to_f64() / p.scale * scale), whole_pixels(p.height.to_f64() / p.scale * scale)) } else { (whole_pixels(w.frame.width * scale), whole_pixels(w.frame.height * scale)) }
+    if cut {
+        // The member and its meaning follow Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.; cua-driver-core/src/wire/observe/window.rs).
+        o.object("screenshot_region")
+        o.real("x", (p.corner.x * scale).round())
+        o.real("y", (p.corner.y * scale).round())
+        o.int("width", wide.to_i64())
+        o.int("height", high.to_i64())
+        o.end_object()
+    }
+    if wide != p.width {
+        o.int("screenshot_original_width", wide.to_i64())
+        o.int("screenshot_original_height", high.to_i64())
+        o.real("frame_scale", p.width.to_f64() / wide.to_f64())
+    }
+    if !saved.is_empty() { o.put("screenshot_file_path", saved) }
+    let .Some(s) = sight else { return }
+    o.object("coordinate_space")
+    o.int("width", p.width.to_i64())
+    o.int("height", p.height.to_i64())
+    o.end_object()
+    // A capture_id stands for exact pixels, and JPEG does not keep them.
+    if p.picture.mime == "image/png" {
+        let (now, start) = (std.sys.Clock.now(), std.sys.Clock.wall().ns.to_u64())
+        let id = d.with { mut st => st.pictures.name(session, w.id, s, now, start) }
+        d.keep_shot(EyeShot { id: id.clone(), pid: w.pid, window: w.id, png: p.picture.bytes.clone(), at: utc(std.sys.Clock.wall()) })
+        o.put("capture_id", id)
+    }
+}
+
+/// `text` with the line about a saved picture.
+priv fn photo_text(text: str, photo: Option<Photo>, saved: str) -> str {
+    if photo is .Some(p) { return if saved.is_empty() { text.clone() } else { "$text\nThe picture (${p.width} by ${p.height}) is in $saved." } }
+    text.clone()
+}
+
+/// How often a read looks whether a window that changes its size came to rest, and how long it waits between two looks.
+const REST_LOOKS: u64 = 10
+const REST_STEP_MS: i64 = 60
+
+/// What `pictured_at_rest` asks of its caller.
+pub enum RestStep {
+    /// The window now. The caller waits first when the number of the look is above 0.
+    Look(u64)
+    /// A picture of this window, and then the window as it is after the picture.
+    Snap(Window)
+}
+
+priv fn is_as_large(a: Window, b: Window) -> bool { a.frame.width == b.frame.width && a.frame.height == b.frame.height }
+
+/// The window in the size that its new picture shows. It is at rest when two looks, one after the other, give the same size. Then the
+/// caller takes a picture, and the picture counts when the window still has that size after it. A popover of macOS 27 swings past its
+/// size and back, and keeps one size for 90 ms twice on that way, so two equal looks can be a pause and no rest. All rounds share
+/// `looks`. Nothing when the window is gone, or when no picture fits within these looks.
+pub fn pictured_at_rest(looks: u64, step: (RestStep) -> Option<Window> from { step }) -> Option<Window> {
+    let n: u64 = 0
+    while n < looks {
+        let .Some(last) = step(.Look(n)) else { return .None }
+        let still = false
+        while n < looks && !still {
+            n += 1
+            let .Some(now) = step(.Look(n)) else { return .None }
+            still = is_as_large(now, last)
+            last = now
+        }
+        if !still { return .None }
+        let .Some(after) = step(.Snap(last.clone())) else { return .None }
+        if is_as_large(after, last) { return .Some(last) }
+        n += 1
+    }
+    .None
+}
+
+/// What is left of the time for the pictures of one call, in milliseconds. 0 means that the agent gave no limit, and 1 that the
+/// time is over, because a picture with no time at all gets none.
+pub fn wait_left(wait_ms: u64, began: u64, now: u64) -> u64 {
+    if wait_ms == 0 { return 0 }
+    let spent = (now - began) / 1_000_000
+    if spent >= wait_ms { 1 } else { wait_ms - spent }
+}
+
+priv fn late_text(wait_ms: u64) -> str { "${system_name()} did not give the picture of the window within the $wait_ms ms of capture_timeout_ms. Call again with more time, or without capture_timeout_ms${if std.os.target() is .MacOs { ", which waits up to 20 seconds" } else { "" }}." }
+
+/// Why a picture cannot be used, or nothing. The window can change its size between the look at its frame and the picture,
+/// and then a pixel of the picture means another place.
+pub fn photo_fault(asked: Rect, now: Option<Window>, taken: bool) -> str {
+    if !taken { return "px_capture_unavailable" }
+    let .Some(w) = now else { return "px_capture_unavailable" }
+    if w.frame.width != asked.width || w.frame.height != asked.height { "px_frame_mismatch" } else { "" }
+}
+
+priv fn fault_text(code: str, id: u32) -> str needs { System } {
+    if code == "px_capture_unavailable" { if land_dark(id) is .Some(dark) { return "${dark.0} ${dark.1}" } }
+    if code == "px_frame_mismatch" { "The window changed its size while ${system_name()} took the picture, so its pixels would point to wrong places. Read the window again." }
+    else if code == "permission_denied" { "Screen Recording is off for Blood Drive, so there is no picture. check_permissions says what the person switches on." }
+    else if std.os.target() is .MacOs { "macOS gave no picture of the window. Check the Screen Recording permission with check_permissions, or read again." }
+    else if (match System.window(id) { .Some(w) => System.standing(w, false) == .Barred, .None => false }) { "Windows gives no picture of an app that runs with the rights of an administrator. get_desktop_state shows the window while nothing covers it." }
+    else { "${system_name()} gave no picture of the window: it is minimized, on another desktop or gone. list_windows says which." }
+}
+
+/// Which ways lead to this window without the front, for an agent that wants to know before it acts. `lost` is the code that
+/// says why the window has no controls.
+priv fn put_routes(mut o: Out, w: Window, trusted: bool, lost: str) needs { World } {
+    let events = System.works_behind() && !is_shut(lost)
+    o.object("background_input")
+    o.object("exact_window")
+    o.int("pid", w.pid.to_i64())
+    o.int("window_id", w.id.to_i64())
+    o.put("status", if lost.is_empty() { "matched" } else if is_shut(lost) { lost.clone() } else { "unmatched" })
+    o.end_object()
+    o.list("routes")
+    for (route, open) in [("accessibility", lost.is_empty() && trusted), ("window_pointer", events), ("pid_keyboard", events)] {
+        o.object("")
+        o.put("route", route)
+        o.put("status", if open { "available" } else { "unavailable" })
+        o.end_object()
+    }
+    o.end_list()
+    o.end_object()
+}

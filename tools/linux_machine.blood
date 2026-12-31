@@ -1,0 +1,1123 @@
+/// Host-side Linux Docker test machine orchestrator.
+/// Replaces tests/linux/machine.py and tests/linux/machine_tests.py.
+namespace tools
+
+pub const LX_CARDS: str = r#"for one in /sys/class/drm/card? /sys/class/drm/renderD*; do card=$(readlink -f "$one/device"); case $card in */vkms|*/vgem) case $one in */renderD*) for main in "$card"/drm/card?; do echo "/dev/dri/${main##*/}:/dev/dri/${one##*/}"; done;; *) echo "/dev/dri/${one##*/}";; esac;; esac; done"#
+
+pub const LX_HELP: str = """
+./drive linux list                   the machine, and who uses it
+./drive linux proofs [FLAGS]         the first pieces in Blood, against the log of the test app (docs/linux.md)
+                                     --wm xfwm4,openbox,mutter,kwin,labwc,sway,gnome  --app gtk,gtk4,qt,chromium,xterm
+                                     --server xorg  --cpu x86_64  --long SECONDS (one long run beside each toolkit)
+./drive linux cases [FLAGS] [TOOL..] the cases of tests/vm through Cua Driver and Blood Drive on Linux
+                                     --wm NAME, --show prints each reply, --ours leaves Cua Driver out (in this order)
+./drive linux build [NAME]           dist/linux/NAME-aarch64 and -x86_64. NAME is blood-drive or linux-proof
+./drive linux vision [ICONS [TEXT]]  the vision add-on for both processors in dist/vision, from the folders of its models
+./drive linux run SCRIPT [ARGS]      copy this checkout into the machine and run a local script there
+./drive linux run 'COMMAND'          the same with a shell command; it starts in ~/drive
+./drive linux unit [FILE..]          the unit tests of the driver, all but those of driver/mac
+./drive linux test                   prove that a run ends cleanly, also when its holder is killed
+./drive linux start | stop | remove  the container; remove also deletes its image
+
+The word "cosmic" before the first of these chooses the machine with COSMIC, and so does --wm cosmic.
+
+It needs a running Docker. The first start makes the image, which takes some minutes and 3 GB. Files that the work leaves in
+~/drive/out come back to dist/linux/. linux-harness session starts a desktop: ./drive linux run '~/drive/bin/linux-harness session --wm mutter -- COMMAND'.
+"""
+
+pub const LX_ENSURE_BINS: str = r#"set -eu
+mkdir -p "$HOME/drive/bin"
+build_one() {
+  name="$1"; dir="$2"; pre="$3"
+  bin="$HOME/drive/bin/$name"
+  stamp="$HOME/drive/bin/$name.sha256"
+  hash=$(find "$HOME/drive/$dir" -maxdepth 2 \( -name '*.blood' -o -name 'package.lock' -o -name '*.cpp' -o -name '*.sh' \) -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')
+  if [ -x "$bin" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$hash" ]; then
+    return 0
+  fi
+  (
+    cd "$HOME/drive/$dir"
+    if [ -n "$pre" ]; then sh "$pre"; fi
+    blood pkg fetch >/dev/null 2>&1 || true
+    BLOOD_CPU=generic blood build -o "$bin"
+  )
+  printf '%s\n' "$hash" > "$stamp"
+}
+for target in "$@"; do
+  case "$target" in
+    drive-tools) build_one drive-tools tools "" ;;
+    linux-harness) build_one linux-harness tests/linux/harness "" ;;
+    gtk3-apps) build_one gtk3-apps tests/linux/apps/gtk3 "" ;;
+    gtk4-apps) build_one gtk4-apps tests/linux/apps/gtk4 "" ;;
+    qt-apps) build_one qt-apps tests/linux/apps/qt build_bridge.sh ;;
+  esac
+done
+"#
+
+pub const LX_TEST_LEAVES: str = r#"set -eu
+if [ "$1" = "loud" ]; then
+  ~/drive/bin/drive-tools web-serve --port 8765 --log /tmp/left.log &
+else
+  ~/drive/bin/drive-tools web-serve --port 8765 --log /tmp/left.log >/dev/null &
+fi
+bash -c "(trap '' HUP TERM; exec sleep 600) & disown"
+~/drive/bin/linux-harness session --wm openbox -- sh -c 'xterm & sleep 600' >/dev/null 2>&1 &
+sleep 2
+printf 'from the machine' > out/note
+echo "started"
+if [ "$1" = "loud" ]; then
+  echo "script_boom: a mistake in a script" >&2
+  exit 1
+fi
+sleep 600
+"#
+
+/// Parsed CLI arguments for `./drive linux`.
+pub struct LxCli {
+    pub cosmic: bool,
+    pub verb: str,
+    pub rest: Vec<str>,
+}
+
+/// Configuration for one Linux test container (standard or COSMIC).
+pub struct LxConfig {
+    pub cosmic: bool,
+    pub name: str,
+    pub image_name: str,
+    pub folder: str,
+    pub lock_path: str,
+    pub cpus: u64,
+}
+
+/// Parses CLI arguments for `./drive linux`, matching `COSMIC = "cosmic" in args`.
+pub fn lx_parse_args(args: [str]) -> LxCli {
+    let cosmic = false
+    for a in args {
+        if a == "cosmic" {
+            cosmic = true
+        }
+    }
+    let idx: u64 = 0
+    if !args.is_empty() && args[0] == "cosmic" {
+        idx = 1
+    }
+    if idx >= args.len() {
+        return LxCli { cosmic: cosmic, verb: "help", rest: [] }
+    }
+    let verb = args[idx].clone()
+    let rest: Vec<str> = []
+    for i in (idx + 1)..args.len() {
+        rest.push(args[i].clone())
+    }
+    LxCli { cosmic: cosmic, verb: verb, rest: rest }
+}
+
+/// Replaces runs of non-word characters with `-`, matching `re.sub(r"\W+", "-", raw)`.
+pub fn lx_elsewhere_slug(raw: str) -> str {
+    let bs = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let in_non_word = false
+    for b in bs {
+        let is_word = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if is_word {
+            out.push_byte(b)
+            in_non_word = false
+        } else if !in_non_word {
+            out.push_byte('-')
+            in_non_word = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Computes the lock file path including optional `DOCKER_HOST` / `DOCKER_CONTEXT` suffix.
+pub fn lx_lock_path(shared: str, name: str, docker_host: str, docker_context: str) -> str {
+    let raw = if !docker_host.is_empty() { docker_host } else { docker_context }
+    let elsewhere = lx_elsewhere_slug(raw)
+    let leaf = if elsewhere.is_empty() {
+        "$name.lock"
+    } else {
+        "$name-$elsewhere.lock"
+    }
+    std.path.join(shared, leaf)
+}
+
+/// Computes `<image_name>:<sha256[:12]>` over the sorted files in `folder`.
+pub fn lx_image_tag(image_name: str, folder: str) -> Result<str, str> needs { std.sys.Fs } {
+    let hex = mh_sha256_dir_files(folder)?
+    .Ok("$image_name:${hex[0..12]}")
+}
+
+/// Computes the `--cpuset-cpus` range (`first-last`) for standard or COSMIC containers.
+pub fn lx_processors_range(ncpu: u64, cpus: u64, cosmic: bool) -> str {
+    let total = if ncpu == 0 { 1 } else { ncpu }
+    let wanted = if cpus == 0 { 1 } else { cpus }
+    let some = if wanted < total { wanted } else { total }
+    let first = if cosmic { total - some } else { 0 }
+    "$first-${first + some - 1}"
+}
+
+priv fn lx_config(root: str, shared: str, cosmic: bool) -> LxConfig needs { std.sys.Env } {
+    let here = std.path.join(root, "tests/linux")
+    let (name, image_name, folder) = if cosmic {
+        ("blood-drive-linux-cosmic", "blood-drive-linux-cosmic", std.path.join(here, "image-cosmic"))
+    } else {
+        ("blood-drive-linux-1", "blood-drive-linux", std.path.join(here, "image"))
+    }
+    let docker_host = std.sys.Env.var("DOCKER_HOST") ?? ""
+    let docker_context = std.sys.Env.var("DOCKER_CONTEXT") ?? ""
+    let lock_path = lx_lock_path(shared, name, docker_host, docker_context)
+    let cpus_raw = std.sys.Env.var("DRIVE_CPUS") ?? "2"
+    let cpus = std.num.parse_u64(cpus_raw.trim()) catch {
+        std.Malformed => 2,
+        std.Overflow => 2,
+    }
+    LxConfig {
+        cosmic: cosmic,
+        name: name,
+        image_name: image_name,
+        folder: folder,
+        lock_path: lock_path,
+        cpus: if cpus == 0 { 2 } else { cpus },
+    }
+}
+
+pub fn lx_parts() -> Vec<str> {
+    let out: Vec<str> = [
+        "LICENSE",
+        "driver",
+        "vision",
+        "tools",
+        "contract",
+        "tests/linux",
+        "tests/vm",
+        "tests/apps/web",
+        "tests/apps/electron",
+    ]
+    out
+}
+
+priv fn lx_facts(name: str) -> Result<Option<std.json.Value>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["container", "inspect", name.clone()]
+    let out = mh_run_capture("docker", args, "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        let lower_err = std.text.ascii_lower_str(out.stderr)
+        if !lower_err.contains("no such container") {
+            return .Err("Docker does not answer: ${out.stderr.trim()}")
+        }
+        return .Ok(.None)
+    }
+    let parsed = std.json.Value.parse(out.stdout) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON from docker container inspect"),
+    }
+    let items = cs_list_items(parsed)
+    if items.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(items[0].clone()))
+}
+
+priv fn lx_processors(cfg: LxConfig) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["info", "--format", "{{.NCPU}}"]
+    let out = mh_run_capture("docker", args, "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("docker info failed: ${out.stderr.trim()}")
+    }
+    let ncpu = std.num.parse_u64(out.stdout.trim()) catch {
+        std.Malformed => return .Err("invalid NCPU from docker info: ${out.stdout.trim()}"),
+        std.Overflow => return .Err("invalid NCPU from docker info"),
+    }
+    .Ok(lx_processors_range(ncpu, cfg.cpus, cfg.cosmic))
+}
+
+priv fn lx_rpartition_colon(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == ':' {
+            return s[i + 1..s.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+priv fn lx_last_slash(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' {
+            return s[i + 1..s.len()].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Holds a locked Linux test container.
+pub linear struct LxMachine {
+    pub cfg: LxConfig,
+    pub root: str,
+    pub lock: MhLock,
+}
+
+pub fn LxMachine.release(move m: LxMachine) needs { std.sys.Fs } {
+    let LxMachine { lock, .. } = move m
+    lock.release()
+}
+
+priv fn lx_need(args: Vec<str>, stdout: std.sys.Stream) -> Result<(), str> needs { std.sys.Process } {
+    let code = mh_run_stream("docker", args, "", .None, .Null, stdout, .Inherit)?
+    if code != 0 {
+        let all: Vec<str> = ["docker"]
+        for a in args { all.push(a.clone()) }
+        return .Err("this failed: ${mh_shell_join(all.view_of())}")
+    }
+    .Ok(())
+}
+
+priv fn lx_remove_container(cfg: LxConfig, rm_image: bool) -> Result<(), str> needs { std.sys.Process } {
+    let now_opt = lx_facts(cfg.name)?
+    let .Some(now) = now_opt else { return .Ok(()) }
+    let rm_args: Vec<str> = ["rm", "-f", cfg.name.clone()]
+    lx_need(rm_args, .Null)?
+    if rm_image {
+        let img = match now.get_view("Config") {
+            .Some(c) => match c.get_view("Image") {
+                .Some(iv) => iv.as_str() ?? "",
+                .None => "",
+            }
+            .None => "",
+        }
+        if img.starts_with("${cfg.image_name}:") {
+            let rmi_args: Vec<str> = ["image", "rm", img]
+            let _ = mh_run_capture("docker", rmi_args, "", .None)
+        }
+    }
+    .Ok(())
+}
+
+priv fn lx_start_container(cfg: LxConfig) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now_opt = lx_facts(cfg.name)?
+    let wanted = lx_image_tag(cfg.image_name, cfg.folder)?
+    let cores = lx_processors(cfg)?
+
+    if now_opt is .Some(now) {
+        let cur_img = match now.get_view("Config") {
+            .Some(c) => match c.get_view("Image") {
+                .Some(iv) => iv.as_str() ?? "",
+                .None => "",
+            }
+            .None => "",
+        }
+        if lx_last_slash(cur_img) != wanted {
+            std.sys.Stdio.eprintln("${cfg.name} has another image: making it again")
+            lx_remove_container(cfg, true)?
+            now_opt = .None
+        }
+    }
+    if now_opt is .Some(now) {
+        let cur_cpuset = match now.get_view("HostConfig") {
+            .Some(hc) => match hc.get_view("CpusetCpus") {
+                .Some(cv) => cv.as_str() ?? "",
+                .None => "",
+            }
+            .None => "",
+        }
+        if cur_cpuset != cores {
+            std.sys.Stdio.eprintln("${cfg.name} has other processors than $cores: making it again")
+            lx_remove_container(cfg, false)?
+            now_opt = .None
+        }
+    }
+    if now_opt is .Some(now) {
+        let running = match now.get_view("State") {
+            .Some(s) => match s.get_view("Running") {
+                .Some(rv) => rv.as_bool() ?? false,
+                .None => false,
+            }
+            .None => false,
+        }
+        if !running {
+            let st_args: Vec<str> = ["start", cfg.name.clone()]
+            let st_out = mh_run_capture("docker", st_args, "", .None)?
+            if !(st_out.status is .Code { code: 0 }) {
+                std.sys.Stdio.eprintln("${cfg.name} does not start any more: making it again")
+                lx_remove_container(cfg, false)?
+                now_opt = .None
+            }
+        }
+    }
+
+    let cards: Vec<str> = []
+    if now_opt is .Some(now) {
+        if now.get_view("HostConfig") is .Some(hc) {
+            if hc.get_view("Devices") is .Some(dv) {
+                for item in cs_list_items(dv.to_owned()) {
+                    if item.get_view("PathInContainer") is .Some(pv) {
+                        if pv.as_str() is .Some(p) {
+                            cards.push(p)
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let insp_args: Vec<str> = ["image", "inspect", wanted.clone()]
+        let insp_out = mh_run_capture("docker", insp_args, "", .None)?
+        if !(insp_out.status is .Code { code: 0 }) {
+            let b_args: Vec<str> = ["build", "--load", "-t", wanted.clone(), cfg.folder.clone()]
+            lx_need(b_args, .Inherit)?
+        }
+        let card_args: Vec<str> = ["run", "--rm", wanted.clone(), "sh", "-c", LX_CARDS]
+        let card_out = mh_run_capture("docker", card_args, "", .None)?
+        let raw_cards = if card_out.status is .Code { code: 0 } {
+            mh_split_ws(card_out.stdout)
+        } else {
+            []
+        }
+        let mount_cards: Vec<str> = []
+        for card in raw_cards {
+            if cfg.cosmic {
+                mount_cards.push(lx_rpartition_colon(card))
+            } else {
+                mount_cards.push(card.clone())
+            }
+        }
+        let run_args: Vec<str> = [
+            "run", "-d", "--init",
+            "--name", cfg.name.clone(),
+            "--hostname", "blood-drive",
+            "--cpuset-cpus", cores,
+            "--cpu-shares", "256",
+            "--memory", "${cfg.cpus + 1}g",
+            "--shm-size", "512m",
+        ]
+        for card in mount_cards {
+            run_args.push("--device=$card")
+        }
+        run_args.push(wanted)
+        lx_need(run_args, .Null)?
+        for card in mount_cards {
+            cards.push(lx_rpartition_colon(card))
+        }
+    }
+
+    if !cards.is_empty() {
+        let chk_args: Vec<str> = [
+            "exec", cfg.name.clone(), "sh", "-c",
+            r#"for card in "$@"; do test -r "$card" -a -w "$card" || echo "$card"; done"#,
+            "sh",
+        ]
+        for c in cards {
+            chk_args.push(c.clone())
+        }
+        let chk_out = mh_run_capture("docker", chk_args, "", .None)?
+        let closed = mh_split_ws(chk_out.stdout)
+        if !closed.is_empty() {
+            let ch_args: Vec<str> = ["exec", "-u", "root", cfg.name.clone(), "chmod", "666"]
+            for c in closed {
+                ch_args.push(c.clone())
+            }
+            let ch_out = mh_run_capture("docker", ch_args, "", .None)?
+            if !(ch_out.status is .Code { code: 0 }) {
+                let list_str = std.text.join(closed, " ")
+                return .Err("${cfg.name} cannot open $list_str, and its engine may not change them. On the computer that runs the engine: sudo chmod 666 $list_str")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn lx_send(m: LxMachine, extra: Vec<(str, str)>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let entries: Vec<(str, str)> = []
+    for part in lx_parts() {
+        let host = std.path.join(m.root, part)
+        if (std.sys.Fs.exists(host) ?? false) {
+            entries.push((part.clone(), host))
+        }
+    }
+    for pair in extra {
+        entries.push(pair.clone())
+    }
+    let tar_bytes = mh_tar_pack(entries)?
+    let clear = "mkdir -p drive && cd drive && find . -type f -not -path './bin/*' -not -path '*/.blood/*' -not -path './tests/linux/apps/qt/vendor/*' -delete && tar -xf - --no-same-owner"
+    let args: Vec<str> = ["exec", "-i", m.cfg.name.clone(), "sh", "-c", clear]
+    let code = mh_run_with_stdin("docker", args, "", .None, tar_bytes.view_of())?
+    if code != 0 {
+        return .Err("could not copy the checkout into the machine")
+    }
+    .Ok(())
+}
+
+priv fn lx_ensure_bins(m: LxMachine, targets: [str]) -> Result<(), str> needs { std.sys.Process } {
+    let args: Vec<str> = ["exec", m.cfg.name.clone(), "sh", "-c", LX_ENSURE_BINS, "ensure-bins"]
+    for t in targets {
+        args.push(t.clone())
+    }
+    lx_need(args, .Inherit)
+}
+
+priv fn lx_run_words(m: LxMachine, words: [str]) -> Result<u8, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = [
+        "exec", "-i",
+        "-e", "BLOOD_DRIVE_TOOLS=/home/drive/drive/bin/drive-tools",
+        "-e", "BLOOD_DRIVE_LINUX_HARNESS=/home/drive/drive/bin/linux-harness",
+        "-e", "BLOOD_DRIVE_APP_GTK3=/home/drive/drive/bin/gtk3-apps",
+        "-e", "BLOOD_DRIVE_APP_GTK4=/home/drive/drive/bin/gtk4-apps",
+        "-e", "BLOOD_DRIVE_APP_QT=/home/drive/drive/bin/qt-apps",
+        m.cfg.name.clone(),
+    ]
+    let hold_override = std.sys.Env.var("DRIVE_LINUX_HOLD")
+    match hold_override {
+        .Some(ov) if !ov.trim().is_empty() => {
+            for part in mh_split_ws(ov) {
+                args.push(part.clone())
+            }
+        }
+        _ => {
+            args.push("/home/drive/drive/bin/drive-tools")
+            args.push("hold")
+            args.push("--linux")
+        }
+    }
+    for w in words {
+        args.push(w.clone())
+    }
+    let code = mh_run_stream("docker", args, "", .None, .Pipe, .Inherit, .Inherit)?
+    let out = std.path.join(m.root, "dist/linux")
+    std.sys.Fs.make_dir_all(out) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let cp_args: Vec<str> = ["cp", "-q", "${m.cfg.name}:/home/drive/drive/out/.", out]
+    lx_need(cp_args, .Inherit)?
+    .Ok(code)
+}
+
+priv fn lx_take(
+    cfg: LxConfig,
+    root: str,
+    cli_args: [str],
+) -> Result<LxMachine, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let holder_text = mh_holder_line(root, cli_args)
+    let told = false
+    loop {
+        let acquired = mh_try_acquire_lock(cfg.lock_path, holder_text) catch {
+            std.sys.IoError { kind, path } => return .Err("lock $path: ${kind.message()}"),
+        }
+        match move acquired {
+            .Some(lock) => return .Ok(LxMachine { cfg: cfg.clone(), root: root.clone(), lock: move lock }),
+            .None => {}
+        }
+        if !told {
+            let h = mh_lock_holder(cfg.lock_path)
+            std.sys.Stdio.eprintln("waiting: ${cfg.name} is used by $h")
+            told = true
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Updates `tests/linux/desktops.json` with the outcome of a desktop case run.
+pub fn lx_keep_desktop(
+    desktops_path: str,
+    done: std.json.Value,
+    native: bool,
+    day: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let known = if (std.sys.Fs.exists(desktops_path) ?? false) {
+        let txt = std.sys.Fs.read_text(desktops_path) catch {
+            std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}"),
+            std.Malformed { .. } => return .Err("invalid UTF-8 in $desktops_path"),
+        }
+        let parsed = std.json.Value.parse(txt) catch {
+            std.json.Bad { .. } => return .Err("invalid JSON in $desktops_path"),
+        }
+        cs_obj_map(parsed)
+    } else {
+        Map.new<str, std.json.Value>()
+    }
+
+    let manager = match done.get_view("manager") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let proto = if native { "wayland" } else { "x11" }
+    let mgr_map = match known.get_view(manager) {
+        .Some(v) => cs_obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let one_map = match mgr_map.get_view(proto) {
+        .Some(v) => cs_obj_map(v.to_owned()),
+        .None => Map.new<str, std.json.Value>(),
+    }
+    let prev_cases: u64 = match one_map.get_view("cases") {
+        .Some(v) => if v is .Number { value } {
+            std.num.parse_u64(value.text) catch { std.Malformed => 0, std.Overflow => 0 }
+        } else { 0 }
+        .None => 0,
+    }
+    let prev_done = match one_map.get_view("done") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let prev_failed: Vec<str> = []
+    if one_map.get_view("failed") is .Some(fv) {
+        for item in cs_list_items(fv.to_owned()) {
+            if item.as_str() is .Some(s) {
+                prev_failed.push(s)
+            }
+        }
+    }
+
+    let ran = Map.new<str, bool>()
+    if done.get_view("results") is .Some(rv) {
+        let res_map = cs_obj_map(rv.to_owned())
+        for name in res_map.keys_view() {
+            let .Some(r) = res_map.get_view(name) else { continue }
+            if r.get_view("Blood Drive") is .Some(bd) {
+                ran.insert(name.clone(), mh_json_truthy(bd.to_owned()))
+            }
+        }
+    }
+    let failed_set = Set.new<str>()
+    for name in prev_failed {
+        if !ran.contains(name) {
+            let _ = failed_set.insert(name.clone())
+        }
+    }
+    for name in ran.keys_view() {
+        if (ran.lookup(name) ?? false) {
+            let _ = failed_set.insert(name.clone())
+        }
+    }
+    let failed: Vec<str> = []
+    for name in failed_set.items_view() {
+        failed.push(name.clone())
+    }
+    failed.sort()
+    let failed_vals: Vec<std.json.Value> = []
+    for f in failed {
+        failed_vals.push(std.json.Value.Str { value: f.clone() })
+    }
+    let total_cases = if ran.len() > prev_cases { ran.len() } else { prev_cases }
+    let done_day = if !prev_done.is_empty() {
+        prev_done
+    } else if failed.is_empty() {
+        day.clone()
+    } else {
+        ""
+    }
+    let updated_one = Map.new<str, std.json.Value>()
+    updated_one.insert("date", std.json.Value.Str { value: day.clone() })
+    updated_one.insert("cases", std.json.Value.Number { value: std.json.Number { text: "$total_cases" } })
+    updated_one.insert("failed", std.json.Value.List { items: failed_vals.items })
+    updated_one.insert("done", std.json.Value.Str { value: done_day })
+
+    mgr_map.insert(proto, cs_obj_from_map(updated_one))
+    known.insert(manager, cs_obj_from_map(mgr_map))
+    if (try std.path.parent(desktops_path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+            }
+        }
+    }
+    std.sys.write_text(desktops_path, mh_json_pretty(cs_obj_from_map(known))) catch {
+        std.sys.IoError { kind, path } => return .Err("write $path: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+// --- Self-test on real Linux container (replaces tests/linux/machine_tests.py) ---
+
+priv fn lx_test_left(name: str) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["top", name.clone(), "-eo", "pid,args"]
+    let out = match mh_run_capture("docker", args, "", .None) {
+        .Ok(o) => o,
+        .Err(_) => return [],
+    }
+    let lines = out.stdout.lines()
+    let found: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim_end().ends_with("sleep infinity") {
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let bs = std.bytes.of_str(trimmed)
+        let j: u64 = 0
+        while j < bs.len() && bs[j] != 32 && bs[j] != 9 { j += 1 }
+        while j < bs.len() && (bs[j] == 32 || bs[j] == 9) { j += 1 }
+        if j < bs.len() {
+            found.push(trimmed[j..trimmed.len()].clone())
+        }
+    }
+    found
+}
+
+priv fn lx_run_self_test(
+    cfg: LxConfig,
+    root: str,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let drive_bin = std.path.join(root, "drive")
+    let bad: u64 = 0
+    let test_cli: Vec<str> = ["test"]
+    let held = match lx_take(cfg, root, test_cli.view_of()) {
+        .Ok(h) => move h,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    if lx_start_container(held.cfg) is .Err(msg) {
+        held.release()
+        std.sys.Stdio.eprintln(msg)
+        return 1
+    }
+
+    let wait_cmd = std.sys.command(drive_bin)
+    wait_cmd.args = if cfg.cosmic {
+        ["linux", "cosmic", "run", "true"]
+    } else {
+        ["linux", "run", "true"]
+    }
+    let wait_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let w_res = try { std.sys.spawn_io(wait_cmd, wait_opts)? }
+    match w_res {
+        .Ok(wchild) => {
+            let buf = std.bytes.Bytes.new()
+            let deadline = std.sys.Clock.now() + 15_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                let n = wchild.read_stderr_within(mut buf, 500_000_000u64) catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                let txt = buf.to_str() ?? ""
+                if txt.contains("\n") || n == 0 {
+                    if !txt.is_empty() { break }
+                }
+            }
+            let said = buf.to_str() ?? ""
+            wchild.abort()
+            let pid_str = "${std.sys.Process.pid()}"
+            vm_test_check(mut bad, "the one who waits is told who holds the machine", said.contains(pid_str), said)
+        }
+        .Err(e) => vm_test_check(mut bad, "the one who waits is told who holds the machine", false, e.kind.message()),
+    }
+    held.release()
+
+    let tmp = std.r#test.TempDir.with_prefix("linux-test-") catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot create temp dir: ${kind.message()}")
+            return 1
+        }
+    }
+    defer { tmp.close_quiet() }
+    let script = std.path.join(tmp.path(), "leaves.sh")
+    std.sys.write_text(script, LX_TEST_LEAVES) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("cannot write leaves.sh: ${kind.message()}")
+            return 1
+        }
+    }
+
+    let loud_args: Vec<str> = if cfg.cosmic {
+        ["linux", "cosmic", "run", script.clone(), "loud"]
+    } else {
+        ["linux", "run", script.clone(), "loud"]
+    }
+    match mh_run_capture_timeout(drive_bin, loud_args, "", .None, 60_000_000_000u64) {
+        .Ok(ended) => {
+            let ok = (ended.status is .Code { code: 1 }) && ended.stderr.contains("script_boom") && !ended.timed_out
+            let info = if ended.timed_out { "it runs after 60 seconds" } else { ended.stderr }
+            vm_test_check(mut bad, "a script that breaks and leaves programs behind still ends", ok, info)
+        }
+        .Err(msg) => vm_test_check(mut bad, "a script that breaks and leaves programs behind still ends", false, msg),
+    }
+    let after_loud = lx_test_left(cfg.name)
+    vm_test_check(mut bad, "its programs are gone", after_loud.is_empty(), std.text.join(after_loud, "; "))
+
+    let note = std.path.join(root, "dist/linux/note")
+    let note_ok = (std.sys.Fs.exists(note) ?? false) && (std.sys.Fs.read_text(note) ?? "") == "from the machine"
+    vm_test_check(mut bad, "its files came back", note_ok, note)
+    std.sys.Fs.remove(note) ?? ()
+
+    let quiet_cmd = std.sys.command(drive_bin)
+    quiet_cmd.args = if cfg.cosmic {
+        ["linux", "cosmic", "run", script, "quiet"]
+    } else {
+        ["linux", "run", script, "quiet"]
+    }
+    let quiet_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let q_res = try { std.sys.spawn_io(quiet_cmd, quiet_opts)? }
+    match q_res {
+        .Ok(qchild) => {
+            let out_buf = std.bytes.Bytes.new()
+            let started = false
+            let deadline = std.sys.Clock.now() + 60_000_000_000u64
+            while std.sys.Clock.now() < deadline {
+                let n = qchild.read_stdout_within(mut out_buf, 500_000_000u64) catch {
+                    std.sys.IoError { .. } => 0,
+                }
+                if (out_buf.to_str() ?? "").contains("started") {
+                    started = true
+                    break
+                }
+                if n == 0 && (qchild.try_wait() catch { std.sys.IoError { .. } => .None }).is_some() {
+                    break
+                }
+            }
+            vm_test_check(mut bad, "a second run starts", started, "")
+            let running = lx_test_left(cfg.name)
+            vm_test_check(mut bad, "the programs run", running.len() >= 5, std.text.join(running, "; "))
+            qchild.abort()
+            let end = std.sys.Clock.now() + 10_000_000_000u64
+            while !lx_test_left(cfg.name).is_empty() && std.sys.Clock.now() < end {
+                std.sys.Clock.sleep(std.time.millis(200))
+            }
+            let final_left = lx_test_left(cfg.name)
+            vm_test_check(mut bad, "they are gone after somebody kills the holder", final_left.is_empty(), std.text.join(final_left, "; "))
+            let h = mh_lock_holder(cfg.lock_path)
+            vm_test_check(mut bad, "the machine is free again", h.is_empty(), h)
+        }
+        .Err(e) => vm_test_check(mut bad, "a second run starts", false, e.kind.message()),
+    }
+    if bad > 0 { 1 } else { 0 }
+}
+
+priv fn lx_vision_eye_extras(root: str, chip: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let vis_dir = std.path.join(root, "dist/vision")
+    let entries = std.sys.Fs.list(vis_dir) catch { std.sys.IoError { .. } => return out }
+    let needle = "-linux-$chip."
+    for e in entries {
+        if e.name.contains(needle) {
+            out.push(("eye/${e.name}", std.path.join(vis_dir, e.name)))
+        }
+    }
+    out
+}
+
+/// Entry point for `./drive linux ...`.
+pub fn run_linux(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let cli = lx_parse_args(args.view_of())
+    if cli.verb == "help" {
+        println_out(LX_HELP)
+        return 0
+    }
+    let root = mh_repo_root()
+    let shared = match mh_shared_dir(root) {
+        .Ok(s) => s,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    let cfg = lx_config(root, shared, cli.cosmic)
+
+    match cli.verb {
+        "list" => {
+            let now_opt = match lx_facts(cfg.name) {
+                .Ok(v) => v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let (status, img) = match now_opt {
+                .Some(now) => {
+                    let s = match now.get_view("State") {
+                        .Some(sv) => match sv.get_view("Status") { .Some(v) => v.as_str() ?? "unknown", .None => "unknown" }
+                        .None => "unknown",
+                    }
+                    let i = match now.get_view("Config") {
+                        .Some(cv) => match cv.get_view("Image") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        .None => "",
+                    }
+                    (s, i)
+                }
+                .None => {
+                    let tag = match lx_image_tag(cfg.image_name, cfg.folder) {
+                        .Ok(t) => t,
+                        .Err(_) => cfg.image_name.clone(),
+                    }
+                    ("not made", tag)
+                }
+            }
+            let h = mh_lock_holder(cfg.lock_path)
+            let who = if h.is_empty() { "free" } else { h }
+            println_out("${cfg.name}  $status  $img  $who")
+            0
+        }
+        "proofs" | "cases" | "build" | "unit" | "run" => {
+            if cli.verb == "run" && cli.rest.is_empty() {
+                println_out(LX_HELP)
+                return 2
+            }
+            let m = match lx_take(cfg, root, args.view_of()) {
+                .Ok(v) => move v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if lx_start_container(m.cfg) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let ver_args: Vec<str> = ["version", "--format", "{{.Server.Arch}}"]
+            let ver_out = match mh_run_capture("docker", ver_args, "", .None) {
+                .Ok(o) => o,
+                .Err(msg) => { m.release(); std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let chip = ver_out.stdout.trim().replace("amd64", "x86_64")
+            let paths = cs_paths_from_root(root)
+            let before_commit = ""
+            let before_marks = Map.new<str, str>()
+            if cli.verb == "cases" {
+                match mh_cases_before_run(paths, "linux") {
+                    .Ok(pair) => {
+                        before_commit = pair.0
+                        before_marks = pair.1
+                    }
+                    .Err(msg) => { m.release(); std.sys.Stdio.eprintln(msg); return 1 }
+                }
+            }
+            let extras = if cli.verb == "cases" || cli.verb == "run" {
+                lx_vision_eye_extras(root, chip)
+            } else {
+                []
+            }
+            if lx_send(m, extras) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let bin_targets: Vec<str> = match cli.verb {
+                "unit" | "build" => ["drive-tools", "linux-harness"]
+                _ => ["drive-tools", "linux-harness", "gtk3-apps", "gtk4-apps", "qt-apps"]
+            }
+            if lx_ensure_bins(m, bin_targets.view_of()) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let run_words: Vec<str> = []
+            match cli.verb {
+                "proofs" => {
+                    run_words.push("/home/drive/drive/bin/linux-harness")
+                    run_words.push("proofs")
+                    for w in cli.rest { run_words.push(w.clone()) }
+                }
+                "cases" => {
+                    run_words.push("/home/drive/drive/bin/linux-harness")
+                    run_words.push("run-cases")
+                    for w in cli.rest { run_words.push(w.clone()) }
+                }
+                "unit" => {
+                    run_words.push("/home/drive/drive/bin/linux-harness")
+                    run_words.push("unit")
+                    for w in cli.rest { run_words.push(w.clone()) }
+                }
+                "build" => {
+                    run_words.push("/home/drive/drive/bin/linux-harness")
+                    run_words.push("build")
+                    if cli.rest.is_empty() {
+                        run_words.push("blood-drive")
+                    } else {
+                        for w in cli.rest { run_words.push(w.clone()) }
+                    }
+                    run_words.push("aarch64")
+                    run_words.push("x86_64")
+                }
+                _ => {
+                    let first = cli.rest[0].clone()
+                    let st = std.sys.Fs.stat(first) catch {
+                        std.sys.IoError { .. } => std.sys.Stat {
+                            kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 },
+                            inode: 0, inode_hi: 0, mode: 0, dev: 0,
+                            changed: std.time.Timestamp { ns: 0 }, nlink: 0,
+                        }
+                    }
+                    if st.kind == .File {
+                        let suffix = mh_path_suffix(first)
+                        let cp_args: Vec<str> = ["cp", "-q", first, "${m.cfg.name}:/home/drive/drive/job$suffix"]
+                        if lx_need(cp_args, .Inherit) is .Err(msg) {
+                            m.release()
+                            std.sys.Stdio.eprintln(msg)
+                            return 1
+                        }
+                        run_words.push("bash")
+                        run_words.push("job$suffix")
+                        for i in 1..cli.rest.len() {
+                            run_words.push(cli.rest[i].clone())
+                        }
+                    } else if cli.rest.len() == 1 {
+                        run_words.push("bash")
+                        run_words.push("-c")
+                        run_words.push(first)
+                    } else {
+                        for w in cli.rest { run_words.push(w.clone()) }
+                    }
+                }
+            }
+            let native = cli.rest.contains("--native")
+            let res = lx_run_words(m, run_words.view_of())
+            m.release()
+            let code = match res {
+                .Ok(c) => c,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if cli.verb == "cases" && code == 0 {
+                let cases_json_path = std.path.join(root, "dist/linux/cases.json")
+                let raw = std.sys.Fs.read_text(cases_json_path) catch {
+                    std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("read $path: ${kind.message()}"); return 1 }
+                    std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid UTF-8 in $cases_json_path"); return 1 }
+                }
+                let found = std.json.Value.parse(raw) catch {
+                    std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid JSON in $cases_json_path"); return 1 }
+                }
+                let manager = match found.get_view("manager") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let today = mh_today_iso()
+                if manager == "xfwm4" {
+                    if mh_cases_keep(paths, "linux", found, before_commit, before_marks, today) is .Err(msg) {
+                        std.sys.Stdio.eprintln(msg)
+                        return 1
+                    }
+                }
+                let desktops_path = std.path.join(root, "tests/linux/desktops.json")
+                if lx_keep_desktop(desktops_path, found, native, today) is .Err(msg) {
+                    std.sys.Stdio.eprintln(msg)
+                    return 1
+                }
+            }
+            code
+        }
+        "vision" => {
+            let home = std.sys.Env.var("HOME") ?? "."
+            let kept = std.path.join(home, ".cache/blood-drive-vision")
+            let icons_dir = if cli.rest.len() > 0 { cli.rest[0].clone() } else { std.path.join(kept, "model-0.1.0") }
+            let text_dir = if cli.rest.len() > 1 { cli.rest[1].clone() } else { std.path.join(kept, "text-0.1.0") }
+            let gone: Vec<str> = []
+            for d in [icons_dir.clone(), text_dir.clone()] {
+                let mj = std.path.join(d, "model.json")
+                let ok = match try std.sys.Fs.stat(mj) {
+                    .Ok(st) => st.kind == .File,
+                    .Err(_) => false,
+                }
+                if !ok { gone.push(d.clone()) }
+            }
+            if !gone.is_empty() {
+                std.sys.Stdio.eprintln("no model in ${std.text.join(gone, " and ")}: docs/vision.md says how to make it")
+                return 1
+            }
+            let m = match lx_take(cfg, root, args.view_of()) {
+                .Ok(v) => move v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if lx_start_container(m.cfg) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let extras: Vec<(str, str)> = [("icons", icons_dir), ("text", text_dir)]
+            if lx_send(m, extras) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let vis_targets: Vec<str> = ["drive-tools", "linux-harness"]
+            if lx_ensure_bins(m, vis_targets.view_of()) is .Err(msg) {
+                m.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let dist_lx_vis = std.path.join(root, "dist/linux/vision")
+            std.sys.Fs.remove_tree(dist_lx_vis) ?? ()
+            let pack = r#"~/drive/bin/drive-tools vision-bundle $([ $cpu = $(uname -m) ] || echo --not-run) out/blood-drive-vision-$cpu out/vision icons text"#
+            let script = "~/drive/bin/linux-harness build blood-drive-vision aarch64 x86_64; for cpu in aarch64 x86_64; do $pack; done"
+            let run_words: Vec<str> = ["bash", "-ec", script]
+            let res = lx_run_words(m, run_words.view_of())
+            m.release()
+            let code = match res {
+                .Ok(c) => c,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if code == 0 {
+                let dst = std.path.join(root, "dist/vision")
+                std.sys.Fs.make_dir_all(dst) ?? ()
+                let items = std.sys.Fs.list(dist_lx_vis) ?? []
+                for e in items {
+                    let src = std.path.join(dist_lx_vis, e.name)
+                    let dst_f = std.path.join(dst, e.name)
+                    let _ = std.sys.Fs.copy_file(src, dst_f) catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Stdio.eprintln("copy $path failed: ${kind.message()}")
+                            return 1
+                        }
+                    }
+                }
+            }
+            code
+        }
+        "test" => lx_run_self_test(cfg, root),
+        "start" => {
+            let m = match lx_take(cfg, root, args.view_of()) {
+                .Ok(v) => move v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let res = lx_start_container(m.cfg)
+            m.release()
+            match res {
+                .Ok(_) => 0,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "stop" => {
+            let m = match lx_take(cfg, root, args.view_of()) {
+                .Ok(v) => move v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let f_res = lx_facts(m.cfg.name)
+            match f_res {
+                .Ok(.Some(_)) => {
+                    let stop_args: Vec<str> = ["stop", "-t", "2", m.cfg.name.clone()]
+                    let res = lx_need(stop_args, .Null)
+                    m.release()
+                    match res {
+                        .Ok(_) => 0,
+                        .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+                    }
+                }
+                .Ok(.None) => { m.release(); 0 }
+                .Err(msg) => { m.release(); std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "remove" => {
+            let m = match lx_take(cfg, root, args.view_of()) {
+                .Ok(v) => move v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let res = lx_remove_container(m.cfg, true)
+            m.release()
+            match res {
+                .Ok(_) => 0,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        _ => {
+            println_out(LX_HELP)
+            2
+        }
+    }
+}

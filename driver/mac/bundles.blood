@@ -1,0 +1,250 @@
+namespace drive
+
+/// Reads app bundles on the disk and the processes that run from them.
+shareable extern service Shelf {
+    fn pids(@ptr mut out: [i32], size: i32) -> i32 = "proc_listallpids"
+    fn copy(alloc: u64, room: i64, text: u64) -> u64 = "CFStringCreateMutableCopy"
+    fn normal(text: u64, form: i64) = "CFStringNormalize"
+    fn languages() -> u64 = "CFLocaleCopyPreferredLanguages"
+    fn pairs(dict: u64, @ptr mut keys: [u64], @ptr mut values: [u64]) = "CFDictionaryGetKeysAndValues"
+    fn size(dict: u64) -> i64 = "CFDictionaryGetCount"
+    fn dict_kind() -> u64 = "CFDictionaryGetTypeID"
+}
+
+/// One name of an app and the language that it is in; no language for the file name and the plain `Info.plist`.
+pub struct AppName { pub text: str, pub language: str = "" }
+
+/// What the `Info.plist` of a bundle says. `name` is the name that the person sees when no language fits.
+pub struct Bundle { pub path: str, pub id: str = "", pub name: str = "", pub names: Vec<AppName> = [] }
+
+/// A property list or a strings file as a CFDictionary for the caller to release, or 0.
+priv fn plist_at(path: str) -> u64 needs { Mac } {
+    let name = cf(path)
+    defer { Mac.release(name) }
+    Mac.send1(Mac.send(Mac.class(c"NSDictionary"), Mac.sel(c"alloc")), Mac.sel(c"initWithContentsOfFile:"), name)
+}
+
+priv fn entry(dict: u64, key: str) -> str needs { Mac } {
+    let k = cf(key)
+    defer { Mac.release(k) }
+    text_of(Mac.get(dict, k))
+}
+
+priv fn stem_of(path: str) -> str {
+    let leaf = path[(path.rfind("/") ?? std.u64.MAX) + 1..path.len()]
+    if leaf.ends_with(".app") { leaf[0..leaf.len() - 4].clone() } else { leaf.clone() }
+}
+
+/// The bundle at a path. Nothing when it has no `Info.plist`. `all` reads its names in every language too.
+pub fn bundle_at(path: str, all: bool) -> Option<Bundle> needs { Mac, Shelf, std.sys.Fs } {
+    // Foundation keeps what it read until the pool ends, and the thread of an agent has no pool of its own.
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let info = plist_at("$path/Contents/Info.plist")
+    if info == 0 { return .None }
+    defer { Mac.release(info) }
+    let out = Bundle { path: path.clone(), id: entry(info, "CFBundleIdentifier"), names: [AppName { text: stem_of(path) }] }
+    name_pair(info, "", mut out.names)
+    // The file name stands first, and the plist can lack the others.
+    let shown: u64 = if out.names.len() > 1 { 1 } else { 0 }
+    out.name = out.names[shown].text.clone()
+    if all { translations("$path/Contents/Resources", mut out.names) }
+    .Some(out)
+}
+
+/// The two entries that hold a shown name, the display name first.
+priv fn name_pair(dict: u64, language: str, mut out: Vec<AppName>) needs { Mac } {
+    for key in ["CFBundleDisplayName", "CFBundleName"] {
+        let text = entry(dict, key)
+        if !text.is_empty() { out.push(AppName { text, language: language.clone() }) }
+    }
+}
+
+/// The folder names that macOS used before it took the codes of the languages. The list comes from Cua Driver
+/// (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/apps/names.rs).
+const OLD_LANGUAGES: [str; 38] = [
+    "English", "en", "French", "fr", "German", "de", "Japanese", "ja", "Spanish", "es", "Italian", "it", "Dutch", "nl",
+    "Swedish", "sv", "Danish", "da", "Norwegian", "no", "Finnish", "fi", "Portuguese", "pt", "Korean", "ko", "Russian", "ru",
+    "Polish", "pl", "Turkish", "tr", "Greek", "el", "Hebrew", "he", "Arabic", "ar",
+]
+
+pub fn language_code(folder: str) -> str {
+    if folder == "Base" { return "" }
+    let i: u64 = 0
+    while i < OLD_LANGUAGES.len() {
+        if OLD_LANGUAGES[i] == folder { return OLD_LANGUAGES[i + 1].clone() }
+        i += 2
+    }
+    folder.clone()
+}
+
+priv fn translations(folder: str, mut out: Vec<AppName>) needs { Mac, Shelf, std.sys.Fs } {
+    let table = plist_at("$folder/InfoPlist.loctable")
+    if table != 0 {
+        let n = Shelf.size(table).to_u64()
+        let keys: Vec<u64> = std.Vec.filled(n, 0u64)
+        let values: Vec<u64> = std.Vec.filled(n, 0u64)
+        if n > 0 { Shelf.pairs(table, mut keys, mut values) }
+        for i in 0..n { if Mac.kind(values[i]) == Shelf.dict_kind() { name_pair(values[i], language_code(text_of(keys[i])), mut out) } }
+        Mac.release(table)
+    }
+    for one in std.sys.Fs.list(folder) ?? [] {
+        if !one.name.ends_with(".lproj") { continue }
+        let strings = plist_at("$folder/${one.name}/InfoPlist.strings")
+        if strings == 0 { continue }
+        name_pair(strings, language_code(one.name[0..one.name.len() - 6].clone()), mut out)
+        Mac.release(strings)
+    }
+}
+
+/// The paths of the apps right inside a folder, in the order of their names.
+pub fn apps_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for one in std.sys.Fs.list(folder) ?? [] { if one.name.ends_with(".app") { out.push("$folder/${one.name}") } }
+    out.sort()
+    out
+}
+
+/// The paths of the apps that the person can start by name, those of the person's own choice first. Some makers put their apps
+/// one folder down.
+pub fn installed_apps(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for folder in ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", "$home/Applications", "$home/Applications/Chrome Apps.localized"] {
+        let places: Vec<str> = [folder.clone()]
+        for one in std.sys.Fs.list(folder) ?? [] { if !one.name.ends_with(".app") && !one.name.starts_with(".") { places.push("$folder/${one.name}") } }
+        for place in places { for path in apps_in(place) { if !out.contains(path) { out.push(path.clone()) } } }
+    }
+    out.push("/System/Library/CoreServices/Finder.app")
+    out
+}
+
+/// The bundle that a program belongs to: the innermost one of its path.
+pub fn bundle_of_program(program: str) -> str {
+    let at = program.rfind(".app/Contents/MacOS/") ?? return ""
+    program[0..at + 4].clone()
+}
+
+/// What names a file or a folder on the disk, whatever path or link leads to it; empty when there is none. One app has
+/// many paths: `/Applications/Safari.app` is a link, and the process of Safari has the path behind it.
+pub fn file_key(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+    match s.file_id() { .Some(f) => "${f.dev}:${f.high}:${f.low}", .None => "" }
+}
+
+/// The processes that run from this bundle now.
+pub fn pids_of_bundle(path: str) -> Vec<i32> needs { Mac, Shelf, std.sys.Fs } {
+    let key = file_key(path)
+    [p.pid for p in running_apps() if !key.is_empty() && file_key(p.path) == key]
+}
+
+/// The number of every process.
+pub fn all_pids() -> Vec<i32> needs { Shelf } {
+    let raw: Vec<i32> = std.Vec.filled(8192, 0i32)
+    let n = Shelf.pids(mut raw, 32768)
+    raw.slice(0, if n < 0 { 0 } else { n.to_u64() })
+}
+
+/// A process with a bundle.
+pub struct Running { pub pid: i32, pub path: str, pub id: str = "", pub normal: bool = false }
+
+/// Every process that runs from a bundle, from the table of the kernel. `normal` marks an app that shows in the Dock:
+/// AppKit answers for one process number at a time from fresh facts, while its list of all apps can be old.
+pub fn running_apps() -> Vec<Running> needs { Mac, Shelf } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let out: Vec<Running> = []
+    for pid in all_pids() {
+        let path = bundle_of_program(program_of(pid))
+        if path.is_empty() { continue }
+        let app = running_app(pid)
+        if app == 0 { continue }
+        out.push(Running { pid, path, id: text_of(Mac.send(app, Mac.sel(c"bundleIdentifier"))), normal: Mac.send(app, Mac.sel(c"activationPolicy")) == 0 })
+    }
+    out
+}
+
+/// The NSRunningApplication of a process, or 0. It lives as long as the pool around the call.
+pub fn running_app(pid: i32) -> u64 needs { Mac } { Mac.send1(Mac.class(c"NSRunningApplication"), Mac.sel(c"runningApplicationWithProcessIdentifier:"), pid.to_i64().to_u64()) }
+
+/// The languages of the person, the first choice first.
+pub fn person_languages() -> Vec<str> needs { Mac, Shelf } {
+    let out: Vec<str> = []
+    let list = Shelf.languages()
+    if list == 0 { return out }
+    for i in 0..Mac.count(list).to_u64() { out.push(text_of(Mac.at(list, i.to_i64()))) }
+    Mac.release(list)
+    out
+}
+
+/// A name in the form in which names are compared: without case, accents apart from their letters as macOS stores
+/// file names, and one letter for the four forms of the Turkish i.
+pub fn fold(name: str) -> str needs { Mac, Shelf } {
+    let low = std.text.lower(name.trim())
+    if !std.bytes.of_str(low).any({ b => b >= 0x80 }) { return low }
+    let plain = cf(low)
+    let text = Shelf.copy(0, 0, plain)
+    Mac.release(plain)
+    Shelf.normal(text, 0)
+    defer { Mac.release(text) }
+    text_of(text).replace("i\u{307}", "i").replace("\u{131}", "i")
+}
+
+/// Whether a translation (`fr`, `pt_BR`) is in one of the languages of the person (`fr-FR`, `pt-BR`, `zh-Hans-CN`).
+pub fn is_liked(language: str, languages: Vec<str>) -> bool {
+    let code = std.text.lower(language.replace("_", "-"))
+    if code.is_empty() { return false }
+    let dash = code.find("-") ?? code.len()
+    let place = if dash < code.len() { code[dash + 1..code.len()].clone() } else { "" }
+    for one in languages {
+        let wanted = std.text.lower(one.replace("_", "-"))
+        if wanted == code || wanted.starts_with("$code-") { return true }
+        let parts = wanted.split("-")
+        if !place.is_empty() && !place.contains("-") && parts[0] == code[0..dash] && parts.find_index({ p => p == place }).is_some() { return true }
+    }
+    false
+}
+
+/// The answer to a name: one bundle, or the names that come close. `many` says that several apps fit equally well.
+pub struct Match { pub found: Option<u64> = .None, pub many: bool = false, pub close: Vec<str> = [] }
+
+/// Finds the app that a name means. An exact name comes before the start of one, and a name in a language of the person
+/// before the same in another. The rules follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+/// cua-driver-core/src/app_names.rs).
+pub fn match_name(query: str, all: Vec<Bundle>, languages: Vec<str>) -> Match needs { Mac, Shelf } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let out = Match {}
+    let wanted = query.trim()
+    if wanted.ends_with(".app") { wanted = wanted[0..wanted.len() - 4].clone() }
+    wanted = fold(wanted)
+    if wanted.is_empty() { return out }
+    let ranks: Vec<u64> = []
+    let top: u64 = 0
+    for one in all {
+        let best: u64 = 0
+        for name in one.names {
+            let text = fold(name.text)
+            let rank: u64 = if text == wanted { 4 } else if text.starts_with(wanted) { 2 } else if text.contains(wanted) { 1 } else { 0 }
+            if rank >= 2 && is_liked(name.language, languages) { rank += 1 }
+            if rank > best { best = rank }
+        }
+        ranks.push(best)
+        if best > top { top = best }
+    }
+    let ids: Vec<str> = []
+    let rank: u64 = 5
+    while rank > 0 {
+        for i in 0..all.len() {
+            if ranks[i] != rank { continue }
+            if out.close.len() < 5 && !out.close.contains(all[i].name) { out.close.push(all[i].name.clone()) }
+            // Two copies of one app are one app: the first of them counts.
+            if rank != top || rank < 2 || (!all[i].id.is_empty() && ids.contains(all[i].id)) { continue }
+            ids.push(all[i].id.clone())
+            if out.found.is_none() { out.found = .Some(i) } else { out.many = true }
+        }
+        rank -= 1
+    }
+    if out.many { out.found = .None }
+    out
+}

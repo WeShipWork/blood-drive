@@ -1,0 +1,177 @@
+namespace drive
+
+// What changed between two reads of a window. The form of the text, the pairing of rows and the reasons for a full read
+// follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/snapshot_diff.rs), so that an agent
+// that knows its diffs can read these.
+
+/// One line of a tree as `Walk.text` prints it, without the row number: that changes when a row above comes or goes.
+pub struct TreeRow { pub indent: u64, pub index: Option<u64>, pub text: str }
+
+pub fn TreeRow.of(line: str) -> TreeRow {
+    let indent: u64 = 0
+    while indent < line.len() && line.byte(indent) == ' ' { indent += 1 }
+    let rest = line[indent..line.len()].trim()
+    if rest.starts_with("- ") { rest = rest[2..rest.len()].clone() }
+    if rest.starts_with("[") {
+        let end = rest.find("] ") ?? return TreeRow { indent, index: .None, text: rest }
+        let n = std.num.parse_u64(rest[1..end]) ?? return TreeRow { indent, index: .None, text: rest }
+        return TreeRow { indent, index: .Some(n), text: rest[end + 2..rest.len()].clone() }
+    }
+    TreeRow { indent, index: .None, text: rest }
+}
+
+priv fn TreeRow.same(a: TreeRow, b: TreeRow) -> bool { a.indent == b.indent && a.text == b.text }
+
+/// What stays when the state of a control changes: its depth, its role and its id, or else its title.
+priv fn TreeRow.identity(r: TreeRow) -> str {
+    let role = r.text[0..r.text.find(" ") ?? r.text.len()].clone()
+    let from = r.text.find("[id=") ?? r.text.len()
+    let name = if from < r.text.len() {
+        let rest = r.text[from + 4..r.text.len()]
+        rest[0..std.num.min(rest.find(" ") ?? rest.len(), rest.find("]") ?? rest.len())].clone()
+    } else if r.text[role.len()..r.text.len()].starts_with(" \"") {
+        let rest = r.text[role.len() + 2..r.text.len()]
+        rest[0..rest.find("\"") ?? rest.len()].clone()
+    } else { "" }
+    "${r.indent}|$role|$name"
+}
+
+priv fn TreeRow.shown(r: TreeRow, mark: str) -> str {
+    let number = match r.index { .Some(n) => "[$n] ", .None => "" }
+    "$mark $number${r.text}"
+}
+
+/// The lines of `new` for things that `old` has not. A changed state is no new thing.
+pub fn tree_added(old: str, new: str) -> Vec<str> {
+    let left: std.Map<str, i64> = std.Map.new()
+    for line in old.lines() { let who = TreeRow.of(line).identity(); left.insert(who.clone(), (left.lookup(who) ?? 0) + 1) }
+    let out: Vec<str> = []
+    for line in new.lines() {
+        let who = TreeRow.of(line).identity()
+        let n = left.lookup(who) ?? 0
+        if n > 0 { left.insert(who, n - 1) } else { out.push(line.clone()) }
+    }
+    out
+}
+
+pub struct TreeChange {
+    pub added: u64 = 0
+    pub changed: u64 = 0
+    pub removed: u64 = 0
+    pub lines: Vec<str> = []
+    /// Row numbers of the new tree that are new or changed.
+    pub fresh: Vec<u64> = []
+    /// Runs of rows whose number moved, as `[4-9] -> [5-10]`.
+    pub moved: Vec<str> = []
+}
+
+pub fn TreeChange.is_empty(c: TreeChange) -> bool { c.added + c.changed + c.removed == 0 && c.moved.is_empty() }
+
+const CELLS: u64 = 6_000_000
+const RUNS: u64 = 20
+
+@derive(Copy, Eq)
+priv enum Edit { Keep, Drop, Add }
+
+/// The change from `old` to `new`, or nothing when both are too large to compare.
+pub fn tree_change(old: Vec<str>, new: Vec<str>) -> Option<TreeChange> {
+    let a = [TreeRow.of(l) for l in old]
+    let b = [TreeRow.of(l) for l in new]
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && a[head].same(b[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head && a[a.len() - 1 - tail].same(b[b.len() - 1 - tail]) { tail += 1 }
+    let n = a.len() - head - tail
+    let m = b.len() - head - tail
+    if (n + 1) * (m + 1) > CELLS { return .None }
+    // The length of the longest common part from each place to the end.
+    let best: Vec<u32> = std.Vec.filled((n + 1) * (m + 1), 0u32)
+    let wide = m + 1
+    for back in 0..n {
+        let i = n - 1 - back
+        for left in 0..m {
+            let j = m - 1 - left
+            best[i * wide + j] = if a[head + i].same(b[head + j]) { best[(i + 1) * wide + j + 1] + 1 } else { std.num.max(best[(i + 1) * wide + j], best[i * wide + j + 1]) }
+        }
+    }
+    let out = TreeChange {}
+    let runs = Runs {}
+    for k in 0..head { runs.step(a[k], b[k]) }
+    let i: u64 = 0
+    let j: u64 = 0
+    let gone: Vec<u64> = []
+    let come: Vec<u64> = []
+    while i < n || j < m {
+        let edit: Edit = if i < n && j < m && a[head + i].same(b[head + j]) { .Keep } else if j == m || (i < n && best[(i + 1) * wide + j] >= best[i * wide + j + 1]) { .Drop } else { .Add }
+        match edit {
+            .Keep => {
+                out.hunk(a, b, gone, come)
+                gone.clear()
+                come.clear()
+                runs.step(a[head + i], b[head + j])
+                i += 1
+                j += 1
+            }
+            .Drop => { gone.push(head + i); i += 1 }
+            .Add => { come.push(head + j); j += 1 }
+        }
+    }
+    out.hunk(a, b, gone, come)
+    for k in 0..tail { runs.step(a[a.len() - tail + k], b[b.len() - tail + k]) }
+    runs.cut()
+    out.moved = runs.done.clone()
+    .Some(out)
+}
+
+/// One place where rows went and came. A row that came and has the identity of one that went is that row, changed.
+priv fn TreeChange.hunk(mut c: TreeChange, a: Vec<TreeRow>, b: Vec<TreeRow>, gone: Vec<u64>, come: Vec<u64>) {
+    let taken: Vec<bool> = std.Vec.filled(come.len(), false)
+    let left: Vec<u64> = []
+    for g in gone {
+        let who = a[g].identity()
+        let pair: Option<u64> = .None
+        for k in 0..come.len() { if pair.is_none() && !taken[k] && b[come[k]].identity() == who { pair = .Some(k) } }
+        match pair { .Some(k) => taken[k] = true, .None => left.push(g) }
+    }
+    for g in left { c.removed += 1; c.lines.push(a[g].shown("-")) }
+    for k in 0..come.len() {
+        let row = b[come[k]].clone()
+        if taken[k] { c.changed += 1; c.lines.push(row.shown("~")) } else { c.added += 1; c.lines.push(row.shown("+")) }
+        if row.index is .Some(at) { c.fresh.push(at) }
+    }
+}
+
+/// Joins rows that moved by the same number into runs.
+priv struct Runs { from: u64 = 0, to: u64 = 0, len: u64 = 0, done: Vec<str> = [] }
+
+priv fn Runs.step(mut r: Runs, a: TreeRow, b: TreeRow) {
+    let .Some(old) = a.index else { return }
+    let .Some(new) = b.index else { return }
+    if old == new { r.cut(); return }
+    if r.len > 0 && old == r.from + r.len && new == r.to + r.len { r.len += 1; return }
+    r.cut()
+    r.from = old
+    r.to = new
+    r.len = 1
+}
+
+priv fn Runs.cut(mut r: Runs) {
+    if r.len == 1 { r.done.push("[${r.from}] -> [${r.to}]") }
+    if r.len > 1 { r.done.push("[${r.from}-${r.from + r.len - 1}] -> [${r.to}-${r.to + r.len - 1}]") }
+    r.len = 0
+}
+
+/// The text of a change. `focused` is the row that has the keyboard, which is what an agent asks for when nothing changed.
+pub fn TreeChange.text(c: TreeChange, since: str, now: str, focused: str) -> str {
+    if c.is_empty() {
+        let where = if focused.is_empty() { "" } else { "; focused element is $focused" }
+        return "no change since $since$where. Rows and indices are as before; use snapshot_id $now in element_tokens ($now:N)."
+    }
+    let out = "since $since: ${c.added} added, ${c.changed} changed, ${c.removed} removed. Use element_tokens $now:N for + and ~ rows and unchanged rows; - ids are from $since.\n"
+    for line in c.lines { out.push("$line\n") }
+    if !c.moved.is_empty() {
+        let shown = std.num.min(c.moved.len(), RUNS)
+        out.push("reindexed: ${std.text.join(c.moved.slice(0, shown), ", ")}${if shown < c.moved.len() { ", and ${c.moved.len() - shown} more runs" } else { "" }}\n")
+    }
+    out.trim()
+}

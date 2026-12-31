@@ -1,0 +1,2228 @@
+/// Port of tests/vm/recording.py: proves recording files/members beside Cua Driver, video
+/// finalization across all stop modes, redaction & privacy suppression (redact_values, password
+/// fields, concealed clipboard, late mark, background paste, person/manager paste), concurrent
+/// sessions & folder races, bad/full/moved/removed folders, frozen apps, Retina displays,
+/// performance overhead, and 5-minute idle timeout (`rests`).
+namespace vm_harness
+
+pub const REC_SECRET: str = "Zebra-Quartz-9471"
+pub const REC_LIKE_A_NAME: str = "Window-9471"
+pub const REC_FULL_BYTES: u64 = 1_000_000_000
+
+pub fn rec_all_check_names() -> Vec<str> {
+    [
+        "files",
+        "video_ends",
+        "normal_end",
+        "stop_in_a_call",
+        "stop_among_many",
+        "cancelled",
+        "secrets",
+        "shared",
+        "password",
+        "concealed",
+        "two_videos",
+        "late_mark",
+        "pastes_behind",
+        "person_pastes",
+        "manager_pastes",
+        "two_agents",
+        "stop_meanwhile",
+        "same_moment",
+        "folders",
+        "frozen",
+        "displays",
+        "speed",
+        "rests",
+    ]
+}
+
+pub fn rec_default_check_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for n in rec_all_check_names() {
+        if n != "rests" { out.push(n.clone()) }
+    }
+    out
+}
+
+pub fn rec_select_checks(args: Vec<str>) -> Result<Vec<str>, str> {
+    let all = rec_all_check_names()
+    if args.is_empty() { return .Ok(rec_default_check_names()) }
+    stage_known(args, all)?
+    .Ok(args.clone())
+}
+
+pub fn rec_uses_text_page(name: str) -> bool {
+    match name {
+        "secrets" | "shared" | "password" | "concealed" | "two_videos" | "late_mark" | "pastes_behind" | "person_pastes" | "manager_pastes" => true,
+        _ => false,
+    }
+}
+
+/// Only letters and digits, in lower case (matching `recording.py`'s `letters()`).
+pub fn rec_letters(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    for ch in text.chars() {
+        if std.text.is_alphanumeric(ch) {
+            let low = std.text.lower_char(ch)
+            let cp: u32 = low
+            if cp < 128 {
+                b.push_byte(cp.to_u8())
+            } else if cp < 2048 {
+                b.push_byte((192 | (cp >> 6)).to_u8())
+                b.push_byte((128 | (cp & 63)).to_u8())
+            } else if cp < 65536 {
+                b.push_byte((224 | (cp >> 12)).to_u8())
+                b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+                b.push_byte((128 | (cp & 63)).to_u8())
+            } else {
+                b.push_byte((240 | (cp >> 18)).to_u8())
+                b.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+                b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+                b.push_byte((128 | (cp & 63)).to_u8())
+            }
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Recursive JSON member path names (matching `recording.py`'s `members()`).
+pub fn rec_members(thing: std.json.Value, at: str) -> Set<str> {
+    let out = Set.new<str>()
+    match thing {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let _ = out.insert("$at$k")
+                for sub in rec_members(values[i], "$at$k.").items_view() {
+                    let _ = out.insert(sub.clone())
+                }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                for sub in rec_members(items[i], at).items_view() {
+                    let _ = out.insert(sub.clone())
+                }
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Sorts `times` and returns `(median, p95)` matching `recording.py`'s `ranks()`.
+pub fn rec_ranks(times: Vec<f64>) -> (f64, f64) {
+    if times.is_empty() { return (0.0, 0.0) }
+    let s = times.clone()
+    s.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    let mid = s.len() / 2
+    let p95_raw = (s.len().to_f64() * 0.95).to_u64()
+    let p95 = if p95_raw >= s.len() { s.len() - 1 } else { p95_raw }
+    (s[mid], s[p95])
+}
+
+pub fn rec_is_pink(c: Rgb) -> bool {
+    c.r > 235 && c.g > 190 && c.g < 240 && c.b > 190 && c.b < 240
+}
+
+pub fn rec_secret_parts(secret: str) -> Vec<str> {
+    let half = secret.len() / 2
+    let p1_end = if half + 1 <= secret.len() { half + 1 } else { secret.len() }
+    let p2_start = if half > 0 { half - 1 } else { 0 }
+    [secret.clone(), secret[0..p1_end].clone(), secret[p2_start..secret.len()].clone()]
+}
+
+priv fn rec_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn rec_contains_bytes_ci(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() { return true }
+    if hay.len() < needle.len() { return false }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if rec_ascii_lower_byte(hay[i + j]) != rec_ascii_lower_byte(needle[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+pub fn rec_scene_apps(name: str) -> Vec<std.json.Value> {
+    let page = if rec_uses_text_page(name) { "text" } else { "buttons" }
+    [
+        json_obj([
+            ("name", json_str("Donor")),
+            ("app", json_str("donor")),
+            ("at", json_list([json_i64(60), json_i64(80)])),
+            ("size", json_list([json_i64(560), json_i64(440)])),
+            ("page", json_str(page)),
+        ]),
+        json_obj([
+            ("name", json_str("Cover")),
+            ("app", json_str("cover")),
+            ("at", json_list([json_i64(700), json_i64(420)])),
+            ("size", json_list([json_i64(300), json_i64(260)])),
+        ]),
+    ]
+}
+
+// ============================================================================
+// Work context & runtime helpers
+// ============================================================================
+
+priv struct RecWork {
+    pub folder: str,
+    pub donor: std.json.Value,
+    pub cover: std.json.Value,
+    pub donor_width: f64,
+    pub seen_wins: Set<str>,
+    pub film_bin: str,
+    pub out_dir: str,
+}
+
+priv fn rec_merge(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(base)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+priv fn rec_call(mut a: Agent, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let res = a.call_timed(tool, args)?
+    .Ok(res.sc)
+}
+
+priv fn rec_start_rec(mut a: Agent, folder: str, extra: Vec<(str, std.json.Value)>) -> Result<str, str> needs { std.sys.Clock } {
+    let args = rec_merge(json_obj([("output_dir", json_str(folder))]), extra)
+    let got = rec_call(mut a, "start_recording", args)?
+    if !val_bool(got, "recording", false) {
+        return .Err("start_recording failed: ${json_dumps(got)}")
+    }
+    .Ok(folder.clone())
+}
+
+priv fn rec_at(scene: Scene, control: str) -> Vec<(str, std.json.Value)> needs { std.sys.Fs } {
+    let pt = scene.fill(json_obj([("x", json_str("$$Donor.$control.x")), ("y", json_str("$$Donor.$control.y"))]))
+    [("x", reach(pt, "x")), ("y", reach(pt, "y"))]
+}
+
+priv fn rec_token(w: RecWork, mut a: Agent, needle: str) -> Result<str, str> needs { std.sys.Clock } {
+    let sc = rec_call(mut a, "get_window_state", rec_merge(w.donor, [("include_screenshot", json_bool(false))]))?
+    token_in(sc, [needle.clone()])
+}
+
+priv fn rec_click(mut w: RecWork, mut a: Agent, tag: str, target: std.json.Value, x: i64, y: i64, extra: Vec<(str, std.json.Value)>) -> Result<(), str> needs { std.sys.Clock } {
+    let key = "$tag:${val_i64(target, "window_id", 0)}"
+    if !w.seen_wins.contains(key) {
+        let _ = rec_call(mut a, "get_window_state", target)?
+        let _ = w.seen_wins.insert(key)
+    }
+    let pairs: Vec<(str, std.json.Value)> = [("x", json_i64(x)), ("y", json_i64(y))]
+    for p in extra { pairs.push(p.clone()) }
+    let got = rec_call(mut a, "click", rec_merge(target, pairs))?
+    let eff = val_str(got, "effect")
+    if eff != "confirmed" && eff != "unverifiable" && eff != "suspected_noop" {
+        return .Err("click failed: ${json_dumps(got)}")
+    }
+    .Ok(())
+}
+
+priv fn rec_move(w: RecWork, mut a: Agent, x: i64, y: i64, extra: Vec<(str, std.json.Value)>) -> Result<(), str> needs { std.sys.Clock } {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("x", json_i64(x)), ("y", json_i64(y)),
+        ("width", json_i64(560)), ("height", json_i64(440)),
+    ]
+    for p in extra { pairs.push(p.clone()) }
+    let got = rec_call(mut a, "set_window_frame", rec_merge(w.donor, pairs))?
+    if val_str(got, "effect") != "confirmed" {
+        return .Err("move failed: ${json_dumps(got)}")
+    }
+    .Ok(())
+}
+
+priv fn rec_turns(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in (std.sys.Fs.list(folder) ?? []) {
+        if e.name.starts_with("turn-") { out.push(std.path.join(folder, e.name)) }
+    }
+    out.sort()
+    out
+}
+
+priv fn rec_shell(tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let .Ok(out) = run_capture(BLOOD_PROGRAM, ["call", tool.clone(), json_dumps_compact(args)], "", .None) else {
+        return json_empty_obj()
+    }
+    match parse_json_strict(out.stdout) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+}
+
+priv fn rec_order(words: Vec<str>) -> std.json.Value needs { std.sys.Process } {
+    let args: Vec<str> = ["recording"]
+    for w in words { args.push(w.clone()) }
+    let .Ok(out) = run_capture(BLOOD_PROGRAM, args, "", .None) else {
+        return json_empty_obj()
+    }
+    match parse_json_strict(out.stdout) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+}
+
+priv fn rec_rglob_files_rel(root: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    for e in (std.sys.Fs.list(dir) ?? []) {
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind is .Dir {
+            for sub in rec_rglob_files_rel(root, rel) { out.push(sub.clone()) }
+        } else {
+            out.push(rel)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn rec_file_names(folder: str) -> Set<str> needs { std.sys.Fs } {
+    let s = Set.new<str>()
+    for rel in rec_rglob_files_rel(folder, "") { let _ = s.insert(rel.clone()) }
+    s
+}
+
+priv fn rec_told_file(path: str) -> Result<std.json.Value, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => return .Err("read $p: ${kind.message()}"),
+        std.Malformed { .. } => return .Err("malformed utf8 in $path"),
+    }
+    parse_json_strict(text)
+}
+
+priv fn rec_bitmap_file(path: str) -> Result<Bitmap, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp = make_temp_dir("rec-bmp")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let plain = std.path.join(tmp, "plain.bmp")
+    let out = run_capture("sips", ["-s", "format", "bmp", path.clone(), "--out", plain.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) { return .Err("sips bmp failed: ${out.stderr}") }
+    let raw = std.sys.Fs.read(plain) catch {
+        std.sys.IoError { kind, path: p } => return .Err("read $p: ${kind.message()}"),
+    }
+    .Ok(Bitmap.from_bytes(move raw))
+}
+
+priv fn rec_film(film_bin: str, video_path: str, part: Vec<str>) -> Result<(std.json.Value, Vec<(f64, Bitmap)>), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp = make_temp_dir("rec-film")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let args: Vec<str> = ["video", video_path.clone(), tmp.clone()]
+    for p in part { args.push(p.clone()) }
+    let out = run_capture(film_bin, args, "", .None)?
+    if !(out.status is .Code { code: 0 }) { return .Err("film video failed: ${out.stderr}") }
+    let seen = parse_json_strict(out.stdout)?
+    let frames: Vec<(f64, Bitmap)> = []
+    if seen.get_view("frames") is .Some(fv) {
+        for f in list_items(fv.to_owned()) {
+            let at = val_f64(f, "at", 0.0)
+            let fpath = val_str(f, "file")
+            let raw = std.sys.Fs.read(fpath) catch {
+                std.sys.IoError { kind, path: p } => return .Err("read frame $p: ${kind.message()}"),
+            }
+            frames.push((at, Bitmap.from_bytes(move raw)))
+        }
+    }
+    .Ok((seen, frames))
+}
+
+priv fn rec_texts(film_bin: str, folder: str) -> Result<Map<str, Vec<str>>, str> needs { std.sys.Fs, std.sys.Process } {
+    let pics: Vec<str> = []
+    for rel in rec_rglob_files_rel(folder, "") {
+        if rel.ends_with(".png") { pics.push(std.path.join(folder, rel)) }
+    }
+    let out_m = Map.new<str, Vec<str>>()
+    if pics.is_empty() { return .Ok(out_m) }
+    let args: Vec<str> = ["text"]
+    for p in pics { args.push(p.clone()) }
+    let res = run_capture(film_bin, args, "", .None)?
+    if !(res.status is .Code { code: 0 }) { return .Err("film text failed: ${res.stderr}") }
+    let doc = parse_json_strict(res.stdout)?
+    let dm = obj_map(doc)
+    for k in dm.keys_view() {
+        if dm.get_view(k) is .Some(v) {
+            let lines: Vec<str> = []
+            for item in list_items(v.to_owned()) {
+                if item.as_str() is .Some(s) { lines.push(s) }
+            }
+            out_m.insert(k.clone(), lines)
+        }
+    }
+    .Ok(out_m)
+}
+
+priv fn rec_holds_secret(film_bin: str, folder: str, secret: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let parts = rec_secret_parts(secret)
+    let needles: Vec<Vec<u8>> = []
+    for one in parts {
+        needles.push(std.bytes.of_str(one))
+        needles.push(std.bytes.of_str(one.replace("-", "%2d")))
+    }
+    let bad: Vec<str> = []
+    for rel in rec_rglob_files_rel(folder, "") {
+        let full = std.path.join(folder, rel)
+        let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
+        for n in needles {
+            if rec_contains_bytes_ci(raw.view_of(), n.view_of()) {
+                bad.push(rel.clone())
+                break
+            }
+        }
+    }
+    let ocr = rec_texts(film_bin, folder)?
+    for k in ocr.keys_view() {
+        if ocr.lookup(k) is .Some(lines) {
+            let joined = rec_letters(std.text.join(lines, " "))
+            for one in parts {
+                if joined.contains(rec_letters(one)) {
+                    bad.push(k.clone())
+                    break
+                }
+            }
+        }
+    }
+    .Ok(bad)
+}
+
+priv fn rec_no_secret_in(film_bin: str, video: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (_, frames) = rec_film(film_bin, video, [])?
+    if frames.len() <= 3 { return .Err("the video has ${frames.len()} frames") }
+    let secret_l = rec_letters(REC_SECRET)
+    for item in frames {
+        let (at, picture) = item.clone()
+        let place = make_temp_dir("rec-ocr")?
+        let bmp_p = std.path.join(place, "frame.bmp")
+        let wr = write_bytes_file(bmp_p, picture.raw)
+        if wr is .Err(e) { let _ = try std.sys.Fs.remove_tree(place); return .Err(e) }
+        let out_r = run_capture(film_bin, ["text", bmp_p], "", .None)
+        let _ = try std.sys.Fs.remove_tree(place)
+        let out = out_r?
+        if !(out.status is .Code { code: 0 }) { return .Err("film text frame failed: ${out.stderr}") }
+        let l = rec_letters(out.stdout)
+        if !l.contains("fullname") || l.contains(secret_l) {
+            return .Err("at $at the video shows ${out.stdout}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn rec_shows(frames: Vec<(f64, Bitmap)>, scale: f64, x: i64, y: i64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let px = std.f64.round_ties_even((x + 100).to_f64() * scale).to_i64()
+    let py = std.f64.round_ties_even((y + 185).to_f64() * scale).to_i64()
+    for item in frames {
+        let (at, pic) = item.clone()
+        if rec_is_pink(pic.at(px, py)) { out.push(at) }
+    }
+    out
+}
+
+priv fn rec_keep(w: RecWork, folder: str, name: str) needs { std.sys.Fs, std.sys.Process } {
+    let dst = std.path.join(w.out_dir, name)
+    let _ = try std.sys.Fs.remove_tree(dst)
+    let _ = copy_tree(folder, dst)
+}
+
+priv fn rec_check_film(film_bin: str, name: str, session: std.json.Value, video: str, sharp: f64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (seen, frames) = rec_film(film_bin, video, [])?
+    let said = reach(session, "video")
+    let secs = val_f64(seen, "seconds", 0.0)
+    let dur_ms = val_f64(said, "duration_ms", 0.0)
+    let finalized = val_bool(said, "finalized", false)
+    out_println("  $name: $secs s, session.json says $dur_ms ms, finalized $finalized")
+    if !val_bool(seen, "playable", false) || val_i64(seen, "sound", -1) != 0 || val_f64(seen, "width", 0.0) != val_f64(said, "width", -1.0) || val_f64(seen, "height", 0.0) != val_f64(said, "height", -1.0) {
+        return .Err("$name video metadata mismatch: seen=${json_dumps(seen)} said=${json_dumps(said)}")
+    }
+    if abs_f64(secs - dur_ms / 1000.0) >= 1.2 {
+        return .Err("the length in session.json is wrong: $secs vs ${dur_ms / 1000.0}")
+    }
+    let scale = val_f64(said, "display_scale_factor", 1.0)
+    let early = rec_shows(frames, scale, 60, 80)
+    let late = rec_shows(frames, scale, 460, 80)
+    if early.is_empty() || late.is_empty() {
+        return .Err("the window moved in no frame: early=${early.len()}, late=${late.len()}")
+    }
+    let max_early = early[0]
+    for v in early { if v > max_early { max_early = v } }
+    let min_late = late[0]
+    for v in late { if v < min_late { min_late = v } }
+    if !(max_early < min_late) {
+        return .Err("early ($max_early) not before late ($min_late)")
+    }
+    let parent = std.path.parent(video) catch { NotFound => "" }
+    let ts = rec_turns(parent)
+    if ts.is_empty() { return .Err("no turns in $parent") }
+    let act = rec_told_file(std.path.join(ts[0], "action.json"))?
+    let moved = val_f64(act, "t_ms_from_session_start", 0.0) / 1000.0
+    if !(max_early - sharp <= moved && moved <= min_late + sharp) {
+        return .Err("the step says $moved s, the video [$max_early .. $min_late]")
+    }
+    if !(secs > moved + 0.8) {
+        return .Err("the end of the video is missing: $secs <= ${moved + 0.8}")
+    }
+    .Ok(())
+}
+
+priv fn rec_moving_setup(w: RecWork, mut a: Agent, folder: str, extra: Vec<(str, std.json.Value)>) -> Result<(), str> needs { std.sys.Clock } {
+    rec_move(w, mut a, 60, 80, [])?
+    let _ = rec_call(mut a, "bring_to_front", w.donor)?
+    let rec_extra: Vec<(str, std.json.Value)> = [("record_video", json_bool(true))]
+    for p in extra { rec_extra.push(p.clone()) }
+    let _ = rec_start_rec(mut a, folder, rec_extra)?
+    let st = rec_call(mut a, "get_recording_state", obj_from_map(rec_pairs_map(extra)))?
+    if !val_bool(st, "video_active", false) { return .Err("video not active: ${json_dumps(st)}") }
+    sleep_ms(1500)
+    rec_move(w, mut a, 460, 80, extra)?
+    sleep_ms(2500)
+    .Ok(())
+}
+
+priv fn rec_pairs_map(pairs: Vec<(str, std.json.Value)>) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    for p in pairs { m.insert(p.0.clone(), p.1.clone()) }
+    m
+}
+
+priv fn rec_has_png(dir: str) -> bool needs { std.sys.Fs } {
+    for e in (std.sys.Fs.list(dir) ?? []) {
+        if e.name.ends_with(".png") { return true }
+    }
+    false
+}
+
+priv fn rec_disk_create(folder: str, megabytes: u64) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let img = std.path.join(folder, "disk.sparseimage")
+    let place = std.path.join(folder, "disk")
+    std.sys.Fs.make_dir_all(place) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let o1 = run_capture("hdiutil", ["create", "-size", "${megabytes}m", "-fs", "APFS", "-volname", "Bags", "-type", "SPARSE", img.clone()], "", .None)?
+    if !(o1.status is .Code { code: 0 }) { return .Err("hdiutil create: ${o1.stderr}") }
+    let o2 = run_capture("hdiutil", ["attach", img, "-mountpoint", place.clone(), "-nobrowse", "-owners", "on"], "", .None)?
+    if !(o2.status is .Code { code: 0 }) { return .Err("hdiutil attach: ${o2.stderr}") }
+    .Ok(place)
+}
+
+priv fn rec_spawn_display(args: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let bin = compile_guest_helper("display.m", ["clang", "-fobjc-arc", "-framework", "AppKit"])?
+    let cmd = std.sys.command(bin)
+    cmd.args = args.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn display ($path): ${kind.message()}"),
+    }
+    let buf = std.bytes.Bytes.new()
+    let deadline = now_ns() + 15_000_000_000
+    let ok = false
+    while now_ns() < deadline {
+        let n = child.read_stdout_within(mut buf, 200_000_000) catch { std.sys.IoError { .. } => 0 }
+        if n > 0 {
+            let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+            if txt.contains("\n") { ok = txt.contains("display"); break }
+        }
+    }
+    if !ok {
+        child.abort()
+        return .Err("the second display did not come")
+    }
+    .Ok(move child)
+}
+
+priv fn rec_longest_rest(film_bin: str, folder: str, end_wall: f64) -> Result<f64, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sess = rec_told_file(std.path.join(folder, "session.json"))?
+    let at = end_wall - val_f64(sess, "started_at_unix_ms", 0.0) / 1000.0
+    let (_, frames) = rec_film(film_bin, std.path.join(folder, "recording.mp4"), ["${at - 2.0}", "${at + 2.0}"])?
+    let places: Vec<(f64, Option<f64>)> = []
+    for item in frames {
+        let (when, pic) = item.clone()
+        let sum_x: i64 = 0
+        let cnt: i64 = 0
+        let y: i64 = 592
+        while y < 668 {
+            let x: i64 = 60
+            while x < 680 {
+                if apart(pic.at(x, y), BLOOD_RGB) < 60 {
+                    sum_x += x
+                    cnt += 1
+                }
+                x += 1
+            }
+            y += 4
+        }
+        if cnt > 0 {
+            places.push((when, .Some(sum_x.to_f64() / cnt.to_f64())))
+        } else {
+            places.push((when, .None))
+        }
+    }
+    if places.len() <= 30 { return .Err("too few frames: ${places.len()}") }
+    for p in places { if p.1.is_none() { return .Err("cursor missing in frame at ${p.0}") } }
+    let longest: f64 = 0.0
+    let since_t = places[0].0
+    let since_x = places[0].1 ?? 0.0
+    for p in places {
+        let wx = p.1 ?? 0.0
+        if abs_f64(wx - since_x) >= 1.0 {
+            since_t = p.0
+            since_x = wx
+        }
+        let d = p.0 - since_t
+        if d > longest { longest = d }
+    }
+    .Ok(longest)
+}
+
+// ============================================================================
+// Worker functions for concurrent recording checks
+// ============================================================================
+
+priv fn rec_many_worker(
+    folder: str,
+    donor: std.json.Value,
+    start_x: i64,
+    env: Vec<str>,
+    move ready_tx: std.sync.Sink<bool>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { std.sync.Sink.release(move ready_tx) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(_) => { let _ = ready_tx.send(false); return }
+    }
+    let started = match rec_start_rec(mut a, folder, [("record_video", json_bool(true))]) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let _ = ready_tx.send(started)
+    if !started { let _ = a.close(); return }
+    let x = start_x
+    loop {
+        let r = a.call_timed("set_window_frame", rec_merge(donor, [
+            ("x", json_i64(x)), ("y", json_i64(80)), ("width", json_i64(560)), ("height", json_i64(440)),
+        ]))
+        if r is .Err(_) { break }
+        x = 130 - x
+    }
+    a.kill()
+}
+
+priv fn rec_two_videos_worker(
+    folder: str,
+    env: Vec<str>,
+    move ready_tx: std.sync.Sink<bool>,
+    stop_ch: std.sync.Channel<bool>,
+    move res_sh: Shared<Mutex<Result<(str, str), str>>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        Shared.release_mutex(move res_sh)
+    }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => { let _ = ready_tx.send(false); Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) }); return }
+    }
+    let ok = match rec_start_rec(mut a, folder, [("record_video", json_bool(true))]) {
+        .Ok(_) => match rec_call(mut a, "get_recording_state", json_empty_obj()) {
+            .Ok(st) => val_bool(st, "video_active", false),
+            .Err(_) => false,
+        },
+        .Err(_) => false,
+    }
+    let _ = ready_tx.send(ok)
+    let _ = stop_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+    let _ = rec_call(mut a, "stop_recording", json_empty_obj())
+    let last_err = match rec_call(mut a, "get_recording_state", json_empty_obj()) {
+        .Ok(st) => val_str(st, "last_error"),
+        .Err(e) => e,
+    }
+    let _ = a.close()
+    let sess_err = match rec_told_file(std.path.join(folder, "session.json")) {
+        .Ok(s) => val_str(reach(s, "video"), "error"),
+        .Err(e) => e,
+    }
+    Shared.with_mutex(res_sh, { mut r => r = .Ok((last_err, sess_err)) })
+}
+
+priv fn rec_delayed_clipboard_worker(clip_script: str, delay_ms: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    sleep_ms(delay_ms)
+    let _ = world_clipboard_at(clip_script, .Some(json_obj([
+        ("text", json_str(REC_SECRET)),
+        ("types", json_list([json_str("org.nspasteboard.ConcealedType")])),
+    ])))
+}
+
+priv fn rec_shell_start_worker(folder: str) needs { std.sys.Process } {
+    let _ = rec_shell("start_recording", json_obj([
+        ("output_dir", json_str(folder)),
+        ("record_video", json_bool(true)),
+    ]))
+}
+
+priv fn rec_click_once_worker(donor: std.json.Value, env: Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+    let .Ok(a) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    let _ = a.call_timed("get_window_state", donor)
+    let _ = a.call_timed("click", rec_merge(donor, [("x", json_i64(100)), ("y", json_i64(100))]))
+    let _ = a.close()
+}
+
+priv fn rec_same_moment_worker(
+    idx: u64,
+    dir_ch: std.sync.Channel<str>,
+    go_ch: std.sync.Channel<bool>,
+    move ready_tx: std.sync.Sink<bool>,
+    move out_tx: std.sync.Sink<(u64, str)>,
+    env: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        std.sync.Sink.release(move out_tx)
+    }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(_) => return,
+    }
+    loop {
+        let dir = dir_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let _ = ready_tx.send(true)
+        let _ = go_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let got = match rec_call(mut a, "start_recording", json_obj([("output_dir", json_str(dir))])) {
+            .Ok(v) => v,
+            .Err(_) => json_empty_obj(),
+        }
+        let label = if val_bool(got, "recording", false) {
+            "True"
+        } else {
+            val_str(got, "code")
+        }
+        let _ = out_tx.send((idx, label))
+        let _ = rec_call(mut a, "stop_recording", json_empty_obj())
+    }
+    let _ = a.close()
+}
+
+priv fn rec_two_agents_b_worker(
+    folder: str,
+    cover: std.json.Value,
+    env: Vec<str>,
+    move ready_tx: std.sync.Sink<bool>,
+    move res_sh: Shared<Mutex<Result<(), str>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        Shared.release_mutex(move res_sh)
+    }
+    let b = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => { let _ = ready_tx.send(false); Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) }); return }
+    }
+    if rec_start_rec(mut b, folder, [("record_video", json_bool(true))]) is .Err(e) {
+        let _ = ready_tx.send(false)
+        let _ = b.close()
+        Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) })
+        return
+    }
+    let _ = ready_tx.send(true)
+    let _ = rec_call(mut b, "get_window_state", cover)
+    for i in 0..9 {
+        match rec_call(mut b, "click", rec_merge(cover, [("x", json_i64(100)), ("y", json_i64(100 + i.to_i64()))])) {
+            .Ok(got) => {
+                let eff = val_str(got, "effect")
+                if eff != "confirmed" && eff != "unverifiable" && eff != "suspected_noop" {
+                    let _ = b.close()
+                    Shared.with_mutex(res_sh, { mut r => r = .Err("b click $i failed: ${json_dumps(got)}") })
+                    return
+                }
+            }
+            .Err(e) => { let _ = b.close(); Shared.with_mutex(res_sh, { mut r => r = .Err(e.clone()) }); return }
+        }
+    }
+    let _ = rec_call(mut b, "stop_recording", json_empty_obj())
+    let st = match rec_call(mut b, "get_recording_state", json_empty_obj()) {
+        .Ok(v) => v,
+        .Err(_) => json_empty_obj(),
+    }
+    let _ = b.close()
+    if val_bool(st, "recording", true) {
+        Shared.with_mutex(res_sh, { mut r => r = .Err("b still recording after stop") })
+    } else {
+        Shared.with_mutex(res_sh, { mut r => r = .Ok(()) })
+    }
+}
+
+priv fn rec_speed_busy_worker(
+    donor: std.json.Value,
+    rec_folder: Option<str>,
+    rec_video: bool,
+    env: Vec<str>,
+    move ready_tx: std.sync.Sink<bool>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move times_sh: Shared<Mutex<Vec<f64>>>,
+    move err_sh: Shared<Mutex<Option<str>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        Shared.release_atomic(move stop_flag)
+        Shared.release_mutex(move times_sh)
+        Shared.release_mutex(move err_sh)
+    }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => {
+            let _ = ready_tx.send(false)
+            Shared.with_mutex(err_sh, { mut er => er = .Some(e.clone()) })
+            return
+        }
+    }
+    if rec_folder is .Some(folder) {
+        if rec_start_rec(mut a, folder, [("record_video", json_bool(rec_video))]) is .Err(e) {
+            let _ = ready_tx.send(false)
+            let _ = a.close()
+            Shared.with_mutex(err_sh, { mut er => er = .Some(e.clone()) })
+            return
+        }
+    }
+    let _ = ready_tx.send(true)
+    let step_i: u64 = 0
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        let began = now_secs()
+        let r = rec_call(mut a, "set_window_frame", rec_merge(donor, [
+            ("x", json_i64(60)), ("y", json_i64(80 + (step_i % 2).to_i64())),
+            ("width", json_i64(560)), ("height", json_i64(440)),
+        ]))
+        let ms = (now_secs() - began) * 1000.0
+        match r {
+            .Ok(got) => {
+                if val_str(got, "effect") != "confirmed" {
+                    Shared.with_mutex(err_sh, { mut er => er = .Some("busy move failed: ${json_dumps(got)}") })
+                    break
+                }
+                Shared.with_mutex(times_sh, { mut v => v.push(ms) })
+            }
+            .Err(e) => { Shared.with_mutex(err_sh, { mut er => er = .Some(e.clone()) }); break }
+        }
+        step_i += 1
+    }
+    if rec_folder.is_some() { let _ = rec_call(mut a, "stop_recording", json_empty_obj()) }
+    let _ = a.close()
+}
+
+// ============================================================================
+// Paste-alone helper (used by person_pastes and manager_pastes)
+// ============================================================================
+
+priv fn rec_paste_alone(mut w: RecWork, mut scene: Scene, mut a: Agent, rest_secs: f64) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))?
+    let _ = rec_call(mut a, "bring_to_front", w.donor)?
+    let folder = rec_start_rec(mut a, std.path.join(w.folder, "person"), [("record_video", json_bool(true))])?
+    let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?))]))?
+    let field = rec_token(w, mut a, "(Search donors)")?
+    sleep_ms(1000)
+    let _ = world_clipboard(.Some(json_obj([("text", json_str("another plain text"))])))?
+    sleep_ms(1000)
+    if !val_bool(rec_call(mut a, "get_recording_state", json_empty_obj())?, "video_active", false) {
+        return .Err("a plain copy ended the video")
+    }
+    {
+        let person = connect_cua_tools()?
+        defer {
+            let _ = person.close()
+            cua_driver().stop()
+        }
+        wait_bool("permissions", 30.0) {
+            match rec_call(mut person, "list_windows", json_empty_obj()) {
+                .Ok(v) => v.get_view("windows").is_some(),
+                .Err(_) => false,
+            }
+        }?
+        let _ = world_clipboard(.Some(json_obj([
+            ("text", json_str(REC_SECRET)),
+            ("types", json_list([json_str("org.nspasteboard.ConcealedType")])),
+        ])))?
+        let _ = rec_call(mut person, "invoke_menu", rec_merge(w.donor, [("path", json_list([json_str("Edit"), json_str("Paste")]))]))?
+        wait_bool("paste", 5.0) {
+            let vals: Vec<std.json.Value> = []
+            for l in scene.lines() { vals.push(reach(l, "value")) }
+            json_dumps_utf8(json_list(vals)).contains(REC_SECRET)
+        }?
+        sleep_secs(rest_secs)
+        let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))?
+        sleep_ms(500)
+    }
+    let st = rec_call(mut a, "get_recording_state", json_empty_obj())?
+    if !val_bool(st, "recording", false) || val_bool(st, "video_active", true) || !val_str(st, "last_error").contains("clipboard") {
+        return .Err("paste_alone state mismatch: ${json_dumps(st)}")
+    }
+    let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(field))]))?
+    rec_click(mut w, mut a, "a", w.cover, 100, 100, [])?
+    let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+    rec_keep(w, folder, "person")
+    let leaked = rec_holds_secret(w.film_bin, folder, REC_SECRET)?
+    if !leaked.is_empty() { return .Err("secret leaked: ${std.text.join(leaked, ", ")}") }
+    let ts = rec_turns(folder)
+    if ts.len() < 3 || rec_has_png(ts[1]) || !(std.sys.Fs.exists(std.path.join(ts[2], "after.png")) ?? false) {
+        return .Err("unexpected turn pngs in paste_alone")
+    }
+    rec_no_secret_in(w.film_bin, std.path.join(folder, "recording.mp4"))?
+    let late1 = rec_start_rec(mut a, std.path.join(w.folder, "again"), [("record_video", json_bool(true))])?
+    let st1 = rec_call(mut a, "get_recording_state", json_empty_obj())?
+    if val_bool(st1, "video_active", true) || !val_str(st1, "last_error").contains("Donor") || (std.sys.Fs.exists(std.path.join(late1, "recording.mp4")) ?? false) {
+        return .Err("late Donor check failed: ${json_dumps(st1)}")
+    }
+    scene.end_app("Donor")?
+    let _ = world_clipboard(.Some(json_obj([
+        ("text", json_str(REC_SECRET)),
+        ("types", json_list([json_str("org.nspasteboard.ConcealedType")])),
+    ])))?
+    let late2 = rec_start_rec(mut a, std.path.join(w.folder, "late"), [("record_video", json_bool(true))])?
+    let st2 = rec_call(mut a, "get_recording_state", json_empty_obj())?
+    if val_bool(st2, "video_active", true) || !val_str(st2, "last_error").contains("clipboard") || (std.sys.Fs.exists(std.path.join(late2, "recording.mp4")) ?? false) {
+        return .Err("late clipboard check failed: ${json_dumps(st2)}")
+    }
+    let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))?
+    .Ok(())
+}
+
+priv fn rec_displays_step1(mut w: RecWork, mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let d1 = rec_spawn_display(["1280", "800", "2"])?
+    defer {
+        d1.close_stdin()
+        let _ = try d1.wait()
+    }
+    scene.rest()?
+    rec_move(w, mut a, 1024 + 80, 60, [])?
+    let f1 = rec_start_rec(mut a, std.path.join(w.folder, "right"), [("record_video", json_bool(true))])?
+    let d_pt = scene.fill(json_obj([("x", json_str("$$Donor.donate.x")), ("y", json_str("$$Donor.donate.y"))]))
+    let dx = (val_i64(d_pt, "x", 0) * 2)
+    let dy = (val_i64(d_pt, "y", 0) * 2)
+    rec_click(mut w, mut a, "a", w.donor, dx, dy, [])?
+    sleep_ms(1000)
+    let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+    let first = rec_turns(f1)[0].clone()
+    let pic = rec_bitmap_file(std.path.join(first, "before.png"))?
+    let pt = reach(rec_told_file(std.path.join(first, "action.json"))?, "click_point")
+    if pic.width != 1120 || pic.height != 880 { return .Err("retina window size (${pic.width},${pic.height}) != (1120,880)") }
+    if abs_f64(val_f64(pt, "x", -999.0) - dx.to_f64()) > 2.0 || abs_f64(val_f64(pt, "y", -999.0) - dy.to_f64()) > 2.0 {
+        return .Err("retina click_point mismatch")
+    }
+    let (v1, _) = rec_film(w.film_bin, std.path.join(f1, "recording.mp4"), [])?
+    if val_f64(v1, "width", 0.0) != 1024.0 || val_f64(v1, "height", 0.0) != 768.0 {
+        return .Err("main display video size mismatch: ${json_dumps(v1)}")
+    }
+    .Ok(())
+}
+
+priv fn rec_folders_small_disk(mut a: Agent, sp: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer { let _ = run_quiet("hdiutil", ["detach", sp.clone(), "-force"]) }
+    let cs = rec_refused_code(mut a, std.path.join(sp, "tape"), [])?
+    if cs != "disk_full" || (std.sys.Fs.exists(std.path.join(sp, "tape")) ?? false) {
+        return .Err("small disk got $cs")
+    }
+    .Ok(())
+}
+
+priv fn rec_folders_big_disk(mut w: RecWork, mut a: Agent, bp: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    defer { let _ = run_quiet("hdiutil", ["detach", bp.clone(), "-force"]) }
+    let bf = rec_start_rec(mut a, std.path.join(bp, "tape"), [("record_video", json_bool(true))])?
+    rec_click(mut w, mut a, "a", w.donor, 100, 100, [])?
+    let free = inst_df_avail_bytes(bp)?
+    let fill_n = if free + 100_000_000 > REC_FULL_BYTES { free + 100_000_000 - REC_FULL_BYTES } else { 0 }
+    let mk = run_capture("mkfile", ["$fill_n", std.path.join(bp, "bags")], "", .None)?
+    if !(mk.status is .Code { code: 0 }) { return .Err("mkfile failed: ${mk.stderr}") }
+    wait_bool("end of the recording", 10.0) {
+        match rec_call(mut a, "get_recording_state", json_empty_obj()) {
+            .Ok(s) => !val_bool(s, "recording", true),
+            .Err(_) => false,
+        }
+    }?
+    let st_full = rec_call(mut a, "get_recording_state", json_empty_obj())?
+    if !val_str(st_full, "last_error").contains("disk is almost full") {
+        return .Err("disk full error missing: ${json_dumps(st_full)}")
+    }
+    rec_click(mut w, mut a, "a", w.donor, 100, 100, [])?
+    let (v, _) = rec_film(w.film_bin, std.path.join(bf, "recording.mp4"), [])?
+    let sess = rec_told_file(std.path.join(bf, "session.json"))?
+    if rec_turns(bf).len() != 1 || !(val_f64(v, "seconds", 0.0) > 0.5) || !val_bool(reach(sess, "video"), "finalized", false) {
+        return .Err("big disk post-stop check failed")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// All 23 recording checks
+// ============================================================================
+
+priv fn rec_run_one(name: str, mut w: RecWork, mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    let env = env_with(driver_extra_env())
+    match name {
+        "files" => {
+            let ours = std.path.join(w.folder, "Blood")
+            let theirs = std.path.join(w.folder, "Cua")
+            let drivers: Vec<(Driver, str)> = [(blood_driver(), ours.clone()), (cua_driver(), theirs.clone())]
+            for item in drivers {
+                let (drv, dest) = item.clone()
+                let ag = connect_case_agent(drv, true)?
+                let _ = wait_bool("permissions", 30.0) {
+                    match rec_call(mut ag, "list_windows", json_empty_obj()) {
+                        .Ok(v) => v.get_view("windows").is_some(),
+                        .Err(_) => false,
+                    }
+                }
+                let _ = match rec_start_rec(mut ag, dest, [("state_timeout_ms", json_i64(5000))]) { .Ok(s) => s, .Err(e) => { let _ = ag.close(); return .Err(e) } }
+                let _ = rec_call(mut ag, "get_window_state", w.donor)
+                let _ = rec_call(mut ag, "click", rec_merge(w.donor, rec_at(scene, "donate")))
+                let pin_tok = match rec_token(w, mut ag, "\"Pin\"") { .Ok(t) => t, .Err(e) => { let _ = ag.close(); return .Err(e) } }
+                let _ = rec_call(mut ag, "click", json_obj([("element_token", json_str(pin_tok))]))
+                if rec_move(w, mut ag, 90, 80, []) is .Err(e) { let _ = ag.close(); return .Err(e) }
+                if rec_move(w, mut ag, 60, 80, []) is .Err(e) { let _ = ag.close(); return .Err(e) }
+                let _ = rec_call(mut ag, "click", json_obj([("element_token", json_str("s00000000:1"))]))
+                let _ = rec_call(mut ag, "stop_recording", json_empty_obj())
+                let _ = ag.close()
+            }
+            cua_driver().stop()
+            rec_keep(w, ours, "files")
+            rec_keep(w, theirs, "files-cua")
+            let n_ours = rec_file_names(ours)
+            let n_theirs = rec_file_names(theirs)
+            let only_theirs: Vec<str> = []
+            let only_ours: Vec<str> = []
+            for f in n_theirs.items_view() { if !n_ours.contains(f) { only_theirs.push(f.clone()) } }
+            for f in n_ours.items_view() { if !n_theirs.contains(f) { only_ours.push(f.clone()) } }
+            only_theirs.sort()
+            only_ours.sort()
+            out_println("  files that only Cua Driver has: [${std.text.join(only_theirs, ", ")}] and only Blood Drive: [${std.text.join(only_ours, ", ")}]")
+            if !only_theirs.is_empty() { return .Err("missing files from Cua: ${std.text.join(only_theirs, ", ")}") }
+            let common_files: Vec<str> = []
+            for f in n_ours.items_view() { if n_theirs.contains(f) { common_files.push(f.clone()) } }
+            common_files.sort()
+            for fname in common_files {
+                if fname.ends_with(".json") {
+                    let mo = rec_members(rec_told_file(std.path.join(ours, fname))?, "")
+                    let mt = rec_members(rec_told_file(std.path.join(theirs, fname))?, "")
+                    let missing: Vec<str> = []
+                    let top_missing: Vec<str> = []
+                    for m in mt.items_view() {
+                        if !mo.contains(m) {
+                            missing.push(m.clone())
+                            if !m.contains(".") { top_missing.push(m.clone()) }
+                        }
+                    }
+                    missing.sort()
+                    if !missing.is_empty() {
+                        out_println("  $fname: only Cua Driver has [${std.text.join(missing, ", ")}]")
+                    }
+                    if !top_missing.is_empty() { return .Err("$fname lacks top-level: ${std.text.join(top_missing, ", ")}") }
+                }
+            }
+            let ts = rec_turns(ours)
+            let first = ts[0].clone()
+            let action = rec_told_file(std.path.join(first, "action.json"))?
+            let before = rec_bitmap_file(std.path.join(first, "before.png"))?
+            let click_bmp = rec_bitmap_file(std.path.join(first, "click.png"))?
+            let after = rec_bitmap_file(std.path.join(first, "after.png"))?
+            let scale = before.width.to_f64() / w.donor_width
+            if val_str(action, "tool") != "click" || val_i64(reach(action, "arguments"), "window_id", -1) != val_i64(w.donor, "window_id", -2) {
+                return .Err("first action mismatch: ${json_dumps(action)}")
+            }
+            let point = reach(action, "click_point")
+            let place = scene.fill(json_obj([("x", json_str("$$Donor.donate.x")), ("y", json_str("$$Donor.donate.y"))]))
+            let px = val_f64(point, "x", -999.0)
+            let py = val_f64(point, "y", -999.0)
+            if abs_f64(px - val_f64(place, "x", 0.0) * scale) > 2.0 || abs_f64(py - val_f64(place, "y", 0.0) * scale) > 2.0 {
+                return .Err("click_point mismatch: ($px, $py)")
+            }
+            let rx = std.f64.round_ties_even(px).to_i64()
+            let ry = std.f64.round_ties_even(py).to_i64()
+            let diff_px: u64 = 0
+            let dx: i64 = -20
+            while dx <= 20 {
+                let dy: i64 = -20
+                while dy <= 20 {
+                    if before.at(rx + dx, ry + dy) != click_bmp.at(rx + dx, ry + dy) { diff_px += 1 }
+                    dy += 1
+                }
+                dx += 1
+            }
+            if diff_px <= 100 { return .Err("click.png has no mark (diff=$diff_px)") }
+            if before.width != after.width || before.height != after.height || before.raw == after.raw {
+                return .Err("nothing changed between the pictures")
+            }
+            let bs = rec_told_file(std.path.join(first, "before_state.json"))?
+            if !val_str(bs, "tree_markdown").contains("\"Donate\"") { return .Err("Donate missing from before_state") }
+            let st_b = val_str(rec_told_file(std.path.join(ts[1], "before_state.json"))?, "tree_markdown")
+            let st_a = val_str(rec_told_file(std.path.join(ts[1], "after_state.json"))?, "tree_markdown")
+            if st_b == st_a { return .Err("the tick does not show in the controls") }
+            let refused_dir = ts[ts.len() - 1].clone()
+            let ref_act = rec_told_file(std.path.join(refused_dir, "action.json"))?
+            let ref_ev = read_text_or(std.path.join(refused_dir, "evidence.json"), "")
+            if !val_bool(ref_act, "result_error", false) || !ref_ev.contains("action_refused") {
+                return .Err("refused turn mismatch")
+            }
+            let clines = splitlines(read_text_or(std.path.join(ours, "cursor.jsonl"), "").trim())
+            let sess = rec_told_file(std.path.join(ours, "session.json"))?
+            if clines.len() <= 10 || val_i64(reach(sess, "cursor"), "sample_count", -1) != clines.len().to_i64() {
+                return .Err("cursor sample_count mismatch: ${clines.len()}")
+            }
+            let st_dir = std.sys.Fs.stat(ours) catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+            if (st_dir.mode & 511) != 448 { return .Err("ours mode != 0o700: ${st_dir.mode & 511}") }
+            .Ok(())
+        }
+        "video_ends" => {
+            let other = connect_tools()?
+            defer { let _ = other.close() }
+            let f1 = std.path.join(w.folder, "stop")
+            rec_moving_setup(w, mut a, f1, [])?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            rec_keep(w, f1, "video")
+            rec_check_film(w.film_bin, "stop_recording", rec_told_file(std.path.join(f1, "session.json"))?, std.path.join(f1, "recording.mp4"), 0.6)?
+
+            let f2 = std.path.join(w.folder, "session")
+            rec_moving_setup(w, mut a, f2, [("session", json_str("reel"))])?
+            let _ = rec_call(mut a, "end_session", json_obj([("session", json_str("reel"))]))?
+            rec_check_film(w.film_bin, "end_session", rec_told_file(std.path.join(f2, "session.json"))?, std.path.join(f2, "recording.mp4"), 0.6)?
+
+            let f3 = std.path.join(w.folder, "lost")
+            {
+                let gone = connect_tools()?
+                defer { gone.kill() }
+                rec_moving_setup(w, mut gone, f3, [])?
+                let gpid = gone.pid().to_i32()
+                let _ = vm_kill(gpid, SIGKILL)
+            }
+            wait_bool("end of the video", 10.0) {
+                match rec_told_file(std.path.join(f3, "session.json")) {
+                    .Ok(s) => val_bool(reach(s, "video"), "finalized", false),
+                    .Err(_) => false,
+                }
+            }?
+            rec_check_film(w.film_bin, "lost connection", rec_told_file(std.path.join(f3, "session.json"))?, std.path.join(f3, "recording.mp4"), 0.6)?
+            if val_bool(rec_call(mut other, "get_recording_state", json_empty_obj())?, "recording", true) {
+                return .Err("other sees recording=true")
+            }
+
+            let f4 = std.path.join(w.folder, "killed")
+            {
+                let last = connect_tools()?
+                defer { last.kill() }
+                rec_moving_setup(w, mut last, f4, [])?
+                let _ = run_quiet("pkill", ["-9", "-x", "blood-drive"])
+                sleep_ms(1000)
+            }
+            let s4 = rec_told_file(std.path.join(f4, "session.json"))?
+            rec_check_film(w.film_bin, "app ended at once", s4, std.path.join(f4, "recording.mp4"), 0.6)?
+            if val_bool(reach(s4, "video"), "finalized", true) { return .Err("expected finalized=false after kill") }
+
+            let again = connect_tools()?
+            defer { let _ = again.close() }
+            if val_bool(rec_call(mut again, "get_recording_state", json_empty_obj())?, "recording", true) {
+                return .Err("again sees recording=true")
+            }
+            let _ = rec_start_rec(mut again, std.path.join(w.folder, "next"), [])?
+            if val_bool(rec_call(mut again, "stop_recording", json_empty_obj())?, "recording", true) {
+                return .Err("stop_recording did not return recording=false")
+            }
+            .Ok(())
+        }
+        "normal_end" => {
+            let folder = std.path.join(w.folder, "quit")
+            rec_moving_setup(w, mut a, folder, [])?
+            let out = run_capture(BLOOD_PROGRAM, ["stop"], "", .None)?
+            if !(out.status is .Code { code: 0 }) { return .Err("blood-drive stop failed: ${out.stderr}") }
+            let sess = rec_told_file(std.path.join(folder, "session.json"))?
+            rec_check_film(w.film_bin, "blood-drive stop", sess, std.path.join(folder, "recording.mp4"), 0.6)?
+            if !val_bool(reach(sess, "video"), "finalized", false) { return .Err("expected finalized=true") }
+            .Ok(())
+        }
+        "stop_in_a_call" => {
+            let click_args = rec_merge(w.donor, [("x", json_i64(100)), ("y", json_i64(100))])
+            let drag_args = rec_merge(w.donor, [
+                ("from_x", json_i64(100)), ("from_y", json_i64(100)),
+                ("to_x", json_i64(300)), ("to_y", json_i64(300)),
+                ("duration_ms", json_i64(3000)),
+            ])
+            let cases: Vec<(str, std.json.Value, f64)> = [
+                ("click", click_args.clone(), 0.0),
+                ("click", click_args.clone(), 0.01),
+                ("click", click_args.clone(), 0.02),
+                ("click", click_args, 0.2),
+                ("drag", drag_args.clone(), 0.5),
+                ("drag", drag_args, 1.5),
+            ]
+            for num in 0..cases.len() {
+                let (tool, args, wait) = cases[num].clone()
+                let folder = std.path.join(w.folder, "busy-$num")
+                let took: f64 = 0.0
+                let said = ""
+                {
+                    let ag = connect_tools()?
+                    defer { ag.kill() }
+                    let _ = rec_call(mut ag, "get_window_state", w.donor)?
+                    let _ = rec_start_rec(mut ag, folder, [("record_video", json_bool(true))])?
+                    sleep_ms(600)
+                    let _ = ag.start(tool, args)?
+                    sleep_secs(wait)
+                    let began = now_secs()
+                    said = run_capture(BLOOD_PROGRAM, ["stop"], "", .None)?.stdout.trim()
+                    took = now_secs() - began
+                }
+                let sess = rec_told_file(std.path.join(folder, "session.json"))?
+                let fin = val_bool(reach(sess, "video"), "finalized", false)
+                out_println("  a stop $wait s after the start of a $tool: $took s, ${rec_turns(folder).len()} action, finalized $fin, '$said'")
+                if said != "Blood Drive stopped." || !fin { return .Err("stop_in_a_call $num failed: '$said', fin=$fin") }
+            }
+            .Ok(())
+        }
+        "stop_among_many" => {
+            for wait in [0.5f64, 0.8, 1.1] {
+                let folders: Vec<str> = []
+                for i in 0..5 { folders.push(std.path.join(w.folder, "many-$wait-$i")) }
+                let ready_ch = std.sync.Channel.new<bool>(8)
+                let said = ""
+                let took = 0.0
+                scope {
+                    let t0 = fork { rec_many_worker(folders[0], w.donor, 60, env, ready_ch.sink()) }
+                    let t1 = fork { rec_many_worker(folders[1], w.donor, 61, env, ready_ch.sink()) }
+                    let t2 = fork { rec_many_worker(folders[2], w.donor, 62, env, ready_ch.sink()) }
+                    let t3 = fork { rec_many_worker(folders[3], w.donor, 63, env, ready_ch.sink()) }
+                    let t4 = fork { rec_many_worker(folders[4], w.donor, 64, env, ready_ch.sink()) }
+                    for _ in 0..5 { let _ = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false } }
+                    sleep_secs(wait)
+                    let began = now_secs()
+                    said = match run_capture(BLOOD_PROGRAM, ["stop"], "", .None) { .Ok(o) => o.stdout.trim(), .Err(_) => "" }
+                    took = now_secs() - began
+                    let () = t0.join_ok()
+                    let () = t1.join_ok()
+                    let () = t2.join_ok()
+                    let () = t3.join_ok()
+                    let () = t4.join_ok()
+                }
+                std.sync.Channel.release(move ready_ch)
+                let all_fin = true
+                for f in folders {
+                    let s = rec_told_file(std.path.join(f, "session.json"))?
+                    if !val_bool(reach(s, "video"), "finalized", false) { all_fin = false }
+                }
+                out_println("  a stop after $wait s: $took s, '$said', finalized=$all_fin")
+                if said != "Blood Drive stopped." || !all_fin {
+                    return .Err("stop_among_many wait=$wait failed: '$said' all_fin=$all_fin")
+                }
+            }
+            .Ok(())
+        }
+        "two_videos" => {
+            let _ = rec_call(mut a, "bring_to_front", w.donor)?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?))]))?
+            let waits: Vec<Option<f64>> = [.Some(0.0), .Some(0.02), .Some(0.05), .Some(0.1), .Some(0.2), .None]
+            let last_f0 = ""
+            let last_f1 = ""
+            for num in 0..waits.len() {
+                blood_driver().stop()
+                let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))?
+                let f0 = std.path.join(w.folder, "pair-$num-0")
+                let f1 = std.path.join(w.folder, "pair-$num-1")
+                last_f0 = f0.clone()
+                last_f1 = f1.clone()
+                let ready_ch = std.sync.Channel.new<bool>(4)
+                let stop_ch = std.sync.Channel.new<bool>(4)
+                let r0_sh = Shared.new_mutex<Result<(str, str), str>>(.Err("not run"))
+                let r1_sh = Shared.new_mutex<Result<(str, str), str>>(.Err("not run"))
+                let active_ok = true
+                let paste_err: Option<str> = .None
+                scope {
+                    let t0 = fork { rec_two_videos_worker(f0, env, ready_ch.sink(), stop_ch, r0_sh.share()) }
+                    let t1 = fork { rec_two_videos_worker(f1, env, ready_ch.sink(), stop_ch, r1_sh.share()) }
+                    for _ in 0..2 {
+                        let ok = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                        if !ok { active_ok = false }
+                    }
+                    sleep_ms(1000)
+                    let _ = world_clipboard(.Some(json_obj([
+                        ("text", json_str(REC_SECRET)),
+                        ("types", json_list([json_str("org.nspasteboard.ConcealedType")])),
+                    ])))
+                    match waits[num] {
+                        .None => {
+                            match connect_tools() {
+                                .Ok(other) => {
+                                    let _ = rec_call(mut other, "invoke_menu", rec_merge(w.donor, [("path", json_list([json_str("Edit"), json_str("Paste")]))]))
+                                    let _ = other.close()
+                                    let paste_res = wait_bool("paste", 5.0) {
+                                        let vals: Vec<std.json.Value> = []
+                                        for l in scene.lines() { vals.push(reach(l, "value")) }
+                                        json_dumps_utf8(json_list(vals)).contains(REC_SECRET)
+                                    }
+                                    if paste_res is .Err(e) { paste_err = .Some(e) }
+                                    sleep_ms(1000)
+                                }
+                                .Err(e) => paste_err = .Some(e),
+                            }
+                        }
+                        .Some(sec) => sleep_secs(sec),
+                    }
+                    let _ = stop_ch.send(true)
+                    let _ = stop_ch.send(true)
+                    let () = t0.join_ok()
+                    let () = t1.join_ok()
+                }
+                let r0 = Shared.with_mutex(r0_sh, { mut r => r.clone() })
+                let r1 = Shared.with_mutex(r1_sh, { mut r => r.clone() })
+                Shared.release_mutex(move r0_sh)
+                Shared.release_mutex(move r1_sh)
+                std.sync.Channel.release(move ready_ch)
+                std.sync.Channel.release(move stop_ch)
+                if !active_ok { return .Err("video not active in pair $num") }
+                if paste_err is .Some(e) { return .Err(e) }
+                let (e0a, e0b) = r0?
+                let (e1a, e1b) = r1?
+                out_println("  both agents stop (round $num) after the password: ($e0a, $e0b) ($e1a, $e1b)")
+                if !e0a.contains("clipboard") || !e0b.contains("clipboard") || !e1a.contains("clipboard") || !e1b.contains("clipboard") {
+                    return .Err("missing clipboard reason in round $num")
+                }
+            }
+            for f in [last_f0, last_f1] {
+                rec_keep(w, f, path_basename(f))
+                rec_no_secret_in(w.film_bin, std.path.join(f, "recording.mp4"))?
+            }
+            .Ok(())
+        }
+        "cancelled" => {
+            let folder = std.path.join(w.folder, "cancelled")
+            std.sys.Fs.create_dir_mode(folder, 493) catch { // 0o755
+                std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+            }
+            for wait in [0.0f64, 0.01, 0.02, 0.03] {
+                let id = a.start("start_recording", json_obj([
+                    ("output_dir", json_str(folder)),
+                    ("record_video", json_bool(true)),
+                ]))?
+                sleep_secs(wait)
+                a.cancel(id)?
+                let st = rec_call(mut a, "get_recording_state", json_empty_obj())?
+                let files_now = std.sys.Fs.list(folder) ?? []
+                out_println("  cancelled after $wait s: recording ${val_bool(st, "recording", false)}, files ${files_now.len()}")
+                if val_bool(st, "recording", true) || !files_now.is_empty() {
+                    return .Err("cancelled start left state/files behind")
+                }
+            }
+            let _ = rec_start_rec(mut a, folder, [("record_video", json_bool(true))])?
+            rec_click(mut w, mut a, "a", w.donor, 100, 100, [])?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            let modes = Map.new<str, u16>()
+            for e in (std.sys.Fs.list(folder) ?? []) {
+                let st = std.sys.Fs.stat(std.path.join(folder, e.name)) catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+                modes.insert(e.name.clone(), st.mode & 511)
+            }
+            if modes.len() != 4 || modes.lookup("session.json") != .Some(384u16) || modes.lookup("cursor.jsonl") != .Some(384u16) || modes.lookup("recording.mp4") != .Some(384u16) || modes.lookup("turn-00001") != .Some(448u16) {
+                return .Err("unexpected file modes in cancelled folder")
+            }
+            .Ok(())
+        }
+        "rests" => {
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "rests"), [("record_video", json_bool(true))])?
+            let disp_sc = rec_call(mut a, "agent_display", json_obj([
+                ("action", json_str("create")), ("width", json_i64(800)), ("height", json_i64(640)),
+            ]))?
+            let display_id = val_str(disp_sc, "display_id")
+            let began = now_secs()
+            let slow: f64 = 0.0
+            let seen_folder: Option<str> = .None
+            let right = true
+            let cur_res = rec_call(mut b, "set_agent_cursor", json_obj([
+                ("session", json_str("slow")),
+                ("motion", json_obj([
+                    ("glide_duration_ms", json_i64(5000)), ("arc_size", json_i64(0)), ("idle_hide_ms", json_i64(0)),
+                ])),
+            ]))?
+            if val_str(cur_res, "session") != "slow" { return .Err("set_agent_cursor failed") }
+            while now_secs() - began < 330.0 {
+                let fin = match rec_told_file(std.path.join(folder, "session.json")) {
+                    .Ok(s) => val_bool(reach(s, "video"), "finalized", false),
+                    .Err(_) => false,
+                }
+                if fin { break }
+                if seen_folder.is_none() && now_secs() - began > 280.0 {
+                    seen_folder = .Some(rec_start_rec(mut b, std.path.join(w.folder, "seen"), [("record_video", json_bool(true))])?)
+                }
+                let start = now_secs()
+                let _ = rec_call(mut b, "hover", json_obj([
+                    ("session", json_str("slow")),
+                    ("x", json_i64(if right { 600 } else { 100 })),
+                    ("y", json_i64(620)),
+                ]))?
+                let d = now_secs() - start
+                if d > slow { slow = d }
+                right = !right
+                let wait_until_t = now_secs() + 3.0
+                while now_secs() < wait_until_t {
+                    let fin2 = match rec_told_file(std.path.join(folder, "session.json")) {
+                        .Ok(s) => val_bool(reach(s, "video"), "finalized", false),
+                        .Err(_) => false,
+                    }
+                    if fin2 { break }
+                    sleep_ms(20)
+                }
+            }
+            let took = now_secs() - began
+            let end_wall = wall_ms() / 1000.0
+            let _ = rec_call(mut b, "hover", json_obj([
+                ("session", json_str("slow")),
+                ("x", json_i64(if right { 600 } else { 100 })),
+                ("y", json_i64(620)),
+            ]))?
+            sleep_ms(3000)
+            let _ = rec_call(mut b, "stop_recording", json_empty_obj())?
+            let .Some(sf) = seen_folder else { return .Err("seen_folder never created") }
+            let still = rec_longest_rest(w.film_bin, sf, end_wall)?
+            out_println("  around that end, the cursor of the other agent stood still for $still s at most")
+            if still > 0.5 { return .Err("cursor stood still for $still s") }
+            let sess = reach(rec_told_file(std.path.join(folder, "session.json"))?, "video")
+            out_println("  the recording ended after $took s, and the slowest move of the other agent took $slow s")
+            if !val_bool(sess, "finalized", false) || !(took > 299.0 && took < 320.0) {
+                return .Err("rests timing/finalized mismatch: took=$took")
+            }
+            wait_bool("end of the display", 10.0) {
+                let .Ok(dl) = rec_call(mut b, "agent_display", json_obj([("action", json_str("list"))])) else { return false }
+                if dl.get_view("displays") is .Some(dv) {
+                    for one in list_items(dv.to_owned()) {
+                        if val_str(one, "display_id") == display_id { return false }
+                    }
+                }
+                true
+            }?
+            if val_str(rec_call(mut b, "get_session", json_empty_obj())?, "state") != "active" {
+                return .Err("b session not active")
+            }
+            if rec_call(mut a, "get_config", json_empty_obj())?.get_view("code").is_some() {
+                return .Err("a get_config failed")
+            }
+            .Ok(())
+        }
+        "secrets" => {
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "secrets"), [
+                ("redact_values", json_list([json_str(REC_SECRET), json_str(REC_LIKE_A_NAME)])),
+                ("record_video", json_bool(true)),
+            ])?
+            let st = rec_call(mut a, "get_recording_state", json_empty_obj())?
+            if val_bool(st, "video_active", true) || !val_str(st, "last_error").contains("redact_values") {
+                return .Err("secrets video state mismatch: ${json_dumps(st)}")
+            }
+            let _ = rec_call(mut a, "type_text", json_obj([
+                ("element_token", json_str(rec_token(w, mut a, "(Full name)")?)),
+                ("text", json_str("Ana $REC_SECRET Lima")),
+            ]))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Search donors)")?))]))?
+            for ch in REC_SECRET[0..9].chars() {
+                let _ = rec_call(mut a, "press_key", rec_merge(w.donor, [("key", json_str(kb2_char_to_str(ch)))]))?
+            }
+            let _ = rec_call(mut a, "clipboard_write", json_obj([("text", json_str(REC_SECRET))]))?
+            for ch in REC_SECRET[0..5].chars() {
+                let low = kb2_char_to_str(std.text.lower_char(ch))
+                let _ = rec_call(mut a, "press_key", rec_merge(w.donor, [("key", json_str(low)), ("modifiers", json_list([json_str("shift")]))]))?
+            }
+            let _ = rec_call(mut a, "set_value", json_obj([
+                ("element_token", json_str(rec_token(w, mut a, "(Notes)")?)),
+                ("value", json_str("kept $REC_SECRET")),
+            ]))?
+            let amt = rec_at(scene, "amount")
+            rec_click(mut w, mut a, "a", w.donor, val_i64_opt(amt[0].1) ?? 0, val_i64_opt(amt[1].1) ?? 0, [])?
+            let _ = rec_call(mut a, "invoke_menu", rec_merge(w.donor, [("path", json_list([json_str("Edit"), json_str("Paste")]))]))?
+            {
+                let other = connect_tools()?
+                defer { let _ = other.close() }
+                let _ = rec_call(mut other, "type_text", json_obj([
+                    ("element_token", json_str(rec_token(w, mut other, "(Notes)")?)),
+                    ("text", json_str("note ${std.text.ascii_lower_str(REC_SECRET)}")),
+                ]))?
+            }
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Amount)")?))]))?
+            let _ = rec_call(mut a, "launch_app", json_obj([("name", json_str(REC_SECRET))]))?
+            rec_click(mut w, mut a, "a", w.donor, 500, 30, [])?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            rec_keep(w, folder, "secrets")
+            let vals: Vec<std.json.Value> = []
+            for l in scene.lines() { vals.push(reach(l, "value")) }
+            let vals_s = json_dumps_utf8(json_list(vals))
+            if !vals_s.contains(REC_SECRET) || !vals_s.contains("kept $REC_SECRET") || !vals_s.contains("${REC_SECRET[0..9]}ZEBRA") {
+                return .Err("the secret never came into the app: ${str_suffix(vals_s, 900)}")
+            }
+            let ts = rec_turns(folder)
+            let tools_seen = Set.new<str>()
+            let any_redacted = false
+            for t in ts {
+                let act = rec_told_file(std.path.join(t, "action.json"))?
+                let tool = val_str(act, "tool")
+                let _ = tools_seen.insert(tool.clone())
+                if val_bool(act, "redacted", false) { any_redacted = true }
+                if tool == "press_key" && val_i64(reach(act, "arguments"), "window_id", -1) != val_i64(w.donor, "window_id", -2) {
+                    return .Err("press_key window_id corrupted")
+                }
+            }
+            for req in ["type_text", "press_key", "set_value", "clipboard_write", "invoke_menu"] {
+                if !tools_seen.contains(req) { return .Err("missing tool $req in steps") }
+            }
+            let leaked = rec_holds_secret(w.film_bin, folder, REC_SECRET)?
+            if !leaked.is_empty() { return .Err("secret leaked: ${std.text.join(leaked, ", ")}") }
+            if std.sys.Fs.exists(std.path.join(folder, "recording.mp4")) ?? false { return .Err("recording.mp4 should not exist") }
+            let ocr_m = rec_texts(w.film_bin, folder)?
+            let all_ocr = ""
+            for k in ocr_m.keys_view() {
+                if ocr_m.lookup(k) is .Some(ls) { all_ocr.push(" "); all_ocr.push(std.text.join(ls, " ")) }
+            }
+            let seen_l = rec_letters(all_ocr)
+            if !seen_l.contains("cannotchange") { return .Err("the pictures show nothing: ${str_prefix(seen_l, 300)}") }
+            if !any_redacted { return .Err("no action marked redacted") }
+            let a0 = rec_told_file(std.path.join(ts[0], "after_state.json"))?
+            if !val_str(a0, "tree_markdown").contains("[redacted]") { return .Err("after_state lacks [redacted]") }
+            .Ok(())
+        }
+        "shared" => {
+            let _ = rec_call(mut a, "bring_to_front", w.donor)?
+            let whole = std.path.join(w.folder, "shell")
+            if !val_bool(rec_shell("start_recording", json_obj([("output_dir", json_str(whole)), ("record_video", json_bool(true))])), "video_active", false) {
+                return .Err("shell video not active")
+            }
+            sleep_ms(1000)
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "agent"), [("redact_values", json_list([json_str(REC_SECRET)]))])?
+            let st_sh = rec_shell("get_recording_state", json_empty_obj())
+            if !val_bool(st_sh, "recording", false) || val_bool(st_sh, "video_active", true) || !val_str(st_sh, "last_error").contains("redact_values") {
+                return .Err("shell state mismatch: ${json_dumps(st_sh)}")
+            }
+            {
+                let late = connect_tools()?
+                defer { let _ = late.close() }
+                let _ = rec_start_rec(mut late, std.path.join(w.folder, "late"), [("record_video", json_bool(true))])?
+                let st_late = rec_call(mut late, "get_recording_state", json_empty_obj())?
+                if val_bool(st_late, "video_active", true) || !val_str(st_late, "last_error").contains("redact_values") {
+                    return .Err("late state mismatch")
+                }
+                let _ = rec_call(mut late, "stop_recording", json_empty_obj())?
+            }
+
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?))]))?
+            let _ = world_clipboard(.Some(json_obj([("text", json_str(REC_SECRET))])))?
+            let _ = rec_call(mut a, "invoke_menu", rec_merge(w.donor, [("path", json_list([json_str("Edit"), json_str("Paste")]))]))?
+            wait_bool("paste", 5.0) {
+                let vals: Vec<std.json.Value> = []
+                for l in scene.lines() { vals.push(reach(l, "value")) }
+                json_dumps_utf8(json_list(vals)).contains(REC_SECRET)
+            }?
+            let _ = rec_call(mut a, "launch_app", json_obj([("name", json_str(REC_SECRET))]))?
+            let encoded = REC_SECRET.replace("-", "%2D")
+            let _ = rec_call(mut a, "launch_app", json_obj([
+                ("name", json_str("No such app")),
+                ("urls", json_list([json_str("https://bag.test/?k=$encoded")])),
+            ]))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Search donors)")?))]))?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            {
+                let other = connect_tools()?
+                defer { let _ = other.close() }
+                let _ = rec_call(mut other, "click", json_obj([("element_token", json_str(rec_token(w, mut other, "(Full name)")?))]))?
+            }
+            let _ = rec_shell("stop_recording", json_empty_obj())
+            for pair in [(folder, 5u64), (whole.clone(), 6u64)] {
+                let (place, count) = pair.clone()
+                rec_keep(w, place, "shared-${path_basename(place)}")
+                let tc = rec_turns(place).len()
+                let leaked = rec_holds_secret(w.film_bin, place, REC_SECRET)?
+                if tc != count || !leaked.is_empty() {
+                    return .Err("${path_basename(place)}: turns=$tc (want $count), leaked=${leaked.len()}")
+                }
+            }
+            rec_no_secret_in(w.film_bin, std.path.join(whole, "recording.mp4"))
+        }
+        "password" => {
+            let _ = rec_call(mut a, "bring_to_front", w.donor)?
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "password"), [("record_video", json_bool(true))])?
+            sleep_ms(1000)
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Passcode)")?))]))?
+            {
+                let other = connect_tools()?
+                defer { let _ = other.close() }
+                let _ = rec_call(mut other, "type_text", json_obj([
+                    ("element_token", json_str(rec_token(w, mut other, "(Passcode)")?)),
+                    ("text", json_str("x")),
+                ]))?
+            }
+            let st = rec_call(mut a, "get_recording_state", json_empty_obj())?
+            if !val_bool(st, "recording", false) || val_bool(st, "video_active", true) || !val_str(st, "last_error").contains("password") {
+                return .Err("password state mismatch: ${json_dumps(st)}")
+            }
+            let _ = rec_call(mut a, "type_text", json_obj([("element_token", json_str(rec_token(w, mut a, "(Passcode)")?)), ("text", json_str(REC_SECRET))]))?
+            let _ = rec_call(mut a, "type_text", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?)), ("text", json_str(REC_SECRET))]))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Search donors)")?))]))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Passcode)")?))]))?
+            let _ = rec_call(mut a, "press_key", rec_merge(w.donor, [("key", json_str("Q"))]))?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            rec_keep(w, folder, "password")
+            let typed: Vec<std.json.Value> = []
+            for l in scene.lines() { if val_str(l, "control") == "passcode" { typed.push(reach(l, "value")) } }
+            if !json_dumps_utf8(json_list(typed)).contains(REC_SECRET) { return .Err("passcode never received secret") }
+            rec_no_secret_in(w.film_bin, std.path.join(folder, "recording.mp4"))?
+            let leaked = rec_holds_secret(w.film_bin, folder, REC_SECRET)?
+            if !leaked.is_empty() { return .Err("password leaked: ${std.text.join(leaked, ", ")}") }
+            let ts = rec_turns(folder)
+            let key_act = rec_told_file(std.path.join(ts[ts.len() - 1], "action.json"))?
+            if val_str(reach(key_act, "arguments"), "key") != "[redacted]" { return .Err("key not redacted") }
+            let ocr_m = rec_texts(w.film_bin, folder)?
+            let all_ocr = ""
+            for k in ocr_m.keys_view() {
+                if ocr_m.lookup(k) is .Some(ls) { all_ocr.push(" "); all_ocr.push(std.text.join(ls, " ")) }
+            }
+            if !rec_letters(all_ocr).contains("fullname") { return .Err("fullname not visible in OCR") }
+            .Ok(())
+        }
+        "concealed" => {
+            let _ = rec_call(mut a, "bring_to_front", w.donor)?
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "concealed"), [("record_video", json_bool(true))])?
+            sleep_ms(1000)
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?))]))?
+            let _ = world_clipboard(.Some(json_obj([
+                ("text", json_str(REC_SECRET)),
+                ("types", json_list([json_str("org.nspasteboard.ConcealedType")])),
+            ])))?
+            let pasted = rec_call(mut a, "invoke_menu", rec_merge(w.donor, [("path", json_list([json_str("Edit"), json_str("Paste")]))]))?
+            let peff = val_str(pasted, "effect")
+            if peff != "confirmed" && peff != "unverifiable" { return .Err("paste failed: ${json_dumps(pasted)}") }
+            wait_bool("paste", 5.0) {
+                let vals: Vec<std.json.Value> = []
+                for l in scene.lines() { vals.push(reach(l, "value")) }
+                json_dumps_utf8(json_list(vals)).contains(REC_SECRET)
+            }?
+            let _ = world_clipboard(.Some(json_obj([("text", json_str("no secret"))])))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Search donors)")?))]))?
+            let st = rec_call(mut a, "get_recording_state", json_empty_obj())?
+            if !val_bool(st, "recording", false) || val_bool(st, "video_active", true) || !val_str(st, "last_error").contains("clipboard") {
+                return .Err("concealed state mismatch: ${json_dumps(st)}")
+            }
+            rec_click(mut w, mut a, "a", w.cover, 100, 100, [])?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            rec_keep(w, folder, "concealed")
+            let leaked = rec_holds_secret(w.film_bin, folder, REC_SECRET)?
+            if !leaked.is_empty() { return .Err("concealed leaked: ${std.text.join(leaked, ", ")}") }
+            let ts = rec_turns(folder)
+            let late = ts[ts.len() - 2].clone()
+            let last_t = ts[ts.len() - 1].clone()
+            if rec_has_png(late) || !read_text_or(std.path.join(late, "evidence.json"), "").contains("privacy_suppressed") {
+                return .Err("late turn not privacy_suppressed")
+            }
+            if !(std.sys.Fs.exists(std.path.join(last_t, "after.png")) ?? false) {
+                return .Err("another app is still recorded")
+            }
+            rec_no_secret_in(w.film_bin, std.path.join(folder, "recording.mp4"))
+        }
+        "late_mark" => {
+            let _ = rec_call(mut a, "bring_to_front", w.donor)?
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "mark"), [("record_video", json_bool(true))])?
+            sleep_ms(1000)
+            let copier_bin = compile_guest_helper("copier.swift", ["swiftc", "-O"])?
+            let cmd = std.sys.command(copier_bin)
+            cmd.args = ["marks", "500", "60000"]
+            let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: false }
+            let copier = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { kind, .. } => return .Err(kind.message()) }
+            let st_res = wait_until("end of the video", 5.0) {
+                let .Ok(s) = rec_call(mut a, "get_recording_state", json_empty_obj()) else { return .None }
+                if !val_bool(s, "video_active", true) { .Some(s) } else { .None }
+            }
+            copier.abort()
+            let st = st_res?
+            if !val_bool(st, "recording", false) || !val_str(st, "last_error").contains("clipboard") {
+                return .Err("late_mark state mismatch: ${json_dumps(st)}")
+            }
+            let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?))]))?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            let ts = rec_turns(folder)
+            if ts.is_empty() || rec_has_png(ts[0]) { return .Err("expected no png in turn 0") }
+            .Ok(())
+        }
+        "pastes_behind" => {
+            let _ = rec_call(mut a, "bring_to_front", w.cover)?
+            let _ = world_clipboard(.Some(json_empty_obj()))?
+            let folder = rec_start_rec(mut a, std.path.join(w.folder, "behind"), [])?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(rec_token(w, mut a, "(Full name)")?))]))?
+            let field = rec_token(w, mut a, "(Search donors)")?
+            let pasted = json_empty_obj()
+            let paste_err: Option<str> = .None
+            let clip_script = std.path.join(std.path.join(std.path.join(drive_home(), "vm"), "guest"), "clipboard.js")
+            scope {
+                let lt = fork { rec_delayed_clipboard_worker(clip_script, 800) }
+                match rec_call(mut a, "invoke_menu", rec_merge(w.donor, [("path", json_list([json_str("Edit"), json_str("Paste")]))])) {
+                    .Ok(v) => pasted = v,
+                    .Err(e) => paste_err = .Some(e),
+                }
+                let () = lt.join_ok()
+            }
+            if paste_err is .Some(e) { return .Err(e) }
+            let peff = val_str(pasted, "effect")
+            if peff != "confirmed" && peff != "unverifiable" { return .Err("pastes_behind paste: ${json_dumps(pasted)}") }
+            wait_bool("paste", 5.0) {
+                let vals: Vec<std.json.Value> = []
+                for l in scene.lines() { vals.push(reach(l, "value")) }
+                json_dumps_utf8(json_list(vals)).contains(REC_SECRET)
+            }?
+            let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))?
+            let _ = rec_call(mut a, "click", json_obj([("element_token", json_str(field))]))?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            rec_keep(w, folder, "behind")
+            let ts = rec_turns(folder)
+            let leaked = rec_holds_secret(w.film_bin, folder, REC_SECRET)?
+            if ts.len() != 3 || !leaked.is_empty() { return .Err("pastes_behind turns=${ts.len()} leaked=${leaked.len()}") }
+            if !(std.sys.Fs.exists(std.path.join(ts[0], "after.png")) ?? false) || rec_has_png(ts[2]) {
+                return .Err("pastes_behind png check failed")
+            }
+            .Ok(())
+        }
+        "person_pastes" => rec_paste_alone(mut w, mut scene, mut a, 1.5),
+        "manager_pastes" => rec_paste_alone(mut w, mut scene, mut a, 0.0),
+        "stop_meanwhile" => {
+            let _ = rec_call(mut a, "get_window_state", w.donor)?
+            let last_started: Vec<str> = []
+            for num in 0..4 {
+                let folder = std.path.join(w.folder, "while-$num")
+                if !val_bool(rec_shell("start_recording", json_obj([("output_dir", json_str(folder))])), "recording", false) {
+                    return .Err("shell start_recording failed")
+                }
+                let delay = 0.1 + 0.15 * num.to_f64()
+                let there = Set.new<str>()
+                scope {
+                    let wt = fork { rec_click_once_worker(w.donor, env) }
+                    sleep_secs(delay)
+                    let _ = rec_shell("stop_recording", json_empty_obj())
+                    there = rec_file_names(folder)
+                    let () = wt.join_ok()
+                }
+                sleep_ms(1500)
+                let after = rec_file_names(folder)
+                if after != there { return .Err("files came later in while-$num") }
+                let started = rec_turns(folder)
+                for t in started {
+                    if !(std.sys.Fs.exists(std.path.join(t, "evidence.json")) ?? false) {
+                        return .Err("missing evidence.json in $t")
+                    }
+                }
+                out_println("  a stop after $delay s: ${started.len()} action, ${there.len()} files")
+                last_started = started
+            }
+            if last_started.is_empty() { return .Err("the click never came into a recording") }
+
+            let ends = Set.new<bool>()
+            for num in 0..8 {
+                let folder = std.path.join(w.folder, "film-$num")
+                let delay = 0.05 + 0.05 * num.to_f64()
+                scope {
+                    let wt = fork { rec_shell_start_worker(folder) }
+                    sleep_secs(delay)
+                    let _ = rec_shell("stop_recording", json_empty_obj())
+                    let () = wt.join_ok()
+                }
+                let _ = rec_shell("stop_recording", json_empty_obj())
+                let snap0 = rec_folder_stat_snapshot(folder)
+                for x in [90i64, 60, 90, 60] {
+                    rec_move(w, mut a, x, 80, [])?
+                    sleep_ms(400)
+                }
+                let snap1 = rec_folder_stat_snapshot(folder)
+                if snap1 != snap0 { return .Err("files changed after stop in film-$num") }
+                let video = reach(rec_told_file(std.path.join(folder, "session.json"))?, "video")
+                let fin = val_bool(video, "finalized", false)
+                let pres = val_bool(video, "present", false)
+                let mp4 = std.sys.Fs.exists(std.path.join(folder, "recording.mp4")) ?? false
+                if !(fin == mp4 && mp4 == pres) { return .Err("film-$num mismatch: fin=$fin mp4=$mp4 pres=$pres") }
+                let _ = ends.insert(pres)
+            }
+            out_println("  a stop while a video starts: distinct present states=${ends.len()}")
+            .Ok(())
+        }
+        "same_moment" => {
+            let dir_ch0 = std.sync.Channel.new<str>(2)
+            let dir_ch1 = std.sync.Channel.new<str>(2)
+            let go_ch = std.sync.Channel.new<bool>(4)
+            let ready_ch = std.sync.Channel.new<bool>(4)
+            let out_ch = std.sync.Channel.new<(u64, str)>(4)
+            let all_ok = true
+            let bad_detail = ""
+            scope {
+                let t0 = fork { rec_same_moment_worker(0, dir_ch0, go_ch, ready_ch.sink(), out_ch.sink(), env) }
+                let t1 = fork { rec_same_moment_worker(1, dir_ch1, go_ch, ready_ch.sink(), out_ch.sink(), env) }
+                for num in 0..40 {
+                    let place = std.path.join(w.folder, "Same$num")
+                    if (num % 2) == 1 { let _ = try std.sys.Fs.make_dir_all(place) }
+                    let alt = std.path.join(w.folder, "same$num")
+                    let _ = dir_ch0.send(place)
+                    let _ = dir_ch1.send(alt)
+                    for _ in 0..2 { let _ = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false } }
+                    let _ = go_ch.send(true)
+                    let _ = go_ch.send(true)
+                    let pair: Vec<str> = []
+                    for _ in 0..2 {
+                        let (_, lbl) = out_ch.recv() catch { std.sync.ChannelClosed { .. } => (0u64, "") }
+                        pair.push(lbl)
+                    }
+                    pair.sort()
+                    if pair != ["True", "path_protected"] {
+                        all_ok = false
+                        bad_detail = "round $num got [${std.text.join(pair, ", ")}]"
+                        break
+                    }
+                }
+                dir_ch0.close()
+                dir_ch1.close()
+                go_ch.close()
+                let () = t0.join_ok()
+                let () = t1.join_ok()
+            }
+            std.sync.Channel.release(move dir_ch0)
+            std.sync.Channel.release(move dir_ch1)
+            std.sync.Channel.release(move go_ch)
+            std.sync.Channel.release(move ready_ch)
+            std.sync.Channel.release(move out_ch)
+            if !all_ok { return .Err("same_moment failed: $bad_detail") }
+            .Ok(())
+        }
+        "frozen" => {
+            let _ = rec_call(mut a, "get_window_state", w.donor)?
+            let dpid = val_i64(w.donor, "pid", 0).to_i32()
+            let _ = vm_kill(dpid, SIGSTOP)
+            defer { let _ = vm_kill(dpid, SIGCONT) }
+            let kinds: Vec<(str, bool, bool)> = [
+                ("nobody records", false, false),
+                ("a recording", true, false),
+                ("a recording with secrets", true, true),
+            ]
+            let took: Vec<f64> = []
+            let labels: Vec<str> = []
+            for k in kinds {
+                let (kname, do_rec, with_sec) = k.clone()
+                if do_rec {
+                    let extra: Vec<(str, std.json.Value)> = if with_sec {
+                        [("redact_values", json_list([json_str(REC_SECRET)]))]
+                    } else {
+                        []
+                    }
+                    let _ = rec_start_rec(mut a, std.path.join(w.folder, kname.replace(" ", "-")), extra)?
+                }
+                let began = now_secs()
+                let got = rec_call(mut a, "click", rec_merge(w.donor, [("x", json_i64(100)), ("y", json_i64(100))]))?
+                let secs = now_secs() - began
+                let code = val_str(got, "code")
+                if code != "app_unresponsive" { return .Err("frozen expected app_unresponsive, got '$code'") }
+                let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+                took.push(secs)
+                labels.push("$kname $secs s")
+            }
+            out_println("  a click on an app that hangs: ${std.text.join(labels, ", ")}")
+            let plain = took[0]
+            let max_taped = if took[1] > took[2] { took[1] } else { took[2] }
+            if !(max_taped < plain + 2.0) { return .Err("recording slowed frozen click too much: plain=$plain max=$max_taped") }
+            let t0 = rec_turns(std.path.join(w.folder, "a-recording"))[0].clone()
+            let ev = rec_told_file(std.path.join(t0, "evidence.json"))?
+            if val_str(reach(ev, "before.state"), "classification") != "state_capture_timeout" || val_str(reach(ev, "before.screenshot"), "status") != "captured" {
+                return .Err("frozen evidence mismatch: ${json_dumps(ev)}")
+            }
+            .Ok(())
+        }
+        "displays" => {
+            rec_displays_step1(mut w, mut scene, mut a)?
+            sleep_ms(2000)
+
+            let d2 = rec_spawn_display(["1280", "800", "2", "main"])?
+            defer {
+                d2.close_stdin()
+                let _ = try d2.wait()
+                sleep_ms(1000)
+            }
+            scene.rest()?
+            let f2 = std.path.join(w.folder, "main")
+            rec_moving_setup(w, mut a, f2, [])?
+            let _ = rec_call(mut a, "hover", json_obj([("x", json_i64(700)), ("y", json_i64(600))]))?
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            rec_keep(w, f2, "retina")
+            let sess2 = rec_told_file(std.path.join(f2, "session.json"))?
+            rec_check_film(w.film_bin, "Retina", sess2, std.path.join(f2, "recording.mp4"), 0.6)?
+            if val_f64(reach(sess2, "video"), "width", 0.0) != 1280.0 || val_f64(reach(sess2, "video"), "height", 0.0) != 800.0 {
+                return .Err("retina main video dimensions wrong")
+            }
+            let ts2 = rec_turns(f2)
+            let whole = rec_bitmap_file(std.path.join(ts2[ts2.len() - 1], "before.png"))?
+            if whole.width != 2560 || whole.height != 1600 {
+                return .Err("retina full screenshot (${whole.width},${whole.height}) != (2560,1600)")
+            }
+            .Ok(())
+        }
+        "two_agents" => {
+            let one = rec_start_rec(mut a, std.path.join(w.folder, "one"), [("record_video", json_bool(true))])?
+            let two = std.path.join(w.folder, "two")
+            let ready_ch = std.sync.Channel.new<bool>(2)
+            let b_res = Shared.new_mutex<Result<(), str>>(.Err("not run"))
+            let a_err: Option<str> = .None
+            let cover_clone = w.cover.clone()
+            scope {
+                let bt = fork { rec_two_agents_b_worker(two, cover_clone, env, ready_ch.sink(), b_res.share()) }
+                let _ = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                for i in 0..6 {
+                    if rec_click(mut w, mut a, "a", w.donor, 100, 100 + i.to_i64(), []) is .Err(e) {
+                        a_err = .Some(e)
+                        break
+                    }
+                }
+                let () = bt.join_ok()
+            }
+            let br = Shared.with_mutex(b_res, { mut r => r.clone() })
+            Shared.release_mutex(move b_res)
+            std.sync.Channel.release(move ready_ch)
+            if a_err is .Some(e) { return .Err(e) }
+            br?
+            if val_i64(rec_call(mut a, "get_recording_state", json_empty_obj())?, "next_turn", 0) != 7 {
+                return .Err("a next_turn != 7")
+            }
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            for item in [(one, w.donor.clone(), 6u64), (two, w.cover.clone(), 9u64)] {
+                let (folder, target, count) = item.clone()
+                let ts = rec_turns(folder)
+                if ts.len() != count { return .Err("${path_basename(folder)} turns=${ts.len()} != $count") }
+                let want_wid = val_i64(target, "window_id", -1)
+                for i in 0..ts.len() {
+                    let args = reach(rec_told_file(std.path.join(ts[i], "action.json"))?, "arguments")
+                    if val_i64(args, "window_id", -2) != want_wid { return .Err("wrong window_id in turn $i") }
+                    if val_i64(args, "y", -1) != 100 + i.to_i64() { return .Err("steps not in order at $i") }
+                }
+                let (v, _) = rec_film(w.film_bin, std.path.join(folder, "recording.mp4"), [])?
+                if !(val_f64(v, "seconds", 0.0) > 0.5) { return .Err("video too short") }
+            }
+            if val_bool(rec_order([]), "recording", true) { return .Err("order() expected recording=false") }
+            let all_dir = std.path.join(w.folder, "all")
+            if !val_bool(rec_order(["start", all_dir.clone()]), "recording", false) { return .Err("order start failed") }
+            rec_click(mut w, mut a, "a", w.donor, 100, 100, [])?
+            if !val_bool(rec_call(mut a, "stop_recording", json_empty_obj())?, "recording", false) || !val_bool(rec_order([]), "recording", false) {
+                return .Err("agent stop ended person's recording")
+            }
+            {
+                let b2 = connect_tools()?
+                defer { let _ = b2.close() }
+                rec_click(mut w, mut b2, "b2", w.cover, 100, 100, [])?
+            }
+            if val_bool(rec_order(["stop"]), "recording", true) { return .Err("order stop failed") }
+            if rec_turns(all_dir).len() != 2 { return .Err("all recording expected 2 turns") }
+            .Ok(())
+        }
+        "folders" => {
+            let mine = std.path.join(w.folder, "mine")
+            let _ = try std.sys.Fs.make_dir_all(mine)
+            write_text_file(std.path.join(mine, "session.json"), "my own file")?
+            let old_snap = rec_folder_hash_snapshot(mine)
+            if rec_refused_code(mut a, mine, [])? != "path_protected" || rec_folder_hash_snapshot(mine) != old_snap {
+                return .Err("mine folder not protected")
+            }
+            let link = std.path.join(w.folder, "link")
+            let _ = vm_symlink(mine, link)
+            if rec_refused_code(mut a, link, [])? != "path_protected" || rec_folder_hash_snapshot(mine) != old_snap {
+                return .Err("link folder not protected")
+            }
+            let locked = std.path.join(w.folder, "locked")
+            std.sys.Fs.create_dir_mode(locked, 320) catch { // 0o500
+                std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+            }
+            let c1 = rec_refused_code(mut a, locked, [])?
+            let c2 = rec_refused_code(mut a, std.path.join(locked, "deep/er"), [])?
+            let locked_empty = (std.sys.Fs.list(locked) ?? []).is_empty()
+            let _ = vm_chmod(locked, 448) // 0o700
+            if c1 != "folder_not_writable" || c2 != "folder_not_writable" || !locked_empty {
+                return .Err("locked folder check failed: c1=$c1 c2=$c2")
+            }
+            let c3 = rec_refused_code(mut a, std.path.join(w.folder, "a/$REC_SECRET"), [("redact_values", json_list([json_str(REC_SECRET)]))])?
+            if c3 != "invalid_arguments" || (std.sys.Fs.exists(std.path.join(w.folder, "a")) ?? false) {
+                return .Err("secret in folder path check failed: $c3")
+            }
+            let settings = std.path.join(home_dir(), "Library/Application Support/Blood Drive")
+            let c4 = rec_refused_code(mut a, std.path.join(settings, "tape"), [])?
+            if c4 != "path_protected" { return .Err("settings/tape got $c4") }
+            for prot in ["Documents", "Desktop"] {
+                let p = std.path.join(std.path.join(home_dir(), prot), "tape")
+                let cp = rec_refused_code(mut a, p, [])?
+                if cp != "permission_required" || (std.sys.Fs.exists(p) ?? false) {
+                    return .Err("$prot/tape got $cp")
+                }
+            }
+            if val_bool(rec_call(mut a, "get_recording_state", json_empty_obj())?, "recording", true) {
+                return .Err("should not be recording")
+            }
+            let deep = rec_start_rec(mut a, std.path.join(w.folder, "new/folders/here"), [])?
+            if val_bool(rec_call(mut a, "stop_recording", json_empty_obj())?, "recording", true) || !(std.sys.Fs.exists(std.path.join(deep, "session.json")) ?? false) {
+                return .Err("deep folder recording failed")
+            }
+            let shared_d = rec_start_rec(mut a, std.path.join(w.folder, "shared"), [])?
+            let alias = std.path.join(w.folder, "alias")
+            let _ = vm_symlink(shared_d, alias)
+            let ca = {
+                let b_alias = connect_tools()?
+                defer { let _ = b_alias.close() }
+                rec_refused_code(mut b_alias, alias, [])?
+            }
+            let _ = rec_call(mut a, "stop_recording", json_empty_obj())?
+            if ca != "path_protected" { return .Err("alias got $ca") }
+
+            let small = std.path.join(w.folder, "small")
+            let _ = try std.sys.Fs.make_dir_all(small)
+            let sp = rec_disk_create(small, 300)?
+            rec_folders_small_disk(mut a, sp)?
+
+            let big = std.path.join(w.folder, "big")
+            let _ = try std.sys.Fs.make_dir_all(big)
+            let bp = rec_disk_create(big, 1400)?
+            rec_folders_big_disk(mut w, mut a, bp)?
+
+            let moved = rec_start_rec(mut a, std.path.join(w.folder, "moved"), [])?
+            std.sys.Fs.rename(moved, std.path.join(w.folder, "away")) catch {
+                std.sys.IoError { kind, .. } => return .Err("rename moved failed: ${kind.message()}"),
+            }
+            let place_m = {
+                let b_m = connect_tools()?
+                defer { let _ = b_m.close() }
+                let pm = rec_start_rec(mut b_m, std.path.join(w.folder, "moved"), [])?
+                rec_click(mut w, mut b_m, "bm", w.cover, 100, 100, [])?
+                let st_m = wait_until("end", 10.0) {
+                    let .Ok(s) = rec_call(mut a, "get_recording_state", json_empty_obj()) else { return .None }
+                    if !val_bool(s, "recording", true) { .Some(s) } else { .None }
+                }?
+                if !val_str(st_m, "last_error").contains("moved or removed") {
+                    return .Err("moved error mismatch: ${json_dumps(st_m)}")
+                }
+                let _ = rec_call(mut b_m, "stop_recording", json_empty_obj())?
+                pm
+            }
+            let sess_m = rec_told_file(std.path.join(place_m, "session.json"))?
+            let c_lines = splitlines(read_text_or(std.path.join(place_m, "cursor.jsonl"), "").trim())
+            if val_i64(reach(sess_m, "cursor"), "sample_count", -1) != c_lines.len().to_i64() || rec_turns(place_m).len() != 1 {
+                return .Err("moved replacement session mismatch")
+            }
+
+            let gone = rec_start_rec(mut a, std.path.join(w.folder, "gone"), [])?
+            while std.sys.Fs.exists(gone) ?? false {
+                let _ = try std.sys.Fs.remove_tree(gone)
+            }
+            rec_click(mut w, mut a, "a", w.donor, 100, 100, [])?
+            let st_g = wait_until("end", 10.0) {
+                let .Ok(s) = rec_call(mut a, "get_recording_state", json_empty_obj()) else { return .None }
+                if !val_bool(s, "recording", true) { .Some(s) } else { .None }
+            }?
+            if !val_str(st_g, "last_error").contains("gone") || (std.sys.Fs.exists(gone) ?? false) {
+                return .Err("gone error mismatch: ${json_dumps(st_g)}")
+            }
+            .Ok(())
+        }
+        "speed" => {
+            let b = connect_tools()?
+            defer { let _ = b.close() }
+            let kinds: Vec<str> = ["nobody records", "one agent records", "one agent records with a video"]
+            let took_0: Vec<f64> = []
+            let took_1: Vec<f64> = []
+            let took_2: Vec<f64> = []
+            let own_0: Vec<f64> = []
+            let own_1: Vec<f64> = []
+            let own_2: Vec<f64> = []
+            for num in 0..9 {
+                let start_k = num % 3
+                for off in 0..3 {
+                    let ki = (start_k + off) % 3
+                    let rec_folder: Option<str> = if ki == 0 { .None } else { .Some(std.path.join(w.folder, "speed-$num-$ki")) }
+                    let rec_video = ki == 2
+                    let ready_ch = std.sync.Channel.new<bool>(2)
+                    let stop_f = Shared.new_atomic<bool>(false)
+                    let times_sh = Shared.new_mutex<Vec<f64>>([])
+                    let err_sh = Shared.new_mutex<Option<str>>(.None)
+                    let b_err: Option<str> = .None
+                    scope {
+                        let mt = fork { rec_speed_busy_worker(w.donor, rec_folder, rec_video, env, ready_ch.sink(), stop_f.share(), times_sh.share(), err_sh.share()) }
+                        let _ = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                        for si in 0..20 {
+                            let began = now_secs()
+                            match rec_call(mut b, "set_window_frame", rec_merge(w.cover, [
+                                ("x", json_i64(700)), ("y", json_i64(420 + (si % 2).to_i64())),
+                                ("width", json_i64(300)), ("height", json_i64(260)),
+                            ])) {
+                                .Ok(got) => {
+                                    let ms = (now_secs() - began) * 1000.0
+                                    if val_str(got, "effect") != "confirmed" {
+                                        b_err = .Some("cover move failed: ${json_dumps(got)}")
+                                        break
+                                    }
+                                    if ki == 0 { took_0.push(ms) }
+                                    else if ki == 1 { took_1.push(ms) }
+                                    else { took_2.push(ms) }
+                                }
+                                .Err(e) => { b_err = .Some(e); break }
+                            }
+                        }
+                        stop_f.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                        let () = mt.join_ok()
+                    }
+                    let worker_times = Shared.with_mutex(times_sh, { mut v => v.clone() })
+                    let worker_err = Shared.with_mutex(err_sh, { mut e => e.clone() })
+                    Shared.release_atomic(move stop_f)
+                    Shared.release_mutex(move times_sh)
+                    Shared.release_mutex(move err_sh)
+                    std.sync.Channel.release(move ready_ch)
+                    if b_err is .Some(e) { return .Err(e) }
+                    if worker_err is .Some(e) { return .Err(e) }
+                    for wt in worker_times {
+                        if ki == 0 { own_0.push(wt) }
+                        else if ki == 1 { own_1.push(wt) }
+                        else { own_2.push(wt) }
+                    }
+                }
+            }
+            let took_all: Vec<Vec<f64>> = [took_0, took_1, took_2]
+            let own_all: Vec<Vec<f64>> = [own_0, own_1, own_2]
+            for ki in 0..3 {
+                let (m, p95) = rec_ranks(took_all[ki])
+                out_println("  another agent, ${kinds[ki]}: a move takes $m ms in the middle, $p95 ms at the 95th percentile, ${took_all[ki].len()} moves")
+            }
+            for ki in 0..3 {
+                let (m, p95) = rec_ranks(own_all[ki])
+                out_println("  the agent itself, ${kinds[ki]}: a move takes $m ms in the middle, $p95 ms at the 95th percentile, ${own_all[ki].len()} moves")
+            }
+            let (plain, _) = rec_ranks(took_all[0])
+            let (t1, _) = rec_ranks(took_all[1])
+            let (t2, _) = rec_ranks(took_all[2])
+            let max_taped = if t1 > t2 { t1 } else { t2 }
+            if !(max_taped < plain * 1.25 + 15.0) {
+                return .Err("a recording slows another agent from $plain to $max_taped ms")
+            }
+            .Ok(())
+        }
+        _ => .Err("unknown recording check: $name"),
+    }
+}
+
+priv fn rec_refused_code(mut a: Agent, place: str, extra: Vec<(str, std.json.Value)>) -> Result<str, str> needs { std.sys.Clock } {
+    let args = rec_merge(json_obj([("output_dir", json_str(place))]), extra)
+    let got = rec_call(mut a, "start_recording", args)?
+    .Ok(val_str(got, "code"))
+}
+
+priv fn rec_folder_stat_snapshot(folder: str) -> Map<str, (u64, i64)> needs { std.sys.Fs } {
+    let out = Map.new<str, (u64, i64)>()
+    for rel in rec_rglob_files_rel(folder, "") {
+        let full = std.path.join(folder, rel)
+        if (try std.sys.Fs.stat(full)) is .Ok(st) {
+            out.insert(rel.clone(), (st.len, st.modified.ns))
+        }
+    }
+    out
+}
+
+priv fn rec_folder_hash_snapshot(folder: str) -> Map<str, (str, i64)> needs { std.sys.Fs } {
+    let out = Map.new<str, (str, i64)>()
+    for e in (std.sys.Fs.list(folder) ?? []) {
+        let full = std.path.join(folder, e.name)
+        let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
+        let mtime: i64 = match (try std.sys.Fs.stat(full)) { .Ok(st) => st.modified.ns, .Err(_) => 0 }
+        out.insert(e.name.clone(), (sha256_hex(raw.view_of()), mtime))
+    }
+    out
+}
+
+pub fn cmd_recording(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let chosen = match rec_select_checks(args) {
+        .Ok(c) => c,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let film_bin = match compile_guest_helper("film.swift", ["swiftc", "-O", "-suppress-warnings"]) {
+        .Ok(b) => b,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    if world_all_granted() is .Err(e) { err_println(e); return 1 }
+    let out_dir = std.path.join(std.path.join(drive_home(), "out"), "recording")
+    let _ = try std.sys.Fs.remove_tree(out_dir)
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+
+    let failed: Vec<str> = []
+    for name in chosen {
+        blood_driver().stop()
+        let _ = world_clipboard(.Some(json_obj([("text", json_str("a plain text"))])))
+        let apps = rec_scene_apps(name)
+        match Scene.open(json_obj([("apps", json_list(apps))]), Map.new<str, std.json.Value>(), .None) {
+            .Err(e) => {
+                failed.push(name.clone())
+                out_println("FAIL  $name: $e")
+            }
+            .Ok(scene) => {
+                let work_folder_res = make_temp_dir("blood-drive-recording")
+                let res: Result<(), str> = match work_folder_res {
+                    .Err(e) => .Err(e),
+                    .Ok(wf) => {
+                        let resolved_wf = std.sys.Fs.resolve(wf) catch { std.sys.IoError { .. } => wf.clone() }
+                        let donor = json_obj([
+                            ("pid", match scene.names.get_view("Donor.pid") { .Some(v) => v.to_owned(), .None => json_i64(0) }),
+                            ("window_id", match scene.names.get_view("Donor.window") { .Some(v) => v.to_owned(), .None => json_i64(0) }),
+                        ])
+                        let cover = json_obj([
+                            ("pid", match scene.names.get_view("Cover.pid") { .Some(v) => v.to_owned(), .None => json_i64(0) }),
+                            ("window_id", match scene.names.get_view("Cover.window") { .Some(v) => v.to_owned(), .None => json_i64(0) }),
+                        ])
+                        let d_width = match scene.names.get_view("Donor.width") {
+                            .Some(v) => val_f64_opt(v.to_owned()) ?? 560.0,
+                            .None => 560.0,
+                        }
+                        let w = RecWork {
+                            folder: resolved_wf.clone(),
+                            donor: donor,
+                            cover: cover,
+                            donor_width: d_width,
+                            seen_wins: Set.new<str>(),
+                            film_bin: film_bin.clone(),
+                            out_dir: out_dir.clone(),
+                        }
+                        let r: Result<(), str> = match connect_tools() {
+                            .Ok(ag) => {
+                                let rr = rec_run_one(name, mut w, mut scene, mut ag)
+                                let _ = ag.close()
+                                rr
+                            }
+                            .Err(e) => .Err(e),
+                        }
+                        let _ = try std.sys.Fs.remove_tree(wf)
+                        r
+                    }
+                }
+                scene.close()
+                blood_driver().stop()
+                match res {
+                    .Ok(()) => out_println("pass  $name"),
+                    .Err(e) => {
+                        failed.push(name.clone())
+                        out_println("FAIL  $name: ${str_prefix(e, 1500)}")
+                    }
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        out_println("all ${chosen.len()} passed")
+        0
+    } else {
+        out_println("${failed.len()} failed: ${std.text.join(failed, ", ")}")
+        1
+    }
+}

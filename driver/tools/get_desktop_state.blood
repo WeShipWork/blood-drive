@@ -1,0 +1,213 @@
+namespace drive
+
+/// What a call asks of the picture: its form, the part of the screen, and whether an action may use its pixels.
+priv struct ScreenAsk {
+    limit: u64
+    /// 0 for PNG, or 1 to 95 for JPEG.
+    quality: i64
+    file: str
+    /// `display_only`: a picture to look at, which leaves the last picture of the session as it is.
+    preview: bool
+    /// The part that `region` asks for, and whether it counts pixels of an earlier picture (`coordinate_space`, `capture_id`).
+    part: Option<Rect>
+    grid: bool
+}
+
+/// The inputs of one picture, checked against each other. `usual` is the limit of the session.
+priv fn screen_ask(a: Args, usual: u64) -> ScreenAsk fails { Refused } {
+    let jpeg = a.text("screenshot_format") == "jpeg"
+    let limit = a.int("max_image_dimension") ?? usual.to_i64()
+    let k = ScreenAsk {
+        limit: std.num.max(limit, 0).to_u64()
+        quality: if jpeg { a.int("screenshot_quality") ?? 85 } else { 0 }
+        file: a.text("screenshot_out_file")
+        preview: a.flag("display_only", false)
+        part: screen_part(a)?
+        grid: a.has("coordinate_space") || a.has("capture_id")
+    }
+    let wrong = if limit < 0 { ("max_image_dimension must be 0 or more, not $limit.", "Use 0 for the full size.") }
+        else if a.has("screenshot_quality") && !jpeg { ("screenshot_quality works only with screenshot_format \"jpeg\".", "Add screenshot_format, or leave the quality out.") }
+        else if k.grid && k.part.is_none() { ("coordinate_space and capture_id count only together with region.", "Add region, or leave them out.") }
+        else { ("", "") }
+    if !wrong.0.is_empty() { fail Refused { reply: refuse("invalid_arguments", wrong.0, wrong.1) } }
+    if !k.file.is_empty() { check_path("screenshot_out_file", k.file)? }
+    k
+}
+
+/// The part of the screen that `region` names, or nothing.
+priv fn screen_part(a: Args) -> Option<Rect> fails { Refused } {
+    if !a.has("region") { return .None }
+    let r = a.part("region")
+    let (x, y, wide, high) = (r.real("x") ?? -1.0, r.real("y") ?? -1.0, r.real("width") ?? 0.0, r.real("height") ?? 0.0)
+    if !(x >= 0.0 && y >= 0.0 && wide > 0.0 && high > 0.0 && x + wide < 1000000.0 && y + high < 1000000.0) { fail Refused { reply: no_screen_part() } }
+    .Some(Rect { x, y, width: wide, height: high })
+}
+
+priv fn no_screen_part() -> Reply {
+    refuse("invalid_arguments", "region must lie inside the picture, with a width and a height above 0.", "Give x, y, width and height in pixels of the screen at its full size. With coordinate_space they are pixels of the last picture of the screen in this session, and with capture_id of that picture.")
+}
+
+/// The picture of the screen in which a region with coordinate_space or capture_id counts: the one that capture_id names, else the
+/// last one of the session. A read uses no capture_id up.
+priv fn screen_sight(a: Args, d: Desk, session: str, size: Point, shown: u32) -> Sight needs { World } fails { Refused } {
+    let sight = if a.has("capture_id") { captured(a, d, session, DESKTOP, size)? } else {
+        match d.with({ mut st => st.pictures.desktop_of(session) }) { .Some(s) => s, .None => fail Refused { reply: refuse("screenshot_context_missing", "region counts pixels of a picture, and this session has no picture of the screen.", "Call get_desktop_state without region first, in the same session.") } }
+    }
+    if sight.display != shown { fail Refused { reply: refuse("screenshot_context_missing", "The picture that region counts in shows another display.", "Call get_desktop_state without region for this display first.") } }
+    if sight.window != size { fail Refused { reply: refuse("screenshot_context_missing", "The screen has another size than in the last picture.", "Call get_desktop_state without region again.") } }
+    sight
+}
+
+/// The name of a display in a reply and in a desktop target.
+priv fn display_word(shown: u32) -> str { if shown == 0 { "primary" } else { "$shown" } }
+
+/// Takes a picture of the main display, without the windows of Blood Drive: all of it, or the part that `region` names. With
+/// `metadata_only` it takes none, and tells the size of the display or the place of the pointer. The members `screenshot_region`,
+/// `display_only` and `frame_note`, and the rule that only a PNG gets a capture_id, follow Cua Driver 0.90 (MIT, Copyright (c) 2026
+/// Cua AI, Inc.; cua-driver-core/src/wire/observe/desktop.rs).
+pub fn get_desktop_state(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    if a.has("metadata_only") {
+        for key in ["max_image_dimension", "screenshot_out_file", "screenshot_format", "screenshot_quality", "region", "coordinate_space", "capture_id", "display_only", "capture_filter", "display_id"] { if a.has(key) { return refuse("invalid_arguments", "metadata_only takes no picture, so $key has nothing to work on.", "Leave one of them out.") } }
+        return if a.text("metadata_only") == "pointer" { pointer_reply(a, d, c) } else { display_reply() }
+    }
+    if !d.allowed().screen { return no_pictures() }
+    let session = c.session_of(a)
+    let ask = screen_ask(a, d.reading(session).side.to_u64()) catch { Refused { reply } => return reply }
+    let filter = picture_filter(a) catch { Refused { reply } => return reply }
+    // A filter paints over the place of a window. A desktop of Wayland that keeps the places to itself leaves nothing to paint over.
+    if filter.is_some() && std.os.target() is .Linux { if (System.windows() catch { Refused { reply } => return reply }).any({ w => w.visible && !w.placed }) { return refuse("capture_unavailable", "This desktop tells no program where its windows lie, so Blood Drive cannot paint over the windows that capture_filter leaves out.", "Leave capture_filter out. get_window_state takes the picture of one window alone.").because("window_place_unknown") } }
+    // A display has the name that active_context gives it, or the number that agent_display gives it.
+    let (shown, screen) = display_named(if a.int("display_id") is .Some(n) { "$n" } else { a.text("display_id") }) catch { Refused { reply } => return reply }
+    if shown != 0 && std.os.target() is .Windows { return refuse("input_unsupported", "Blood Drive takes pictures of the main display only on ${system_name()}.", "Leave display_id out, or send \"primary\". get_window_state takes the picture of a window on any display.") }
+    let shape = Shape { limit: ask.limit, quality: ask.quality, display: shown }
+    if ask.part is .Some(part) {
+        if ask.grid {
+            let sight = screen_sight(a, d, session, Point { x: screen.width, y: screen.height }, shown) catch { Refused { reply } => return reply }
+            let space = space_of(a) catch { Refused { reply } => return reply }
+            shape.part = match sight.part_of(part, space) { .Some(inside) => .Some(inside), .None => return no_screen_part() }
+        } else {
+            shape.part = .Some(part)
+            shape.native = true
+        }
+    }
+    let hid = match filter { .Some(f) => filtered_screen(d, shape, f) catch { Refused { reply } => return reply }, .None => FilteredScreen { photo: d.screen_photo(shape) } }
+    let taken = hid.photo
+    if shape.native {
+        // Only a picture tells how many pixels the screen has. Without the part, a small picture of the whole screen tells it.
+        let whole: Option<(Rect, f64)> = match taken { .Some(s) => .Some((s.frame, s.photo.full)), .None => match d.screen_photo(Shape { limit: 64, display: shown }) { .Some(s) => .Some((s.frame, s.photo.full)), .None => .None } }
+        if whole is .Some((frame, dense)) { if ask.part is .Some(part) { if part.x + part.width > whole_pixels(frame.width * dense).to_f64() || part.y + part.height > whole_pixels(frame.height * dense).to_f64() { return no_screen_part() } } }
+    }
+    let seen = match taken { .Some(s) => s, .None => return refuse("capture_unavailable", "${system_name()} gave no picture of the screen.", "Try again. When it fails again, call check_permissions.").because("px_capture_unavailable") }
+    let (r, p) = (seen.frame, seen.photo.clone())
+    let saved = if ask.file.is_empty() { "" } else { save_picture(d, "screenshot_out_file", ask.file, p.picture) catch { Refused { reply } => return reply } }
+    let sight = Sight { display: shown, ..p.sight(r) }
+    // A capture_id stands for exact pixels, and JPEG does not keep them. A picture only to look at has none either.
+    let id = if ask.preview || p.picture.mime != "image/png" { "" } else {
+        let (now, start) = (std.sys.Clock.now(), std.sys.Clock.wall().ns.to_u64())
+        d.with { mut st => st.pictures.name(session, DESKTOP, sight, now, start) }
+    }
+    if !ask.preview { d.with { mut st => st.pictures.keep_desktop(session, sight) } }
+    if !id.is_empty() { d.keep_shot(EyeShot { id: id.clone(), pid: 0, window: DESKTOP, png: p.picture.bytes.clone(), at: utc(std.sys.Clock.wall()), display: shown }) }
+    let scale = p.full
+    let (wide, high) = (whole_pixels(r.width * scale), whole_pixels(r.height * scale))
+    let o = Out.new()
+    o.object("")
+    o.put("platform", platform())
+    o.put("display", display_word(shown))
+    o.int("screen_width", r.width.to_i64())
+    o.int("screen_height", r.height.to_i64())
+    o.real("scale_factor", scale)
+    o.int("screenshot_width", p.width.to_i64())
+    o.int("screenshot_height", p.height.to_i64())
+    if wide != p.width || high != p.height { o.int("screenshot_original_width", wide.to_i64()); o.int("screenshot_original_height", high.to_i64()) }
+    o.put("screenshot_mime_type", p.picture.mime)
+    if ask.part.is_some() {
+        o.object("screenshot_region")
+        o.real("x", (p.corner.x * scale).round())
+        o.real("y", (p.corner.y * scale).round())
+        o.int("width", whole_pixels(p.width.to_f64() / p.scale * scale).to_i64())
+        o.int("height", whole_pixels(p.height.to_f64() / p.scale * scale).to_i64())
+        o.end_object()
+    }
+    if ask.preview {
+        o.flag("display_only", true)
+        o.put("frame_note", "This picture is only for display. No action can use its pixels. Call get_desktop_state without display_only before you act.")
+    }
+    if !saved.is_empty() { o.put("screenshot_file_path", saved) }
+    if !id.is_empty() { o.put("capture_id", id) }
+    if filter is .Some(f) {
+        o.object("capture_filter")
+        o.int("windows_hidden", hid.hidden.to_i64())
+        if !f.only.is_empty() { o.int("windows_shown", hid.shown.to_i64()) }
+        o.end_object()
+    }
+    o.object("agent_overlay_capture")
+    o.put("status", if seen.hidden == 0 { "not_present" } else { "excluded" })
+    o.put("method", seen.method)
+    o.end_object()
+    o.end_object()
+    let what = if shown != 0 { if ask.part.is_some() { "A part of display $shown" } else { "Display $shown" } } else if ask.part.is_some() { "A part of the screen" } else { "The screen" }
+    let use = if ask.preview { "It is only for display: no action can use its pixels, and the last picture of this session stays as it is." }
+        else if ask.part.is_some() { "x and y of the next action on the desktop are pixels of this part. Use them with target {\"kind\":\"desktop\",\"display_id\":\"${display_word(shown)}\"}." }
+        else { "Use its pixels with target {\"kind\":\"desktop\",\"display_id\":\"${display_word(shown)}\"}." }
+    let veiled = match filter { .Some(f) => if f.only.is_empty() { " capture_filter painted ${hid.hidden} windows black." } else { " capture_filter left ${hid.shown} windows to see, and the rest is black." }, .None => "" }
+    let reply = Reply.of("$what: ${p.width} by ${p.height} pixels of ${number(r.width)} by ${number(r.height)} points. $use$veiled${if saved.is_empty() { "" } else { " The picture is in $saved." }}", o)
+    if saved.is_empty() { reply.picture = .Some(p.picture.clone()) }
+    reply
+}
+
+/// A picture of the screen behind a filter, and how many windows the filter painted black and let through.
+priv struct FilteredScreen { photo: Option<ScreenPhoto>, hidden: u64 = 0, shown: u64 = 0 }
+
+/// Takes the picture with the parts that the filter hides. The windows are read before and after it: when they moved meanwhile,
+/// a hidden window could show beside its black box, so that picture is thrown away. The check on both sides of the picture follows
+/// Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.; cua-driver-core/src/capture_filter.rs).
+priv fn filtered_screen(d: Desk, shape: Shape, f: PictureFilter) -> FilteredScreen needs { World } fails { Refused } {
+    for _ in 0..3 {
+        let panes = f.panes()?
+        let shown = panes.count({ p => !p.out && f.only.contains(p.id.to_i64()) })
+        if !f.only.is_empty() && shown == 0 { fail Refused { reply: refuse("window_not_found", "No window of capture_filter.include_window_ids shows on the screen, so the whole picture would be black.", "Call list_windows, and name windows that are on the screen and belong to no app that the filter leaves out.") } }
+        let (keep, black) = f.parts(panes)
+        let photo = d.screen_photo(Shape { keep: keep.clone(), black: black.clone(), ..shape.clone() })
+        let (keep_now, black_now) = f.parts(f.panes()?)
+        if keep_now == keep && black_now == black { return FilteredScreen { photo, hidden: panes.count({ p => p.out }), shown } }
+    }
+    fail Refused { reply: refuse("capture_unavailable", "Windows moved while ${system_name()} took the picture, so the parts that capture_filter hides were not sure.", "Call get_desktop_state again when the windows rest.").because("windows_moved") }
+}
+
+/// The size of the main display and its scale. It needs no permission.
+priv fn display_reply() -> Reply needs { World } {
+    let all = System.screens() catch { Refused { reply } => return reply }
+    let Screen { frame: r, scale } = all[0]
+    let o = Out.new()
+    o.object("")
+    o.real("width", r.width)
+    o.real("height", r.height)
+    o.real("scale_factor", scale)
+    o.end_object()
+    // Windows counts places in pixels, also when the person has everything shown larger.
+    if std.os.target() is .Windows { return Reply.of("The main display has ${number(r.width)} by ${number(r.height)} pixels. The person has everything shown at ${number(scale * 100.0)} percent, and places stay in pixels.", o) }
+    Reply.of("The main display has ${number(r.width)} by ${number(r.height)} points, with ${number(scale)} pixels for each point.", o)
+}
+
+/// The person's pointer, and the place of the session's own cursor when it has one.
+priv fn pointer_reply(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let p = System.pointer() catch { Refused { reply } => return reply }
+    let session = c.session_of(a)
+    d.cursor_follow(session)
+    let own = d.cursor_seen(session).rest()
+    let o = Out.new()
+    o.object("")
+    o.real("x", p.x.round())
+    o.real("y", p.y.round())
+    let text = "The person's pointer is at (${number(p.x.round())}, ${number(p.y.round())})."
+    if own is .Some(at) {
+        o.object("agent_cursor")
+        o.real("x", at.x)
+        o.real("y", at.y)
+        o.end_object()
+        text.push(" The cursor of this session is at (${number(at.x)}, ${number(at.y)}).")
+    }
+    o.end_object()
+    Reply.of(text, o)
+}

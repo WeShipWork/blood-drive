@@ -1,0 +1,2185 @@
+/// Core Linux proof runner (`proofs.py`), shared Stage/X11-wire/MCP helpers, and Blood app resolvers.
+namespace linux_harness
+
+pub const PF_KINDS_DEFAULT: [str; 5] = ["gtk", "gtk4", "qt", "chromium", "xterm"]
+
+/// One assertion result recorded by a proof run.
+pub struct PfCheck {
+    pub what: str
+    pub good: bool
+    pub why: str
+}
+
+/// Parsed CLI options for `linux-harness proofs`.
+@derive(std.Eq)
+pub struct PfArgs {
+    pub managers: Vec<str>
+    pub kinds: Vec<str>
+    pub server: str
+    pub cpu: str
+    pub long_secs: f64
+}
+
+pub fn pf_default_managers() -> Vec<str> {
+    ["xfwm4", "openbox", "mutter", "kwin"]
+}
+
+pub fn pf_default_kinds() -> Vec<str> {
+    ["gtk", "gtk4", "qt", "chromium", "xterm"]
+}
+
+/// Parses `proofs` CLI flags: `--wm`, `--app`, `--server`, `--cpu`, `--long`.
+pub fn pf_parse_args(args: Vec<str>, default_cpu: str) -> Result<PfArgs, str> {
+    let managers = pf_default_managers()
+    let kinds = pf_default_kinds()
+    let server = "xvfb"
+    let cpu = default_cpu.clone()
+    let long_secs: f64 = 0.0
+    let i: u64 = 0u64
+    while i < args.len() {
+        let flag = args[i].clone()
+        if i + 1u64 >= args.len() {
+            return .Err("proofs flag $flag requires a value")
+        }
+        let val = args[i + 1u64].clone()
+        i += 2u64
+        match flag {
+            "--wm" => managers = val.split(",")
+            "--app" => kinds = val.split(",")
+            "--server" => server = val
+            "--cpu" => cpu = val
+            "--long" => {
+                let parsed = std.num.parse_f64(val) catch {
+                    std.Malformed { .. } => return .Err("proofs invalid --long value: $val"),
+                }
+                if !std.f64.is_finite(parsed) || parsed < 0.0 {
+                    return .Err("proofs invalid --long value: $val")
+                }
+                long_secs = parsed
+                kinds = ["long run"]
+            }
+            _ => return .Err("proofs has no flag $flag")
+        }
+    }
+    .Ok(PfArgs { managers, kinds, server, cpu, long_secs })
+}
+
+/// Validates that every word in `words` appears in `known`.
+pub fn pf_known_check(words: Vec<str>, known: Vec<str>) -> Result<(), str> {
+    let unknown: Vec<str> = []
+    for w in words {
+        if !known.contains(w) {
+            unknown.push(w.clone())
+        }
+    }
+    if !unknown.is_empty() {
+        return .Err("unknown name(s): ${std.text.join(unknown, ", ")}; known: ${std.text.join(known, ", ")}")
+    }
+    .Ok(())
+}
+
+/// Resolves a pure-Blood Linux test app binary + subcommand for all GTK3, GTK4, and Qt6 apps.
+/// Supports: `donor`, `cover`, `twins`, `webkit`, `board`, `restless3`, `donor_gtk4`, `restless4`, `donor_qt`.
+/// Never falls back to `python3`.
+pub fn pf_resolve_app_cmd(home: str, kind: str, env: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
+    rc_resolve_app_cmd(home, kind, env)
+}
+
+/// Resolves the pure-Blood `drive-tools web-serve` command.
+pub fn pf_resolve_web_serve(home: str, env: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
+    let env_bin = lh_env_get(env, "BLOOD_DRIVE_TOOLS")
+    if !env_bin.is_empty() && (std.sys.Fs.exists(env_bin) ?? false) {
+        return [env_bin, "web-serve"]
+    }
+    for cand in [
+        std.path.join(home, "bin/drive-tools"),
+        std.path.join(home, "dist/drive-tools"),
+        std.path.join(home, "out/drive-tools"),
+        std.path.join(home, "tools/out/drive-tools"),
+    ] {
+        if std.sys.Fs.exists(cand) ?? false {
+            return [cand.clone(), "web-serve"]
+        }
+    }
+    [std.path.join(home, "bin/drive-tools"), "web-serve"]
+}
+
+/// Resolves the current harness binary path using `argv0` / `/proc/self/exe` / env.
+pub fn pf_self_cmd(home: str, self_exe: str, sub: str) -> Vec<str> needs { std.sys.Fs } {
+    rc_self_subcmd(home, self_exe, sub)
+}
+
+/// Returns the host CPU architecture string (`x86_64` or `aarch64`).
+pub fn pf_host_cpu() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("uname")
+    cmd.args = ["-m"]
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return "x86_64",
+        std.sys.Nonzero { .. } => return "x86_64",
+    }
+    let m = out.stdout.trim().clone()
+    if m == "arm64" { "aarch64" } else if m.is_empty() { "x86_64" } else { m }
+}
+
+/// Picks a free ephemeral TCP port on 127.0.0.1.
+pub fn pf_pick_free_port() -> u16 needs { std.sys.Net } fails { HarnessFault } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "net", message: "could not bind ephemeral port" },
+    }
+    let port = std.sys.Net.local_port(fd) catch { std.sys.IoError { .. } => 0u16 }
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+/// Applies native Wayland toolkit env variables (`GDK_BACKEND`, `QT_QPA_PLATFORM`, `XDG_SESSION_TYPE`).
+pub fn pf_apply_wayland_env(mut env: Map<str, str>) {
+    env.insert("GDK_BACKEND", "wayland")
+    env.insert("QT_QPA_PLATFORM", "wayland")
+    env.insert("XDG_SESSION_TYPE", "wayland")
+}
+
+/// Returns whether `manager` is a Wayland teller compositor (`kde`, `gnome`, `cosmic`).
+pub fn pf_is_teller(manager: str) -> bool {
+    match manager {
+        "kde" | "gnome" | "cosmic" => true
+        _ => false
+    }
+}
+
+/// Builds `out/blood-drive` inside `home/driver` and returns its path.
+pub fn pf_build_blood_drive(home: str, base_env: Map<str, str>) -> str needs { HarnessSys } fails { HarnessFault } {
+    let driver_dir = std.path.join(home, "driver")
+    let out_dir = std.path.join(home, "out")
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $out_dir" },
+    }
+    let out_bin = std.path.join(out_dir, "blood-drive")
+    let env = base_env.clone()
+    let _ = std.sys.Process.run(lh_make_cmd("blood", ["pkg", "fetch"], env, .Some(driver_dir.clone()))) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output } => output,
+    }
+    env.insert("BLOOD_CPU", "generic")
+    let _ = std.sys.Process.run(lh_make_cmd("blood", ["build", "-o", out_bin.clone()], env, .Some(driver_dir))) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "build_io", message: "failed to run blood build" },
+        std.sys.Nonzero { output } => fail HarnessFault { code: "build_failed", message: "${output.stdout}${output.stderr}" },
+    }
+    out_bin
+}
+
+/// Installs `.desktop` entries and grants KDE/COSMIC permissions for a session (mirrors `rig.install`).
+pub fn pf_install_desktop_files(home: str, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let apps_dir = "${desk.folder}/.local/share/applications"
+    std.sys.Fs.make_dir_all(apps_dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create $apps_dir" },
+    }
+    std.sys.Fs.make_dir_all("${desk.folder}/drive/out") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir", message: "could not create drive/out" },
+    }
+    for p in [("donor", "Donor", "Donneur"), ("cover", "Cover", "Couverture")] {
+        let cmd = pf_resolve_app_cmd(home, p.0, desk.env)
+        let exec_str = std.text.join(cmd, " ")
+        let content = "[Desktop Entry]\nType=Application\nName=${p.1}\nName[fr]=${p.2}\nExec=$exec_str %U\n"
+        std.sys.write_text("$apps_dir/dev.blooddrive.${p.0}.desktop", content) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write desktop file" },
+        }
+    }
+    let elec = "[Desktop Entry]\nType=Application\nName=Donor Electron\nExec=/opt/electron/electron --no-sandbox --disable-gpu %U\n"
+    std.sys.write_text("$apps_dir/dev.blooddrive.donor-electron.desktop", elec) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not write electron desktop file" },
+    }
+    let prog = std.path.join(home, "out/blood-drive")
+    if desk.manager == "kde" {
+        kde_let_in(desk.env, desk.self_exe)?
+        let grant_env = desk.env.clone()
+        grant_env.insert("HOME", desk.folder.clone())
+        let _ = std.sys.Process.run(lh_make_cmd(prog, ["permissions", "grant"], grant_env, .None)) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "grant", message: "permissions grant failed" },
+            std.sys.Nonzero { .. } => fail HarnessFault { code: "grant", message: "permissions grant exited non-zero" },
+        }
+    }
+    if desk.manager == "cosmic" {
+        cosmic_let_in(desk.folder, desk.env, desk.scale, prog)?
+    }
+}
+
+/// Stops any `blood-drive` server running for `desk`.
+pub fn pf_stop_driver(home: str, desk: Session) needs { HarnessSys } {
+    let stop_env = desk.env.clone()
+    stop_env.insert("HOME", desk.folder.clone())
+    let cmd = lh_make_cmd(std.path.join(home, "out/blood-drive"), ["stop"], stop_env, .None)
+    cmd.timeout_ns = 20_000_000_000u64
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "" },
+        std.sys.Nonzero { output } => output,
+    }
+}
+
+/// Moves/resizes a window via the active Wayland teller (KDE, GNOME, COSMIC).
+pub fn pf_teller_put(
+    env: Map<str, str>,
+    manager: str,
+    scale: i64,
+    sign: str,
+    x: i64,
+    y: i64,
+    size: Option<(i64, i64)>,
+) needs { WireSys } fails { HarnessFault } {
+    match manager {
+        "kde" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            kw.put(sign, x, y, size)?
+        }
+        "gnome" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            sh.put(sign, x, y, size)?
+        }
+        "cosmic" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            comp.put(sign, x, y, size, scale)?
+        }
+        _ => fail HarnessFault { code: "no_teller", message: "$manager has no teller" }
+    }
+}
+
+/// Runs a command with timeout and returns `(exit_code, stdout, stderr)`.
+pub fn pf_run_cmd(prog: str, args: Vec<str>, env: Map<str, str>, timeout_s: u64) -> (i32, str, str) needs { std.sys.Process } fails { HarnessFault } {
+    let cmd = lh_make_cmd(prog, args, env, .None)
+    cmd.timeout_ns = timeout_s * 1_000_000_000u64
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "exec_failed", message: "could not run $prog" },
+        std.sys.Nonzero { output } => {
+            if output.timed_out {
+                fail HarnessFault { code: "timeout", message: "$prog timed out after $timeout_s s" }
+            }
+            let code: i32 = match output.status {
+                .Code { code: c } => c.to_i32()
+                .Signal { number: s } => -(s.to_i32())
+                .Unknown => 1i32
+            }
+            return (code, output.stdout, output.stderr)
+        }
+    }
+    (0i32, res.stdout, res.stderr)
+}
+
+/// Runs a command and requires exit code 0, returning stdout.
+pub fn pf_run_ok(prog: str, args: Vec<str>, env: Map<str, str>, timeout_s: u64) -> str needs { std.sys.Process } fails { HarnessFault } {
+    let (code, stdout, stderr) = pf_run_cmd(prog, args, env, timeout_s)?
+    if code != 0i32 {
+        fail HarnessFault { code: "nonzero", message: "$prog exited $code: $stderr" }
+    }
+    stdout
+}
+
+/// Checks whether a child process PID is still alive (returns `None` while running, `Some(wait_status)` once exited).
+pub fn pf_pid_poll(pid: i32) -> Option<i32> needs { LinuxPosix, std.sys.Fs } {
+    if pid <= 0i32 { return .Some(0i32) }
+    if lh_waitpid_nonblock(pid) is .Some(st) {
+        return .Some(st)
+    }
+    if std.os.target() is .Linux {
+        if !(std.sys.Fs.exists("/proc/$pid") ?? false) {
+            return .Some(0i32)
+        }
+        let stat_txt = lh_read_text_lossy("/proc/$pid/stat")
+        if stat_txt.contains(") Z ") {
+            let _ = lh_waitpid_nonblock(pid)
+            return .Some(0i32)
+        }
+    }
+    .None
+}
+
+/// Sends a JSON-RPC request over `McpAgent` without blocking for the reply, returning the request ID.
+pub fn pf_mcp_send_request(mut agent: McpAgent, method: str, params: std.json.Value) -> i64 needs { HarnessSys } fails { HarnessFault } {
+    agent.next_id += 1
+    let id = agent.next_id
+    let req_m = Map.new<str, std.json.Value>()
+    req_m.insert("jsonrpc", std.json.Value.Str { value: "2.0" })
+    req_m.insert("id", std.json.Value.from_i64(id))
+    req_m.insert("method", std.json.Value.Str { value: method.clone() })
+    req_m.insert("params", params.clone())
+    let line_out = "${jc_py_json_dumps_utf8(jc_obj_from_map(req_m))}\n"
+    agent.child.write_all(std.bytes.of_str(line_out).view_of()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "agent_write", message: "could not send $method to ${agent.name}" },
+    }
+    id
+}
+
+/// Sends a JSON-RPC notification over `McpAgent`.
+pub fn pf_mcp_send_notif(mut agent: McpAgent, method: str, params: std.json.Value) needs { HarnessSys } fails { HarnessFault } {
+    let req_m = Map.new<str, std.json.Value>()
+    req_m.insert("jsonrpc", std.json.Value.Str { value: "2.0" })
+    req_m.insert("method", std.json.Value.Str { value: method.clone() })
+    req_m.insert("params", params.clone())
+    let line_out = "${jc_py_json_dumps_utf8(jc_obj_from_map(req_m))}\n"
+    agent.child.write_all(std.bytes.of_str(line_out).view_of()) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "agent_write", message: "could not send notification $method to ${agent.name}" },
+    }
+}
+
+/// Attempts to read one complete JSON-RPC reply matching `want_id` within `wait_ms` ms.
+pub fn pf_mcp_try_read_reply(mut agent: McpAgent, want_id: i64, wait_ms: u64) -> Option<std.json.Value> needs { HarnessSys } fails { HarnessFault } {
+    let deadline = lh_now_ms() + wait_ms
+    loop {
+        let bv = agent.buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..bv.len() {
+            if bv[i] == 10u8 { nl = .Some(i); break }
+        }
+        if nl is .Some(pos) {
+            let line = std.text.from_utf8_lossy(bv[0..pos])
+            let rem = bv[pos + 1u64..bv.len()].to_vec()
+            agent.buf.clear()
+            agent.buf.push_bytes(rem.view_of())
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let reply = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => continue }
+            let rid = match reply.get_view("id") {
+                .Some(v) => lh_json_i64(v.to_owned())
+                .None => -1
+            }
+            if rid == want_id {
+                if reply.get_view("error") is .Some(ev) {
+                    let msg = match ev.get_view("message") { .Some(mv) => mv.as_str() ?? "", .None => "" }
+                    fail HarnessFault { code: "agent_error", message: "${agent.name}: $msg" }
+                }
+                return .Some(match reply.get_view("result") {
+                    .Some(rv) => rv.to_owned()
+                    .None => std.json.Value.Null
+                })
+            }
+            continue
+        }
+        let now = lh_now_ms()
+        if now >= deadline { return .None }
+        let rem_ns = (deadline - now) * 1_000_000u64
+        let step_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+        let chunk = std.bytes.Bytes.new()
+        let n = agent.child.read_stdout_within(mut chunk, step_ns) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n > 0u64 {
+            agent.buf.push_bytes(chunk.view_of())
+            continue
+        }
+        let exited = agent.child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if exited.is_some() {
+            fail HarnessFault { code: "agent_closed", message: "${agent.name} closed while waiting for reply $want_id" }
+        }
+    }
+}
+
+/// Blocks up to `timeout_s` seconds for the JSON-RPC reply matching `want_id`.
+pub fn pf_mcp_read_reply(mut agent: McpAgent, want_id: i64, timeout_s: u64) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    if pf_mcp_try_read_reply(mut agent, want_id, timeout_s * 1000u64)? is .Some(v) {
+        return v
+    }
+    fail HarnessFault { code: "agent_timeout", message: "${agent.name} gave no reply for id $want_id in $timeout_s s" }
+}
+
+/// Calls an MCP tool via `McpAgent` and returns the raw MCP result object.
+pub fn pf_mcp_tool(mut agent: McpAgent, tool: str, arguments: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("name", std.json.Value.Str { value: tool.clone() })
+    m.insert("arguments", arguments.clone())
+    agent.ask("tools/call", jc_obj_from_map(m))?
+}
+
+// ============================================================================
+// Pure-Blood Raw X11 Wire Client (for cursor shape & drag_kind tests)
+// ============================================================================
+
+priv fn pf_x_socket_path(display: str) -> Option<(str, str)> {
+    let s = if display.starts_with("unix:") { display[5..display.len()].clone() } else { display.clone() }
+    if !s.starts_with(":") { return .None }
+    let rest = s[1..s.len()].clone()
+    let parts = rest.split(".")
+    let num = std.num.parse_u64(parts[0]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if num > 65535u64 { return .None }
+    .Some(("/tmp/.X11-unix/X$num", parts[0].clone()))
+}
+
+priv fn pf_x_cookie(file: [u8], number: str) -> Vec<u8> {
+    let r = std.bytes.Reader.new(file)
+    while !r.is_empty() {
+        let family = r.u16_be() ?? return []
+        let parts: Vec<Vec<u8>> = []
+        for _ in 0..4u64 {
+            let n = r.u16_be() ?? return []
+            let part: Vec<u8> = []
+            part.push_bytes(r.take(n.to_u64()) ?? return [])
+            parts.push(move part)
+        }
+        let ours = family == 256u16 || family == 65535u16
+        if ours
+            && (parts[1].is_empty() || parts[1].view_of() == std.bytes.of_str(number).view_of())
+            && parts[2].view_of() == std.bytes.of_str("MIT-MAGIC-COOKIE-1").view_of()
+        {
+            return parts[3].clone()
+        }
+    }
+    []
+}
+
+priv fn pf_x_pad(mut b: std.bytes.Bytes) {
+    while b.len() % 4u64 != 0u64 { b.push_byte(0u8) }
+}
+
+/// Minimal X11 wire protocol connection supporting window creation, SHAPE, properties, GetImage, and events.
+pub linear struct PfX11Wire {
+    pipe: LhPipe
+    pub root: u32
+    pub root_depth: u8
+    pub white_pixel: u32
+    pub black_pixel: u32
+    res_base: u32
+    res_mask: u32
+    next_res: u32
+    pub events: Vec<Vec<u8>>
+}
+
+pub fn PfX11Wire.open(env: Map<str, str>) -> PfX11Wire needs { WireSys } fails { HarnessFault } {
+    let display = lh_env_get(env, "DISPLAY")
+    let authority = lh_env_get(env, "XAUTHORITY")
+    let .Some((sock_path, num_s)) = pf_x_socket_path(display) else {
+        fail HarnessFault { code: "no_display", message: "invalid DISPLAY \"$display\"" }
+    }
+    let cookie = if !authority.is_empty() {
+        pf_x_cookie((std.sys.Fs.read(authority) ?? []).view_of(), num_s)
+    } else {
+        []
+    }
+    let p = LhPipe.open(sock_path, "X11")?
+    let setup_res = try {
+        let hello = std.bytes.Bytes.new()
+        hello.push_bytes([0x6cu8, 0u8, 11u8, 0u8, 0u8, 0u8])
+        let auth_name = "MIT-MAGIC-COOKIE-1"
+        hello.push_u16_le(if cookie.is_empty() { 0u16 } else { auth_name.len().to_u16() })
+        hello.push_u16_le(cookie.len().to_u16())
+        hello.push_u16_le(0u16)
+        if !cookie.is_empty() {
+            hello.push_str(auth_name)
+            pf_x_pad(mut hello)
+            hello.push_bytes(cookie.view_of())
+            pf_x_pad(mut hello)
+        }
+        p.send(hello.view_of())?
+        p.need(8u64, 3000u64)?
+        let head = p.take(8u64)
+        let more = std.bytes.load_u16_le(head.view_of(), 6u64).to_u64() * 4u64
+        p.need(more, 3000u64)?
+        let body = p.take(more)
+        if head[0] != 1u8 || body.len() < 32u64 {
+            fail HarnessFault { code: "x_refused", message: "X11 server refused connection" }
+        }
+        let res_base = std.bytes.load_u32_le(body.view_of(), 4u64)
+        let res_mask = std.bytes.load_u32_le(body.view_of(), 8u64)
+        let vendor_len = std.bytes.load_u16_le(body.view_of(), 16u64).to_u64()
+        let num_formats = body[21u64].to_u64()
+        let vendor_pad = (vendor_len + 3u64) / 4u64 * 4u64
+        let scr_off = 32u64 + vendor_pad + num_formats * 8u64
+        if scr_off + 40u64 > body.len() {
+            fail HarnessFault { code: "x_bad_setup", message: "X11 setup screen truncated" }
+        }
+        let root = std.bytes.load_u32_le(body.view_of(), scr_off)
+        let white_pixel = std.bytes.load_u32_le(body.view_of(), scr_off + 8u64)
+        let black_pixel = std.bytes.load_u32_le(body.view_of(), scr_off + 12u64)
+        let root_depth = body[scr_off + 38u64]
+        (root, root_depth, white_pixel, black_pixel, res_base, res_mask)
+    }
+    let (root, root_depth, white_pixel, black_pixel, res_base, res_mask) = match setup_res {
+        .Ok(v) => v
+        .Err(e) => {
+            p.close()
+            fail e
+        }
+    }
+    PfX11Wire {
+        pipe: move p,
+        root,
+        root_depth,
+        white_pixel,
+        black_pixel,
+        res_base,
+        res_mask,
+        next_res: 1u32,
+        events: [],
+    }
+}
+
+pub fn PfX11Wire.close(move x: PfX11Wire) needs { std.sys.Net } {
+    let PfX11Wire { pipe, .. } = move x
+    pipe.close()
+}
+
+pub fn PfX11Wire.alloc_id(mut x: PfX11Wire) -> u32 {
+    let id = x.res_base | (x.next_res & x.res_mask)
+    x.next_res += 1u32
+    id
+}
+
+/// Reads the next reply (32B header + extra body), buffering any interleaved 32B events into `x.events`.
+priv fn PfX11Wire.read_reply(mut x: PfX11Wire) -> (Vec<u8>, Vec<u8>) needs { WireSys } fails { HarnessFault } {
+    loop {
+        x.pipe.need(32u64, 5000u64)?
+        let hdr = x.pipe.take(32u64)
+        let kind = hdr[0]
+        if kind == 1u8 {
+            let extra_len = std.bytes.load_u32_le(hdr.view_of(), 4u64).to_u64() * 4u64
+            let extra = if extra_len > 0u64 {
+                x.pipe.need(extra_len, 5000u64)?
+                x.pipe.take(extra_len)
+            } else {
+                []
+            }
+            return (hdr, extra)
+        }
+        if kind == 0u8 {
+            let err_code = hdr[1]
+            let maj = hdr[10]
+            fail HarnessFault { code: "x11_error", message: "X11 error code=$err_code major=$maj" }
+        }
+        x.events.push(hdr)
+    }
+}
+
+/// Drains any pending X11 events arriving within `wait_ms` ms without blocking past that window.
+pub fn PfX11Wire.pump_events(mut x: PfX11Wire, wait_ms: u64) needs { WireSys } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    while x.pipe.look().len() >= 32u64 {
+        let ev = x.pipe.take(32u64)
+        x.events.push(ev)
+    }
+    if std.sys.Clock.now() < until && lh_poll_until(x.pipe.number(), until) {
+        let ok = try x.pipe.need(32u64, 10u64)
+        if ok is .Ok(_) {
+            while x.pipe.look().len() >= 32u64 {
+                let ev = x.pipe.take(32u64)
+                x.events.push(ev)
+            }
+        }
+    }
+}
+
+pub fn PfX11Wire.take_events(mut x: PfX11Wire) -> Vec<Vec<u8>> {
+    let out = x.events.clone()
+    x.events.clear()
+    out
+}
+
+pub fn PfX11Wire.sync(mut x: PfX11Wire) needs { WireSys } fails { HarnessFault } {
+    // GetInputFocus (opcode 43) round-trip
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([43u8, 0u8])
+    b.push_u16_le(1u16)
+    x.pipe.send(b.view_of())?
+    let _ = x.read_reply()?
+}
+
+pub fn PfX11Wire.intern(mut x: PfX11Wire, name: str) -> u32 needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    let padded = (name.len() + 3u64) / 4u64 * 4u64
+    b.push_bytes([16u8, 0u8])
+    b.push_u16_le(((8u64 + padded) / 4u64).to_u16())
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0u16)
+    b.push_str(name)
+    pf_x_pad(mut b)
+    x.pipe.send(b.view_of())?
+    let (hdr, _) = x.read_reply()?
+    std.bytes.load_u32_le(hdr.view_of(), 8u64)
+}
+
+pub fn PfX11Wire.query_extension(mut x: PfX11Wire, name: str) -> Option<u8> needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    let padded = (name.len() + 3u64) / 4u64 * 4u64
+    b.push_bytes([98u8, 0u8])
+    b.push_u16_le(((8u64 + padded) / 4u64).to_u16())
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0u16)
+    b.push_str(name)
+    pf_x_pad(mut b)
+    x.pipe.send(b.view_of())?
+    let (hdr, _) = x.read_reply()?
+    if hdr[8] != 0u8 { .Some(hdr[9]) } else { .None }
+}
+
+pub fn PfX11Wire.create_window(
+    mut x: PfX11Wire,
+    px: i16,
+    py: i16,
+    w: u16,
+    h: u16,
+    bg_pixel: u32,
+    override_redirect: bool,
+    event_mask: u32,
+) -> u32 needs { WireSys } fails { HarnessFault } {
+    let wid = x.alloc_id()
+    let mask: u32 = 0x0002u32 // CWBackPixel
+    let vals: Vec<u32> = [bg_pixel]
+    if override_redirect {
+        mask = mask | 0x0200u32 // CWOverrideRedirect
+        vals.push(1u32)
+    }
+    if event_mask != 0u32 {
+        mask = mask | 0x0800u32 // CWEventMask
+        vals.push(event_mask)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([1u8, x.root_depth])
+    b.push_u16_le((8u64 + vals.len()).to_u16())
+    b.push_u32_le(wid)
+    b.push_u32_le(x.root)
+    b.push_u16_le(px.to_u16())
+    b.push_u16_le(py.to_u16())
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.push_u16_le(0u16) // border
+    b.push_u16_le(1u16) // InputOutput
+    b.push_u32_le(0u32) // CopyFromParent
+    b.push_u32_le(mask)
+    for v in vals { b.push_u32_le(v) }
+    x.pipe.send(b.view_of())?
+    wid
+}
+
+pub fn PfX11Wire.map_window(x: PfX11Wire, wid: u32) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([8u8, 0u8])
+    b.push_u16_le(2u16)
+    b.push_u32_le(wid)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.unmap_window(x: PfX11Wire, wid: u32) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([10u8, 0u8])
+    b.push_u16_le(2u16)
+    b.push_u32_le(wid)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.configure_xy(x: PfX11Wire, wid: u32, px: i32, py: i32) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([12u8, 0u8])
+    b.push_u16_le(5u16)
+    b.push_u32_le(wid)
+    b.push_u16_le(3u16) // X | Y
+    b.push_u16_le(0u16)
+    b.push_u32_le(px.to_u32())
+    b.push_u32_le(py.to_u32())
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.change_prop_bytes(x: PfX11Wire, wid: u32, prop: u32, prop_type: u32, data: [u8]) needs { WireSys } fails { HarnessFault } {
+    let padded = (data.len() + 3u64) / 4u64 * 4u64
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([18u8, 0u8])
+    b.push_u16_le(((24u64 + padded) / 4u64).to_u16())
+    b.push_u32_le(wid)
+    b.push_u32_le(prop)
+    b.push_u32_le(prop_type)
+    b.push_bytes([8u8, 0u8, 0u8, 0u8])
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+    pf_x_pad(mut b)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.change_prop_u32(x: PfX11Wire, wid: u32, prop: u32, prop_type: u32, vals: [u32]) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([18u8, 0u8])
+    b.push_u16_le((6u64 + vals.len()).to_u16())
+    b.push_u32_le(wid)
+    b.push_u32_le(prop)
+    b.push_u32_le(prop_type)
+    b.push_bytes([32u8, 0u8, 0u8, 0u8])
+    b.push_u32_le(vals.len().to_u32())
+    for v in vals { b.push_u32_le(v) }
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.get_prop_u32(mut x: PfX11Wire, wid: u32, prop: u32) -> Vec<u32> needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([20u8, 0u8])
+    b.push_u16_le(6u16)
+    b.push_u32_le(wid)
+    b.push_u32_le(prop)
+    b.push_u32_le(0u32) // AnyPropertyType
+    b.push_u32_le(0u32)
+    b.push_u32_le(64u32)
+    x.pipe.send(b.view_of())?
+    let (hdr, extra) = x.read_reply()?
+    if hdr[1] != 32u8 { return [] }
+    let n = std.bytes.load_u32_le(hdr.view_of(), 16u64).to_u64()
+    let out: Vec<u32> = []
+    for i in 0..n {
+        if (i + 1u64) * 4u64 <= extra.len() {
+            out.push(std.bytes.load_u32_le(extra.view_of(), i * 4u64))
+        }
+    }
+    out
+}
+
+pub fn PfX11Wire.create_pixmap(mut x: PfX11Wire, depth: u8, drawable: u32, w: u16, h: u16) -> u32 needs { WireSys } fails { HarnessFault } {
+    let pid = x.alloc_id()
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([53u8, depth])
+    b.push_u16_le(4u16)
+    b.push_u32_le(pid)
+    b.push_u32_le(drawable)
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    x.pipe.send(b.view_of())?
+    pid
+}
+
+pub fn PfX11Wire.create_gc_fg(mut x: PfX11Wire, drawable: u32, fg: u32) -> u32 needs { WireSys } fails { HarnessFault } {
+    let gc = x.alloc_id()
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([55u8, 0u8])
+    b.push_u16_le(5u16)
+    b.push_u32_le(gc)
+    b.push_u32_le(drawable)
+    b.push_u32_le(0x0004u32) // GCForeground
+    b.push_u32_le(fg)
+    x.pipe.send(b.view_of())?
+    gc
+}
+
+pub fn PfX11Wire.change_gc_fg(x: PfX11Wire, gc: u32, fg: u32) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([56u8, 0u8])
+    b.push_u16_le(4u16)
+    b.push_u32_le(gc)
+    b.push_u32_le(0x0004u32)
+    b.push_u32_le(fg)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.poly_fill_rect(x: PfX11Wire, drawable: u32, gc: u32, rx: i16, ry: i16, rw: u16, rh: u16) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([70u8, 0u8])
+    b.push_u16_le(5u16)
+    b.push_u32_le(drawable)
+    b.push_u32_le(gc)
+    b.push_u16_le(rx.to_u16())
+    b.push_u16_le(ry.to_u16())
+    b.push_u16_le(rw)
+    b.push_u16_le(rh)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.fill_poly_convex(x: PfX11Wire, drawable: u32, gc: u32, pts: Vec<(i16, i16)>) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([69u8, 0u8])
+    b.push_u16_le((4u64 + pts.len()).to_u16())
+    b.push_u32_le(drawable)
+    b.push_u32_le(gc)
+    b.push_bytes([2u8, 0u8, 0u8, 0u8]) // Convex, Origin
+    for p in pts {
+        b.push_u16_le(p.0.to_u16())
+        b.push_u16_le(p.1.to_u16())
+    }
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.shape_mask_set(x: PfX11Wire, shape_major: u8, kind: u8, dest_w: u32, src_pixmap: u32) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([shape_major, 2u8]) // ShapeMask
+    b.push_u16_le(5u16)
+    b.push_bytes([0u8, kind, 0u8, 0u8]) // SO.Set
+    b.push_u32_le(dest_w)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(src_pixmap)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.shape_rects_empty(x: PfX11Wire, shape_major: u8, kind: u8, dest_w: u32) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([shape_major, 1u8]) // ShapeRectangles
+    b.push_u16_le(4u16)
+    b.push_bytes([0u8, kind, 0u8, 0u8]) // SO.Set, Unsorted
+    b.push_u32_le(dest_w)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    x.pipe.send(b.view_of())?
+}
+
+pub fn PfX11Wire.get_root_pixel_bgr(mut x: PfX11Wire, px: i16, py: i16) -> (u8, u8, u8) needs { WireSys } fails { HarnessFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([73u8, 2u8]) // GetImage, ZPixmap
+    b.push_u16_le(5u16)
+    b.push_u32_le(x.root)
+    b.push_u16_le(px.to_u16())
+    b.push_u16_le(py.to_u16())
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(0xFFFF_FFFFu32)
+    x.pipe.send(b.view_of())?
+    let (_, extra) = x.read_reply()?
+    if extra.len() >= 3u64 {
+        (extra[0], extra[1], extra[2])
+    } else {
+        (0u8, 0u8, 0u8)
+    }
+}
+
+// ============================================================================
+// PfStage: per-proof stage (port of `proofs.Stage`)
+// ============================================================================
+
+pub struct PfStage {
+    pub home: str
+    pub kind: str
+    pub program: str
+    pub flags: Vec<str>
+    pub folder: str
+    pub log_path: str
+    pub checks: Vec<PfCheck>
+    pub before: u64
+    pub work_pid: i32
+    pub cover_pid: i32
+    pub window: DeskWindow
+    pub first: str
+    pub shift: i64
+    pub mark: u64
+}
+
+pub fn PfStage.new(desk: Session, home: str, kind: str, program: str, flags: Vec<str>) -> PfStage needs { HarnessSys } fails { HarnessFault } {
+    let folder = lh_mkdtemp(desk.folder, "stage-")?
+    let log_path = std.path.join(folder, "log")
+    std.sys.write_text(log_path, "") catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "write", message: "could not create $log_path" },
+    }
+    PfStage {
+        home: home.clone(),
+        kind: kind.clone(),
+        program: program.clone(),
+        flags: flags.clone(),
+        folder,
+        log_path,
+        checks: [],
+        before: desk.running_pids.len(),
+        work_pid: 0i32,
+        cover_pid: 0i32,
+        window: DeskWindow {},
+        first: "",
+        shift: 0,
+        mark: 0u64,
+    }
+}
+
+pub fn PfStage.lines(st: PfStage, app: Option<str>) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let raw = lh_read_text_lossy(st.log_path)
+    let parts = raw.split("\n")
+    let out: Vec<std.json.Value> = []
+    if parts.len() <= 1u64 { return out }
+    for i in 0..(parts.len() - 1u64) {
+        let v = std.json.Value.parse(parts[i]) catch { std.json.Bad { .. } => continue }
+        match app {
+            .None => out.push(v)
+            .Some(want) => {
+                let la = match v.get_view("app") { .Some(av) => av.as_str() ?? "", .None => "" }
+                if la == want { out.push(v) }
+            }
+        }
+    }
+    out
+}
+
+pub fn PfStage.check(mut st: PfStage, what: str, good: bool, why: str) {
+    let msg = if good {
+        ""
+    } else if why.len() > 600u64 {
+        why[0..why.floor_char_boundary(600u64)].clone()
+    } else {
+        why.clone()
+    }
+    st.checks.push(PfCheck { what: what.clone(), good, why: msg })
+}
+
+pub fn PfStage.ask(mut st: PfStage, desk: Session, words: Vec<str>, refused: Option<str>) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let (code, stdout, stderr) = pf_run_cmd(st.program, words, desk.env, 30u64)?
+    let w0 = if words.is_empty() { "" } else { words[0].clone() }
+    if st.program.ends_with("x86_64") && (code == -11i32 || stdout.contains("Signal 11")) {
+        lh_println("the emulator ended $w0: $code ${stdout.trim()}")
+        let (c2, o2, e2) = pf_run_cmd(st.program, words, desk.env, 30u64)?
+        code = c2
+        stdout = o2
+        stderr = e2
+    }
+    if stdout.trim().is_empty() {
+        let tail = if stderr.len() > 300u64 { stderr[stderr.floor_char_boundary(stderr.len() - 300u64)..stderr.len()].clone() } else { stderr }
+        fail HarnessFault { code: "empty_reply", message: "$w0 gave nothing, status $code: $tail" }
+    }
+    let answer = std.json.Value.parse(stdout) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "$w0 returned invalid JSON: $stdout" },
+    }
+    match refused {
+        .Some(ref_code) => {
+            let got_code = match answer.get_view("code") { .Some(v) => v.as_str() ?? "", .None => "" }
+            st.check("$w0: refused with $ref_code", got_code == ref_code, jc_py_json_dumps_utf8(answer))
+        }
+        .None => {
+            if answer.get_view("code").is_some() {
+                st.check(std.text.join(words, " "), false, jc_py_json_dumps_utf8(answer))
+            }
+        }
+    }
+    answer
+}
+
+pub fn PfStage.look_state(st: PfStage, desk: Session) -> (str, (i64, i64), Vec<DeskWindow>, (i64, i64)) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    let d = Desk.open(desk.env)?
+    defer { d.close() }
+    let front = witness_front(mut d, desk.env)?
+    let ptr = d.pointer()?
+    let wins = d.windows()?
+    let scr = d.screen_size()
+    (front, ptr, wins, scr)
+}
+
+pub fn PfStage.look_holes(st: PfStage, desk: Session) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let w_cmd = pf_self_cmd(st.home, desk.self_exe, "witness")
+    let args: Vec<str> = []
+    for i in 1..w_cmd.len() { args.push(w_cmd[i].clone()) }
+    args.push("holes")
+    let out = pf_run_ok(w_cmd[0], args, desk.env, 20u64)?
+    std.json.Value.parse(out) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "witness holes returned invalid JSON" },
+    }
+}
+
+pub fn PfStage.open_app(
+    mut st: PfStage,
+    mut desk: Session,
+    words: Vec<str>,
+    title: str,
+    wait_app_name: Option<str>,
+    wait_event: str,
+    count: u64,
+) -> (i32, DeskWindow) needs { HarnessSys } fails { HarnessFault } {
+    let (_, _, existing, _) = st.look_state(desk)?
+    let there = Set.new<u64>()
+    for w in existing { let _ = there.insert(w.id) }
+    let attempts: Vec<u64> = if desk.manager == "labwc" || desk.manager == "sway" { [2u64, 1u64, 0u64] } else { [0u64] }
+    for more in attempts {
+        let prog = words[0].clone()
+        let args = words.slice(1u64, words.len())
+        let pid = desk.spawn_detached(prog, args, desk.env)?
+        if wait_app_name is .Some(aname) {
+            let dead = lh_now_ms() + 40_000u64
+            loop {
+                let hit = for line in st.lines(.Some(aname.clone())) {
+                    let ev = match line.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if ev == wait_event { break true }
+                } else {
+                    false
+                }
+                if hit { break }
+                if lh_now_ms() >= dead {
+                    fail HarnessFault { code: "timeout", message: "waited 40 s for $wait_event of $aname" }
+                }
+                lh_sleep_ms(50u64)
+            }
+        }
+        let win_wait_s = if more > 0u64 { 4u64 } else { 20u64 }
+        let wdead = lh_now_ms() + win_wait_s * 1000u64
+        let found_win: Option<DeskWindow> = .None
+        while lh_now_ms() < wdead {
+            let (_, _, wins, _) = st.look_state(desk)?
+            let matches: Vec<DeskWindow> = []
+            for w in wins {
+                if w.title.contains(title) && !there.contains(w.id) {
+                    matches.push(w.clone())
+                }
+            }
+            if matches.len() >= count {
+                found_win = .Some(matches[0].clone())
+                break
+            }
+            lh_sleep_ms(50u64)
+        }
+        if found_win is .Some(w) {
+            return (pid, w)
+        }
+        if more == 0u64 {
+            fail HarnessFault { code: "timeout", message: "waited 20 s for window $title" }
+        }
+        desk.end_pid(pid)
+        let kept: Vec<i32> = []
+        for rp in desk.running_pids {
+            if rp != pid { kept.push(rp) }
+        }
+        desk.running_pids = kept
+        if wait_app_name.is_some() {
+            std.sys.write_text(st.log_path, "") ?? ()
+        }
+    }
+    fail HarnessFault { code: "timeout", message: "could not open window $title" }
+}
+
+pub fn PfStage.start(mut st: PfStage, mut desk: Session, page: str) needs { HarnessSys } fails { HarnessFault } {
+    st.before = desk.running_pids.len()
+    let words: Vec<str> = []
+    if st.kind == "chromium" {
+        let port = pf_pick_free_port()?
+        let ws_cmd = pf_resolve_web_serve(st.home, desk.env)
+        let ws_args: Vec<str> = []
+        for i in 1..ws_cmd.len() { ws_args.push(ws_cmd[i].clone()) }
+        ws_args.push("--port")
+        ws_args.push("$port")
+        ws_args.push("--log")
+        ws_args.push(st.log_path.clone())
+        ws_args.push("--dir")
+        ws_args.push(std.path.join(st.home, "tests/apps/web"))
+        let _ = desk.spawn_wait_ready(ws_cmd[0], ws_args, desk.env)?
+        let page_q = if page == "text" { "fields" } else { page.clone() }
+        let chrome = lh_which_in(desk.env, "chromium") ?? "chromium"
+        words = [
+            chrome,
+            "--no-sandbox",
+            "--user-data-dir=${st.folder}/chromium",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-sync",
+            "--password-store=basic",
+            "--disable-gpu",
+            "--window-position=200,150",
+            "--window-size=780,600",
+            "http://127.0.0.1:$port/?app=Donor&page=$page_q",
+        ]
+    } else if st.kind == "xterm" {
+        words = ["xterm", "-title", "Donor", "-geometry", "80x24+200+150", "-e", "sh", "-c", "cat > ${st.folder}/typed"]
+    } else {
+        let app_kind = match st.kind {
+            "gtk" => "donor"
+            "gtk4" => "donor_gtk4"
+            "qt" => "donor_qt"
+            _ => st.kind.clone()
+        }
+        let base = pf_resolve_app_cmd(st.home, app_kind, desk.env)
+        for w in base { words.push(w.clone()) }
+        words.push("--log")
+        words.push(st.log_path.clone())
+        words.push("--page")
+        words.push(page.clone())
+        for f in st.flags { words.push(f.clone()) }
+    }
+    let wait_app: Option<str> = if st.kind == "xterm" { .None } else { .Some("Donor") }
+    let (wpid, it) = st.open_app(mut desk, words, "Donor", wait_app, "places", 1u64)?
+    st.work_pid = wpid
+    if st.kind == "gtk4" {
+        let _ = pf_run_ok("xdotool", ["windowmove", "${it.id}", "200", "150"], desk.env, 20u64)?
+    }
+    let cov_cmd = pf_resolve_app_cmd(st.home, "cover", desk.env)
+    let cov_words: Vec<str> = []
+    for w in cov_cmd { cov_words.push(w.clone()) }
+    cov_words.push("--log")
+    cov_words.push(st.log_path.clone())
+    let (cpid, _) = st.open_app(mut desk, cov_words, "Cover", .None, "", 1u64)?
+    st.cover_pid = cpid
+    let cdead = lh_now_ms() + 15_000u64
+    loop {
+        let active = for line in st.lines(.Some("Cover")) {
+            let ev = match line.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if ev == "active" { break true }
+        } else {
+            false
+        }
+        if active { break }
+        if lh_now_ms() >= cdead {
+            fail HarnessFault { code: "timeout", message: "waited 15 s for Cover in front" }
+        }
+        lh_sleep_ms(50u64)
+    }
+    lh_sleep_ms(if st.kind == "chromium" { 1500u64 } else { 500u64 })
+    let (front, _, wins, _) = st.look_state(desk)?
+    for w in wins {
+        if w.id == it.id {
+            st.window = w.clone()
+            break
+        }
+    }
+    st.first = front
+    st.shift = if st.kind == "chromium" && !st.window.shadow.is_empty() { st.window.shadow[0] } else { 0 }
+    st.mark = st.lines(.None).len()
+}
+
+pub fn PfStage.stop(mut st: PfStage, mut desk: Session) needs { LinuxPosix } {
+    if st.before <= desk.running_pids.len() {
+        let i = desk.running_pids.len()
+        while i > st.before {
+            i -= 1u64
+            desk.end_pid(desk.running_pids[i])
+        }
+        let kept = desk.running_pids.slice(0u64, st.before)
+        desk.running_pids = kept
+    }
+}
+
+pub fn PfStage.place(st: PfStage, control: str) -> (i64, i64) needs { std.sys.Fs } fails { HarnessFault } {
+    let left: i64 = if st.kind == "chromium" && st.window.shadow.len() >= 4u64 { st.window.shadow[0] } else { 0 }
+    let high: i64 = if st.kind == "chromium" && st.window.shadow.len() >= 4u64 { st.window.shadow[2] } else { 0 }
+    let low: i64 = if st.kind == "chromium" && st.window.shadow.len() >= 4u64 { st.window.shadow[3] } else { 0 }
+    let ls = st.lines(.Some("Donor"))
+    let i = ls.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = ls[i].clone()
+        let ev = match line.get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ev == "places" && line.get_view("frame").is_none() {
+            if line.get_view("controls") is .Some(cv) {
+                if cv.get_view(control) is .Some(bv) {
+                    let b = jc_list_items(bv.to_owned())
+                    if b.len() >= 4u64 {
+                        let cx = (jc_num_f64(b[0]) ?? 0.0) + (jc_num_f64(b[2]) ?? 0.0) / 2.0 - left.to_f64()
+                        let cy = (jc_num_f64(b[1]) ?? 0.0) + (jc_num_f64(b[3]) ?? 0.0) / 2.0 - high.to_f64() - low.to_f64()
+                        return (std.f64.round_ties_even(cx).to_i64(), std.f64.round_ties_even(cy).to_i64())
+                    }
+                }
+            }
+        }
+    }
+    fail HarnessFault { code: "no_control", message: "control $control not found in Donor places" }
+}
+
+pub fn PfStage.came(
+    mut st: PfStage,
+    what: str,
+    seconds: u64,
+    pred: (std.json.Value) -> bool,
+) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } {
+    let dead = lh_now_ms() + seconds * 1000u64
+    while lh_now_ms() < dead {
+        for line in st.lines(.Some("Donor")) {
+            if pred(line) {
+                st.check(what, true, "")
+                return .Some(line.clone())
+            }
+        }
+        lh_sleep_ms(50u64)
+    }
+    let all = st.lines(.Some("Donor"))
+    let start = if all.len() > 5u64 { all.len() - 5u64 } else { 0u64 }
+    let tail: Vec<std.json.Value> = []
+    for i in start..all.len() {
+        let m = Map.new<str, std.json.Value>()
+        for k in ["event", "control", "value", "key", "x", "y", "device"] {
+            if all[i].get_view(k) is .Some(v) { m.insert(k.clone(), v.to_owned()) }
+        }
+        tail.push(jc_obj_from_map(m))
+    }
+    st.check(what, false, "never came. The last lines: ${jc_py_json_dumps_utf8(std.json.Value.List { items: tail.items })}")
+    .None
+}
+
+pub fn PfStage.stayed(mut st: PfStage, desk: Session, what: str) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    lh_sleep_ms(150u64)
+    let (now, _, _, _) = st.look_state(desk)?
+    let all_lines = st.lines(.None)
+    let cover_before: u64 = 0u64
+    let lim = if st.mark < all_lines.len() { st.mark } else { all_lines.len() }
+    for i in 0..lim {
+        let a = match all_lines[i].get_view("app") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if a == "Cover" { cover_before += 1u64 }
+    }
+    let cover_lines = st.lines(.Some("Cover"))
+    let seen: Vec<str> = []
+    for i in cover_before..cover_lines.len() {
+        let ev = match cover_lines[i].get_view("event") { .Some(v) => v.as_str() ?? "", .None => "" }
+        seen.push(ev)
+    }
+    st.check("$what: front, focus and pointer stayed", now == st.first, "first ${st.first}, now $now")
+    st.check("$what: Cover noticed nothing", seen.is_empty(), std.text.join(seen, ", "))
+}
+
+// ============================================================================
+// Proof suites
+// ============================================================================
+
+priv fn pf_str_field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(fv) => fv.as_str() ?? "", .None => "" }
+}
+
+priv fn pf_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) { .Some(fv) => jc_num_f64(fv.to_owned()), .None => .None }
+}
+
+priv fn pf_compare_pngs(covered_path: str, free_path: str, crop_top: u32) -> (bool, str) needs { std.sys.Fs } {
+    let raw_a = std.sys.Fs.read(covered_path) catch {
+        std.sys.IoError { .. } => return (false, "could not read covered png"),
+    }
+    let raw_b = std.sys.Fs.read(free_path) catch {
+        std.sys.IoError { .. } => return (false, "could not read free png"),
+    }
+    let img_a = image.decode(raw_a.view_of(), image.Caps {}) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return (false, "could not decode covered png"),
+    }
+    let img_b = image.decode(raw_b.view_of(), image.Caps {}) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return (false, "could not decode free png"),
+    }
+    if img_a.w != img_b.w || img_a.h != img_b.h {
+        return (false, "sizes differ: ${img_a.w}x${img_a.h} vs ${img_b.w}x${img_b.h}")
+    }
+    let w = img_a.w.to_u64()
+    let h = img_a.h.to_u64()
+    let y0 = crop_top.to_u64()
+    let y1 = if h > 40u64 { h - 40u64 } else { h }
+    if y0 >= y1 || w == 0u64 { return (false, "empty crop region") }
+    let total: u64 = 0u64
+    let changed: u64 = 0u64
+    let colors = Set.new<u32>()
+    for y in y0..y1 {
+        for x in 0..w {
+            let off = (y * w + x) * 4u64
+            let r1 = img_a.pixels[off]
+            let g1 = img_a.pixels[off + 1u64]
+            let b1 = img_a.pixels[off + 2u64]
+            let r2 = img_b.pixels[off]
+            let g2 = img_b.pixels[off + 1u64]
+            let b2 = img_b.pixels[off + 2u64]
+            let dr = if r1 > r2 { r1 - r2 } else { r2 - r1 }
+            let dg = if g1 > g2 { g1 - g2 } else { g2 - g1 }
+            let db = if b1 > b2 { b1 - b2 } else { b2 - b1 }
+            if dr > 24u8 || dg > 24u8 || db > 24u8 {
+                changed += 1u64
+            }
+            let rgb = (r1.to_u32() << 16u32) | (g1.to_u32() << 8u32) | b1.to_u32()
+            let _ = colors.insert(rgb)
+            total += 1u64
+        }
+    }
+    let limit = 0.02 * total.to_f64()
+    let ok = changed.to_f64() < limit && colors.len() > 8u64
+    (ok, "$changed of $total pixels differ, ${colors.len()} colors")
+}
+
+pub fn pf_prove(mut desk: Session, home: str, kind: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let out: Vec<PfCheck> = []
+    let pages: Vec<str> = if kind != "xterm" { ["buttons", "canvas", "text"] } else { ["text"] }
+    for page in pages {
+        let st_r = try PfStage.new(desk, home, kind, program, [])
+        let st = match st_r {
+            .Ok(s) => s
+            .Err(e) => {
+                out.push(PfCheck { what: "page $page", good: false, why: "${e.code}: ${e.message}" })
+                continue
+            }
+        }
+        let body_r = try {
+            st.start(mut desk, page)?
+            let wid = st.window.id
+            let listed_v = st.ask(desk, ["windows"], .None)?
+            let listed = match listed_v.get_view("windows") { .Some(v) => jc_list_items(v.to_owned()), .None => [] }
+            let seen: Vec<std.json.Value> = []
+            for w in listed {
+                let m = Map.new<str, std.json.Value>()
+                for k in ["window_id", "title", "pid", "x", "y", "width", "height"] {
+                    if w.get_view(k) is .Some(v) { m.insert(k.clone(), v.to_owned()) }
+                }
+                seen.push(jc_obj_from_map(m))
+            }
+            let (_, _, truth_ws, _) = st.look_state(desk)?
+            let truth: Vec<std.json.Value> = []
+            for w in truth_ws {
+                let m = Map.new<str, std.json.Value>()
+                m.insert("window_id", std.json.Value.from_u64(w.id))
+                m.insert("title", std.json.Value.Str { value: w.title.clone() })
+                m.insert("pid", std.json.Value.from_i64(w.pid))
+                m.insert("x", std.json.Value.from_i64(w.x))
+                m.insert("y", std.json.Value.from_i64(w.y))
+                m.insert("width", std.json.Value.from_i64(w.width))
+                m.insert("height", std.json.Value.from_i64(w.height))
+                truth.push(jc_obj_from_map(m))
+            }
+            let seen_v = std.json.Value.List { items: seen.items }
+            let truth_v = std.json.Value.List { items: truth.items }
+            st.check(
+                "windows: the list equals that of the witness",
+                jc_json_eq(seen_v, truth_v),
+                "${jc_py_json_dumps_utf8(seen_v)} is not ${jc_py_json_dumps_utf8(truth_v)}",
+            )
+            match page {
+                "buttons" => pf_buttons(mut st, mut desk, wid)?
+                "canvas" => pf_canvas(mut st, desk, wid)?
+                _ => pf_text(mut st, desk, wid)?
+            }
+        }
+        if body_r is .Err(e) {
+            st.check("page $page", false, "${e.code}: ${e.message}")
+        }
+        st.stop(mut desk)
+        for c in st.checks { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn pf_buttons(mut st: PfStage, mut desk: Session, wid: u64) needs { HarnessSys } fails { HarnessFault } {
+    let cov_file = std.path.join(st.folder, "covered.png")
+    let free_file = std.path.join(st.folder, "free.png")
+    let _ = st.ask(desk, ["picture", "$wid", cov_file.clone()], .None)?
+    st.stayed(desk, "picture")?
+    let read_v = st.ask(desk, ["read", "$wid"], .None)?
+    let nodes = match read_v.get_view("elements") { .Some(v) => jc_list_items(v.to_owned()), .None => [] }
+    let donate: Vec<std.json.Value> = []
+    let has_donate_id = false
+    for n in nodes {
+        if pf_str_field(n, "id") == "donate" { has_donate_id = true }
+        if pf_str_field(n, "name") == "Donate" && pf_str_field(n, "role").contains("button") {
+            donate.push(n.clone())
+        }
+    }
+    let has_actions = if donate.len() == 1u64 {
+        match donate[0].get_view("actions") {
+            .Some(av) => !jc_list_items(av.to_owned()).is_empty()
+            .None => false
+        }
+    } else {
+        false
+    }
+    st.check(
+        "read: the button Donate is there, with an action",
+        donate.len() == 1u64 && has_actions,
+        "${nodes.len()} elements",
+    )
+    if !donate.is_empty() && st.kind != "qt" {
+        if donate[0].get_view("place") is .Some(pv) {
+            let p = jc_list_items(pv.to_owned())
+            if p.len() >= 4u64 {
+                let left = jc_num_f64(p[0]) ?? 0.0
+                let high = jc_num_f64(p[1]) ?? 0.0
+                let wide = jc_num_f64(p[2]) ?? 0.0
+                let tall = jc_num_f64(p[3]) ?? 0.0
+                let (x, y) = st.place("donate")?
+                let ok_p = std.f64.abs(left + wide / 2.0 - x.to_f64()) <= 2.0
+                    && std.f64.abs(high + tall / 2.0 - y.to_f64()) <= 2.0
+                st.check("read: the button is where the app says", ok_p, "${jc_py_json_dumps_utf8(pv.to_owned())} and the app says $x,$y")
+            }
+        }
+    }
+    st.stayed(desk, "read")?
+    let press_target = if has_donate_id { "donate" } else { "Donate" }
+    let _ = st.ask(desk, ["press", "$wid", press_target], .None)?
+    if st.kind != "chromium" {
+        let _ = st.came("press: the app ran the button, and no pointer was at work", 3u64, { l =>
+            let trusted = match l.get_view("trusted") { .Some(v) => v.as_bool() == Option<bool>.Some(true), .None => false }
+            pf_str_field(l, "event") == "press" && pf_str_field(l, "control") == "donate" && !trusted && l.get_view("screen_x").is_none()
+        })
+    } else {
+        let _ = st.came("press: the page ran the button", 3u64, { l =>
+            pf_str_field(l, "event") == "press" && pf_str_field(l, "control") == "donate"
+        })
+    }
+    st.stayed(desk, "press")?
+    let (sx, sy) = st.place("save-1")?
+    let _ = st.ask(desk, ["click", "$wid", "$sx", "$sy"], .None)?
+    let click_line = st.came("click: the button under the cover got the click", 3u64, { l =>
+        pf_str_field(l, "event") == "press" && pf_str_field(l, "control") == "save-1"
+    })
+    if click_line is .Some(cl) {
+        if pf_f64_field(cl, "x") is .Some(lx) {
+            let ly = pf_f64_field(cl, "y") ?? 0.0
+            let s_left = if st.kind == "chromium" && st.window.shadow.len() >= 4u64 { st.window.shadow[0].to_f64() } else { 0.0 }
+            let s_high = if st.kind == "chromium" && st.window.shadow.len() >= 4u64 { st.window.shadow[2].to_f64() } else { 0.0 }
+            let ax = lx - s_left
+            let ay = ly - s_high
+            st.check("click: at the point", std.f64.abs(ax - sx.to_f64()) <= 1.0 && std.f64.abs(ay - sy.to_f64()) <= 1.0, "$ax,$ay and wanted $sx,$sy")
+        }
+    }
+    if st.kind == "gtk" || st.kind == "gtk4" {
+        let _ = st.came("click: it came from the pointer of the agent", 3u64, { l =>
+            pf_str_field(l, "event") == "mouse_down" && pf_str_field(l, "device").contains("Blood Drive")
+        })
+    }
+    st.stayed(desk, "click")?
+    desk.end_pid(st.cover_pid)
+    lh_sleep_ms(400u64)
+    let _ = st.ask(desk, ["picture", "$wid", free_file.clone()], .None)?
+    let (pic_ok, pic_why) = pf_compare_pngs(cov_file, free_file, if st.kind == "chromium" { 40u32 } else { 0u32 })
+    st.check("picture: the covered window looks as it does without the cover", pic_ok, pic_why)
+}
+
+priv fn pf_canvas(mut st: PfStage, desk: Session, wid: u64) needs { HarnessSys } fails { HarnessFault } {
+    let (x, y) = st.place("canvas")?
+    let _ = st.ask(desk, ["click", "$wid", "${x + 40}", "$y", "1", "2"], .None)?
+    let _ = st.came("double click: the canvas got the second click as one", 3u64, { l =>
+        pf_str_field(l, "event") == "down" && pf_str_field(l, "control") == "canvas"
+            && (pf_f64_field(l, "button") ?? -1.0) == 0.0 && (pf_f64_field(l, "clicks") ?? 0.0) == 2.0
+    })
+    st.stayed(desk, "double click")?
+    let _ = st.ask(desk, ["click", "$wid", "$x", "$y", "3"], .None)?
+    let _ = st.came("right click: the canvas got it", 3u64, { l =>
+        pf_str_field(l, "event") == "down" && pf_str_field(l, "control") == "canvas" && (pf_f64_field(l, "button") ?? -1.0) == 1.0
+    })
+    if st.kind != "chromium" {
+        st.stayed(desk, "right click")?
+    }
+    let seen = st.lines(.Some("Donor")).len()
+    let _ = st.ask(desk, ["click", "$wid", "$x", "$y", "5", "3"], .None)?
+    let dead = lh_now_ms() + 3000u64
+    let scrolled = false
+    while lh_now_ms() < dead {
+        let ls = st.lines(.Some("Donor"))
+        for i in seen..ls.len() {
+            if pf_str_field(ls[i], "event") == "scroll" && pf_str_field(ls[i], "control") == "canvas" {
+                scrolled = true
+                break
+            }
+        }
+        if scrolled { break }
+        lh_sleep_ms(50u64)
+    }
+    st.check("scroll: the wheel turned", scrolled, "no scroll event after click")
+    let _ = st.ask(desk, ["drag", "$wid", "${x - 100}", "$y", "${x + 60}", "${y + 30}"], .None)?
+    let _ = st.came("drag: the canvas followed the pointer", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "drag" || ev == "mouse_drag") && pf_str_field(l, "control") == "canvas"
+    })
+    let shift = st.shift.to_f64()
+    let want_x = (x + 60).to_f64()
+    let _ = st.came("drag: it ended at the last point", 3u64, { l =>
+        pf_str_field(l, "event") == "up" && pf_str_field(l, "control") == "canvas"
+            && std.f64.abs((pf_f64_field(l, "x") ?? -9999.0) - shift - want_x) <= 1.0
+    })
+    if st.kind != "chromium" {
+        st.stayed(desk, "scroll and drag")?
+    }
+}
+
+priv fn pf_insert(mut st: PfStage, desk: Session, wid: u64, name: str, control: str, held: str) needs { HarnessSys } fails { HarnessFault } {
+    let pieces: Vec<str> = ["é🩸", "献 ", "end"]
+    let joined = "é🩸献 end"
+    st.mark = st.lines(.None).len()
+    let all_confirmed = true
+    let replies: Vec<str> = []
+    for piece in pieces {
+        let a = st.ask(desk, ["insert", "$wid", name.clone(), piece.clone()], .None)?
+        if pf_str_field(a, "effect") != "confirmed" { all_confirmed = false }
+        replies.push(jc_py_json_dumps_utf8(a))
+    }
+    st.check("insert: $control: each answer says confirmed", all_confirmed, std.text.join(replies, "; "))
+    let line = st.came("insert: $control: the pieces stand together", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "change" || ev == "input") && pf_str_field(l, "control") == control && pf_str_field(l, "value").contains(joined)
+    })
+    let old_ok = match line {
+        .Some(l) => pf_str_field(l, "value").replace(joined, "") == held
+        .None => false
+    }
+    let got_val = match line { .Some(l) => pf_str_field(l, "value"), .None => "" }
+    st.check("insert: $control: the old text is still there", old_ok, got_val)
+    st.stayed(desk, "insert: $control")?
+}
+
+priv fn pf_text(mut st: PfStage, desk: Session, wid: u64) needs { HarnessSys } fails { HarnessFault } {
+    let words = "Hello, World_1!"
+    if st.kind == "xterm" {
+        let _ = st.ask(desk, ["type", "$wid", "$words\n"], .None)?
+        let typed_path = std.path.join(st.folder, "typed")
+        let dead = lh_now_ms() + 3000u64
+        while lh_read_text_lossy(typed_path) != "$words\n" && lh_now_ms() < dead {
+            lh_sleep_ms(50u64)
+        }
+        let got = lh_read_text_lossy(typed_path)
+        st.check("type: the terminal got the text", got == "$words\n", got)
+        st.stayed(desk, "type")?
+        return
+    }
+    let (x, y) = st.place("full-name")?
+    let _ = st.ask(desk, ["click", "$wid", "$x", "$y"], .None)?
+    let _ = st.came("click: the field has the keyboard inside its window", 3u64, { l =>
+        pf_str_field(l, "event") == "focus" && pf_str_field(l, "control") == "full-name"
+    })
+    st.stayed(desk, "click in a field")?
+    let _ = st.ask(desk, ["type", "$wid", words.clone()], .None)?
+    let _ = st.came("type: the field holds the text", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "change" || ev == "input") && pf_str_field(l, "control") == "full-name" && pf_str_field(l, "value") == words
+    })
+    st.stayed(desk, "type")?
+    let _ = st.ask(desk, ["key", "$wid", "control+a"], .None)?
+    let _ = st.ask(desk, ["type", "$wid", "all"], .None)?
+    let _ = st.came("key: Control and A marked the whole text", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "change" || ev == "input") && pf_str_field(l, "control") == "full-name" && pf_str_field(l, "value") == "all"
+    })
+    let _ = st.ask(desk, ["key", "$wid", "Control+a"], .None)?
+    let _ = st.ask(desk, ["type", "$wid", words.clone()], .None)?
+    st.stayed(desk, "key")?
+
+    // Person types into Cover while agent types into Donor.
+    let person_cmd = lh_make_cmd("xdotool", ["type", "--delay", "8", "the person types here"], desk.env, .None)
+    let person = std.sys.spawn_io(person_cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "spawn", message: "could not spawn xdotool" },
+    }
+    let loop_r = try {
+        for n in 0..6u64 {
+            let _ = st.ask(desk, ["type", "$wid", " $n"], .None)?
+        }
+    }
+    let _ = person.wait() catch { std.sys.IoError { .. } => .Unknown }
+    loop_r?
+    let want_both = "$words 0 1 2 3 4 5"
+    let _ = st.came("type: the field got every sign while the person typed", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "change" || ev == "input") && pf_str_field(l, "value") == want_both
+    })
+    lh_sleep_ms(200u64)
+    let mine: Vec<str> = []
+    let lost_key = false
+    for l in st.lines(.Some("Cover")) {
+        let ev = pf_str_field(l, "event")
+        if ev == "change" { mine.push(pf_str_field(l, "value")) }
+        if ev == "resign_key" || ev == "inactive" { lost_key = true }
+    }
+    let last_mine = if mine.is_empty() { "" } else { mine[mine.len() - 1u64].clone() }
+    st.check("type: Cover got every sign of the person and none of the agent", last_mine == "the person types here", last_mine)
+    st.check("type: Cover never lost the keyboard", !lost_key, "Cover lost keyboard")
+    st.mark = st.lines(.None).len()
+
+    let _ = pf_run_ok("setxkbmap", ["de"], desk.env, 10u64)?
+    lh_sleep_ms(500u64)
+    let _ = st.ask(desk, ["type", "$wid", " zyäöüß?"], .None)?
+    let want_de = "$want_both zyäöüß?"
+    let _ = st.came("type: the signs are right after a change of the layout", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "change" || ev == "input") && pf_str_field(l, "value") == want_de
+    })
+    st.stayed(desk, "type with another layout")?
+    let _ = pf_run_ok("setxkbmap", ["us"], desk.env, 10u64)?
+
+    if st.kind != "chromium" {
+        let notes_name = if st.kind == "gtk" { "notes" } else { "Notes" }
+        let full_name = if st.kind == "gtk" { "full-name" } else { "Full name" }
+        let ans = st.ask(desk, ["write", "$wid", notes_name.clone(), "Søren 献血 🩸"], .None)?
+        let _ = st.came("write: the area holds a text that no key can type", 3u64, { l =>
+            pf_str_field(l, "event") == "change" && pf_str_field(l, "control") == "notes" && pf_str_field(l, "value") == "Søren 献血 🩸"
+        })
+        st.check("write: the answer says confirmed", pf_str_field(ans, "effect") == "confirmed", jc_py_json_dumps_utf8(ans))
+        pf_insert(mut st, desk, wid, notes_name, "notes", "Søren 献血 🩸")?
+        pf_insert(mut st, desk, wid, full_name, "full-name", want_de)?
+    } else {
+        let read_v = st.ask(desk, ["read", "$wid"], .None)?
+        let nodes = match read_v.get_view("elements") { .Some(v) => jc_list_items(v.to_owned()), .None => [] }
+        let any_edit = false
+        for n in nodes {
+            if n.get_view("interfaces") is .Some(iv) {
+                for it in jc_list_items(iv.to_owned()) {
+                    if it.as_str() == Option<str>.Some("EditableText") { any_edit = true }
+                }
+            }
+        }
+        st.check("write: no field of Chromium offers EditableText", !any_edit, "found EditableText")
+        let _ = st.ask(desk, ["write", "$wid", "Full name", "nothing"], .Some("not_writable"))?
+        let _ = st.ask(desk, ["insert", "$wid", "Full name", "nothing"], .Some("not_writable"))?
+        lh_sleep_ms(300u64)
+        let last_in = ""
+        for l in st.lines(.Some("Donor")) {
+            if pf_str_field(l, "event") == "input" { last_in = pf_str_field(l, "value") }
+        }
+        st.check("write: the refusal changed nothing", last_in.ends_with("zyäöüß?"), last_in)
+    }
+}
+
+pub fn pf_routes(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let st_r = try PfStage.new(desk, home, "gtk", program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "routes", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        st.start(mut desk, "buttons")?
+        let wid = st.window.id
+        let _ = st.ask(desk, ["press", "$wid", "New Bag"], .None)?
+        let _ = st.came("menu: the item ran while its menu stayed closed", 3u64, { l => pf_str_field(l, "event") == "pick" })
+        st.stayed(desk, "menu")?
+        let _ = st.ask(desk, ["key", "$wid", "alt+1"], .None)?
+        let _ = st.came("key: Alt ran the shortcut of an item", 3u64, { l =>
+            if pf_str_field(l, "event") != "pick" { return false }
+            match l.get_view("path") {
+                .Some(pv) => {
+                    let ps = jc_list_items(pv.to_owned())
+                    ps.len() == 2u64 && ps[0].as_str() == Option<str>.Some("Page") && ps[1].as_str() == Option<str>.Some("Buttons")
+                }
+                .None => false
+            }
+        })
+        st.stayed(desk, "key with Alt")?
+        pf_open_menu(mut st, desk, wid)?
+        pf_cursor(mut st, desk)?
+        let _ = pf_run_ok("xdotool", ["windowmove", "$wid", "260", "190", "windowsize", "$wid", "700", "520"], desk.env, 20u64)?
+        lh_sleep_ms(500u64)
+        let (_, _, wins, _) = st.look_state(desk)?
+        let sz_w: i64 = 0
+        let sz_h: i64 = 0
+        for w in wins {
+            if w.id == wid { sz_w = w.width; sz_h = w.height; break }
+        }
+        st.check("frame: the window has the new size", sz_w == 700 && sz_h == 520, "[$sz_w, $sz_h]")
+        st.stayed(desk, "frame")?
+        let hex_id = "0x${pf_hex_u64(wid)}"
+        let _ = pf_run_ok("wmctrl", ["-ic", hex_id], desk.env, 20u64)?
+        let dead = lh_now_ms() + 20_000u64
+        let exit_st: Option<i32> = .None
+        while lh_now_ms() < dead {
+            if pf_pid_poll(st.work_pid) is .Some(s) { exit_st = .Some(s); break }
+            lh_sleep_ms(50u64)
+        }
+        st.check("close: the app ended by itself", exit_st == .Some(0i32), "status ${exit_st ?? -1i32}")
+        st.stayed(desk, "close")?
+    }
+    if r is .Err(e) {
+        st.check("routes", false, "${e.code}: ${e.message}")
+    }
+    st.stop(mut desk)
+    st.checks
+}
+
+priv fn pf_menu_events(st: PfStage) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for l in st.lines(.Some("Donor")) {
+        if pf_str_field(l, "kind") == "menu" && pf_str_field(l, "menu") == "File" {
+            out.push(pf_str_field(l, "event"))
+        }
+    }
+    out
+}
+
+priv fn pf_open_menu(mut st: PfStage, desk: Session, wid: u64) needs { HarnessSys } fails { HarnessFault } {
+    let read_v = st.ask(desk, ["read", "$wid"], .None)?
+    let nodes = match read_v.get_view("elements") { .Some(v) => jc_list_items(v.to_owned()), .None => [] }
+    let fx: i64 = 0
+    let fy: i64 = 0
+    for n in nodes {
+        if pf_str_field(n, "name") == "File" {
+            if n.get_view("place") is .Some(pv) {
+                let p = jc_list_items(pv.to_owned())
+                if p.len() >= 4u64 {
+                    fx = lh_json_i64(p[0]) + lh_json_i64(p[2]) / 2
+                    fy = lh_json_i64(p[1]) + lh_json_i64(p[3]) / 2
+                    break
+                }
+            }
+        }
+    }
+    let _ = st.ask(desk, ["click", "$wid", "$fx", "$fy"], .None)?
+    let d1 = lh_now_ms() + 3000u64
+    let opened = false
+    while lh_now_ms() < d1 {
+        let evs = pf_menu_events(st)
+        if evs.len() == 1u64 && evs[0] == "open" { opened = true; break }
+        lh_sleep_ms(50u64)
+    }
+    st.check("open menu: a click opened it", opened, std.text.join(pf_menu_events(st), ","))
+    st.stayed(desk, "open menu")?
+    let _ = pf_run_ok("xdotool", ["type", "--delay", "10", "person"], desk.env, 20u64)?
+    lh_sleep_ms(200u64)
+    let typed: Vec<str> = []
+    for l in st.lines(.Some("Cover")) {
+        if pf_str_field(l, "event") == "change" { typed.push(pf_str_field(l, "value")) }
+    }
+    let last_t = if typed.is_empty() { "" } else { typed[typed.len() - 1u64].clone() }
+    st.check("open menu: the person types in Cover", last_t == "person", last_t)
+    st.mark = st.lines(.None).len()
+    let _ = st.ask(desk, ["key", "$wid", "Escape"], .None)?
+    let d2 = lh_now_ms() + 3000u64
+    let closed = false
+    while lh_now_ms() < d2 {
+        let evs = pf_menu_events(st)
+        if evs.len() == 2u64 && evs[0] == "open" && evs[1] == "close" { closed = true; break }
+        lh_sleep_ms(50u64)
+    }
+    st.check("open menu: Escape of the agent closed it", closed, std.text.join(pf_menu_events(st), ","))
+    st.stayed(desk, "open menu: Escape")?
+}
+
+priv fn pf_cursor(mut st: PfStage, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let xw = PfX11Wire.open(desk.env)?
+    defer { xw.close() }
+    let shape_major = xw.query_extension("SHAPE")? ?? {
+        fail HarnessFault { code: "no_shape", message: "X11 SHAPE extension not present" }
+    }
+    let px: i16 = 500i16
+    let py: i16 = 400i16
+    let sign = xw.create_window(px, py, 24u16, 24u16, 0xFF2050u32, true, 0u32)?
+    let form = xw.create_pixmap(1u8, sign, 24u16, 24u16)?
+    let gc = xw.create_gc_fg(form, 0u32)?
+    xw.poly_fill_rect(form, gc, 0i16, 0i16, 24u16, 24u16)?
+    xw.change_gc_fg(gc, 1u32)?
+    xw.fill_poly_convex(form, gc, [(0i16, 0i16), (0i16, 20i16), (16i16, 12i16)])?
+    xw.shape_mask_set(shape_major, 0u8, sign, form)?
+    xw.shape_rects_empty(shape_major, 2u8, sign)?
+    xw.map_window(sign)?
+    xw.sync()?
+    lh_sleep_ms(300u64)
+    let p0 = xw.get_root_pixel_bgr(px + 3i16, py + 10i16)?
+    let p1 = xw.get_root_pixel_bgr(px + 20i16, py + 2i16)?
+    let shape_ok = p0.0 == 0x50u8 && p0.1 == 0x20u8 && p0.2 == 0xFFu8 && !(p1.0 == 0x50u8 && p1.1 == 0x20u8 && p1.2 == 0xFFu8)
+    st.check(
+        "cursor: a person sees it over the front window, and only its shape",
+        shape_ok,
+        "p0=(${p0.0},${p0.1},${p0.2}) p1=(${p1.0},${p1.1},${p1.2})",
+    )
+    for step in 0..30i32 {
+        xw.configure_xy(sign, px.to_i32() + step, py.to_i32())?
+        xw.sync()?
+        lh_sleep_ms(16u64)
+    }
+    st.stayed(desk, "cursor")?
+    let (ax, ay) = st.place("save-1")?
+    let _ = st.ask(desk, ["click", "${st.window.id}", "$ax", "$ay"], .None)?
+    let _ = st.came("cursor: the agent still clicks", 3u64, { l =>
+        pf_str_field(l, "event") == "press" && pf_str_field(l, "control") == "save-1"
+    })
+    let (_, first_ptr, _, _) = st.look_state(desk)?
+    let _ = pf_run_ok(
+        "xdotool",
+        ["mousemove", "${px.to_i32() + 32}", "${py.to_i32() + 10}", "click", "1", "mousemove", "${first_ptr.0}", "${first_ptr.1}"],
+        desk.env,
+        20u64,
+    )?
+    lh_sleep_ms(300u64)
+    let got_down = for l in st.lines(.Some("Cover")) {
+        if pf_str_field(l, "event") == "mouse_down" { break true }
+    } else {
+        false
+    }
+    st.check("cursor: a click of the person goes through it", got_down, "no mouse_down on Cover")
+    st.mark = st.lines(.None).len()
+}
+
+pub fn pf_in_front_sway(desk: Session) -> Vec<str> needs { HarnessSys } fails { HarnessFault } {
+    if desk.manager != "sway" { return [] }
+    let sock = lh_env_get(desk.env, "SWAYSOCK")
+    let out = pf_run_ok("swaymsg", ["-s", sock, "-t", "get_tree"], desk.env, 10u64)?
+    let tree = std.json.Value.parse(out) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "bad_json", message: "invalid sway tree JSON" },
+    }
+    let found: Vec<str> = []
+    let stack: Vec<std.json.Value> = [tree]
+    while !stack.is_empty() {
+        let one = stack.pop() catch { NotFound => break }
+        let foc = match one.get_view("focused") { .Some(v) => v.as_bool() ?? false, .None => false }
+        if foc { found.push(pf_str_field(one, "name")) }
+        if one.get_view("nodes") is .Some(nv) {
+            for n in jc_list_items(nv.to_owned()) { stack.push(n.clone()) }
+        }
+        if one.get_view("floating_nodes") is .Some(fv) {
+            for n in jc_list_items(fv.to_owned()) { stack.push(n.clone()) }
+        }
+    }
+    found
+}
+
+pub fn pf_native(mut desk: Session, home: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let st_r = try PfStage.new(desk, home, "gtk", program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "native", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        let wenv = desk.env.clone()
+        wenv.insert("GDK_BACKEND", "wayland")
+        let donor_cmd = pf_resolve_app_cmd(home, "donor", wenv)
+        let donor_args: Vec<str> = []
+        for i in 1..donor_cmd.len() { donor_args.push(donor_cmd[i].clone()) }
+        donor_args.push("--log")
+        donor_args.push(st.log_path.clone())
+        donor_args.push("--page")
+        donor_args.push("text")
+        st.work_pid = desk.spawn_detached(donor_cmd[0], donor_args, wenv)?
+        let d1 = lh_now_ms() + 15_000u64
+        loop {
+            let hit = for l in st.lines(.Some("Donor")) { if pf_str_field(l, "event") == "places" { break true } } else { false }
+            if hit { break }
+            if lh_now_ms() >= d1 { fail HarnessFault { code: "timeout", message: "waited 15 s for places of Donor" } }
+            lh_sleep_ms(50u64)
+        }
+        let cov_cmd = pf_resolve_app_cmd(home, "cover", wenv)
+        let cov_args: Vec<str> = []
+        for i in 1..cov_cmd.len() { cov_args.push(cov_cmd[i].clone()) }
+        cov_args.push("--log")
+        cov_args.push(st.log_path.clone())
+        st.cover_pid = desk.spawn_detached(cov_cmd[0], cov_args, wenv)?
+        let d2 = lh_now_ms() + 15_000u64
+        loop {
+            let hit = for l in st.lines(.Some("Cover")) { if pf_str_field(l, "event") == "ready" { break true } } else { false }
+            if hit { break }
+            if lh_now_ms() >= d2 { fail HarnessFault { code: "timeout", message: "waited 15 s for ready of Cover" } }
+            lh_sleep_ms(50u64)
+        }
+        lh_sleep_ms(500u64)
+        let donor_pid: i64 = 0
+        for l in st.lines(.Some("Donor")) {
+            if l.get_view("pid") is .Some(pv) { donor_pid = lh_json_i64(pv.to_owned()); break }
+        }
+        let (_, _, wins, _) = st.look_state(desk)?
+        let donor_in_x = for w in wins { if w.title == "Donor" { break true } } else { false }
+        st.check("native: the X server does not know the app", desk.manager == "gnome" || !donor_in_x, "Donor listed")
+        let first = pf_in_front_sway(desk)?
+        let read_v = st.ask(desk, ["read", "pid:$donor_pid"], .None)?
+        let nodes = match read_v.get_view("elements") { .Some(v) => jc_list_items(v.to_owned()), .None => [] }
+        let has_notes = for n in nodes { if pf_str_field(n, "name") == "Notes" { break true } } else { false }
+        st.check("native: the elements are there", has_notes, "${nodes.len()} elements")
+        let ans1 = st.ask(desk, ["write", "pid:$donor_pid", "notes", "Søren 献血"], .None)?
+        let _ = st.came("native: the covered app holds the text", 3u64, { l =>
+            pf_str_field(l, "event") == "change" && pf_str_field(l, "control") == "notes" && pf_str_field(l, "value") == "Søren 献血"
+        })
+        st.check("native: the answer says confirmed", pf_str_field(ans1, "effect") == "confirmed", jc_py_json_dumps_utf8(ans1))
+        let ans2 = st.ask(desk, ["insert", "pid:$donor_pid:Donor", "notes", "more "], .None)?
+        let _ = st.came("native: the covered app holds both texts", 3u64, { l =>
+            let val = pf_str_field(l, "value")
+            pf_str_field(l, "event") == "change" && pf_str_field(l, "control") == "notes"
+                && val.contains("more ") && val.replace("more ", "").contains("Søren 献血")
+        })
+        st.check("native: inserting says confirmed", pf_str_field(ans2, "effect") == "confirmed", jc_py_json_dumps_utf8(ans2))
+        let _ = st.ask(desk, ["press", "pid:$donor_pid", "New Bag"], .None)?
+        let _ = st.came("native: the item of a closed menu ran", 3u64, { l => pf_str_field(l, "event") == "pick" })
+        lh_sleep_ms(300u64)
+        if desk.manager == "sway" {
+            let now = pf_in_front_sway(desk)?
+            let eq = first.len() == 1u64 && now.len() == 1u64 && first[0] == "Cover" && now[0] == "Cover"
+            st.check("native: Cover stayed in front", eq, "first ${std.text.join(first, ",")} now ${std.text.join(now, ",")}")
+        }
+    }
+    if r is .Err(e) {
+        st.check("native", false, "${e.code}: ${e.message}")
+    }
+    st.stop(mut desk)
+    st.checks
+}
+
+pub fn pf_hex_u64(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let digits = "0123456789abcdef"
+    let rev: Vec<u8> = []
+    let cur = v
+    while cur > 0u64 {
+        rev.push(digits.byte(cur & 15u64))
+        cur = cur >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    out.to_str() catch { _ => "0" }
+}
+
+pub fn pf_move(desk: Session, wid: u64, x: i64, y: i64) needs { HarnessSys } fails { HarnessFault } {
+    if desk.manager == "sway" {
+        let sock = lh_env_get(desk.env, "SWAYSOCK")
+        let _ = pf_run_ok("swaymsg", ["-s", sock, "[id=$wid] move absolute position $x $y"], desk.env, 10u64)?
+    } else if desk.manager == "kwin" {
+        let hex_id = "0x${pf_hex_u64(wid)}"
+        let _ = pf_run_ok("wmctrl", ["-ir", hex_id, "-e", "0,$x,$y,-1,-1"], desk.env, 10u64)?
+    } else {
+        let _ = pf_run_ok("xdotool", ["windowmove", "$wid", "$x", "$y"], desk.env, 10u64)?
+        lh_sleep_ms(400u64)
+        let d = Desk.open(desk.env)?
+        let ws = d.windows()?
+        d.close()
+        let cur: Option<DeskWindow> = .None
+        for w in ws { if w.id == wid { cur = .Some(w.clone()); break } }
+        if desk.manager == "mutter" && x < 0 {
+            if cur is .Some(w) {
+                if w.x >= 0 {
+                    let across = w.x + w.width / 2
+                    let down = w.y + w.height / 2
+                    let _ = pf_run_ok("xdotool", ["mousemove", "$across", "$down", "keydown", "super", "mousedown", "1"], desk.env, 10u64)?
+                    for step in 1..=10i64 {
+                        let nx = across + (x - w.x) * step / 10
+                        let _ = pf_run_ok("xdotool", ["mousemove", "$nx", "$down"], desk.env, 10u64)?
+                    }
+                    let _ = pf_run_ok("xdotool", ["mouseup", "1", "keyup", "super"], desk.env, 10u64)?
+                }
+            }
+        }
+    }
+    lh_sleep_ms(500u64)
+}
+
+/// Lists XInput master/slave device names containing `"Blood Drive"`.
+pub fn pf_pair(desk: Session) -> Vec<str> needs { std.sys.Process } {
+    let (_, stdout, _) = pf_run_cmd("xinput", ["list", "--name-only"], desk.env, 10u64) catch {
+        HarnessFault { .. } => return [],
+    }
+    let out: Vec<str> = []
+    for line in stdout.split("\n") {
+        if line.contains("Blood Drive") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+pub fn pf_terminal(mut st: PfStage, mut desk: Session, title: str) -> u64 needs { HarnessSys } fails { HarnessFault } {
+    let words: Vec<str> = ["xterm", "-title", title.clone(), "-geometry", "60x10+900+100", "-e", "sh", "-c", "cat > ${st.folder}/$title"]
+    let (_, w) = st.open_app(mut desk, words, title, .None, "", 1u64)?
+    lh_sleep_ms(300u64)
+    w.id
+}
+
+pub fn pf_focus_field(mut st: PfStage, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let (x, y) = st.place("full-name")?
+    let (_, _, wins, _) = st.look_state(desk)?
+    let wx: i64 = st.window.x
+    let wy: i64 = st.window.y
+    for w in wins {
+        if w.id == st.window.id { wx = w.x; wy = w.y; break }
+    }
+    let _ = pf_run_ok("xdotool", ["mousemove", "${wx + x}", "${wy + y}", "click", "1"], desk.env, 10u64)?
+    let _ = st.came("person: the field has the keyboard", 3u64, { l =>
+        pf_str_field(l, "event") == "focus" && pf_str_field(l, "control") == "full-name"
+    })
+    lh_sleep_ms(500u64)
+}
+
+pub fn pf_person_types(mut st: PfStage, desk: Session, text: str, whole: str) needs { HarnessSys } fails { HarnessFault } {
+    let _ = pf_run_ok("xdotool", ["type", "--delay", "15", text.clone()], desk.env, 20u64)?
+    let _ = st.came("person: types $text", 3u64, { l =>
+        let ev = pf_str_field(l, "event")
+        (ev == "change" || ev == "input") && pf_str_field(l, "value") == whole
+    })
+}
+
+pub fn pf_person(mut desk: Session, home: str, kind: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let st_r = try PfStage.new(desk, home, kind, program, [])
+    let st = match st_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "person", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        st.start(mut desk, "text")?
+        desk.end_pid(st.cover_pid)
+        let other = pf_terminal(mut st, mut desk, "Other")?
+        pf_focus_field(mut st, desk)?
+        let _ = st.ask(desk, ["type", "$other", "0"], .None)?
+        pf_person_types(mut st, desk, "after", "after")?
+        let words = " and while the agent works in another window"
+        let p_cmd = lh_make_cmd("xdotool", ["type", "--delay", "25", words.clone()], desk.env, .None)
+        let work = std.sys.spawn_io(p_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: false,
+        }) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "spawn", message: "could not spawn xdotool" },
+        }
+        let loop_r = try {
+            for n in 1..7u64 {
+                let _ = st.ask(desk, ["type", "$other", "$n"], .None)?
+            }
+        }
+        let _ = work.wait() catch { std.sys.IoError { .. } => .Unknown }
+        loop_r?
+        let want_all = "after$words"
+        let _ = st.came("person: no sign is lost while the agent acts", 5u64, { l =>
+            let ev = pf_str_field(l, "event")
+            (ev == "change" || ev == "input") && pf_str_field(l, "value") == want_all
+        })
+        let _ = st.ask(desk, ["type", "$other", "\n"], .None)?
+        lh_sleep_ms(300u64)
+        let got = lh_read_text_lossy(std.path.join(st.folder, "Other"))
+        st.check("person: the agent typed only into the other window", got == "0123456\n", got)
+        let poll_st = pf_pid_poll(st.work_pid)
+        st.check("person: the app runs", poll_st.is_none(), "status ${poll_st ?? 0i32}")
+        let room = st.ask(desk, ["room"], .None)?
+        let may_stay = match room.get_view("pair_may_stay") { .Some(v) => v.as_bool() ?? false, .None => false }
+        let pairs = pf_pair(desk)
+        let want_len: u64 = if may_stay { 4u64 } else { 0u64 }
+        st.check("person: a pair stays only where every app can live with it", pairs.len() == want_len, std.text.join(pairs, ", "))
+    }
+    if r is .Err(e) {
+        st.check("person", false, "${e.code}: ${e.message}")
+    }
+    st.stop(mut desk)
+    st.checks
+}
+
+pub fn pf_late_browser(mut desk: Session, home: str, kind: str, program: str) -> Vec<PfCheck> needs { HarnessSys } {
+    let qt_r = try PfStage.new(desk, home, kind, program, [])
+    let qt = match qt_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "late browser", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let web_r = try PfStage.new(desk, home, "chromium", program, [])
+    let web = match web_r {
+        .Ok(s) => s
+        .Err(e) => return [PfCheck { what: "late browser", good: false, why: "${e.code}: ${e.message}" }]
+    }
+    let r = try {
+        qt.start(mut desk, "text")?
+        let other = pf_terminal(mut qt, mut desk, "Other")?
+        let _ = qt.ask(desk, ["type", "$other", "a"], .None)?
+        let p1 = pf_pair(desk)
+        web.check("late browser: the agent has a pair", p1.len() == 4u64, std.text.join(p1, ", "))
+        web.start(mut desk, "text")?
+        let room = web.ask(desk, ["room"], .None)?
+        let may_stay = match room.get_view("pair_may_stay") { .Some(v) => v.as_bool() ?? false, .None => false }
+        if !may_stay {
+            let p2 = pf_pair(desk)
+            web.check("late browser: the pair is gone", p2.is_empty(), std.text.join(p2, ", "))
+        }
+        desk.end_pid(web.cover_pid)
+        pf_focus_field(mut web, desk)?
+        pf_person_types(mut web, desk, "the person", "the person")?
+        let words = " types and types and types and types and types"
+        let p_cmd = lh_make_cmd("xdotool", ["type", "--delay", "25", words.clone()], desk.env, .None)
+        let work = std.sys.spawn_io(p_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: false,
+        }) catch {
+            std.sys.IoError { .. } => fail HarnessFault { code: "spawn", message: "could not spawn xdotool" },
+        }
+        let loop_r = try {
+            let (x, y) = qt.place("full-name")?
+            for _ in 0..8u64 {
+                let _ = web.ask(desk, ["click", "${qt.window.id}", "$x", "$y"], .None)?
+            }
+        }
+        let _ = work.wait() catch { std.sys.IoError { .. } => .Unknown }
+        loop_r?
+        let want_txt = "the person$words"
+        let _ = web.came("late browser: the person types while the agent clicks", 5u64, { l =>
+            pf_str_field(l, "value") == want_txt
+        })
+        let _ = qt.came("late browser: the click arrived", 3u64, { l =>
+            pf_str_field(l, "event") == "focus" && pf_str_field(l, "control") == "full-name"
+        })
+        for pair_p in [(kind.clone(), qt.work_pid), ("Cover", qt.cover_pid), ("Chromium", web.work_pid), ("the window manager", desk.boss_pid)] {
+            let st_p = pf_pid_poll(pair_p.1)
+            web.check("late browser: ${pair_p.0} runs", st_p.is_none(), "status ${st_p ?? 0i32}")
+        }
+    }
+    if r is .Err(e) {
+        web.check("late browser", false, "${e.code}: ${e.message}")
+    }
+    web.stop(mut desk)
+    qt.stop(mut desk)
+    let out: Vec<PfCheck> = []
+    for c in qt.checks { out.push(c.clone()) }
+    for c in web.checks { out.push(c.clone()) }
+    out
+}
+
+priv fn pf_run_one(
+    home: str,
+    base_env: Map<str, str>,
+    self_exe: str,
+    program: str,
+    manager: str,
+    kind: str,
+    server: str,
+    long_secs: f64,
+) -> (str, str, Vec<PfCheck>, u64) needs { HarnessSys } {
+    let began = lh_now_ms()
+    let desk_r = try Session.start_with_env(SessionConfig { manager: manager.clone(), server: server.clone() }, base_env, home, self_exe)
+    let desk = match desk_r {
+        .Ok(d) => d
+        .Err(e) => return (manager.clone(), kind.clone(), [PfCheck { what: "session", good: false, why: "${e.code}: ${e.message}" }], (lh_now_ms() - began) / 1000u64)
+    }
+    let checks: Vec<PfCheck> = []
+    let on_r = try pf_run_ok(program, ["on"], desk.env, 30u64)
+    if on_r is .Err(e) {
+        checks.push(PfCheck { what: "on", good: false, why: "${e.code}: ${e.message}" })
+        desk.close()
+        return (manager.clone(), kind.clone(), checks, (lh_now_ms() - began) / 1000u64)
+    }
+    if long_secs > 0.0 {
+        for c in tr_long_run(mut desk, home, program, long_secs) { checks.push(c.clone()) }
+        desk.close()
+        return (manager.clone(), kind.clone(), checks, (lh_now_ms() - began) / 1000u64)
+    }
+    for c in pf_prove(mut desk, home, kind, program) { checks.push(c.clone()) }
+    let is_wl = session_is_wayland(manager)
+    if kind != "xterm" && !is_wl {
+        for c in pf_person(mut desk, home, kind, program) { checks.push(c.clone()) }
+    }
+    if kind == "gtk" && !is_wl {
+        for c in pf_routes(mut desk, home, program) { checks.push(c.clone()) }
+        for c in tr_busy(mut desk, home, program) { checks.push(c.clone()) }
+        for c in tr_killed_beside_browser(mut desk, home, program) { checks.push(c.clone()) }
+        for c in tr_killed(mut desk, home, kind, program, "front") { checks.push(c.clone()) }
+    }
+    if kind == "gtk" {
+        for c in tr_twins(mut desk, home, program) { checks.push(c.clone()) }
+    }
+    if kind == "gtk" || kind == "gtk4" || kind == "qt" {
+        for c in tr_killed(mut desk, home, kind, program, "click") { checks.push(c.clone()) }
+    }
+    if kind == "xterm" {
+        for c in tr_edge(mut desk, home, program) { checks.push(c.clone()) }
+        for c in tr_turns(mut desk, home, program) { checks.push(c.clone()) }
+    }
+    if kind == "gtk" && is_wl {
+        for c in pf_native(mut desk, home, program) { checks.push(c.clone()) }
+    }
+    if kind == "chromium" {
+        for c in pf_late_browser(mut desk, home, "qt", program) { checks.push(c.clone()) }
+        for c in pf_late_browser(mut desk, home, "gtk4", program) { checks.push(c.clone()) }
+    }
+    desk.close()
+    (manager.clone(), kind.clone(), checks, (lh_now_ms() - began) / 1000u64)
+}
+
+/// CLI entrypoint for `linux-harness proofs [--wm NAME,NAME] [--app NAME,NAME] [--server xorg] [--cpu ARCH] [--long SECONDS]`.
+pub fn cmd_proofs(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let default_cpu = pf_host_cpu()
+    let cfg = match pf_parse_args(args, default_cpu) {
+        .Ok(c) => c
+        .Err(msg) => {
+            lh_eprintln(msg)
+            return 2u8
+        }
+    }
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let program = build_static_binary(cfg.cpu, "linux-proof") catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("build failed: $message")
+            return 1u8
+        }
+    }
+    let pairs: Vec<(str, str)> = []
+    for m in cfg.managers {
+        for k in cfg.kinds {
+            pairs.push((m.clone(), k.clone()))
+        }
+    }
+    let results = std.tasks.for_n_bounded(pairs.len(), 2u64, { idx =>
+        let (m, k) = pairs[idx].clone()
+        pf_run_one(home, base_env, self_exe, program, m, k, cfg.server, cfg.long_secs)
+    })
+    let bad: u64 = 0u64
+    for r in results {
+        let (m, k, checks, took) = r
+        let wrong: Vec<PfCheck> = []
+        for c in checks {
+            if !c.good { wrong.push(c.clone()) }
+        }
+        bad += wrong.len()
+        lh_println("$m  $k  ${checks.len() - wrong.len()} of ${checks.len()} checks hold ($took s)")
+        for w in wrong {
+            lh_println("    WRONG ${w.what}: ${w.why}")
+        }
+    }
+    if bad > 0u64 { 1u8 } else { 0u8 }
+}

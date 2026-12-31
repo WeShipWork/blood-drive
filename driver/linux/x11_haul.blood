@@ -1,0 +1,377 @@
+namespace drive
+
+// A drag on the X server. The app that got the press gets all that follows, but for drag and drop it looks itself for the window
+// under the pointer, and a window that covers it would get the drop. So the way through the windows above goes along with the pointer:
+// at each step the hole is there before the pointer, and the hole of the step before closes behind it.
+
+/// What the app does with a drag of ours. `window` is 0 while none runs. `also` are the windows of the other drags at the same moment.
+pub struct XDragWatch {
+    window: u32 = 0
+    also: Vec<u32> = []
+    /// The number of the event that says who has a selection now, and the name of the request to move a window.
+    fixes: u8 = 0
+    moves: u32 = 0
+    /// The app started a drag and drop session: it took the selection of drag and drop.
+    lifted: bool = false
+    /// The app asked the window manager to move its window, or to pull this edge of it.
+    grip: Option<u32> = .None
+    /// The window whose app did one of these two.
+    by: u32 = 0
+    /// The names of the kind of a window and of the kind "drag and drop", where the desktop has to know them. Else 0.
+    kind: u32 = 0
+    dragged: u32 = 0
+}
+
+/// Looks at a message to the window manager.
+fn XDragWatch.told(mut g: XDragWatch, b: [u8]) {
+    let window = std.bytes.load_u32_le(b, 4)
+    if g.moves == 0 || std.bytes.load_u32_le(b, 8) != g.moves || !g.windows().contains(window) { return }
+    let way = std.bytes.load_u32_le(b, 20)
+    if way <= X_MOVE { g.grip = .Some(way); g.by = window }
+}
+
+fn XDragWatch.windows(g: XDragWatch) -> Vec<u32> { let out = g.also.clone(); out.push(g.window); out }
+
+/// Somebody took the selection of drag and drop. It counts when an app did that in which a drag of ours runs.
+fn XWire.hear_lift(mut x: XWire, owner: u32) {
+    if owner == 0 { return }
+    for window in x.watch.windows() { if x.same_program(owner, window) { x.watch.lifted = true; x.watch.by = window; return } }
+}
+
+/// The words of `_NET_WM_MOVERESIZE`: 0 to 7 are the edges, from the left upper corner clockwise, 8 moves the window, and 11 ends it.
+const X_MOVE: u32 = 8
+const X_MOVE_ENDS: u32 = 11
+
+/// One drag. The points count inside the window, or on the screen for the person's pointer. `held` are the keys that stay down. `via`
+/// holds the points of a path between the first and the last one, in their order.
+pub struct XHaul { pub from: (i64, i64), pub to: (i64, i64), pub button: u8 = 1, pub held: Vec<u8> = [], pub steps: i64 = 12, pub via: Vec<(i64, i64)> = [] }
+
+/// What came of it. `lifted`: the app started drag and drop. `stopped`: it ended before its last point, and nothing dropped.
+/// `gone`: the window closed. `left`: another window came to the front. `silent`: the app did not take the last moves in time.
+/// `carried`: the app wanted its window moved, and we moved it. `strayed`: the app started drag and drop with the person's pointer.
+pub struct XHauled { pub lifted: bool = false, pub stopped: bool = false, pub gone: bool = false, pub left: bool = false, pub blocked: bool = false, pub silent: bool = false, pub carried: bool = false, pub strayed: bool = false }
+
+/// How long the press rests before the first move, so that a list notices it, and the last point before the release.
+pub const X_REST_MS: i64 = 30
+/// Drag and drop rests over the last point in parts, with a small move after each part. GTK 4 forgets a move that comes while it waits for
+/// the answer to the one before, and only a later move tells it where the pointer is. The answer comes with the next picture of the window,
+/// and Mutter tells a covered window only about every 100 ms that its picture was drawn.
+const X_DROP_REST_MS: i64 = 100
+/// The same for a window in front, which draws with each picture of the screen.
+const X_FRONT_REST_MS: i64 = 40
+/// The small moves, in pixels from the last point. The last one goes back to it.
+priv fn x_nudges() -> Vec<i64> { [1, 0, 1, 0] }
+/// How long an app gets for one move while the way to it stays open, and for the last one.
+pub const X_STEP_MS: u64 = 60
+pub const X_LAST_MS: u64 = 1000
+/// How long after a move an app of GTK 4 can open the picture that it drags: it looks at a move only when it draws again.
+const X_PICTURE_MS: i64 = 30
+/// After how many moves away from the start it surely has opened it.
+const X_PICTURE_MOVES: u64 = 6
+/// How long another window may be in front in a drag with the person's pointer.
+const X_AWAY_NS: u64 = 120_000_000
+
+/// The point after step `i`. A path has the same number of steps between each two of its points, as `Haul.at` has, so each point of the
+/// path is the place of one step.
+pub fn XHaul.at(g: XHaul, i: i64) -> (i64, i64) {
+    if g.via.is_empty() { return (g.from.0 + (g.to.0 - g.from.0) * i / g.steps, g.from.1 + (g.to.1 - g.from.1) * i / g.steps) }
+    let parts = g.via.len().to_i64() + 1
+    let each = std.num.max(g.steps / parts, 1)
+    let part = i / each
+    if i >= g.steps || part >= parts { return g.to }
+    let start = if part == 0 { g.from } else { g.via[(part - 1).to_u64()] }
+    let end = if part == parts - 1 { g.to } else { g.via[part.to_u64()] }
+    (start.0 + (end.0 - start.0) * (i % each) / each, start.1 + (end.1 - start.1) * (i % each) / each)
+}
+
+/// Starts to listen for what the app of a window does with a drag.
+fn XWire.watch_drag(mut x: XWire, window: u32, also: Vec<u32>) needs { Wires } fails { WireFault } {
+    let fixes = x.hear_selection("XdndSelection")?
+    let (kind, dragged) = if x.seat.land.is_empty() { (0u32, 0u32) } else { (x.atom("_NET_WM_WINDOW_TYPE")?, x.atom("_NET_WM_WINDOW_TYPE_DND")?) }
+    x.watch = XDragWatch { window, also: also.clone(), fixes, moves: x.atom("_NET_WM_MOVERESIZE")?, kind, dragged }
+    x.listen_root(false)
+}
+
+/// Waits, and does what the events in that time ask for. A plain sleep in the middle of a drag would leave the picture that goes
+/// along with it without its mark (`mark_picture`).
+fn XWire.rest_awake(mut x: XWire, ms: i64) needs { Wires } fails { WireFault } {
+    let end = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    x.flush()?
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        if x.pipe.wait(end - now) { x.read_one()? }
+    }
+}
+
+/// Sway gives the keyboard to each window of X11 that no manager handles, unless its kind says that it wants none. Qt and GTK 4 leave the
+/// kind out for the picture that goes along with a drag, and the person would type into that. The compositor shows a window only after its
+/// first picture. The kind is written when the program makes the window, and again when the window opens: a kind that came only at the
+/// opening was late once in 150 drags on a computer under load, and the app of the person lost the keyboard for a moment.
+fn XWire.mark_picture(mut x: XWire, window: u32) needs { Wires } fails { WireFault } {
+    let g = x.watch.clone()
+    if g.kind == 0 || !g.windows().any({ one => x.same_program(window, one) }) { return }
+    let b = x_word(window)
+    for v in [g.kind, 4u32, 32, 1, g.dragged] { b.push_u32_le(v) }
+    // A toolkit makes windows that it closes at once, and a window that is gone needs no kind.
+    let sent = x.put(18, 0, b)
+    x.farewells.push(sent)
+    x.flush()?
+}
+
+/// Asks the server to tell each time when somebody takes a selection, such as `CLIPBOARD`. Returns the number of that event.
+pub fn XWire.hear_selection(mut x: XWire, name: str) -> u8 needs { Wires } fails { WireFault } {
+    let fixes = std.bytes.Bytes.new()
+    fixes.push_u16_le(6)
+    fixes.push_u16_le(0)
+    fixes.push_str("XFIXES")
+    let r = x.ask(98, 0, fixes)?
+    if r[8] == 0 { fail WireFault { code: "no_extension", message: "The X server has no XFIXES." } }
+    let version = x_word(5)
+    version.push_u32_le(0)
+    let _ = x.ask(r[9], 0, version)?
+    let selection = x.atom(name)?
+    let b = x_word(x.root)
+    b.push_u32_le(selection)
+    b.push_u32_le(1)
+    let _ = x.put(r[9], 2, b)
+    r[10]
+}
+
+fn XWire.end_watch(mut x: XWire) { x.watch = XDragWatch {}; x.listen_root(false) }
+
+/// Drags inside a window that others may cover. The person's pointer, the front window and its keyboard stay. `wait` holds each step
+/// until its time and says whether the drag ends there.
+pub fn XWire.haul(mut x: XWire, w: XWindow, g: XHaul, mut out: XHauled, wait: |i64| -> bool) needs { Wires } fails { WireFault } {
+    if is_land(w.id) { x.haul_on_land(w, g, mut out, wait)?; return }
+    x.measure()?
+    let start = x.aim_inside(w, g.from.0, g.from.1)?
+    let end = x.aim_inside(w, g.to.0, g.to.1)?
+    let rest = x.resting_place()?
+    let seeks = x.seeks_front(w)?
+    x.watch_drag(w.id, [])?
+    let done = try { x.with_hands({ mut x, h => try {
+        // A window that lets nothing through would take the drop.
+        x.through(h, end, { mut _x => () })?
+        if seeks { x.pretend_focus(h.told, w.id)? }
+        let holes = XHoles {}
+        // While a menu of the person has their pointer, no app gets it for drag and drop. Qt and Chromium take all pointers and follow ours.
+        let taken = seeks || x.is_pointer_taken(h.xi)?
+        let ran = try { x.haul_steps(h, w, g, start, mut holes, mut out, taken, wait)? }
+        // Each way out leads past the release, and past the end of the holes.
+        if out.lifted && (out.stopped || out.blocked) { x.keys_at_pointer(h); x.escape(h) ?? () }
+        x.pass(h, end, mut holes, true, { mut x => { x.fake(h, 5, g.button, 0, 0); for k in g.held { x.fake(h, 3, k, 0, 0) } } }) ?? ()
+        let read = x.answers(w.id, X_LAST_MS) ?? true
+        // The app of a drop asks for the thing and says that it has it, and that takes some messages more.
+        if out.lifted && read { x.rest_awake(X_REST_MS) ?? (); read = x.answers(w.id, X_LAST_MS) ?? true }
+        if !read { out.silent = true }
+        x.pass(h, end, mut holes, false, { mut x => { x.fake(h, 6, 0, rest.0, rest.1); if seeks { x.tell_focus(h.told, w.id, false) } } }) ?? ()
+        ran?
+    } })? }
+    x.end_watch()
+    x.settle() ?? ()
+    done?
+}
+
+priv fn XWire.haul_steps(mut x: XWire, h: XHands, w: XWindow, g: XHaul, start: XAim, mut holes: XHoles, mut out: XHauled, taken: bool, wait: |i64| -> bool) needs { Wires } fails { WireFault } {
+    x.pass(h, start, mut holes, true, { mut x => { x.fake(h, 6, 0, start.screen_x, start.screen_y); for k in g.held { x.fake(h, 2, k, 0, 0) }; x.press_guarded(h, start, g.button) } })?
+    x.rest_awake(X_REST_MS)?
+    let (last, looked) = (g.from, 0u64)
+    for i in 1..=g.steps {
+        let next = g.at(i)
+        if next != last {
+            let aim = XAim { path: start.path.clone(), top: start.top, screen_x: start.screen_x + next.0 - g.from.0, screen_y: start.screen_y + next.1 - g.from.1 }
+            out.blocked = !x.shift(h, aim, mut holes)?
+            last = next
+        }
+        // The app looks for the window under the pointer when it reads the move, so the way stays open until then.
+        let _ = x.answers(w.id, if i == g.steps { X_LAST_MS } else { X_STEP_MS }) catch { why => { if why.code == "x_error" { out.gone = true; return }; fail why } }
+        if x.watch.grip is .Some(way) {
+            // The window manager would take the person's pointer for this. So we end that and move the window ourselves.
+            if !out.carried { x.end_move(w.id, g.button)?; out.carried = true }
+            x.pull_window(w, way, next.0 - g.from.0, next.1 - g.from.1)?
+        }
+        out.lifted = x.watch.lifted
+        if out.lifted && !taken && x.end_strayed(h, w)? { out.strayed = true; return }
+        let away = std.num.max((next.0 - g.from.0).abs(), (next.1 - g.from.1).abs())
+        if x.watch.kind != 0 && away > 3 && looked < X_PICTURE_MOVES { looked += 1; x.rest_awake(X_PICTURE_MS)? }
+        if wait(i) { out.stopped = i < g.steps; if out.stopped { return } }
+    }
+    x.rest_awake(if x.watch.lifted { X_DROP_REST_MS } else { X_REST_MS })?
+    if x.watch.lifted {
+        for off in x_nudges() {
+            let aim = XAim { path: start.path.clone(), top: start.top, screen_x: start.screen_x + g.to.0 - g.from.0 - off, screen_y: start.screen_y + g.to.1 - g.from.1 }
+            out.blocked = !x.shift(h, aim, mut holes)?
+            x.rest_awake(X_DROP_REST_MS)?
+        }
+    }
+    out.silent = !x.answers(w.id, X_LAST_MS)?
+    out.lifted = x.watch.lifted
+    if out.lifted && !taken { out.strayed = x.end_strayed(h, w)? }
+}
+
+/// Ends drag and drop that runs with the person's pointer instead of ours. WebKitGTK does not tell GTK which pointer drags, and GTK then
+/// takes the first one. It would drop at the next click of the person. GTK keeps the key Escape for itself until the drag is over, so no
+/// other app sees this press. False when the drag runs with our pointer.
+fn XWire.end_strayed(mut x: XWire, h: XHands, w: XWindow) -> bool needs { Wires } fails { WireFault } {
+    if !x.is_pointer_taken(h.xi)? { return false }
+    // GTK takes the pointer first and the keys right after that.
+    let _ = x.answers(w.id, X_LAST_MS)?
+    for _ in 0..3u64 {
+        if !x.is_pointer_taken(h.xi)? { break }
+        x.escape_as_person(h)?
+        let _ = x.answers(w.id, X_LAST_MS)?
+        x.rest_awake(X_REST_MS)?
+    }
+    true
+}
+
+/// Moves the pointer one step on, with the way through the windows above. False when a window lets nothing through there.
+priv fn XWire.shift(mut x: XWire, h: XHands, aim: XAim, mut holes: XHoles) -> bool needs { Wires } fails { WireFault } {
+    let old = holes.cuts.clone()
+    holes.cuts = []
+    let _ = x.put(36, 0, [])
+    let found = try { x.dig(h, aim, mut holes)? }
+    x.fake(h, 6, 0, aim.screen_x, aim.screen_y)
+    let closed: Vec<u64> = []
+    for c in old { if !holes.cuts.contains(c) { closed.push(x.pixel(h.shape, c, true)) } }
+    let _ = x.put(37, 0, [])
+    let _ = x.ask(43, 0, [])?
+    // A window above can close at any moment.
+    for n in closed { let _ = x.faults.remove(n) }
+    found?
+}
+
+/// Ends drag and drop without a drop, as the Escape key of a person does.
+priv fn XWire.escape(mut x: XWire, h: XHands) needs { Wires } fails { WireFault } {
+    let keys = x.key_table()?
+    let (key, _) = x_key(x.first_key, keys.each, keys.signs, 0xff1b) ?? return
+    x.fake(h, 2, key, 0, 0)
+    x.fake(h, 3, key, 0, 0)
+    x.settle()?
+    x.rest_awake(X_REST_MS)?
+    let _ = x.answers(x.watch.window, X_LAST_MS)?
+}
+
+/// Tells the window manager something about one window.
+pub fn XWire.tell_manager(mut x: XWire, window: u32, name: str, words: Vec<u32>) needs { Wires } fails { WireFault } {
+    let kind = x.atom(name)?
+    let b = x_word(x.root)
+    b.push_u32_le(0x18_0000)
+    b.push_bytes([33, 32, 0, 0])
+    b.push_u32_le(window)
+    b.push_u32_le(kind)
+    for v in words { b.push_u32_le(v) }
+    let _ = x.put(25, 0, b)
+    x.settle()?
+}
+
+/// Ends a move of a window that its app asked for.
+fn XWire.end_move(mut x: XWire, window: u32, button: u8) needs { Wires } fails { WireFault } {
+    x.tell_manager(window, "_NET_WM_MOVERESIZE", [0, 0, X_MOVE_ENDS, button.to_u32(), 1])?
+    if x.seat.land.is_empty() { return }
+    // A compositor of wlroots does not hear that. It holds the window at the pointer of the person until a button goes up there.
+    let h = x.person_hands()?
+    for _ in 0..5u64 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        x.fake(h, 5, 1, 0, 0)
+        x.settle()?
+        let seen = try { x.pointer_on_land()? }
+        if seen.is_ok() { return }
+    }
+}
+
+/// Puts a window where the pointer pulls it: `right` and `down` count from the place of `w`.
+priv fn XWire.pull_window(mut x: XWire, w: XWindow, way: u32, right: i64, down: i64) needs { Wires } fails { WireFault } {
+    let (left, high, wide, tall) = x_pulled(way, right, down)
+    if x.has_sway() { x.pull_on_sway(w, left, high, wide, tall)?; return }
+    if way == X_MOVE { return x.put_window(w.id, 0x300, [w.x - w.inset_x + left, w.y - w.inset_y + high, 0, 0])? }
+    x.place_window(w.id, w.x - w.inset_x + left, w.y - w.inset_y + high, w.full_width + wide, w.full_height + tall)?
+}
+
+/// Asks the window manager to give a window this place and this size, both without the frame of the window manager.
+pub fn XWire.place_window(mut x: XWire, id: u32, left: i64, high: i64, wide: i64, tall: i64) needs { Wires } fails { WireFault } { x.put_window(id, 0xf00, [left, high, wide, tall])? }
+
+/// `which` are the bits that say which of the four numbers count. 10 is a place that counts for the window itself and not for its frame,
+/// and 0x2000 says that a tool of the person asks.
+priv fn XWire.put_window(mut x: XWire, id: u32, which: u32, all: Vec<i64>) needs { Wires } fails { WireFault } {
+    let (list, name) = (x.atom("_NET_SUPPORTED")?, x.atom("_NET_MOVERESIZE_WINDOW")?)
+    let n = x.ask_property(x.root, list)
+    if x.seat.wayland && !x_numbers(x_property(x.reply(n)?)).contains(name) {
+        // The compositors of wlroots do not know that message. They do what an app itself asks for its window, and the server hands them
+        // each such request, whoever sends it.
+        let b = x_word(id)
+        b.push_u32_le(which >> 8)
+        for i in 0..4u64 { if which >> 8 & (1u32 << i.to_u32()) != 0 { b.push_u32_le(x_signed(all[i])) } }
+        let _ = x.put(12, 0, b)
+        return x.settle()?
+    }
+    x.tell_manager(id, "_NET_MOVERESIZE_WINDOW", [10 | which | 0x2000, x_signed(all[0]), x_signed(all[1]), x_signed(all[2]), x_signed(all[3])])?
+}
+
+/// How far the left edge, the upper edge, the width and the height go when the pointer pulls one edge.
+pub fn x_pulled(way: u32, right: i64, down: i64) -> (i64, i64, i64, i64) {
+    if way == X_MOVE { return (right, down, 0, 0) }
+    let (left, wide) = match way { 0 | 6 | 7 => (right, 0 - right), 2 | 3 | 4 => (0i64, right), _ => (0i64, 0i64) }
+    let (high, tall) = match way { 0 | 1 | 2 => (down, 0 - down), 4 | 5 | 6 => (0i64, down), _ => (0i64, 0i64) }
+    (left, high, wide, tall)
+}
+
+/// A number that can be less than 0, as the server wants it.
+priv fn x_signed(v: i64) -> u32 { (v & 0xffff_ffff).to_u32() }
+
+/// Drags with the person's own pointer. The points count on the screen. `front` is the window that has to stay in front, or 0.
+/// The caller has the consent of the person.
+pub fn XWire.haul_as_person(mut x: XWire, window: u32, front: u32, g: XHaul, mut out: XHauled, wait: |i64| -> bool) needs { Wires } fails { WireFault } {
+    if window != 0 { x.watch_drag(window, [])? }
+    let mine = x.take_free(g.held, [g.button], false) catch { why => { if window != 0 { x.end_watch() }; fail why } }
+    let h = x.person_hands()?
+    x.arrive(h, g.from.0, g.from.1)
+    for k in g.held { x.fake(h, 2, k, 0, 0) }
+    let ran = try { x.person_steps(h, front, g, mut out, wait)? }
+    if out.lifted && (out.stopped || out.left) { x.escape(h) ?? () }
+    // Also after an error, nothing of ours may stay down.
+    x.fake(h, 5, g.button, 0, 0)
+    for k in g.held { x.fake(h, 3, k, 0, 0) }
+    x.settle() ?? ()
+    x.give_back(mine) ?? ()
+    if window != 0 {
+        // The person's window comes back only when the app took the drop.
+        if !(x.answers(window, X_LAST_MS) ?? true) { out.silent = true }
+        if out.lifted { std.sys.Clock.sleep(std.time.millis(150)); let _ = x.answers(window, X_LAST_MS) ?? true }
+        x.end_watch()
+    }
+    x.settle() ?? ()
+    ran?
+}
+
+priv fn XWire.person_steps(mut x: XWire, h: XHands, front: u32, g: XHaul, mut out: XHauled, wait: |i64| -> bool) needs { Wires } fails { WireFault } {
+    x.settle()?
+    x.rest_awake(X_REST_MS)?
+    x.fake(h, 4, g.button, 0, 0)
+    x.settle()?
+    x.rest_awake(X_REST_MS)?
+    let away: u64 = 0
+    for i in 1..=g.steps {
+        let next = g.at(i)
+        x.fake(h, 6, 0, next.0, next.1)
+        x.settle()?
+        out.lifted = x.watch.lifted
+        if front != 0 {
+            let now = std.sys.Clock.now()
+            away = if x.front()? == front { 0 } else if away == 0 { now } else { away }
+            if away != 0 && now - away > X_AWAY_NS { out.left = true; return }
+        }
+        if wait(i) { out.stopped = i < g.steps; if out.stopped { return } }
+    }
+    std.sys.Clock.sleep(std.time.millis(if x.watch.window != 0 && is_land(x.watch.window) { LAND_DROP_REST_MS } else { X_REST_MS }))
+    if x.watch.lifted {
+        for off in x_nudges() {
+            x.fake(h, 6, 0, g.to.0 - off, g.to.1)
+            x.settle()?
+            std.sys.Clock.sleep(std.time.millis(X_FRONT_REST_MS))
+        }
+    }
+    if x.watch.window != 0 { let _ = x.answers(x.watch.window, X_LAST_MS)? }
+    out.lifted = x.watch.lifted
+}

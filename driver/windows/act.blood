@@ -1,0 +1,219 @@
+namespace drive
+
+// How an action leaves Blood Drive on Windows. Each click, key and press of a control runs inside `Desk.act_on_windows`, which lets one
+// action run at a time and looks once more whether the target is there.
+//
+// Behind, an app gets messages in its queue or a call of UI Automation, and the person's window stays: Windows gives the front only to a
+// program that got the last input, and Blood Drive locks the front while the app works. In front, `SendInput` moves the person's own
+// pointer and keys, and afterwards the person gets the front window and the pointer back.
+
+/// Runs one input action on a target. `spot` is true when the action goes to the point `t.at` and not to a control.
+pub fn Desk.act_on_windows(d: Desk, t: Aim, way: Way, spot: bool, f: () -> Result<bool, Refused>) -> Sent<bool> needs { System, Panes, std.sys.Clock } fails { Refused } {
+    let place = d.locks.with { l => l.hands.enter() }
+    defer { d.locks.with { l => l.hands.leave(place) } }
+    // Everything here can change while an action waits for its turn.
+    if d.over(t.call) { fail Refused { reply: no_longer_wanted() } }
+    if t.unreachable() is .Some(no) { fail Refused { reply: no } }
+    if prompt_on_windows(t, way, spot) is .Some(no) { fail Refused { reply: no } }
+    if t.window is .Some(w) {
+        if above_us(w) is .Some(no) { fail Refused { reply: no } }
+        if spot { same_place(w)? }
+    }
+    let turn = d.begin_turn(t)
+    defer { d.end_turn(turn) }
+    // A button that a session keeps down comes up first, where this action would be wrong with it.
+    d.let_held_go_on_windows(t, way, spot)
+    if way != .Behind { return d.act_in_front_of_windows(t, way, spot, turn, f)? }
+    d.stay_behind(t.pid)
+    wake_page(t.id.to_u64())
+    t.spend(d)?
+    let answer = f()
+    d.settle_popup(turn)
+    match answer { .Ok(value) => Sent { answer: value }, .Err(no) => fail Refused { reply: no.reply } }
+}
+
+/// The same with the person's own pointer and keys.
+priv fn Desk.act_in_front_of_windows(d: Desk, t: Aim, way: Way, spot: bool, turn: u64, f: () -> Result<bool, Refused>) -> Sent<bool> needs { System, Panes, std.sys.Clock } fails { Refused } {
+    // The left, the right, the middle and the two further buttons.
+    if [1i32, 2, 4, 5, 6].any({ b => is_down(b) }) { fail Refused { reply: refuse("user_busy", "The person holds a button of the mouse down just now. Nothing was sent.", "Try again in a moment.").because("pointer_in_use") } }
+    d.free_front_on_windows()
+    let before = Win.front()
+    let from: Vec<i32> = [0, 0]
+    let knows = Win.pointer(mut from) != 0
+    let id = t.id.to_u64()
+    if way == .InFront {
+        let w = t.here()?
+        // Another action that looks for its own effect meanwhile must not report this change of the front.
+        d.put_front(turn, w.pid)
+        if before != id && !bring_pane(id, 1000) { d.give_front(before, id); fail Refused { reply: refuse("foreground_unavailable", "Window ${w.id} of ${w.app} did not come to the front, so nothing was sent.", "Call list_windows to see whether the window is still there. A dialog of the app can hold it back.") } }
+        // The app itself puts its window over the others, a moment after Windows says that it is in front. While the windows change their
+        // order, Windows can name no window at all for the point, or one look can be too early.
+        let settled = std.sys.Clock.now() + 500_000_000
+        let looks: u64 = 0
+        while spot && looks < 2 && std.sys.Clock.now() < settled {
+            looks = if lies_on_top(t, w) { looks + 1 } else { 0 }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        if spot { if wall_over(t, w) is .Some(no) { d.give_front(before, id); fail Refused { reply: no } } }
+    } else if way == .Pointer {
+        if stranger_on_linux(t.at) is .Some(w) { fail Refused { reply: stranger_refusal(t.at, w) } }
+    }
+    // The picture can have got too old while the window came forward.
+    if (try t.spend(d)) is .Err(no) { if way == .InFront { d.give_front(before, id) }; fail Refused { reply: no.reply } }
+    d.with { mut st => st.win_left = t.at }
+    let answer = f()
+    // The app reads the last event before the front goes to another window.
+    if way == .InFront { drained(id, 4) }
+    // A pointer that lies elsewhere now is one that the person moved.
+    let (left, at) = (d.with({ mut st => st.win_left }), pointer_on_windows())
+    if knows && !t.stays && (at.x - left.x).abs() < 2.0 && (at.y - left.y).abs() < 2.0 { let _ = Win.put_pointer(from[0], from[1]) }
+    let sent = match answer { .Ok(value) => Sent { answer: value }, .Err(no) => { if way == .InFront { d.give_front(before, id) }; fail Refused { reply: no.reply } } }
+    if way != .InFront || before == id || before == 0 { return sent }
+    // The front goes back when the menu closes that this action opened.
+    let menus = opened_popups(t.pid)
+    if !menus.is_empty() {
+        d.with { mut st => st.owed = .Some(Owed { before: Before { pid: 0, window: before.to_u32() }, pid: t.pid, menus: menus.clone(), session: t.session.clone() }) }
+        sent.kept_front = true
+        return sent
+    }
+    sent.lost_front = !d.give_front(before, id)
+    sent
+}
+
+/// Puts the person's window back in front, unless the person went to a third one meanwhile. False when Windows did not do it.
+priv fn Desk.give_front(_d: Desk, before: u64, ours: u64) -> bool needs { Win, std.sys.Clock } {
+    let now = Win.front()
+    if before == 0 || before == now { return true }
+    if now != 0 && now != ours && pane_app(now) != pane_app(ours) { return true }
+    bring_pane(before, 1000)
+}
+
+/// Whether a press at the point reaches the window or another one of its app.
+priv fn lies_on_top(t: Aim, w: Window) -> bool needs { Win } {
+    let on = Win.above(pane_at(t.at), 2)
+    on == w.id.to_u64() || (on != 0 && pane_app(on) == w.pid)
+}
+
+/// The refusal for a point that something covers although the window is in front, such as a window that always stays on top.
+priv fn wall_over(t: Aim, w: Window) -> Option<Reply> needs { Win, WinCore } {
+    if lies_on_top(t, w) { return .None }
+    let on = Win.above(pane_at(t.at), 2)
+    if on == 0 { return .Some(refuse("target_occluded", "Windows did not say which window lies at that point. Nothing was sent.", "Read the window again, and try once more.")) }
+    let who = match windows_window(on.to_u32()) { .Some(o) => "window ${o.id} of ${o.app}", .None => "window $on" }
+    .Some(refuse("target_occluded", "At that point $who lies over window ${w.id}, also with the window in front. Nothing was sent.", "Act on window $on, or move it away."))
+}
+
+/// Where the pointer is now.
+pub fn pointer_on_windows() -> Point needs { Win } {
+    let at: Vec<i32> = [0, 0]
+    let _ = Win.pointer(mut at)
+    Point { x: at[0].to_f64(), y: at[1].to_f64() }
+}
+
+/// Two numbers of a point in one, as the calls of Windows want it.
+pub fn packed_point(p: Point) -> u64 { half_word(p.x.round().to_i64()) | (half_word(p.y.round().to_i64()) << 32) }
+
+/// The innermost window that a press at a point reaches. A press goes through the window of a cursor. The documentation of
+/// `WindowFromPoint` does not say that it looks through such a window too, so this goes on below one.
+pub fn pane_at(p: Point) -> u64 needs { Win } {
+    let on = Win.window_at(packed_point(p))
+    if on == 0 || !is_win_glass(on) { return on }
+    let below = top_windows().find({ w => Win.seen(w) != 0 && Win.is_small(w) == 0 && Win.long(w, -20) & 0x20 == 0 && !is_cloaked(w) && pane_edges(w).has(p) }) ?? return 0
+    pane_under(below, p).id
+}
+
+/// A number as its last four bytes, also one below 0.
+pub fn half_word(n: i64) -> u64 { (if n < 0 { n + 0x1_0000_0000 } else { n }).to_u64() & 0xFFFF_FFFF }
+
+/// Whether a key or a button is down now.
+pub fn is_down(code: i32) -> bool needs { Win } { Win.key(code) < 0 }
+
+/// Sends events to Windows as if they came from the person's mouse and keyboard. An event is a struct INPUT.
+pub fn send_input(all: Vec<u64>) needs { Win } { if !all.is_empty() { let _ = Win.send((all.len() / 5).to_u32(), all, 40) } }
+
+/// An event of the mouse. 2 and 4 are the left button down and up, 8 and 16 the right one, 32 and 64 the middle one.
+pub fn mouse_input(flags: u64, data: i64) -> Vec<u64> { [0, 0, half_word(data) | (flags << 32), 0, 0] }
+
+/// Makes Blood Drive the program that got the last input, which may bring windows to the front. The event itself does nothing.
+/// The idea is from PowerToys (MIT, Copyright (c) Microsoft Corporation; src/modules/fancyzones).
+pub fn nudge() needs { Win } { send_input(mouse_input(0, 0)) }
+
+/// Brings a window to the front and waits up to `ms` until it is there and its app answers.
+pub fn bring_pane(w: u64, ms: u64) -> bool needs { Win, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        if Win.front() == w { break }
+        nudge()
+        let _ = Win.to_front(w)
+        if Win.front() == w { break }
+        if std.sys.Clock.now() > until || Win.lives(w) == 0 { return false }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    let _ = pane_answers(w, 500)
+    true
+}
+
+/// Waits until an app has taken `n` messages out of its queue. A question to a window goes ahead of the queue, and an app answers it only
+/// when it asks for its next message. So each answer stands for one message at least. False when the app does not answer.
+pub fn drained(w: u64, n: u64) -> bool needs { Win, WinCore } {
+    for _ in 0..n + 1 {
+        if !pane_answers(w, 1000) { return false }
+        WinCore.nap(4)
+    }
+    true
+}
+
+/// Waits until an app is back at its queue after a posted message, and then a moment longer. An app answers a question while it looks for
+/// its next message. A second question that comes in that same moment gets its answer at once, before the app has taken the message
+/// out: a slow list answered twelve times in a row that way, and twelve pages waited in its queue. The moment lets the app take
+/// the message, so that the next answer comes only after its work on it. False when the app gives no answer.
+pub fn follows_queue(w: u64) -> bool needs { Win, WinCore } {
+    let good = pane_answers(w, 1000)
+    WinCore.nap(4)
+    good
+}
+
+/// The windows of an app that go away by themselves: open menus and lists of choices.
+pub fn popups_of(pid: i32) -> Vec<u32> needs { Win } {
+    [w.to_u32() for w in top_windows() if pane_app(w) == pid && Win.seen(w) != 0 && is_popup(w, pane_class(w)) && !is_cloaked(w)]
+}
+
+/// Whether a window is an open menu or an open list of choices. Each toolkit draws its own, so the style tells it: it lies above all
+/// others, it has no title bar, and no button on the task bar stands for it.
+pub fn is_popup(w: u64, class: str) -> bool needs { Win } {
+    if class == MENU_CLASS || class == "ComboLBox" { return true }
+    let (style, more) = (Win.long(w, -16), Win.long(w, -20))
+    // WS_CAPTION. Of the further style: 8 is on top, 0x80 a tool window, 0x20 one that lets clicks through.
+    if style & 0xC0_0000 != 0 || more & 8 == 0 || more & 0x20 != 0 || class.contains("tooltip") || class.contains("IME") { return false }
+    let r = pane_edges(w)
+    r.width > 8.0 && r.height > 8.0 && (class.starts_with("WindowsForms") || class.starts_with("Chrome_WidgetWin") || class.starts_with("HwndWrapper") || class.starts_with("Popup"))
+}
+
+const POPUP_COMES_NS: u64 = 150_000_000
+
+/// The popups of an app just after an action. An app can answer first and show its menu a moment later.
+priv fn opened_popups(pid: i32) -> Vec<u32> needs { Win, std.sys.Clock } {
+    let until = std.sys.Clock.now() + POPUP_COMES_NS
+    loop {
+        let open = popups_of(pid)
+        if !open.is_empty() || std.sys.Clock.now() > until { return open }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Gives the front back to the person's window when the menu is closed that kept it away.
+priv fn Desk.settle_popup(d: Desk, turn: u64) needs { Win, std.sys.Clock } {
+    let owed = d.with({ mut st => st.owed.clone() }) ?? return
+    let until = std.sys.Clock.now() + 500_000_000
+    while popups_of(owed.pid).any({ m => owed.menus.contains(m) }) {
+        if std.sys.Clock.now() > until { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    d.with { mut st => st.owed = .None }
+    // When the person went to another window meanwhile, that one stays.
+    if pane_app(Win.front()) != owed.pid { return }
+    let back = owed.before.window.to_u64()
+    d.put_front(turn, pane_app(back))
+    d.free_front_on_windows()
+    let _ = bring_pane(back, 1000)
+}

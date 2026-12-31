@@ -1,0 +1,389 @@
+namespace drive
+
+// Writes a text on Linux. A field that lets accessibility change its text gets the text so, at its text cursor, and the app says what it
+// holds then. A page of Chromium, a terminal, a field of one line in Qt and an app without accessibility get real keys from the agent's own
+// keyboard. The order of
+// the ways follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-linux/src/tools).
+
+/// The work of writing one text, and what came of it.
+struct LinuxWriter {
+    seat: LinuxSeat
+    t: Aim
+    way: Way
+    /// The window that gets the text. On the desktop, the one in front at the start.
+    window: u32
+    /// Milliseconds between two characters.
+    gap: u64
+    field: LinuxField
+    /// True when a Tab inside the text left the field. In front it does the same.
+    left: bool = false
+    out: Typed = Typed {}
+}
+
+/// How long the steps of a slow text hold the input of all agents, in milliseconds.
+const LINUX_SLICE: u64 = 300
+
+/// How many characters a page gets at once. Chromium shows a new text only after it has worked through all keys that wait, about 200
+/// in a second and 60 on a busy computer, so a longer part would leave nobody able to say whether anything came.
+const PAGE_PART: u64 = 100
+
+pub fn type_on_linux(a: Args, d: Desk, c: Caller, text: str, delay: i64) -> Reply needs { World } {
+    let k = key_aim(a, d, c) catch { Refused { reply } => return reply }
+    defer { k.t.close() }
+    let w = d.watch(a, c, k.t.pid)
+    let ms = std.f64.min(300.0 + std.text.char_count(text).to_f64() * 8.0, 4000.0)
+    let job = linux_writer(d, mut k, .Text, ms, delay.to_u64()) catch { Refused { reply } => return k.told(reply) }
+    if !job.field.blind && !job.field.takes_text() { return k.told(no_text_here(job.field)) }
+    if k.way == .Behind && !job.field.deaf.is_empty() && job.field.skips_checks() { return k.told(unchecked_field(job.field.deaf).refused().reply) }
+    if !job.field.deaf.is_empty() && (text.contains("\t") || (text.contains("\n") && !job.field.is_multi())) { return k.told(refuse("background_unavailable", "${job.field.deaf} The text goes in without a keyboard, but its Tab or Return does not. Nothing was typed.", "Send the text without them. Then use click with the element_token of the button or of the next field. If only the key helps, ask the person and send delivery_mode \"foreground\".")) }
+    job.run(d, c, text)
+    let done = typed_done(job.out, text) catch { Refused { reply } => return k.told(reply) }
+    done.aimed(k.t, a)
+    done.foreground = k.way == .InFront
+    if job.left { return d.report(w, move done) }
+    if done.effect == .SuspectedNoop || (done.effect == .Partial && job.out.sent < std.text.char_count(text)) { if k.way == .Behind { done.stronger = "foreground"; done.because = if done.effect == .Partial { "delivery_failed" } else { "suspected_noop" } } }
+    d.report(w, move done)
+}
+
+priv fn no_text_here(f: LinuxField) -> Reply {
+    refuse("background_unavailable", "${if f.node.is_none() { "No control of this window has the keyboard" } else { "${f.who()} takes no text" }}, so typed letters would select items or run commands. Nothing was typed.", "Send the element_token of a text field, or x and y of its place. For a slider or a box, use set_value.").because("no_focused_text_input")
+}
+
+/// Gives the target the keyboard, and finds the control that has it then. Every action with keys begins so.
+pub fn linux_writer(d: Desk, mut k: KeyAim, act: Act, ms: f64, gap: u64) -> LinuxWriter needs { Ground, Wires } fails { Refused } {
+    let seat = System.seat()
+    let w = LinuxWriter { seat: seat.clone(), t: k.t.clone(), way: k.way, window: k.t.id, gap, field: LinuxField {} }
+    if k.t.row is .Some(row) {
+        let gone = Refused { reply: refuse("stale_element_token", "${k.t.who()} is gone. Nothing was sent.", "Read the window again and use a new token.") }
+        let one = System.control(row.el) ?? { fail gone }
+        let now = (control_now(seat, one) catch { why => fail why.refused() }) ?? { fail gone }
+        if !now.states.contains("enabled") && !now.states.contains("sensitive") && !now.states.contains("read only") { fail Refused { reply: refuse("element_disabled", "${k.t.who()} is disabled, so nothing was sent.", "Do first what the app needs to enable it, then read the window again.") } }
+        // Before the keyboard moves: a control that takes no text keeps what it shows.
+        if act == .Text && !(LinuxField { node: .Some(now.clone()) }).takes_text() { fail Refused { reply: no_text_here(LinuxField { node: .Some(A11yNode { name: row.name.clone(), ..now.clone() }) }) } }
+        d.lead(k.t, act, ms, 0.0)
+        return linux_writer_at(d, k, now, gap)?
+    }
+    if k.spot {
+        d.lead(k.t, .Click, RING_MS, 0.0)
+        let at = k.t.inside()
+        let _ = d.act_on(seat, k.t, k.way, true) { mut x => try {
+            d.apart(k.t.id, k.t.at, 1)
+            if k.way == .Behind { let on = x.window_at(k.t.id)?; x.click(on, at.x.to_i64(), at.y.to_i64(), 1, 1, [])? } else { x.click_as_person(k.t.at.x.to_i64(), k.t.at.y.to_i64(), 1, 1, [])? }
+            d.with { mut st => st.clicked = .Some((k.t.id, k.t.at, 1, std.sys.Clock.now())) }
+            true
+        } }?
+        k.clicked = true
+        k.t = k.t.under_way()
+        w.t = k.t.clone()
+        std.sys.Clock.sleep(std.time.millis(80))
+    }
+    w.find_first(d)?
+    if !k.spot { d.lead(k.t, act, ms, 0.0) }
+    w
+}
+
+/// Gives one control the keyboard, and writes there.
+pub fn linux_writer_at(d: Desk, k: KeyAim, n: A11yNode, gap: u64) -> LinuxWriter needs { Ground, Wires } fails { Refused } {
+    let seat = System.seat()
+    let field = LinuxField {}
+    let _ = d.act_on(seat, k.t, k.way, false) { mut x => try {
+        let bus = a11y_open(seat)?
+        let got = try { let at = x.window_at(k.t.id)?; field = give_keyboard(mut x, mut bus, at, n, k.way != .Behind)?; true }
+        bus.close()
+        got?
+    } }?
+    LinuxWriter { seat: seat.clone(), t: k.t.under_way(), way: k.way, window: k.t.id, gap, field }
+}
+
+/// Puts a text in the place of all the text of the field, which is selected.
+pub fn LinuxWriter.replace(mut w: LinuxWriter, d: Desk, c: Caller, text: str) -> bool needs { Ground, Wires } {
+    w.out.who = w.field.who()
+    w.out.secret = w.field.is_secret()
+    if w.field.value is .Some(old) { w.field.from = 0; w.field.to = std.text.char_count(old).to_i64() }
+    w.put(d, c, text.replace("\r\n", "\n").replace("\r", "\n"))
+}
+
+/// The reply when the keyboard went elsewhere before anything was written.
+pub fn LinuxWriter.lost(w: LinuxWriter) -> Reply { match w.out.fault { .Some(no) => no.clone(), .None => refuse("target_focus_unconfirmed", "The keyboard left ${w.field.who()} before the text went out. Nothing was sent.", "Read the window, then send the call again.") } }
+
+/// Looks which control of the window has the keyboard now.
+priv fn LinuxWriter.find(mut w: LinuxWriter) needs { Ground, Wires } fails { Refused } {
+    let look = try {
+        let x = XWire.open(w.seat)?
+        let found = try {
+            if w.t.desktop { w.window = x.front()? }
+            if w.window == 0 { LinuxField { blind: true } } else {
+                let at = x.window_at(w.window)?
+                let bus = a11y_open(w.seat)?
+                let field = LinuxField {}
+                let did = try {
+                    // A field that the agent chose needs no keyboard for the window.
+                    if is_land(at.id) && LandPool.aimed(at.id, w.t.session).is_some() { field = bus.keyed_in(at, w.t.session)? }
+                    if field.node.is_none() { x.as_focused(at, { mut _x => try { field = bus.keyed_in(at, w.t.session)? } })? }
+                }
+                bus.close()
+                did?
+                field
+            }
+        }
+        x.close()
+        found?
+    }
+    match look { .Ok(field) => w.field = field, .Err(why) => fail why.refused() }
+}
+
+/// How long an app gets to say which control has the keyboard after its window came to the front.
+const FIELD_WAIT_NS: u64 = 300_000_000
+
+/// An app says which control has the keyboard only while its window has one. When the person's keyboard is the only one, the window comes to
+/// the front for this question, as it does for the keys.
+priv fn LinuxWriter.find_first(mut w: LinuxWriter, d: Desk) needs { Ground, Wires } fails { Refused } {
+    let (seat, id) = (w.seat.clone(), w.window)
+    let alone = false
+    if w.way == .InFront && is_land(id) {
+        let _ = try {
+            let x = XWire.open(seat)?
+            let answer = try { x.front()? != id && x.deaf_to_agent(x.window_at(id)?).is_some() }
+            x.close()
+            alone = answer?
+        }
+    }
+    if !alone { w.find()?; return }
+    let field = LinuxField {}
+    let _ = d.act_on(seat, w.t, .InFront, false) { mut x => try {
+        let at = x.window_at(id)?
+        let bus = a11y_open(seat)?
+        // The app hears of the front a moment after the desktop says so.
+        let until = std.sys.Clock.now() + FIELD_WAIT_NS
+        let did = try {
+            field = bus.keyed_in(at, w.t.session)?
+            while field.node.is_none() && !field.blind && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(15)); field = bus.keyed_in(at, w.t.session)? }
+        }
+        bus.close()
+        did?
+        true
+    } }?
+    w.field = field
+}
+
+/// Sends keys to the window. `text` types signs, and otherwise `strokes` go out as they are.
+priv fn LinuxWriter.send(mut w: LinuxWriter, d: Desk, text: str, sign: u32, held: u64) -> bool needs { Ground, Wires } {
+    let (window, gap, behind) = (w.window, w.gap, w.way == .Behind)
+    let node = if w.field.is_web() || w.field.skips_checks() { w.field.node.clone() } else { Option<A11yNode>.None }
+    let seat = w.seat.clone()
+    let tells = !w.field.is_web() && !w.field.blind
+    let signs = [x_sign(c) for c in text.chars()]
+    let sent = d.act_on(seat, w.t, w.way, false) { mut x => try {
+        // Between two parts the person or another agent can put the keyboard into another control, and the rest would land there.
+        if node is .Some(n) { if !(x.still_keyed(seat, n, if behind { window } else { 0 }, !tells)?) { return .Ok(false) } }
+        // A modifier key of the person can belong to a change of the window, so the look at the front comes after it.
+        if !behind { let _ = x.await_mods()?; if x.front()? != window { return .Ok(false) } }
+        if sign == 0 {
+            if behind { let at = x.window_at(window)?; x.type_text(at, signs, gap)? } else { x.type_as_person(window, signs, gap)? }
+        } else {
+            let keys = x.modifier_keys(held)?
+            // GTK and Qt tell a field that its work has ended only while they believe that their window has the keyboard.
+            if behind && tells { let at = x.window_at(window)?; x.as_focused(at, { mut x => try { x.press_sign(window, sign, keys, true)? } })? } else { x.press_sign(window, sign, keys, behind)? }
+        }
+        true
+    } } catch { Refused { reply } => { w.out.fault = .Some(reply); return false } }
+    w.t = w.t.under_way()
+    sent.answer
+}
+
+/// How long an app may take to say that its control has the keyboard, after its window got the keyboard for the question.
+const KEYED_WAIT_MS: u64 = 200
+
+/// Whether a control still has the keyboard of its window. Qt says so only while it believes that its window has the keyboard, so such a
+/// window comes along in `behind`. It is 0 for a window in front. An app with pages says it without the belief (`tells`), until its window came
+/// to the front by itself and went back, for example for a new tab.
+priv fn XWire.still_keyed(mut x: XWire, seat: LinuxSeat, n: A11yNode, behind: u32, tells: bool) -> bool needs { Wires } fails { WireFault } {
+    let bus = a11y_open(seat)?
+    let here = false
+    // The app hears through two lines that its window has the keyboard and that somebody asks about the control. It can read the question first, so the answer gets a moment.
+    let did = try { if behind == 0 || tells { here = bus.has_keys(n)? }; if behind != 0 && !here { let at = x.window_at(behind)?; x.as_focused(at, { mut _x => try { here = comes_to(mut bus, n, "focused", true, KEYED_WAIT_MS)? } })? } }
+    bus.close()
+    did?
+    here
+}
+
+/// Presses one sign or one named key with keys held around it.
+pub fn LinuxWriter.press(mut w: LinuxWriter, d: Desk, sign: u32, held: u64) -> bool needs { Ground, Wires } { w.send(d, "", sign, held) }
+
+/// What the last key changed, in words, or nothing. The control says it itself. The window has to say when the keyboard went elsewhere.
+pub fn LinuxWriter.change(mut w: LinuxWriter, ms: u64) -> str needs { Ground, Wires } {
+    let old = LinuxField { ..w.field.clone() }
+    let bus = a11y_open(w.seat) catch { WireFault { .. } => return "" }
+    let said = bus.change_in(old, ms) ?? ""
+    bus.close()
+    if !said.is_empty() { return said }
+    w.find() catch { Refused { .. } => { w.field = old; return "" } }
+    let now = w.field.node ?? return ""
+    let was = old.node ?? return ""
+    if now.at.path == was.at.path && now.at.name == was.at.name { return "" }
+    // A page or a window as the new place says nothing about the key.
+    match now.role { "frame" | "window" | "dialog" | "document web" | "" => "", _ => "$KEYS_MOVED${w.field.who()} now" }
+}
+
+/// Whether another control of the window gets the keyboard within `ms`.
+pub fn LinuxWriter.leaves(mut w: LinuxWriter, ms: u64) -> bool needs { Ground, Wires } {
+    let old = (w.field.node ?? return false).at.clone()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        w.find() catch { Refused { .. } => return false }
+        if w.field.node is .Some(now) { if now.at != old { return true } }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Writes the text into the field, and goes on where a Tab or a Return leads.
+priv fn LinuxWriter.run(mut w: LinuxWriter, d: Desk, c: Caller, text: str) needs { Ground, Wires } {
+    let rest = text.replace("\r\n", "\n").replace("\r", "\n")
+    while !rest.is_empty() && w.out.fault.is_none() {
+        let f = w.field.clone()
+        let web = f.is_web()
+        w.out.who = f.who()
+        w.out.secret = f.is_secret()
+        let multi = f.is_multi() || f.role() == "terminal"
+        let last = web && rest.ends_with("\n") && rest.len() > 1 && !rest[0..rest.len() - 1].contains("\n")
+        let (part, tail, key) = split_run(rest, multi && !last, multi && !web)
+        if !part.is_empty() && !w.put(d, c, part) { break }
+        w.out.draft = f.draft_hint()
+        if key == 0 { return }
+        if !f.keyed { w.out.stop("the field does not have the keyboard, so it cannot get ${key_word(key)}"); return }
+        w.reread()
+        if !w.press(d, if key == KEY_TAB { 0xff09 } else { 0xff0d }, 0) { w.out.stop("the keyboard was in another place before ${key_word(key)}"); return }
+        w.out.sent += 1
+        let draft = !w.out.draft.is_empty()
+        w.out.draft = ""
+        rest = tail
+        let change = w.change(if rest.is_empty() { 200 } else { 100 })
+        w.out.commit = if !draft { w.out.commit.clone() } else if change.starts_with(KEYS_MOVED) { "committed" } else { "unproven" }
+        if rest.is_empty() {
+            if change.is_empty() { w.out.lower(.Unverifiable); w.out.hint = "Read the window to see what ${key_word(key)} did." } else { w.out.add(change) }
+            return
+        }
+        // Chromium takes no tab as a character. An editor in a page writes one for the key Tab, and a plain area leaves the field.
+        if web && multi && key == KEY_TAB && change.starts_with(KEYS_MOVED) {
+            w.left = true
+            w.out.stop("this page uses the key Tab to leave the field, and ${w.field.who()} has the keyboard now")
+            w.out.hint = "${w.out.hint} A text with tabs gets into such a field over the clipboard: clipboard_write, a click into the field, then ctrl+v."
+            return
+        }
+        if !w.field.blind && !w.field.takes_text() { w.out.stop("after ${key_word(key)} the keyboard is in no text field"); return }
+    }
+}
+
+/// Reads the field again, so that the next change counts from now.
+priv fn LinuxWriter.reread(mut w: LinuxWriter) needs { Wires } {
+    let n = w.field.node ?? return
+    let bus = a11y_open(w.seat) catch { WireFault { .. } => return }
+    let now = try { let one = bus.look_again(n)? ?? n; bus.field_at(A11yNode { name: n.name.clone(), ..one.clone() })? }
+    bus.close()
+    if now is .Ok(f) { w.field = LinuxField { keyed: w.field.keyed, ..f.clone() } }
+}
+
+/// Writes one part into the field, and looks whether it came. False when the rest must not follow.
+priv fn LinuxWriter.put(mut w: LinuxWriter, d: Desk, c: Caller, part: str) -> bool needs { Ground, Wires } {
+    let count = std.text.char_count(part)
+    if w.out.is_too_long(part, count * w.gap) { w.out.stop("the text is too long for one call"); return false }
+    let before = w.field.clone()
+    let quiet = before.edits()
+    w.out.route = if quiet { .Accessibility } else if w.way == .Behind { .Events } else { .Global }
+    let sent = w.out.sent
+    let page = before.is_web() && before.value.is_some()
+    let each = std.num.min(if w.gap == 0 { count } else { std.num.max(LINUX_SLICE / w.gap, 1) }, if page { PAGE_PART } else { count })
+    let shown = before.value.clone()
+    let rest = part.clone()
+    while !rest.is_empty() {
+        let (some, more) = first_signs(rest, each)
+        if d.over(c) { w.out.stop("the call was cancelled"); return false }
+        let went = if quiet { w.insert(d, some) } else { w.send(d, some, 0, 0) }
+        if !went { w.out.stop("the keyboard left ${before.who()}"); return false }
+        w.out.sent += std.text.char_count(some)
+        rest = more
+        if page && !rest.is_empty() {
+            let now = w.moved_from(shown)
+            if now == shown { break }
+            shown = now
+        }
+        if quiet && w.gap > 0 && !rest.is_empty() { std.sys.Clock.sleep(std.time.millis((w.gap * each).to_i64())) }
+    }
+    let (how, now) = w.settle(before, part)
+    if !rest.is_empty() {
+        w.out.stop("${before.who()} stopped taking text")
+        w.out.add(if w.out.secret { "" } else { text_words(now) })
+        return false
+    }
+    w.out.sent = sent
+    w.out.judge(part, how, now, before.role() == "terminal")
+}
+
+/// The first `n` signs of a text and the rest. What belongs together, such as a letter and its accent, stays together.
+pub fn first_signs(text: str, n: u64) -> (str, str) {
+    let at: u64 = 0
+    let left = n
+    while at < text.len() && left > 0 { at = std.text.next_grapheme(text, at); left -= 1 }
+    (text[0..at].clone(), text[at..text.len()].clone())
+}
+
+/// Puts signs into the field through accessibility.
+priv fn LinuxWriter.insert(mut w: LinuxWriter, d: Desk, some: str) -> bool needs { Ground, Wires } {
+    let n = w.field.node ?? return false
+    let place = if w.field.from < 0 { Option<(i64, i64)>.None } else { Option<(i64, i64)>.Some((w.field.from, w.field.to)) }
+    let seat = w.seat.clone()
+    let end: i64 = 0
+    let did = d.act_on(seat, w.t, w.way, false) { mut _x => try { ask_control(seat) { mut bus => try { end = bus.insert_text(n, some, place)?.end; true } }? } } catch { Refused { reply } => { w.out.fault = .Some(reply); return false } }
+    w.t = w.t.under_way()
+    w.field.from = end
+    w.field.to = end
+    did.answer
+}
+
+/// What a field of a page holds as soon as that is no longer `old`, or `old` when nothing moves.
+priv fn LinuxWriter.moved_from(w: LinuxWriter, old: Option<str>) -> Option<str> needs { Wires } {
+    let n = w.field.node ?? return old.clone()
+    let bus = a11y_open(w.seat) catch { WireFault { .. } => return old.clone() }
+    let until = std.sys.Clock.now() + PAGE_WAIT
+    let now = old.clone()
+    while now == old && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(25))
+        now = .Some(bus.text_of(n) catch { WireFault { .. } => break })
+    }
+    bus.close()
+    now
+}
+
+/// How long a page may show nothing new, in nanoseconds. It covers one part of a long text and a page that is busy with other work.
+const PAGE_WAIT: u64 = 8_000_000_000
+
+/// Waits until the field shows what came of a text. An app that works through a long text gets time as long as something moves.
+priv fn LinuxWriter.settle(w: LinuxWriter, before: LinuxField, part: str) -> (Landing, Option<str>) needs { Wires } {
+    let n = before.node ?? return (.Unknown, .None)
+    if before.value.is_none() { return (.Unknown, .None) }
+    let bus = a11y_open(w.seat) catch { WireFault { .. } => return (.Unknown, .None) }
+    let quiet: u64 = if before.is_web() { if std.text.char_count(part) > 50 { PAGE_WAIT } else { 3_000_000_000 } } else { 400_000_000 }
+    let began = std.sys.Clock.now()
+    let moved = began
+    let last = before.value.clone()
+    let range = before.range()
+    let out: (Landing, Option<str>) = (.Unknown, .None)
+    loop {
+        let now = Option<str>.Some(bus.text_of(n) catch { WireFault { .. } => break })
+        let how = if before.is_secret() { hidden_landing(before.value, now, part) } else { landing(before.value, now, part, range) }
+        out = (how, now.clone())
+        if how == .Whole || (before.is_secret() && how == .Unknown) {
+            // A page can take a text back right after it came.
+            std.sys.Clock.sleep(std.time.millis(60))
+            let again = bus.text_of(n) catch { WireFault { .. } => break }
+            if Option<str>.Some(again.clone()) == now { break }
+            continue
+        }
+        if now != last { last = now.clone(); moved = std.sys.Clock.now() }
+        if std.sys.Clock.now() - moved > quiet || std.sys.Clock.now() - began > quiet + 10_000_000_000 { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    bus.close()
+    out
+}

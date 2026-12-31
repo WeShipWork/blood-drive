@@ -1,0 +1,122 @@
+namespace drive
+
+/// How many virtual displays there can be at one time, for all agents together. Cua Driver has the same limit.
+const DISPLAYS: u64 = 8
+
+@derive(Copy)
+pub struct Extent { pub width: u32, pub height: u32 }
+
+/// Why there is no display.
+pub struct NoDisplay { pub why: str }
+
+/// A virtual display. On macOS `handle` is the CGVirtualDisplay, and the display lives as long as that. It also ends with this process,
+/// however the process ends. In KDE it is the connection that keeps the display, plus 1,
+/// and in GNOME the process that does. Elsewhere on Linux it is only not 0: the X server
+/// and Sway keep the display until somebody takes it away.
+@derive(Copy)
+pub struct Virtual { pub handle: u64, pub id: u32, pub frame: Rect }
+
+/// How the end of a display went. `Moved`: it is gone, but the system did not put the other displays back as they were within some
+/// seconds. `StillOn`: the system still shows it.
+@derive(Copy, Eq)
+pub enum Parting { Gone, Moved, StillOn }
+
+/// A window that an agent moved onto a virtual display, and its frame before that.
+@derive(Copy, Eq)
+pub struct Visitor { pub window: u32, pub home: Rect }
+
+/// A virtual display and the session that made it. macOS brings the windows home by itself, so `visitors` stays empty there.
+pub struct AgentDisplay { pub made: Virtual, pub session: str, pub size: Extent, pub twin: u32, pub visitors: Vec<Visitor> = [] }
+
+/// The display that a name means: "primary" or no name for the main one, and for each other one its number, as agent_display and
+/// active_context give it. The number is 0 for the main display, also when the name is its own number.
+pub fn display_named(name: str) -> (u32, Rect) needs { System } fails { Refused } {
+    let main = main_display()?
+    let wanted = name.trim()
+    if wanted.is_empty() || wanted == "primary" { return (0, main) }
+    let places = System.display_places()
+    let number = std.num.parse_u64(wanted) ?? 0
+    let found: Option<(u32, Rect)> = if number == 0 { .None } else { places.find({ one => one.0.to_u64() == number }) }
+    match found {
+        .Some((id, frame)) => if frame == main { (0, main) } else { (id, frame) }
+        .None => fail Refused { reply: refuse("invalid_arguments", "No display has the name ${std.json.encode(name)}. The displays are: ${std.text.join(display_names(places, main), ", ")}.", "Use \"primary\" for the main display, or the display_id that agent_display or active_context gave.") }
+    }
+}
+
+/// Whether a text can name a display: "primary", or a number.
+pub fn is_display_name(name: str) -> bool { name == "primary" || (std.num.parse_u64(name) ?? 0) > 0 }
+
+/// The names of the displays that are on, the main one first.
+pub fn display_names(places: Vec<(u32, Rect)>, main: Rect) -> Vec<str> {
+    let out: Vec<str> = ["primary"]
+    for (id, frame) in places { if frame != main { out.push("$id") } }
+    out
+}
+
+/// Makes a display for a session. Clicks and keys of all agents wait meanwhile, because a point means another place while
+/// macOS changes the layout.
+pub fn Desk.add_display(d: Desk, session: str, size: Extent, name: str) -> Virtual needs { Ground } fails { NoDisplay } {
+    let made: Result<Virtual, NoDisplay> = d.act() {
+        let there = d.with { mut st => [(one.size, one.twin) for one in st.displays] }
+        if there.len() >= DISPLAYS { .Err(NoDisplay { why: "there are $DISPLAYS virtual displays already" }) } else {
+            let twin = free_twin(there, size)
+            let one = try { System.make_display(size.width, size.height, twin, name)? }
+            if one is .Ok(v) { d.with { mut st => st.displays.push(AgentDisplay { made: v, session: session.clone(), size, twin }) } }
+            one
+        }
+    }
+    match made { .Ok(v) => v, .Err(e) => fail e }
+}
+
+/// The first number that no display of this size has.
+pub fn free_twin(there: Vec<(Extent, u32)>, size: Extent) -> u32 {
+    let twin: u32 = 0
+    while there.any({ one => one.0.width == size.width && one.0.height == size.height && one.1 == twin }) { twin += 1 }
+    twin
+}
+
+/// Takes a display out of the list.
+priv fn State.take_display(mut st: State, id: u32) -> Option<AgentDisplay> {
+    let at = st.displays.find_index({ one => one.made.id == id }) ?? return .None
+    .Some(st.displays.remove(at) ?? return .None)
+}
+
+/// Remembers where a window was before an agent moved it onto a virtual display, or forgets it when the window leaves them.
+pub fn State.note_visitor(mut st: State, window: u32, before: Rect, now: Rect) {
+    let home = before
+    let was = false
+    for one in st.displays.clone() {
+        if one.made.frame.holds_middle_of(before) { was = true }
+        if one.visitors.find({ g => g.window == window }) is .Some(g) { home = g.home }
+    }
+    for one in mut st.displays { one.visitors.retain({ g => g.window != window }) }
+    for one in mut st.displays { if one.made.frame.holds_middle_of(now) && (!was || home != before) { one.visitors.push(Visitor { window, home }); return } }
+}
+
+/// Where a window goes when its display ends: to the place where it was before, or to the same place on the main display, as far as it fits.
+pub fn home_of(window: u32, now: Rect, ended: Rect, visitors: Vec<Visitor>, main: Rect) -> Rect {
+    if visitors.find({ g => g.window == window }) is .Some(g) { return g.home }
+    let x = std.f64.max(std.f64.min(main.x + now.x - ended.x, main.x + main.width - now.width), main.x)
+    let y = std.f64.max(std.f64.min(main.y + now.y - ended.y, main.y + main.height - now.height), main.y)
+    Rect { x, y, width: now.width, height: now.height }
+}
+
+pub fn Rect.holds_middle_of(r: Rect, other: Rect) -> bool { r.has(Point { x: other.x + other.width / 2.0, y: other.y + other.height / 2.0 }) }
+
+/// Ends one display. Nothing when no agent made a display with this id.
+pub fn Desk.end_display(d: Desk, id: u32) -> Option<Parting> needs { Ground } {
+    d.act() {
+        match d.with({ mut st => st.take_display(id) }) { .Some(one) => if one.made.handle == 0 { .None } else { .Some(System.drop_display(d, one)) }, .None => .None }
+    }
+}
+
+/// Ends all displays when the app stops and nobody gives the turn back any more. On macOS they end with the process.
+pub fn Desk.drop_displays(d: Desk) needs { System } {
+    for id in d.with({ mut st => [one.made.id for one in st.displays] }) { if d.with({ mut st => st.take_display(id) }) is .Some(one) { let _ = System.drop_display(d, one) } }
+}
+
+/// Ends the displays of a session, and their windows go back to the person's displays. Call it when the session ends, however it
+/// ends. It waits for its turn as each input action does, so never call it inside `d.act`.
+pub fn Desk.end_displays_of(d: Desk, session: str) needs { Ground } {
+    for id in d.with({ mut st => [one.made.id for one in st.displays if one.session == session] }) { let _ = d.end_display(id) }
+}

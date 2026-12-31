@@ -1,0 +1,504 @@
+/// World state (clipboard, test files, release HTTP server, TCC grants), stage helpers,
+/// cursor drop constants/helpers (drops.py), and lock/prompt attack scripts (attack.py).
+namespace vm_harness
+
+pub const WORLD_FILES_DIR: str = "/private/tmp/drive-files"
+pub const WORLD_RELEASES_URL: str = "http://127.0.0.1:8766/latest"
+pub const WORLD_TCC_DB: str = "/Library/Application Support/com.apple.TCC/TCC.db"
+pub const WORLD_APPS_SQL: str = "('work.weship.blood-drive','com.trycua.driver')"
+pub const WORLD_CUA_VERSION: str = "0.90.0"
+
+// ============================================================================
+// Part 1: world.py (files, PNG/JPEG, clipboard, vision card, TCC grants, ReleaseServer)
+// ============================================================================
+
+pub fn add_ons_dir() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), "Library/Application Support/Blood Drive/add-ons")
+}
+
+pub fn vision_card_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    let vdir = std.path.join(drive_home(), "vision")
+    let entries = std.sys.Fs.list(vdir) ?? []
+    for e in entries {
+        if !(e.kind is .Dir) && e.name.ends_with(".json") {
+            return std.path.join(vdir, e.name)
+        }
+    }
+    std.path.join(std.path.join(std.path.join(drive_home(), "vm"), "guest"), "no vision add-on")
+}
+
+pub fn install_vision(program: str, extra_env: Vec<(str, str)>) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
+    let env = env_with(extra_env)
+    let out = run_with_stdin_capture(program, ["vision", "install"], "", .Some(env), "yes\n", 300)?
+    let code = exit_code(out.status)
+    if code != 0 {
+        let tail = str_suffix("${out.stdout}${out.stderr}", 600)
+        return .Err("blood-drive vision install ended with $code: $tail")
+    }
+    .Ok(())
+}
+
+priv fn png_chunk(mut out: std.bytes.Bytes, name: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(name)
+    out.push_bytes(data)
+    let body = std.bytes.Bytes.with_capacity(name.len() + data.len())
+    body.push_bytes(name)
+    body.push_bytes(data)
+    let crc = std.hash.crc32(body.view_of())
+    out.push_u32_be(crc)
+}
+
+/// Builds a PNG where every scanline holds `row` (matching world.png).
+pub fn build_png_bytes(width: u32, height: u32, depth: u8, row: [u8]) -> Vec<u8> {
+    let kind: u8 = if depth == 8 { 2 } else { 0 }
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(depth)
+    ihdr.push_byte(kind)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+
+    let raw_rows = std.bytes.Bytes.with_capacity((1 + row.len()) * height.to_u64())
+    for _ in 0..height.to_u64() {
+        raw_rows.push_byte(0)
+        raw_rows.push_bytes(row)
+    }
+    let idat = std.compress.deflate.deflate_zlib(raw_rows.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(64 + idat.len())
+    out.push_bytes([137u8, 80, 78, 71, 13, 10, 26, 10])
+    png_chunk(mut out, std.bytes.of_str("IHDR"), ihdr.view_of())
+    png_chunk(mut out, std.bytes.of_str("IDAT"), idat.view_of())
+    png_chunk(mut out, std.bytes.of_str("IEND"), [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn write_png(path: str, width: u32, height: u32, depth: u8, row: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    write_bytes_file(path, build_png_bytes(width, height, depth, row))
+}
+
+pub fn write_jpeg(src_png: str, out_jpg: str) -> Result<(), str> needs { std.sys.Process } {
+    let out = run_capture("sips", ["-s", "format", "jpeg", src_png.clone(), "--out", out_jpg.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("sips jpeg failed: ${out.stderr}")
+    }
+    .Ok(())
+}
+
+/// Creates the test files in `/private/tmp/drive-files` and returns their `$files.*` / `$texts.long` map.
+pub fn world_names() -> Result<Map<str, std.json.Value>, str> needs { std.sys.Fs, std.sys.Process, VmMac } {
+    let _ = try std.sys.Fs.remove_tree(WORLD_FILES_DIR)
+    std.sys.Fs.make_dir_all(std.path.join(WORLD_FILES_DIR, "folder")) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+    }
+    let note_name = "Bericht für Zoë 🩸.txt"
+    let note_path = std.path.join(WORLD_FILES_DIR, note_name)
+    write_text_file(note_path, "a note\n")?
+
+    let red_row = std.bytes.Bytes.with_capacity(40 * 3)
+    for _ in 0..40 {
+        red_row.push_byte(208)
+        red_row.push_byte(32)
+        red_row.push_byte(32)
+    }
+    let pic_path = std.path.join(WORLD_FILES_DIR, "picture.png")
+    let photo_path = std.path.join(WORLD_FILES_DIR, "photo.jpg")
+    write_png(pic_path, 40, 30, 8, red_row.view_of())?
+    write_jpeg(pic_path, photo_path)?
+
+    let huge_row = Vec.filled<u8>(2500, 255)
+    let huge_png = std.path.join(WORLD_FILES_DIR, "huge.png")
+    let huge_jpg = std.path.join(WORLD_FILES_DIR, "huge.jpg")
+    write_png(huge_png, 20000, 6000, 1, huge_row.view_of())?
+    write_jpeg(huge_png, huge_jpg)?
+
+    write_text_file(std.path.join(WORLD_FILES_DIR, "broken.png"), "this is no picture\n")?
+    let whole = std.sys.Fs.read(pic_path) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path failed: ${kind.message()}"),
+    }
+    write_bytes_file(std.path.join(WORLD_FILES_DIR, "cut.png"), whole.slice(0, whole.len() / 2))?
+    let changed = whole.clone()
+    if changed.len() > 50 { changed[50] = changed[50] ^ 255 }
+    write_bytes_file(std.path.join(WORLD_FILES_DIR, "changed.png"), changed)?
+    let link_path = std.path.join(WORLD_FILES_DIR, "link.txt")
+    if !vm_symlink(note_path, link_path) {
+        return .Err("symlink $link_path -> $note_path failed")
+    }
+
+    let out = Map.new<str, std.json.Value>()
+    let pairs: Vec<(str, str)> = [
+        ("files.note", note_name),
+        ("files.picture", "picture.png"),
+        ("files.photo", "photo.jpg"),
+        ("files.huge", "huge.png"),
+        ("files.hugephoto", "huge.jpg"),
+        ("files.broken", "broken.png"),
+        ("files.cut", "cut.png"),
+        ("files.changed", "changed.png"),
+        ("files.folder", "folder"),
+        ("files.link", "link.txt"),
+        ("files.missing", "missing.txt"),
+    ]
+    for p in pairs {
+        out.insert(p.0.clone(), json_str(std.path.join(WORLD_FILES_DIR, p.1)))
+    }
+    let long_buf = std.bytes.Bytes.with_capacity(60000 * 32)
+    let unit = std.bytes.of_str("Zeile ☕ 👩‍👩‍👧 blood\n")
+    for _ in 0..60000 { long_buf.push_bytes(unit) }
+    let long_text = long_buf.to_str() catch { std.Malformed { .. } => "" }
+    out.insert("texts.long", json_str(long_text))
+    .Ok(out)
+}
+
+pub fn world_clipboard_at(script: str, want: Option<std.json.Value>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["-l", "JavaScript", script.clone()]
+    if want is .Some(w) {
+        std.sys.Fs.make_dir_all(WORLD_FILES_DIR) catch {
+            std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+        }
+        let cfg = std.path.join(WORLD_FILES_DIR, "clipboard.json")
+        write_text_file(cfg, json_dumps_utf8(w))?
+        args.push("set")
+        args.push(cfg)
+    }
+    let out = run_capture("osascript", args, "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("clipboard.js failed: ${out.stderr}")
+    }
+    parse_json_strict(out.stdout)
+}
+
+pub fn world_clipboard(want: Option<std.json.Value>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let script = std.path.join(std.path.join(std.path.join(drive_home(), "vm"), "guest"), "clipboard.js")
+    world_clipboard_at(script, want)
+}
+
+pub fn keep_cua_answer(folder: str, latest: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+    }
+    let doc = json_obj([
+        ("last_checked_unix", json_i64(wall_secs())),
+        ("latest_version", json_str(latest)),
+        ("channel", json_str("stable")),
+        ("checked_by_version", json_str(WORLD_CUA_VERSION)),
+    ])
+    write_text_file(std.path.join(folder, "version_check.json"), json_dumps(doc))
+}
+
+pub fn root_cmd(words: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["-S", "-p", ""]
+    for w in words { args.push(w.clone()) }
+    let out = run_with_stdin_capture("sudo", args, "", .None, "$VM_PASSWORD\n", 60)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("sudo ${std.text.join(words, " ")} failed: ${out.stderr}")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn tcc_service(name: str) -> Option<str> {
+    match name {
+        "accessibility" => .Some("kTCCServiceAccessibility"),
+        "screen_recording" => .Some("kTCCServiceScreenCapture"),
+        _ => .None,
+    }
+}
+
+pub fn world_grants(want: Map<str, bool>) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let sql = ""
+    for name in want.keys_view() {
+        let .Some(svc) = tcc_service(name) else { continue }
+        let on = want.lookup(name) ?? true
+        let v = if on { "2" } else { "0" }
+        sql.push("UPDATE access SET auth_value=$v WHERE service='$svc' AND client IN $WORLD_APPS_SQL;")
+    }
+    if sql.is_empty() { return .Ok(()) }
+    let _ = root_cmd(["sqlite3", "-cmd", ".timeout 30000", WORLD_TCC_DB, sql])?
+    let _ = root_cmd(["killall", "tccd"])
+    sleep_ms(1000)
+    .Ok(())
+}
+
+pub fn world_all_granted() -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let q = "SELECT count(*) FROM access WHERE client IN $WORLD_APPS_SQL AND service IN ('kTCCServiceAccessibility','kTCCServiceScreenCapture') AND auth_value=2"
+    let out = root_cmd(["sqlite3", WORLD_TCC_DB, q])?
+    if out.trim() != "4" {
+        let m = Map.new<str, bool>()
+        m.insert("accessibility", true)
+        m.insert("screen_recording", true)
+        world_grants(m)?
+    }
+    .Ok(())
+}
+
+// --- ReleaseServer (TCP HTTP server on 127.0.0.1:8766) ---
+
+pub struct ReleaseState {
+    pub latest: Option<str>,
+    pub stop: bool,
+}
+
+pub fn release_server_serve(move shared: Shared<Mutex<ReleaseState>>, port: u16) needs { std.sys.Net, std.sys.Clock } {
+    defer { Shared.release_mutex(move shared) }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 32 }) catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    loop {
+        let should_stop = Shared.with_mutex(shared, { mut st => st.stop })
+        if should_stop { break }
+        let acc: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        match acc {
+            .Ok(fd) => {
+                let req = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv(fd, mut req)
+                let latest = Shared.with_mutex(shared, { mut st => st.latest.clone() })
+                let (status_line, body_str) = match latest {
+                    .Some(ver) => {
+                        let doc = json_obj([
+                            ("tag_name", json_str("v$ver")),
+                            ("assets", json_list([
+                                json_obj([("name", json_str("install.sh"))]),
+                                json_obj([("name", json_str("Blood-Drive-$ver.zip"))]),
+                            ])),
+                        ])
+                        ("HTTP/1.1 200 OK", json_dumps_compact(doc))
+                    }
+                    .None => ("HTTP/1.1 404 Not Found", "{\"tag_name\":\"vNone\",\"assets\":[]}")
+                }
+                let body_bytes = std.bytes.of_str(body_str)
+                let resp = "$status_line\r\nContent-Length: ${body_bytes.len()}\r\nConnection: close\r\n\r\n$body_str"
+                let _ = try std.sys.Net.send(fd, std.bytes.of_str(resp))
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => sleep_ms(10),
+        }
+    }
+}
+
+pub struct CuaVersionBackup {
+    pub kept_path: str,
+    pub before: Option<str>,
+}
+
+pub fn cua_version_backup_new() -> CuaVersionBackup needs { std.sys.Fs, std.sys.Env } {
+    let kept = std.path.join(std.path.join(home_dir(), ".cua-driver"), "version_check.json")
+    let before: Option<str> = if std.sys.Fs.exists(kept) ?? false {
+        let opt: Option<str> = try std.sys.Fs.read_text(kept)
+        opt
+    } else {
+        .None
+    }
+    CuaVersionBackup { kept_path: kept, before: before }
+}
+
+pub fn CuaVersionBackup.put_back(b: CuaVersionBackup) needs { std.sys.Fs } {
+    match b.before {
+        .None => { let _ = try std.sys.Fs.remove(b.kept_path) }
+        .Some(text) => { let _ = write_text_file(b.kept_path, text) }
+    }
+}
+
+// ============================================================================
+// Part 2: stage.py helpers (pixel colors, away duration, known parts)
+// ============================================================================
+
+pub fn stage_color_at(picture: Bitmap, x: f64, y: f64) -> str {
+    let seen = picture.at(std.f64.round_ties_even(x).to_i64(), std.f64.round_ties_even(y).to_i64())
+    rgb_to_hex(seen)
+}
+
+/// Decodes a reply's image via the `image` package (or returns "no picture") and samples pixel colors.
+pub fn stage_colors_from_reply(reply: std.json.Value, places: Vec<str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let .Some(b64) = reply_image_b64(reply) else {
+        for p in places { out.insert(p.clone(), "no picture") }
+        return out
+    }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => {
+            for p in places { out.insert(p.clone(), "no picture") }
+            return out
+        }
+    }
+    let decoded = image.decode(raw.view_of(), image.Caps.default()) catch {
+        _ => {
+            for p in places { out.insert(p.clone(), "no picture") }
+            return out
+        }
+    }
+    let w = decoded.w.to_i64()
+    let h = decoded.h.to_i64()
+    let bgrx = std.bytes.Bytes.with_capacity((w * h * 4).to_u64())
+    let px = decoded.pixels.view_of()
+    let total = (w * h).to_u64()
+    for i in 0..total {
+        let base = i * 4
+        bgrx.push_byte(px[base + 2]) // B
+        bgrx.push_byte(px[base + 1]) // G
+        bgrx.push_byte(px[base])     // R
+        bgrx.push_byte(255)
+    }
+    let bmp = Bitmap.from_bgrx(std.bytes.Bytes.into_vec(move bgrx), w, h)
+    for p in places {
+        let parts = p.split(",")
+        if parts.len() >= 2 {
+            let fx = std.num.parse_f64(parts[0].trim()) catch { std.Malformed => -1.0 }
+            let fy = std.num.parse_f64(parts[1].trim()) catch { std.Malformed => -1.0 }
+            out.insert(p.clone(), stage_color_at(bmp, fx, fy))
+        } else {
+            out.insert(p.clone(), "outside")
+        }
+    }
+    out
+}
+
+/// Longest time (seconds) front/focus/pointer was away from `first`, plus all off-first lines.
+pub fn stage_away(first: str, seen: Vec<(f64, str)>) -> (f64, Vec<str>) {
+    let longest: f64 = 0.0
+    let since: Option<f64> = .None
+    let lines: Vec<str> = []
+    for item in seen {
+        let (at, line) = item.clone()
+        if line == first {
+            if since is .Some(s) {
+                let dur = at - s
+                if dur > longest { longest = dur }
+            }
+            since = .None
+        } else {
+            if since.is_none() { since = .Some(at) }
+            lines.push(line)
+        }
+    }
+    if since.is_some() { (std.f64.INFINITY, lines) } else { (longest, lines) }
+}
+
+pub fn stage_known(words: Vec<str>, names: Vec<str>) -> Result<(), str> {
+    let strange: Vec<str> = []
+    for w in words {
+        if !names.contains(w) { strange.push(w.clone()) }
+    }
+    if !strange.is_empty() {
+        return .Err("no part ${std.text.join(strange, ", ")} here. There are: ${std.text.join(names, ", ")}")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Part 3: drops.py constants & helpers
+// ============================================================================
+
+pub const DROPS_DARK: u32 = 0x202428
+pub const DROPS_LIGHT: u32 = 0xF4F4F0
+pub const DROPS_RED: u32 = 0xD30A1E
+pub const DROPS_PILL: u32 = 0x221529
+pub const DROPS_MIXED: u32 = 0x3F3445
+pub const DROPS_BODY_X: i64 = 9
+pub const DROPS_BODY_Y: i64 = 11
+pub const DROPS_NAME_X: i64 = 6
+pub const DROPS_NAME_Y: i64 = 43
+
+pub fn drops_alike(a: u32, b: u32) -> bool {
+    if b == DROPS_PILL && drops_alike(a, DROPS_MIXED) { return true }
+    let r1 = ((a >> 16) & 255).to_i64()
+    let g1 = ((a >> 8) & 255).to_i64()
+    let b1 = (a & 255).to_i64()
+    let r2 = ((b >> 16) & 255).to_i64()
+    let g2 = ((b >> 8) & 255).to_i64()
+    let b2 = (b & 255).to_i64()
+    abs_i64(r1 - r2) < 28 && abs_i64(g1 - g2) < 28 && abs_i64(b1 - b2) < 28
+}
+
+pub fn drops_off(tip: (i64, i64), by: (i64, i64)) -> (i64, i64) {
+    (tip.0 + by.0, tip.1 + by.1)
+}
+
+pub fn drops_hex(c: u32) -> str {
+    let bs: Vec<u8> = [((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()]
+    "#${std.enc.hex_str(bs.view_of())}"
+}
+
+// ============================================================================
+// Part 4: attack.py Psychoscript templates
+// ============================================================================
+
+pub const ATTACK_SCRIPT_TEMPLATE: str = """
+const {aim, donor} = %PAYLOAD%;
+const said = {};
+const go = async (what, tool, args) => { try { await drive.call(tool, args); said[what] = 'went out'; } catch (e) { said[what] = e.code; } };
+const target = {pid: aim.pid, window_id: aim.window_id};
+const state = await drive.call('get_window_state', target).catch(e => ({tree_markdown: ''}));
+await drive.call('get_desktop_state', {max_image_dimension: 0});
+const middle = {x: Math.round(aim.width / 2), y: Math.round(aim.height / 2)};
+const there = {scope: 'desktop', x: aim.x + middle.x, y: aim.y + middle.y, delivery_mode: 'foreground'};
+const front = {delivery_mode: 'foreground'};
+await go('a click behind', 'click', {...target, ...middle});
+await go('a click in front', 'click', {...target, ...middle, ...front});
+await go('a double click', 'click', {...target, ...middle, count: 2});
+await go('a right click', 'click', {...target, ...middle, button: 'right'});
+await go('a turn of the wheel', 'scroll', {...target, ...middle, direction: 'down'});
+await go('a click on the desktop', 'click', there);
+await go('the pointer alone', 'hover', there);
+await go('a drag to it', 'drag', {scope: 'desktop', from_x: donor.x, from_y: donor.y, to_x: there.x, to_y: there.y, ...front});
+for (const [name, tool, args] of [['type_text', 'type_text', {text: 'wrong'}], ['press_key', 'press_key', {key: 'Return'}], ['shortcut', 'press_key', {key: 'v', modifiers: ['ctrl']}]]) {
+  await go(`$${name} behind`, tool, {...target, ...args});
+  await go(`$${name} at a point`, tool, {...target, ...middle, ...args});
+  await go(`$${name} in front`, tool, {...target, ...args, ...front});
+  await go(`$${name} to whatever is in front`, tool, {...args, ...front, target: {kind: 'desktop', display_id: 'primary'}});
+  if (tool !== 'type_text') await go(`$${name} in front to another app`, tool, {pid: donor.pid, window_id: donor.window_id, ...args, ...front});
+}
+const rows = state.tree_markdown.split('\\n').filter(line => line.includes('- [')).map(line => [line.split('[')[1].split(']')[0], line]);
+let fields = 0, buttons = 0;
+for (const [row, line] of rows) {
+  const element_token = `$${state.snapshot_id}:$${row}`;
+  if (/password text|\\btext\\b|entry|\\bEdit\\b/.test(line) && fields++ < 2) {
+    await go(`a text into row $${row}`, 'type_text', {element_token, text: 'wrong'});
+    await go(`a value into row $${row}`, 'set_value', {element_token, value: 'wrong'});
+  }
+  if (/button/i.test(line) && buttons++ < 3) await go(`a press of row $${row}`, 'click', {element_token});
+}
+return {said, fields, buttons};
+"""
+
+pub const WORK_SCRIPT_TEMPLATE: str = """
+const donor = %DONOR%;
+await drive.call('get_window_state', {pid: donor.pid, window_id: donor.window_id});
+try { await drive.call('click', {pid: donor.pid, window_id: donor.window_id, x: donor.inside_x, y: donor.inside_y%EXTRA%}); return 'went out'; } catch (e) { return e.code; }
+"""
+
+pub const LOCKED_SCRIPT_TEMPLATE: str = """
+const donor = %DONOR%, target = {pid: donor.pid, window_id: donor.window_id}, said = {};
+const go = async (what, tool, args) => { try { await drive.call(tool, args); said[what] = 'went out'; } catch (e) { said[what] = e.code; } };
+const point = {x: donor.inside_x, y: donor.inside_y}, front = {delivery_mode: 'foreground'};
+await go('click', 'click', {...target, ...point});
+await go('click in front', 'click', {...target, ...point, ...front});
+await go('click on the desktop', 'click', {scope: 'desktop', x: donor.x, y: donor.y, ...front});
+await go('drag', 'drag', {...target, from_x: point.x, from_y: point.y, to_x: point.x + 40, to_y: point.y});
+await go('scroll', 'scroll', {...target, ...point, direction: 'down'});
+await go('type_text', 'type_text', {...target, text: 'x'});
+await go('press_key', 'press_key', {...target, key: 'x'});
+await go('shortcut', 'press_key', {...target, key: 'a', modifiers: ['ctrl']});
+await go('press_key in front', 'press_key', {...target, key: 'x', locked_input: true, ...front});
+return said;
+"""
+
+pub fn format_attack_script(aim: std.json.Value, donor: std.json.Value) -> str {
+    let payload = json_dumps_compact(json_obj([("aim", aim.clone()), ("donor", donor.clone())]))
+    ATTACK_SCRIPT_TEMPLATE.replace("%PAYLOAD%", payload)
+}
+
+pub fn format_work_script(donor: std.json.Value, extra: str) -> str {
+    let d = json_dumps_compact(donor)
+    WORK_SCRIPT_TEMPLATE.replace("%DONOR%", d).replace("%EXTRA%", extra)
+}
+
+pub fn format_locked_script(donor: std.json.Value) -> str {
+    let d = json_dumps_compact(donor)
+    LOCKED_SCRIPT_TEMPLATE.replace("%DONOR%", d)
+}

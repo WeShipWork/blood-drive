@@ -1,0 +1,330 @@
+namespace drive
+
+/// A connection to D-Bus. The accessibility of Linux (AT-SPI) speaks this protocol on a bus of its own.
+/// `me` is our name on the bus, and `friend` the only program whose calls count. Files wait in `files` for the next `flush`.
+pub linear struct BusWire { pipe: WirePipe, out: std.bytes.Bytes, sent: u32, replies: Map<u32, Vec<BusValue>>, faults: Map<u32, str>, wait: u64, pub me: str, pub friend: str, pub calls: Vec<BusCall>, files: Vec<i32>, pub grains: Map<str, f64> }
+
+/// A call that another program sent to us.
+pub struct BusCall { pub member: str, pub values: Vec<BusValue> }
+
+/// A value that came over the bus. A variant is the value inside it, and a struct or an entry of a dictionary is a list.
+@derive(std.Eq)
+pub enum BusValue { Num { n: i64 }, Real { r: f64 }, Text { s: str }, Many { of: Vec<BusValue> } }
+
+/// A value to send.
+pub enum BusWord { Text { s: str }, Count { n: u32 }, Whole { n: i32 }, Real { r: f64 }, Flag { on: bool }, Wrapped { on: bool }, WrappedReal { r: f64 }, Options { of: Vec<(str, bool)> }, Path { s: str }, Facts { of: Vec<(str, BusWord)> }, File { fd: i32 } }
+
+/// The address of an object: the name of its program on the bus, and its path in that program.
+@derive(std.Eq)
+pub struct BusSpot { pub name: str, pub path: str }
+
+const BUS_DAEMON: BusSpot = BusSpot { name: "org.freedesktop.DBus", path: "/org/freedesktop/DBus" }
+
+const BUS_WAIT: u64 = 3000
+
+/// The file of a bus address such as `unix:path=/run/user/1000/bus,guid=…`.
+pub fn bus_file(address: str) -> Option<str> {
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let words = one[5..].clone().split(",")
+        for part in words { if part.starts_with("path=") { return .Some(part[5..].clone()) } }
+    }
+    .None
+}
+
+pub fn BusWire.open(address: str) -> BusWire needs { Wires } fails { WireFault } {
+    let .Some(path) = bus_file(address) else { fail WireFault { code: "no_bus", message: "The address \"$address\" names no file of a bus." } }
+    let pipe = WirePipe.open(path, "the bus")?
+    bus_enter(mut pipe) catch { WireFault { code, message } => { pipe.close(); fail WireFault { code, message } } }
+    let b = BusWire.over(move pipe)
+    errdefer { b.close() }
+    let hello = b.put(BUS_DAEMON, "org.freedesktop.DBus", "Hello", [])
+    let said = b.reply(hello)?
+    if !said.is_empty() { b.me = said[0].text() }
+    b
+}
+
+priv fn BusWire.over(move pipe: WirePipe) -> BusWire { BusWire { pipe: move pipe, out: std.bytes.Bytes.new(), sent: 0, replies: Map.new(), faults: Map.new(), wait: BUS_WAIT, me: "", friend: "", calls: [], files: [], grains: Map.new() } }
+
+/// A connection to nothing, for a desktop that needs none.
+pub fn BusWire.none() -> BusWire { BusWire.over(WirePipe.none()) }
+
+priv fn bus_enter(mut pipe: WirePipe) needs { Wires } fails { WireFault } {
+    // The bus asks the kernel who we are, so the name stays empty.
+    pipe.send([0])?
+    pipe.send(std.bytes.of_str("AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n"))?
+    let first = bus_line(mut pipe)?
+    let second = bus_line(mut pipe)?
+    // A bus that passes no files says so here, and everything else works with it.
+    let _ = bus_line(mut pipe)?
+    if !first.starts_with("DATA") || !second.starts_with("OK") { fail WireFault { code: "bus_refused", message: "The bus did not let us in: $first $second" } }
+}
+
+priv fn bus_line(mut p: WirePipe) -> str needs { Wires } fails { WireFault } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 4096 {
+        p.need(1, BUS_WAIT)?
+        let c = p.take(1)[0]
+        if c == 10 { break }
+        line.push_byte(c)
+    }
+    std.text.from_utf8_lossy(line)
+}
+
+pub fn BusWire.close(move b: BusWire) needs { std.sys.Net } { let BusWire { pipe, .. } = move b; pipe.close() }
+
+/// Puts a call in the queue and gives its number.
+pub fn BusWire.put(mut b: BusWire, to: BusSpot, face: str, member: str, words: Vec<BusWord>) -> u32 {
+    b.sent += 1
+    b.out.push_bytes(bus_call(b.sent, to, face, member, words))
+    for w in words { if w is .File { fd } { b.files.push(fd) } }
+    b.sent
+}
+
+/// Sends what waits. A file goes along with the first byte, and the bus gives it to the call that names it.
+pub fn BusWire.flush(mut b: BusWire) needs { Wires } fails { WireFault } {
+    if b.out.is_empty() { return }
+    if b.files.is_empty() { b.pipe.send(b.out)? } else { b.pipe.send_file(b.out, b.files[0])? }
+    b.out.clear()
+    b.files.clear()
+}
+
+/// The bytes of one call. All numbers stand at a multiple of their size, counted from the start of the message.
+pub fn bus_call(serial: u32, to: BusSpot, face: str, member: str, words: Vec<BusWord>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    let kinds = ""
+    for w in words {
+        match w {
+            .Text { s } => { kinds.push("s"); bus_text(mut body, s) }
+            .Count { n } => { kinds.push("u"); bus_even(mut body, 4); body.push_u32_le(n) }
+            .Whole { n } => { kinds.push("i"); bus_even(mut body, 4); body.push_u32_le(n.to_u32()) }
+            .Real { r } => { kinds.push("d"); bus_even(mut body, 8); body.push_u64_le(r.to_bits()) }
+            .Flag { on } => { kinds.push("b"); bus_even(mut body, 4); body.push_u32_le(if on { 1 } else { 0 }) }
+            .Wrapped { on } => { kinds.push("v"); body.push_bytes([1, 98, 0]); bus_even(mut body, 4); body.push_u32_le(if on { 1 } else { 0 }) }
+            .Options { of } => {
+                kinds.push("a{sv}")
+                let all = std.bytes.Bytes.new()
+                for (name, on) in of { bus_even(mut all, 8); bus_text(mut all, name); all.push_bytes([1, 98, 0]); bus_even(mut all, 4); all.push_u32_le(if on { 1 } else { 0 }) }
+                bus_even(mut body, 4)
+                body.push_u32_le(all.len().to_u32())
+                bus_even(mut body, 8)
+                body.push_bytes(all)
+            }
+            .Path { s } => { kinds.push("o"); bus_text(mut body, s) }
+            .Facts { of } => {
+                kinds.push("a{sv}")
+                let all = std.bytes.Bytes.new()
+                for (name, one) in of {
+                    bus_even(mut all, 8)
+                    bus_text(mut all, name)
+                    match one {
+                        .Text { s } => { all.push_bytes([1, 115, 0]); bus_text(mut all, s) }
+                        .Count { n } => { all.push_bytes([1, 117, 0]); bus_even(mut all, 4); all.push_u32_le(n) }
+                        _ => ()
+                    }
+                }
+                bus_even(mut body, 4)
+                body.push_u32_le(all.len().to_u32())
+                bus_even(mut body, 8)
+                body.push_bytes(all)
+            }
+            // The number counts the files of this message, and there is one.
+            .File { .. } => { kinds.push("h"); bus_even(mut body, 4); body.push_u32_le(0) }
+            .WrappedReal { r } => { kinds.push("v"); body.push_bytes([1, 100, 0]); bus_even(mut body, 8); body.push_u64_le(r.to_bits()) }
+        }
+    }
+    let fields = std.bytes.Bytes.new()
+    for (code, kind, value) in [(1u8, "o", to.path.clone()), (2u8, "s", face.clone()), (3u8, "s", member.clone()), (6u8, "s", to.name.clone())] {
+        bus_even(mut fields, 8)
+        fields.push_bytes([code, 1, kind.byte(0), 0])
+        bus_text(mut fields, value)
+    }
+    if !kinds.is_empty() {
+        bus_even(mut fields, 8)
+        fields.push_bytes([8, 1, 103, 0, kinds.len().to_u8()])
+        fields.push_str(kinds)
+        fields.push_byte(0)
+    }
+    if kinds.contains("h") { bus_even(mut fields, 8); fields.push_bytes([9, 1, 117, 0]); bus_even(mut fields, 4); fields.push_u32_le(1) }
+    let m = std.bytes.Bytes.new()
+    // 108 is the letter l: the lowest byte comes first.
+    m.push_bytes([108, 1, 0, 1])
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(serial)
+    // The list of fields starts at byte 16, so its inner places stay even.
+    m.push_u32_le(fields.len().to_u32())
+    m.push_bytes(fields)
+    bus_even(mut m, 8)
+    m.push_bytes(body)
+    m
+}
+
+priv fn bus_even(mut b: std.bytes.Bytes, to: u64) { while b.len() % to != 0 { b.push_byte(0) } }
+
+priv fn bus_text(mut b: std.bytes.Bytes, s: str) { bus_even(mut b, 4); b.push_u32_le(s.len().to_u32()); b.push_str(s); b.push_byte(0) }
+
+/// The answer to call `n` when it comes until a moment, and nothing when it does not or when it is an error.
+pub fn BusWire.reply_until(mut b: BusWire, n: u32, until: u64) -> Vec<BusValue> needs { Wires } fails { WireFault } {
+    let now = std.sys.Clock.now()
+    b.wait = std.num.clamp(if until > now { (until - now) / 1_000_000 } else { 0 }, 1, BUS_WAIT)
+    let got = b.reply(n) catch { WireFault { code, message } => { b.wait = BUS_WAIT; if code != "bus_error" && code != "no_answer" { fail WireFault { code, message } }; [] } }
+    b.wait = BUS_WAIT
+    got
+}
+
+/// The values of the answer to call `n`. An app that hangs costs at most `BUS_WAIT`.
+pub fn BusWire.reply(mut b: BusWire, n: u32) -> Vec<BusValue> needs { Wires } fails { WireFault } {
+    b.flush()?
+    while true {
+        if b.replies.remove(n) is .Some(r) { return move r }
+        if b.faults.remove(n) is .Some(why) { fail WireFault { code: "bus_error", message: why } }
+        b.read_one()?
+    }
+    []
+}
+
+/// The file in the answer to call `n`. It comes with the first byte of that answer.
+pub fn BusWire.reply_file(mut b: BusWire, n: u32) -> i32 needs { Wires } fails { WireFault } {
+    b.flush()?
+    let files: Vec<i32> = []
+    let until = std.sys.Clock.now() + BUS_WAIT * 1_000_000
+    while files.is_empty() && !b.faults.contains(n) && !b.replies.contains(n) {
+        if !b.pipe.hear(until, mut files)? { fail WireFault { code: "no_answer", message: "The bus did not answer in time." } }
+        while bus_is_whole(b.pipe.look()) { b.read_one()? }
+    }
+    let said = b.reply(n) catch { why => { for one in files { std.sys.Net.close_quiet(std.os.from_raw(one)) }; fail why } }
+    let _ = said
+    if files.is_empty() { fail WireFault { code: "bad_message", message: "The answer has no file." } }
+    files[0]
+}
+
+/// Whether these bytes begin with a whole message.
+priv fn bus_is_whole(b: [u8]) -> bool {
+    if b.len() < 16 { return false }
+    let big = b[0] == 'B'
+    16 + (bus_u32(b, 12, big).to_u64() + 7) / 8 * 8 + bus_u32(b, 4, big).to_u64() <= b.len()
+}
+
+/// The number of the socket, which stays open with nobody behind it.
+pub fn BusWire.into_number(move b: BusWire) -> i32 { let BusWire { pipe, .. } = move b; pipe.into_number() }
+
+pub fn BusWire.ask(mut b: BusWire, to: BusSpot, face: str, member: str, words: Vec<BusWord>) -> Vec<BusValue> needs { Wires } fails { WireFault } {
+    let n = b.put(to, face, member, words)
+    b.reply(n)?
+}
+
+/// The next call of the friend.
+pub fn BusWire.next_call(mut b: BusWire, ms: u64) -> BusCall needs { Wires } fails { WireFault } {
+    b.flush()?
+    b.wait = ms
+    defer { b.wait = BUS_WAIT }
+    while b.calls.is_empty() { b.read_one()? }
+    b.calls.remove(0) ?? { fail short_message() }
+}
+
+priv fn BusWire.read_one(mut b: BusWire) needs { Wires } fails { WireFault } {
+    b.pipe.need(16, b.wait)?
+    let head = b.pipe.look()
+    let big = head[0] == 'B'
+    let fields = bus_u32(head, 12, big).to_u64()
+    let body = bus_u32(head, 4, big).to_u64()
+    if fields > 1_000_000 || body > 200_000_000 { fail WireFault { code: "bad_message", message: "The bus sent a message with an impossible size." } }
+    let start = 16 + (fields + 7) / 8 * 8
+    b.pipe.need(start + body, BUS_WAIT)?
+    let m = b.pipe.take(start + body)
+    let kind = m[1]
+    // A signal of the friend counts as a call. The portal answers that way.
+    if kind != 2 && kind != 3 && b.friend.is_empty() { return }
+    let at: u64 = 12
+    let of: u32 = 0
+    let shape = ""
+    let (name, member, sender) = ("", "", "")
+    for f in bus_read(m, mut at, "a(yv)", 0, big, 0)?.list() {
+        let pair = f.list()
+        if pair.len() < 2 { continue }
+        match pair[0].num() { 5 => of = pair[1].num().to_u32(), 8 => shape = pair[1].text(), 4 => name = pair[1].text(), 3 => member = pair[1].text(), 7 => sender = pair[1].text(), _ => {} }
+    }
+    at = start
+    let values: Vec<BusValue> = []
+    let k: u64 = 0
+    while k < shape.len() { values.push(bus_read(m, mut at, shape, k, big, 0)?); k = bus_next(shape, k) }
+    if kind == 1 || kind == 4 {
+        if sender == b.friend { b.calls.push(BusCall { member, values: move values }) }
+        return
+    }
+    if kind == 2 { b.replies.insert(of, move values) } else { b.faults.insert(of, "$name: ${if values.is_empty() { "" } else { values[0].text() }}") }
+}
+
+priv fn bus_u32(b: [u8], at: u64, big: bool) -> u32 { if big { std.bytes.load_u32_be(b, at) } else { std.bytes.load_u32_le(b, at) } }
+
+/// The place behind the one whole type that starts at `k`.
+pub fn bus_next(shape: str, k: u64) -> u64 {
+    let depth: u64 = 0
+    let i = k
+    while i < shape.len() {
+        let c = shape.byte(i)
+        i += 1
+        if c == 'a' { continue }
+        if c == '(' || c == '{' { depth += 1 }
+        if (c == ')' || c == '}') && depth > 0 { depth -= 1 }
+        if depth == 0 { return i }
+    }
+    i
+}
+
+priv fn short_message() -> WireFault { WireFault { code: "bad_message", message: "A message of the bus ends too early or has an unknown type." } }
+
+/// Reads the value of the type at `k` of `shape`. An app writes these bytes, so each size is checked.
+pub fn bus_read(m: [u8], mut at: u64, shape: str, k: u64, big: bool, depth: u64) -> BusValue fails { WireFault } {
+    if k >= shape.len() || depth > 32 { fail short_message() }
+    let c = shape.byte(k)
+    let size: u64 = match c { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 }
+    at = (at + size - 1) / size * size
+    if at + (if c == '(' || c == '{' { 0 } else { size }) > m.len() { fail short_message() }
+    match c {
+        'y' => { at += 1; .Num { n: m[at - 1].to_i64() } }
+        'n' | 'q' => { at += 2; let v = if big { std.bytes.load_u16_be(m, at - 2) } else { std.bytes.load_u16_le(m, at - 2) }; .Num { n: if c == 'n' && v > 32767 { v.to_i64() - 65536 } else { v.to_i64() } } }
+        'b' | 'u' | 'h' => { at += 4; .Num { n: bus_u32(m, at - 4, big).to_i64() } }
+        'i' => { at += 4; let v = bus_u32(m, at - 4, big).to_i64(); .Num { n: if v > 2147483647 { v - 4294967296 } else { v } } }
+        'x' | 't' => { at += 8; .Num { n: (if big { std.bytes.load_u64_be(m, at - 8) } else { std.bytes.load_u64_le(m, at - 8) }).to_i64() } }
+        'd' => { at += 8; .Real { r: std.f64.from_bits(if big { std.bytes.load_u64_be(m, at - 8) } else { std.bytes.load_u64_le(m, at - 8) }) } }
+        's' | 'o' | 'g' => {
+            let n = if c == 'g' { m[at].to_u64() } else { bus_u32(m, at, big).to_u64() }
+            at += size
+            if n >= m.len() || at + n + 1 > m.len() { fail short_message() }
+            at += n + 1
+            .Text { s: std.text.from_utf8_lossy(m[at - n - 1..at - 1]) }
+        }
+        'v' => {
+            let n = m[at].to_u64()
+            if at + n + 2 > m.len() { fail short_message() }
+            let inner = std.text.from_utf8_lossy(m[at + 1..at + 1 + n])
+            at += n + 2
+            bus_read(m, mut at, inner, 0, big, depth + 1)?
+        }
+        'a' => {
+            let n = bus_u32(m, at, big).to_u64()
+            at += 4
+            let first = if k + 1 < shape.len() { shape.byte(k + 1) } else { 0 }
+            if first == '(' || first == '{' || first == 'x' || first == 't' || first == 'd' { at = (at + 7) / 8 * 8 }
+            if n > m.len() || at + n > m.len() { fail short_message() }
+            let end = at + n
+            let of: Vec<BusValue> = []
+            while at < end { of.push(bus_read(m, mut at, shape, k + 1, big, depth + 1)?) }
+            .Many { of }
+        }
+        '(' | '{' => {
+            let of: Vec<BusValue> = []
+            let i = k + 1
+            while i < shape.len() && shape.byte(i) != ')' && shape.byte(i) != '}' { of.push(bus_read(m, mut at, shape, i, big, depth + 1)?); i = bus_next(shape, i) }
+            .Many { of }
+        }
+        _ => fail short_message()
+    }
+}
+
+pub fn BusValue.num(v: BusValue) -> i64 { if v is .Num { n } { n } else { 0 } }
+/// A number of either kind.
+pub fn BusValue.real(v: BusValue) -> f64 { match v { .Num { n } => n.to_f64(), .Real { r } => r, _ => 0.0 } }
+pub fn BusValue.text(v: BusValue) -> str { if v is .Text { s } { s.clone() } else { "" } }
+pub fn BusValue.list(v: BusValue) -> Vec<BusValue> { if v is .Many { of } { of.clone() } else { [] } }

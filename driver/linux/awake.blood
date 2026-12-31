@@ -1,0 +1,117 @@
+namespace drive
+
+// Keeps the pages of Chromium awake while agents work in them. Without a desktop with effects the server tells an app that nobody sees
+// its window, and Chromium then stops the page: it draws nothing, takes no turn of the wheel, and shows no elements. A thread has the
+// server keep the content of such a window in memory, and the page goes on as if nothing lay above it. The person sees no difference.
+
+/// A window that the thread keeps awake until a time. `held` is true when the server knows about it.
+@derive(Copy)
+pub struct Awake { window: u32, until: u64, held: bool = false }
+
+/// How long a page stays awake after the last work in it.
+const AWAKE_NS: u64 = 15_000_000_000
+/// How long a page needs to go on after it was covered completely, in milliseconds.
+const AWAKE_AGAIN: i64 = 120
+
+/// Wakes the page of a window before an agent reads it or works in it.
+pub fn Desk.wake_page(d: Desk, mut x: XWire, window: u32, pid: i32) needs { Wires } {
+    if window == 0 || !runs_chromium_on_linux(pid) { return }
+    let now = std.sys.Clock.now()
+    let known = d.with { mut st => st.stays_awake(window, now) }
+    if known { return }
+    let asleep = x.hides(window) catch { WireFault { .. } => false }
+    // The thread looks ten times in a second. Without it, as in a program that runs one call, our own connection does the work.
+    let end = now + 300_000_000
+    while !d.with({ mut st => st.holds_page(window) }) {
+        if std.sys.Clock.now() > end { x.hold_page(window) ?? (); break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if asleep { std.sys.Clock.sleep(std.time.millis(AWAKE_AGAIN)) }
+}
+
+/// The thread that keeps the pages awake. The app runs it until it ends. When no page is left, its connection ends, and with it all that
+/// the server kept for it.
+pub fn keep_awake(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { System, Wires } {
+    let d = Desk { state: move state, locks: move locks }
+    let seat = System.seat()
+    while !d.with({ mut st => st.ending }) {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if d.with({ mut st => st.awake.is_empty() }) { continue }
+        let x = XWire.open(seat) catch { WireFault { .. } => continue }
+        while !d.with({ mut st => st.ending }) {
+            let now = std.sys.Clock.now()
+            let new = d.with { mut st => { st.awake = [a for a in st.awake if a.until > now]; [a.window for a in st.awake if !a.held] } }
+            for id in new {
+                // A window that closed meanwhile needs nothing any more.
+                x.hold_page(id) ?? ()
+                d.with { mut st => st.awake = [if a.window == id { Awake { held: true, ..a } } else { a } for a in st.awake] }
+            }
+            if d.with({ mut st => st.awake.is_empty() }) { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        x.close()
+    }
+    d.close()
+}
+
+/// Gives a page more time, and tells whether it had some left.
+priv fn State.stays_awake(mut st: State, window: u32, now: u64) -> bool {
+    let known = st.awake.any({ a => a.window == window && a.until > now })
+    st.awake = [if a.window == window { Awake { until: now + AWAKE_NS, ..a } } else { a } for a in st.awake if a.until > now]
+    if !known { st.awake.push(Awake { window, until: now + AWAKE_NS }) }
+    known
+}
+
+priv fn State.holds_page(st: State, window: u32) -> bool { st.awake.any({ a => a.window == window && a.held }) }
+
+/// The same before a read, on a connection of its own.
+pub fn Desk.wake_first(d: Desk, seat: LinuxSeat, w: Window) needs { Wires } {
+    if !runs_chromium_on_linux(w.pid) { return }
+    let x = XWire.open(seat) catch { WireFault { .. } => return }
+    d.wake_page(mut x, w.id, w.pid)
+    x.close()
+}
+
+priv fn XWire.hold_page(mut x: XWire, window: u32) needs { Wires } fails { WireFault } { let w = x.window_at(window)?; let _ = x.keep_drawn(w)? }
+
+/// Whether nobody sees the window now, so that its page has stopped.
+priv fn XWire.hides(mut x: XWire, window: u32) -> bool needs { Wires } fails { WireFault } { !x.has_effects()? && is_buried(x.windows()?, window) }
+
+/// Whether a program shows pages with Chromium: a browser, or an app with Electron. Each of them brings this file along.
+pub fn runs_chromium_on_linux(pid: i32) -> bool needs { std.sys.Fs } {
+    let program = linux_program(pid)
+    if program.is_empty() { return false }
+    let folder: str = program[0..program.len() - last_name(program).len()].clone()
+    std.sys.Fs.exists("${folder}resources.pak") ?? false
+}
+
+/// Whether a program draws the desktop from pictures of all windows, as those with shadows and effects do. X names it by this selection.
+/// A Wayland desktop always does, and Sway does not take the selection.
+pub fn XWire.has_effects(mut x: XWire) -> bool needs { Wires } fails { WireFault } {
+    if !x.seat.land.is_empty() { return true }
+    let name = x.atom("_NET_WM_CM_S0")?
+    std.bytes.load_u32_le(x.ask(23, 0, x_word(name))?, 8) != 0
+}
+
+/// Whether this desktop shows the soft parts of an agent's cursor, its glow and its halo. Without such a program the X server mixes no
+/// colors, so the window of the cursor has the shape of the drop alone and nothing shines through. True when nobody can ask.
+pub fn draws_soft(seat: LinuxSeat) -> bool needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return true }
+    defer { x.close() }
+    x.has_effects() ?? true
+}
+
+/// Whether other windows cover all of a window. It looks at points in a grid, because a wrong answer only costs or saves a moment.
+/// `all` goes from the back to the front.
+pub fn is_buried(all: Vec<XWindow>, window: u32) -> bool {
+    let at = all.find_index({ w => w.id == window }) ?? return false
+    let w = all[at].clone()
+    let above = [o.clone() for o in all[at + 1..all.len()] if o.is_visible()]
+    for i in 0..12i64 {
+        for k in 0..12i64 {
+            let (px, py) = (w.x + w.width * (2 * i + 1) / 24, w.y + w.height * (2 * k + 1) / 24)
+            if !above.any({ o => px >= o.x && py >= o.y && px < o.x + o.width && py < o.y + o.height }) { return false }
+        }
+    }
+    true
+}

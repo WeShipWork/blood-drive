@@ -1,0 +1,167 @@
+namespace drive
+
+/// Checks the arguments of a call against the inputSchema of the tool, before the tool runs. A wrong name, kind or number
+/// is refused here, so that no tool reads one. `unread` holds the inputs of the contract that the code of the tool never
+/// names, with commas between them; contract/build.py finds them. Such an input is refused too, because an answer that
+/// ignores it would be a lie.
+pub fn vet(tool: str, schema: str, unread: str, a: Args) -> Option<Reply> {
+    let rules = Args { value: std.json.Value.parse(schema) ?? .Null }
+    if !a.value.is_null() {
+        let limit = TextLimit {}
+        let wrong = fault_in(rules, a.value, "", mut limit)
+        if !wrong.is_empty() {
+            let no = refuse(limit.code(tool, a), "$tool: $wrong.", "Correct the arguments and call again.")
+            return .Some(if limit.word.is_empty() { no } else { no.because(limit.word) })
+        }
+    }
+    for key in rules.texts("required") {
+        if !a.has(key) { return .Some(refuse("invalid_arguments", "$tool needs $key.", "Call again with $key.")) }
+    }
+    for key in unread.split(",") {
+        // `false` asks for nothing, unless the input is on by default.
+        if key.is_empty() || !a.has(key) || (!a.flag(key, true) && !rules.part("properties").part(key).text("description").contains("Default true")) { continue }
+        return .Some(refuse("input_unsupported", "Blood Drive cannot do $key in $tool.", "Call $tool without $key."))
+    }
+    .None
+}
+
+/// The first way in which `v` breaks the schema, or nothing. `at` names the place of `v` inside the arguments.
+/// It knows the words that the input schemas use: the kind, a fixed list, the limits of a number, of a text (how many characters,
+/// and its form) and of a list. A number may come as text, because some models send it so.
+pub fn fault(rules: Args, v: std.json.Value, at: str) -> str {
+    let limit = TextLimit {}
+    fault_in(rules, v, at, mut limit)
+}
+
+/// A text that is outside a limit of the contract: the input, as `target.display_id` or `path[1]`, and our word for the limit.
+pub struct TextLimit { pub at: str = "", pub word: str = "" }
+
+/// The code of the refusal. Cua Driver 0.90 has an exact code for a text outside its limit in these inputs, and an agent that
+/// is written for it branches on that code. This table is the only place that chooses the code: no tool gets such a text.
+pub fn TextLimit.code(l: TextLimit, tool: str, a: Args) -> str {
+    match l.at {
+        // For a read, the picture of a part is an argument like the others. For an action, Cua Driver has
+        // `CAPTURE_ID_INVALID_CODE` (cua-driver-core/src/capture_registry.rs).
+        "capture_id" => match tool { "get_window_state" | "get_desktop_state" | "parse_visual_regions" => "invalid_arguments", _ => "capture_id_invalid" }
+        "target.display_id" => "invalid_action_target"
+        // Cua Driver says that the form is wrong only when the call names the app with pid. Without one it looks the token up,
+        // finds no read that made it and answers as for a token of an old read (cua-driver-core/src/observations/refusal.rs).
+        "element_token" => if a.has("pid") { "invalid_element_token" } else { "stale_element_token" }
+        _ => if tool == "invoke_menu" && l.at.starts_with("path[") { "menu_path_unavailable" } else { "invalid_arguments" }
+    }
+}
+
+/// `fault`, which also tells in `limit` when the fault is a text outside its limit.
+priv fn fault_in(rules: Args, v: std.json.Value, at: str, mut limit: TextLimit) -> str {
+    let place = if at.is_empty() { "the list of arguments" } else { at }
+    let kinds: Vec<str> = if rules.texts("type").is_empty() { [rules.text("type")] } else { rules.texts("type") }
+    if rules.has("type") && !kinds.any({ k => is_kind(v, k) }) { return "$place must be ${std.text.join(kinds, " or ")}, not ${sort_of(v)}" }
+    if rules.has("enum") && !rules.texts("enum").contains(v.as_str() ?? "") { return "$place must be one of ${std.text.join(rules.texts("enum"), ", ")}" }
+    if number_in(v) is .Some(n) {
+        if rules.real("minimum") is .Some(low) { if n < low { return "$place must be ${rules.json("minimum")} or more, not ${number(n)}" } }
+        if rules.real("maximum") is .Some(high) { if n > high { return "$place must be ${rules.json("maximum")} or less, not ${number(n)}" } }
+    }
+    if v.as_str() is .Some(text) {
+        // The contract counts characters, as JSON Schema does, and not bytes.
+        let n = std.text.char_count(text).to_i64()
+        if rules.int("minLength") is .Some(low) { if n < low { limit = TextLimit { at: at.clone(), word: "text_too_short" }; return "$place must have $low ${characters(low)} or more, not $n" } }
+        if rules.int("maxLength") is .Some(high) { if n > high { limit = TextLimit { at: at.clone(), word: "text_too_long" }; return "$place must have $high ${characters(high)} or less, not $n" } }
+        if rules.has("pattern") && !has_form(text, rules.text("pattern")) { limit = TextLimit { at: at.clone(), word: "text_form" }; return "$place must have the form ${rules.text("pattern")}" }
+    }
+    match v {
+        .Object { keys, values } => {
+            let known = rules.part("properties")
+            let seen: Vec<str> = []
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if known.has(key) {
+                    let inner = if at.is_empty() { key.clone() } else { "$at.$key" }
+                    // One reader takes the first of two, and another one the last. An empty second list of secrets would hide the first.
+                    if seen.contains(key) { return "$inner stands there twice" }
+                    seen.push(key.clone())
+                    if values[i].is_null() { continue }
+                    let wrong = fault_in(known.part(key), values[i], inner, mut limit)
+                    if !wrong.is_empty() { return wrong }
+                } else if !rules.flag("additionalProperties", true) && !key.starts_with("_") {
+                    return "${said_name(key, names_of(known))} is not an input${if at.is_empty() { "" } else { " of $at" }}. The inputs are ${std.text.join(names_of(known), ", ")}"
+                }
+            }
+            if !at.is_empty() { for key in rules.texts("required") { if v.get_view(key).is_none() { return "$at needs $key" } } }
+        }
+        .List { items } => {
+            let n = items.len().to_i64()
+            if rules.int("minItems") is .Some(low) { if n < low { return "$place must hold $low or more, not $n" } }
+            if rules.int("maxItems") is .Some(high) { if n > high { return "$place must hold $high or less, not $n" } }
+            if rules.has("items") {
+                for i in 0..items.len() {
+                    let wrong = fault_in(rules.part("items"), items[i], "$at[$i]", mut limit)
+                    if !wrong.is_empty() { return wrong }
+                }
+            }
+        }
+        _ => ()
+    }
+    ""
+}
+
+priv fn characters(n: i64) -> str { if n == 1 { "character" } else { "characters" } }
+
+/// Whether a text has the form that the contract gives as a regular expression. A form that this program cannot read lets no text
+/// pass: the first call with that input then shows that the limit is not held, and no call gets through without it.
+priv fn has_form(text: str, form: str) -> bool {
+    let m = regex.Matcher.compile(form, regex.CompileOptions {}) catch { regex.Refused { .. } => return false }
+    regex.is_match(m, text)
+}
+
+/// What a wrong value is, for an answer. The value itself stays out: it can be a secret or a text that somebody typed, and programs
+/// keep the answers.
+priv fn sort_of(v: std.json.Value) -> str {
+    match v { .Str { .. } => "a text", .Number { .. } => "a number", .List { .. } => "a list", .Object { .. } => "an object", _ => if v.is_null() { "null" } else { "true or false" } }
+}
+
+priv fn is_kind(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => v.is_object()
+        "array" => v.is_array()
+        "string" => v.is_str()
+        "boolean" => truth_in(v).is_some()
+        "integer" => whole_in(v).is_some()
+        "number" => number_in(v).is_some()
+        "null" => v.is_null()
+        _ => true
+    }
+}
+
+priv fn names_of(known: Args) -> Vec<str> { match known.value { .Object { keys, .. } => [keys[i].clone() for i in 0..keys.len()], _ => ["none"] } }
+
+/// A name that an agent sent, for an answer. One that Blood Drive does not know stays out, because it can be a secret in the wrong
+/// place. The nearest of the names that fit there helps after a typing mistake.
+pub fn said_name(name: str, fitting: Vec<str>) -> str {
+    if is_tool(name) || is_input_name(name) { return name.clone() }
+    let near = nearest_name(name, fitting)
+    if near.is_empty() { "an unknown name" } else { "an unknown name (perhaps $near)" }
+}
+
+/// The name that needs the fewest letters changed, when that is no more than two in five. Nothing when none is so near.
+pub fn nearest_name(name: str, fitting: Vec<str>) -> str {
+    let (given, best, least) = (std.bytes.of_str(std.text.lower(name)), "", std.u64.MAX)
+    if given.len() > 64 { return "" }
+    for one in fitting {
+        let letters = std.bytes.of_str(one)
+        // The changes from the letters so far to each start of `one`.
+        let row: Vec<u64> = [j for j in 0..=letters.len()]
+        for i in 0..given.len() {
+            let corner = row[0]
+            row[0] = i + 1
+            for j in 0..letters.len() {
+                let same: u64 = if given[i] == letters[j] { 0 } else { 1 }
+                let next = std.num.min(std.num.min(row[j], row[j + 1]) + 1, corner + same)
+                corner = row[j + 1]
+                row[j + 1] = next
+            }
+        }
+        let far = row[letters.len()]
+        if far < least && far * 5 <= std.num.max(given.len(), letters.len()) * 2 { best = one.clone(); least = far }
+    }
+    best
+}

@@ -1,0 +1,306 @@
+namespace drive
+
+// How Windows uses an item of a menu bar. A classic menu (Win32, MFC, the older menus of WinForms) lies in Windows itself: its items are
+// there while it is closed, and the app gets the same message as after a click. A menu that the app draws goes through UI Automation. The
+// messages follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-windows/src/tools/invoke_menu.rs).
+
+/// How long an app that is busy may take before its menus count as frozen.
+const WIN_MENU_NS: u64 = 20_000_000_000
+
+/// A way through the menus, with the item at its end. For a classic menu, `menu` and `at` name the item, `number` is what the app hears,
+/// and `by_place` says that this app wants to hear the place. For the other kind `way.el` is the control, for the caller to let go, and
+/// `opened` are the menus that opened on the way.
+struct WinItem { way: MenuWay, menu: u64 = 0, at: u64 = 0, number: u32 = 0, by_place: bool = false, checked: bool = false, keys: str = "", opened: Vec<u64> = [] }
+
+/// Uses the item that `path` names, for one window.
+pub fn menu_on_windows(a: Args, d: Desk, c: Caller, w: Window, path: Vec<str>) -> Reply needs { World } {
+    if above_us(w) is .Some(no) { return no }
+    let front = a.text("delivery_mode") == "foreground"
+    let before = d.watch(a, c, w.pid)
+    // To find an item can open a menu, and an app can come to the front with it.
+    if !front { d.stay_behind(w.pid) }
+    let k = WinKit.open()
+    let done = try { pick_on_windows(d, c, k, w, path, front, a.text("session"))? }
+    k.close()
+    match done {
+        .Ok { value } => {
+            let out = value.clone()
+            if opens_dialog(path[path.len() - 1]) { out.patience = PANEL_WAIT }
+            d.report(before, out)
+        }
+        .Err { error } => error.reply.clone()
+    }
+}
+
+/// Finds the item in the menu of the window, whichever kind it has.
+priv fn WinKit.item(k: WinKit, w: Window, path: Vec<str>) -> WinItem needs { Panes, std.sys.Clock } {
+    let id = w.id.to_u64()
+    if !pane_answers(id, 1000) { return WinItem { way: busy_menus() } }
+    let menu = Win.menu(id)
+    if menu != 0 && Win.menu_len(menu) > 0 { return classic_item(id, menu, path) }
+    k.drawn_item(w, path)
+}
+
+priv fn pick_on_windows(d: Desk, c: Caller, k: WinKit, w: Window, path: Vec<str>, front: bool, session: str) -> Done needs { World } fails { Refused } {
+    let name = std.text.join(path, " > ")
+    let id = w.id.to_u64()
+    let found = k.item(w, path)
+    let until = std.sys.Clock.now() + WIN_MENU_NS
+    while found.way.frozen && !d.over(c) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(100)); found = k.item(w, path) }
+    defer { found.end() }
+    if found.way.refusal() is .Some(no) { fail Refused { reply: no } }
+    if !found.way.enabled { fail Refused { reply: refuse(if front { "menu_path_unavailable" } else { "background_unavailable" }, "Nothing was sent: $name is disabled${if front { ", also with the window in front" } else { "" }}.", "Do first what the app needs to enable it.") } }
+    let press = if found.way.el == 0 { 0u64 } else { let one = element_way(found.way.el, .Press); if one == 0 { element_way(found.way.el, .Toggle) } else { one } }
+    if found.way.el != 0 && press == 0 { fail Refused { reply: refuse("menu_path_unavailable", "Nothing was sent: $name offers no press.", "Use its shortcut with press_key, or open the menu with click.") } }
+    defer { com_drop(press) }
+    // Windows keeps the number that tells how a process ended as long as somebody holds the process.
+    let life = WinCore.process(ASK_PROCESS, 0, w.pid.to_u32())
+    defer { if life != 0 { let _ = WinCore.close(life) } }
+    let quits = is_quit(found.keys)
+    // A dialog of the app closes its menus, and a message would pass by it. So `menus` stays false, and the check before the action refuses.
+    let t = Aim { pid: w.pid, id: w.id, window: .Some(w.clone()), placed: false, caller: c.session.clone(), call: c.clone(), session: session.clone() }
+    let why: i32 = 0
+    let sent = d.quiet_turn(t, front, { =>
+        // Mail, as after a click: in a message that waits for an answer, an app cannot open some dialogs.
+        if press != 0 { why = WinCall.plain(slot(press, 3), press); why >= 0 || is_late(why) } else if found.by_place { Win.post(id, 0x126, found.at, found.menu) != 0 } else { Win.post(id, 0x111, found.number.to_u64() & 0xFFFF, 0) != 0 }
+    })?
+    // An app that dies in its own work breaks off the call.
+    let died = !sent.answer && comes_true(500_000_000, 20) { windows_born(w.pid) == 0 }
+    if !sent.answer && !died { fail Refused { reply: refuse("menu_path_unavailable", "$name refused the press.", "Read the window, and use the shortcut of the item with press_key.") } }
+    let done = Done { effect: .Unverifiable, route: if press != 0 { .Accessibility } else { .Events }, foreground: front, summary: "Used $name of the menu bar${if front { ", with window ${w.id} in front" } else { "" }}", hint: "Read the window to see what changed.", pid: w.pid, window: w.id, session: session.clone() }
+    if why < 0 { done.hint = "The app did not answer in time. It can show a dialog now. Read list_windows before you try again." }
+    let end = std.sys.Clock.now() + if quits { 2_000_000_000 } else { ANSWER_WAIT }
+    loop {
+        std.sys.Clock.sleep(std.time.millis(50))
+        // An item that quits the app proves itself with the end of the app, and so does an app that ends in order. Any other end is a crash.
+        if windows_born(w.pid) == 0 { if quits || ended_well(life) { done.evidence = "the app ended" } else { done.fell() }; break }
+        let here = match System.window(w.id) { .Some(now) => now.visible, .None => false }
+        if w.visible && !here && !quits { done.evidence = "window ${w.id} is not on the screen any more"; break }
+        if found.is_checked(id) is .Some(now) { if now != found.checked { done.evidence = if found.checked { "its check mark is gone" } else { "it has a check mark now" }; break } }
+        if std.sys.Clock.now() >= end { break }
+    }
+    // The end of an app also takes its windows away, a moment before the process is gone.
+    if done.evidence.starts_with("window") { std.sys.Clock.sleep(std.time.millis(50)); if windows_born(w.pid) == 0 { if ended_well(life) { done.evidence = "the app ended" } else { done.fell() } } }
+    if !done.evidence.is_empty() { done.effect = .Confirmed; done.hint = "" }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// Whether a process ended by itself and said that all is well. A crash and an end by force leave another number.
+priv fn ended_well(h: u64) -> bool needs { WinCore } {
+    let code: u32 = 1
+    h != 0 && WinCore.ended_with(h, mut code) != 0 && code == 0
+}
+
+/// An app that ended after an item that does not quit it.
+priv fn Done.fell(mut done: Done) {
+    done.evidence = ""
+    done.summary.push(", and then the app ended. It can have crashed")
+    done.hint = "Check whether the work was saved. Start the app again with launch_app."
+    done.pid = 0
+    done.window = 0
+}
+
+/// Closes the menus that opened on the way, the last one first, and lets everything go. A menu closes by itself after a press.
+priv fn WinItem.end(i: WinItem) needs { Panes } {
+    for n in 0..i.opened.len() {
+        let one = i.opened[i.opened.len() - 1 - n]
+        if element_fact(one, 30070, true).whole(0) == 1 {
+            let way = element_way(one, .Open)
+            if way != 0 { let _ = WinCall.plain(slot(way, 4), way); com_drop(way) }
+        }
+        com_drop(one)
+    }
+    com_drop(i.way.el)
+}
+
+/// Whether the item has a check mark now, or nothing when it does not say it.
+priv fn WinItem.is_checked(i: WinItem, w: u64) -> Option<bool> needs { Panes } {
+    if i.menu != 0 {
+        // Many apps set their marks only when the menu is about to open.
+        if !tell_menu(w, i.menu, 0) { return .None }
+        let state = Win.menu_state(i.menu, i.at.to_u32(), 0x400)
+        return if state == 0xFFFF_FFFF { .None } else { .Some(state & 8 != 0) }
+    }
+    if i.way.el == 0 { return .None }
+    if !element_flag(i.way.el, 30041, true) {
+        // Windows Forms tells a check mark only in the older way: STATE_SYSTEM_CHECKED.
+        return if element_flag(i.way.el, 30090, true) { .Some(element_fact(i.way.el, 30096, true).whole(0) & 0x10 != 0) } else { .None }
+    }
+    match element_fact(i.way.el, 30086, true).whole(-1) { 0 => .Some(false), 1 => .Some(true), _ => .None }
+}
+
+// The classic menu.
+
+/// Tells the app that a menu is about to open (WM_INITMENUPOPUP), so that it fills it and switches its items on and off. Nothing opens.
+/// False when the app did not answer.
+priv fn tell_menu(w: u64, menu: u64, place: u64) -> bool needs { Win } {
+    let answer: u64 = 0
+    Win.ask(w, 0x117, menu, place, 2, 2000, mut answer) != 0
+}
+
+/// The title of an item without the sign for its letter, and its shortcut. A menu writes them as `&Save\tCtrl+S`, and `&&` is one `&`.
+pub fn title_and_keys(raw: str) -> (str, str) {
+    let parts = raw.split("\t")
+    let title = parts[0].replace("&&", "\u{1}").replace("&", "").replace("\u{1}", "&")
+    (title.trim(), if parts.len() > 1 { parts[1].trim() } else { "" })
+}
+
+/// The titles of a menu, with their shortcuts. A line between two groups has none.
+priv fn classic_titles(menu: u64) -> Vec<(str, str)> needs { Win } {
+    let out: Vec<(str, str)> = []
+    for i in 0..std.num.min(std.num.max(Win.menu_len(menu), 0), 2000) {
+        let units: Vec<u16> = Vec.filled(512, 0u16)
+        let n = Win.menu_text(menu, i.to_u32(), mut units, 512, 0x400)
+        out.push(title_and_keys(narrow(units, n.to_i64())))
+    }
+    out
+}
+
+priv fn classic_item(w: u64, bar: u64, path: Vec<str>) -> WinItem needs { Win, WinCore } {
+    let answer: u64 = 0
+    // WM_INITMENU
+    if Win.ask(w, 0x116, bar, 0, 2, 2000, mut answer) == 0 { return WinItem { way: busy_menus() } }
+    let menu = bar
+    for step in 0..path.len() {
+        let items = classic_titles(menu)
+        let titles = [i.0.clone() for i in items]
+        let fit = places_of(titles, path[step])
+        if fit.len() != 1 { return WinItem { way: dead_end(path, step, titles, fit.len()) } }
+        let at = fit[0]
+        let state = Win.menu_state(menu, at.to_u32(), 0x400)
+        // MF_GRAYED and MF_DISABLED
+        let enabled = state & 3 == 0
+        let inside = Win.menu_below(menu, at.to_i32())
+        if step + 1 < path.len() {
+            if inside == 0 { return WinItem { way: dead_end(path, step + 1, [], 0) } }
+            if !enabled { return WinItem { way: shut_menu(path[step]) } }
+            if !tell_menu(w, inside, at) { return WinItem { way: busy_menus() } }
+            menu = inside
+            continue
+        }
+        if inside != 0 {
+            if !tell_menu(w, inside, at) { return WinItem { way: busy_menus() } }
+            return WinItem { way: only_menu(path, [i.0.clone() for i in classic_titles(inside)]) }
+        }
+        return WinItem { way: MenuWay { enabled }, menu, at, number: Win.menu_number(menu, at.to_i32()), by_place: hears_places(bar) || hears_places(menu), checked: state & 8 != 0, keys: items[at].1.clone() }
+    }
+    WinItem { way: dead_end(path, 0, [], 0) }
+}
+
+/// Whether an app hears the place of an item (WM_MENUCOMMAND) and not its number. The struct MENUINFO: its size, the question for the
+/// style, and the style.
+priv fn hears_places(menu: u64) -> bool needs { Win } {
+    let facts: Vec<u8> = Vec.filled(40, 0u8)
+    put_number(mut facts, 0, 40, 4)
+    put_number(mut facts, 4, 0x10, 4)
+    Win.menu_facts(menu, mut facts) != 0 && bytes_number(facts, 8, 4) & 0x0800_0000 != 0
+}
+
+// The menu that an app draws.
+
+/// The menu bar of a window, for the caller to let go, or 0. The bar of the system menu is none. `slow` says that the app did not answer.
+priv fn WinKit.menu_bar(k: WinKit, top: u64, mut slow: bool) -> u64 needs { Panes, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    let rest: Vec<(u64, u64)> = [(top, 0u64)]
+    // WPF calls its bar a menu, so that one counts when no other is there.
+    let (bar, second): (u64, u64) = (0, 0)
+    while !rest.is_empty() && bar == 0 {
+        let (el, deep) = rest[0]
+        rest.drop_front(1)
+        let kind = win_kind(element_fact(el, 30003, false).whole(0))
+        if kind == "MenuBar" && element_text(el, 30011, false) != "SystemMenuBar" { bar = el; continue }
+        if kind == "Menu" && second == 0 { second = el; continue }
+        if deep < 8 && std.sys.Clock.now() < until && (match kind { "Document" | "List" | "Tree" | "DataGrid" | "Table" | "TitleBar" | "MenuBar" | "Menu" => false, _ => true }) {
+            match k.below(el) { .Some(some) => for one in some { rest.push((one, deep + 1)) }, .None => { if element_lives(el) { slow = false } else { slow = true } } }
+        }
+        com_drop(el)
+    }
+    for (el, _) in rest { com_drop(el) }
+    if bar == 0 { return second }
+    com_drop(second)
+    bar
+}
+
+/// The items of a menu, each for the caller to let go. Some kits put a list or a window around them.
+priv fn WinKit.items_of_menu(k: WinKit, menu: u64, deep: u64) -> Vec<u64> needs { Panes } {
+    let out: Vec<u64> = []
+    for one in k.below(menu) ?? [] {
+        match win_kind(element_fact(one, 30003, false).whole(0)) {
+            "MenuItem" | "CheckBox" | "RadioButton" => { out.push(one); continue }
+            "Menu" | "List" | "Pane" | "Group" | "Window" | "Custom" => if deep < 4 { for more in k.items_of_menu(one, deep + 1) { out.push(more) } }
+            _ => ()
+        }
+        com_drop(one)
+    }
+    out
+}
+
+/// The items below an item, without opening it when the app allows that. Some kits make them only while the menu is open. Then it opens,
+/// and `opened` remembers it. The open menu can be a window of its own.
+priv fn WinKit.items_below(k: WinKit, w: Window, item: u64, mut opened: Vec<u64>) -> Vec<u64> needs { Panes, std.sys.Clock } {
+    let out = k.items_of_menu(item, 0)
+    if !out.is_empty() || element_fact(item, 30070, true).whole(3) == 3 { return out }
+    let way = element_way(item, .Open)
+    if way == 0 { return out }
+    defer { com_drop(way) }
+    let before = top_windows()
+    if WinCall.plain(slot(way, 3), way) < 0 { return out }
+    com_keep(item)
+    opened.push(item)
+    // The menu of the step before can still close. An app does not open one in that moment, or it takes the same window for both.
+    let began = std.sys.Clock.now()
+    let again = false
+    let _ = comes_true(1_500_000_000, 40) {
+        let late = std.sys.Clock.now() > began + 400_000_000
+        if late && !again { again = true; if element_fact(item, 30070, true).whole(1) == 0 { let _ = WinCall.plain(slot(way, 3), way) } }
+        out = k.items_of_menu(item, 0)
+        if out.is_empty() { for one in top_windows() { if out.is_empty() && one != w.id.to_u64() && (late || !before.contains(one)) && Win.seen(one) != 0 && pane_app(one) == w.pid {
+            let top = k.of_window(one)
+            if top != 0 { out = k.items_of_menu(top, 0); com_drop(top) }
+        } } }
+        !out.is_empty()
+    }
+    out
+}
+
+/// The title of an item that an app draws.
+priv fn drawn_title(item: u64) -> str needs { WinCore, WinCom, WinCall } { let (title, _) = title_and_keys(element_text(item, 30005, false)); title }
+
+priv fn WinKit.drawn_item(k: WinKit, w: Window, path: Vec<str>) -> WinItem needs { Panes, std.sys.Clock } {
+    let none = MenuWay { fault: "The window shows no menu bar.", hint: "Open its menu with click on the menu button, or use a keyboard shortcut with press_key." }
+    let top = k.of_window(w.id.to_u64())
+    if top == 0 { return WinItem { way: none } }
+    let slow = false
+    let bar = k.menu_bar(top, mut slow)
+    if bar == 0 { return WinItem { way: if slow { busy_menus() } else { none } } }
+    let opened: Vec<u64> = []
+    let items = k.items_of_menu(bar, 0)
+    com_drop(bar)
+    let out = WinItem { way: dead_end(path, 0, [], 0) }
+    for step in 0..path.len() {
+        let titles = [drawn_title(i) for i in items]
+        let fit = places_of(titles, path[step])
+        if fit.len() != 1 { out = WinItem { way: dead_end(path, step, titles, fit.len()) }; break }
+        let at = items[fit[0]]
+        let enabled = element_fact(at, 30010, true).whole(1) != 0
+        let last = step + 1 == path.len()
+        if !last && !enabled { out = WinItem { way: shut_menu(path[step]) }; break }
+        // An item without a menu says that it is a leaf, or says nothing about opening.
+        let is_menu = element_flag(at, 30028, true) && element_fact(at, 30070, true).whole(3) != 3
+        if last && !is_menu {
+            let keys = element_text(at, 30006, false)
+            com_keep(at)
+            out = WinItem { way: MenuWay { el: at, enabled }, keys }
+            out.checked = out.is_checked(0) ?? false
+            break
+        }
+        let inside = if is_menu { k.items_below(w, at, mut opened) } else { [] }
+        for one in items { com_drop(one) }
+        items = move inside
+        if last { out = WinItem { way: only_menu(path, [drawn_title(i) for i in items]) }; break }
+    }
+    for one in items { com_drop(one) }
+    out.opened = move opened
+    out
+}

@@ -1,0 +1,54 @@
+namespace drive
+
+shareable extern service OneApp {
+    fn signal(pid: i32, which: i32) -> i32 = "kill"
+}
+
+/// Ends a process without asking it.
+pub fn end_by_force(pid: i32) needs { OneApp, WinCore } { if std.os.target() is .Windows { let _ = windows_end(pid) } else { let _ = OneApp.signal(pid, std.sys.SIGKILL) } }
+
+/// The app holds a lock on this file for as long as its process lives, and the file holds the number of the process.
+/// The socket cannot tell whether the app runs: the queue of an app that hangs is full after some tries, and macOS then refuses a
+/// connection in the same way as when no app is there.
+pub fn app_lock_path() -> str needs { std.sys.Env, std.os.Libc } { std.path.join(socket_folder(), "app.lock") }
+
+/// Makes this process the one app. False when another one lives. The lock ends with the process and not before.
+pub fn hold_app_lock(path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { std.sys.IoError { .. } => return false }
+    for _ in 0..25u64 {
+        if locks(fd, .ExclusiveNonBlocking) {
+            // Into this very file: Fs.write puts another file in its place, and that one has no lock.
+            std.sys.Fs.truncate(fd, 0) ?? ()
+            std.sys.Fs.write_all(fd, std.bytes.of_str("${std.sys.Process.pid()}")) ?? ()
+            let _ = std.os.into_raw(move fd)
+            return true
+        }
+        // `app_process` holds the lock for a moment when it looks.
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    false
+}
+
+/// The process of the app that runs, also when it hangs. Nothing when no app runs, and 0 when the file does not say which one.
+pub fn app_process(path: str) -> Option<i32> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) catch { std.sys.IoError { .. } => return .None }
+    let free = locks(fd, .SharedNonBlocking)
+    std.sys.Fs.close_quiet(move fd)
+    if free { return .None }
+    let pid = std.num.parse_u64((std.sys.Fs.read_text(path) ?? "").trim()) ?? 0
+    // Linux counts its processes up to 4,194,304 and Windows gives larger numbers still, so the limit is what the number type holds.
+    .Some(if pid > 1 && pid <= APP_PID_MOST { pid.to_i32() } else { 0 })
+}
+
+/// The largest number of a process that fits into the type that the systems use for it.
+const APP_PID_MOST: u64 = 2_147_483_647
+
+priv fn locks(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.lock(fd, how) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Whether an installer changed or removed the app of this program after the program started. The old app then lies in a folder
+/// `.blood-drive.…`, or nowhere, because the system gives the place where the file is now. An app must not start from there.
+pub fn is_replaced(program: str) -> bool needs { std.sys.Fs } { program.contains("/.blood-drive.") || program.contains("\\.blood-drive.") || !(std.sys.Fs.exists(program) ?? false) }

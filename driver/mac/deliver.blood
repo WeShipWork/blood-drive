@@ -1,0 +1,250 @@
+namespace drive
+
+// The one way for input to leave Blood Drive. Each click, key, drag and accessibility action runs inside `Desk.deliver`:
+// it lets one action run at a time, keeps input away from the password and permission prompts of macOS, and for the
+// foreground it puts the window in front and gives the person everything back.
+
+/// The person's window that an action put behind another one, where a menu is still open. Both can belong to one app. The next
+/// action that closes the menu gives the front back, or the end of the session that opened it.
+pub struct Owed { pub before: Before, pub pid: i32, pub menus: Vec<u32>, pub session: str, pub since: u64 = 0 }
+
+/// Whether the debt still counts. When its menu closed by itself or the person changed the front, the person decides what is
+/// in front. A menu that the person opens later is another one.
+pub fn Owed.is_due(o: Owed, front: i32, open: Vec<u32>) -> bool { front == o.pid && open.any({ id => o.menus.contains(id) }) }
+
+/// Runs one input action on a target. `spot` is true when the action goes to the point `t.at` and not to a control.
+pub fn Desk.deliver<R>(d: Desk, t: Aim, way: Way, spot: bool, f: () -> R from { f }) -> Sent<R> needs { Ground } fails { Refused } {
+    // A window that comes forward for another agent has the front until it stands there. Only actions behind go on meanwhile.
+    if way != .Behind { if !d.take_front(t.call) { fail Refused { reply: no_longer_wanted() } } }
+    defer { if way != .Behind { d.with { mut st => st.leave_place(THE_FRONT) } } }
+    let place = d.locks.with { l => l.hands.enter() }
+    defer { d.locks.with { l => l.hands.leave(place) } }
+    // Everything here can change while an action waits for its turn, so each check runs after the wait.
+    if d.over(t.call) { fail Refused { reply: no_longer_wanted() } }
+    if t.unreachable() is .Some(no) { fail Refused { reply: no } }
+    if prompt_refusal(t.pid, if way != .Behind && spot { .Some(t.at) } else { .None }) is .Some(no) { fail Refused { reply: no } }
+    if t.keys && way != .Behind { if any_prompt() is .Some(no) { fail Refused { reply: no } } }
+    if spot { if t.window is .Some(w) { point_check(w, way)? } }
+    let clicks = spot && way != .Behind
+    if clicks { button_check()? }
+    let turn = d.begin_turn(t)
+    defer { d.end_turn(turn) }
+    // A button that a session keeps down comes up first, where this action would be wrong with it.
+    d.let_held_go(t, way, spot)
+    let owed = d.debt()
+    d.with { mut st => st.led = .None }
+    defer { d.with { mut st => st.visit = .None; st.led = .None } }
+    if way != .InFront {
+        if way == .Pointer {
+            let hands = match Fronting.find() { .Some(h) => h, .None => fail Refused { reply: blind_refusal() } }
+            if hands.stranger_at(t.at) is .Some(w) { fail Refused { reply: stranger_refusal(t.at, w) } }
+        }
+        // A click with the person's pointer brings the app under it to the front, as a click of the person does.
+        if way == .PointerAnywhere && spot {
+            if Fronting.find() is .Some(h) { if window(h.window_at(t.at)) is .Some(w) { d.let_front(w.pid) } }
+        }
+        t.spend(d)?
+        // A click of the person on another app closes the menu too, and then the person decides what is in front.
+        if way == .Behind { if owed is .Some(o) { if o.pid == t.pid { d.begin_visit(o.pid, false); owed = d.debt_in_visit() } } }
+        // An app can answer input by coming to the front, also a moment later.
+        let began = std.sys.Clock.now()
+        let answer = if way == .Behind && t.pid > 0 && front_pid() != t.pid { d.behind(t.pid) { f() } } else { f() }
+        if clicks { d.use_up_hands(began, true) }
+        let .Some(o) = owed else { return Sent { answer } }
+        if o.pid != t.pid && !t.desktop { return Sent { answer } }
+        if menu_stays(o.pid, 500_000_000) { d.owe(o.before, o.pid, o.session); return Sent { answer, kept_front: true } }
+        if d.has_left() { d.with { mut st => st.owed = .None }; return Sent { answer, left: true } }
+        let paid = d.pay(turn, o.before)
+        return Sent { answer, left: paid == .Left, lost_front: paid == .Lost }
+    }
+    let w = t.here()?
+    let hands = match Fronting.find() { .Some(h) => h, .None => fail Refused { reply: blind_refusal() } }
+    let calls = match Calls.find() { .Some(c) => c, .None => fail Refused { reply: refuse("route_unavailable", "This macOS has no way to bring one window to the front.", "Use the background, without delivery_mode.") } }
+    // The visit begins before the look at the front, so no click of the person falls between the two.
+    d.begin_visit(w.pid, t.switches || opens_others(program_of(w.pid), spot))
+    owed = d.debt_in_visit()
+    let now = what_is_in_front()
+    // To bring a window to the front closes an open menu of the same app.
+    let menu = owed.is_some() && now.pid == w.pid
+    let before = match owed { .Some(o) => o.before, .None => now }
+    d.come_forward(t, w, hands, calls, turn, menu || now.shows(w), spot) catch { Refused { reply } => {
+        // Nothing was sent, so a menu that was open is open still, and nothing moved the pointer.
+        if !menu && !d.has_left() { let _ = d.pay(turn, before) }
+        fail Refused { reply }
+    } }
+    let old = open_menus(w.pid)
+    let began = std.sys.Clock.now()
+    let answer = f()
+    settle(w.pid)
+    // Look at the click of the action while the pointer is still where it came.
+    let _ = d.has_left()
+    d.give_pointer_back()
+    // The person can also leave while the menu gets its time to close, and while the front goes back. So the visit lasts until then.
+    // A menu that was there before the action can fade still, because the person closed it with a click on another app.
+    let fades = open_menus(w.pid).all({ id => old.contains(id) })
+    let stays = menu_stays(w.pid, if menu || fades { 500_000_000 } else { 0 })
+    if d.has_left() {
+        d.with { mut st => st.owed = .None }
+        return Sent { answer, left: true }
+    }
+    // The person gets the front when the menu closes.
+    let paid: Paid = if stays || before.shows(w) { .Back } else { d.pay(turn, before) }
+    if paid == .Left { return Sent { answer, left: true } }
+    if spot { d.use_up_hands(began, false) }
+    if stays && !before.shows(w) { d.owe(before, w.pid, t.session) }
+    Sent { answer, kept_front: stays, lost_front: paid == .Lost }
+}
+
+/// The queue for the front: one window at a time comes forward.
+pub const THE_FRONT: str = "front"
+
+/// Waits for the turn at the front. False when the agent cancelled its call before.
+priv fn Desk.take_front(d: Desk, c: Caller) -> bool needs { std.sys.Clock } {
+    while !d.over(c) {
+        if d.with({ mut st => st.take_place(THE_FRONT) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Puts the window of an action in front and checks everything that can change meanwhile. After this, the input goes out.
+priv fn Desk.come_forward(d: Desk, t: Aim, w: Window, hands: Fronting, calls: Calls, turn: u64, there: bool, spot: bool) needs { Ground } fails { Refused } {
+    if !there {
+        d.let_front(w.pid)
+        d.put_front(turn, w.pid)
+        // Some apps need a second request, but it must not take a person back who went on to another app.
+        if !hands.bring(calls, w) && (d.has_left() || !hands.bring(calls, w)) {
+            if d.has_left() { fail Refused { reply: left_refusal() } }
+            fail Refused { reply: refuse("foreground_unavailable", "Window ${w.id} of ${w.app} did not come to the front, so nothing was sent.", "Call list_windows to see whether the window is still there. A dialog of the app can hold it back.") }
+        }
+    }
+    if spot {
+        // The app is in front some milliseconds before its window lies on top.
+        let on = hands.window_at(t.at)
+        let until = std.sys.Clock.now() + 300_000_000
+        while !w.is_or_holds(on) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)); on = hands.window_at(t.at) }
+        if !w.is_or_holds(on) {
+            if d.has_left() { fail Refused { reply: left_refusal() } }
+            let who = match window(on) { .Some(o) => "window $on of ${o.app}", .None => "another window" }
+            fail Refused { reply: refuse("target_occluded", "At that point $who lies over window ${w.id}, also with the window in front. Nothing was sent.", "Act on window $on, or move it away.") }
+        }
+    }
+    t.spend(d)?
+    if d.has_left() { fail Refused { reply: left_refusal() } }
+    if spot { button_check()? }
+}
+
+/// Whether a window is this one, or the sheet with the keyboard that belongs to it.
+priv fn Window.is_or_holds(w: Window, id: u32) -> bool needs { Mac, Front, Hand } { id == w.id || what_is_in_front().is_or_holds(w, id) }
+
+/// Refuses while the person holds a button of the mouse down. A click of an agent would end that drag at another place. A
+/// click of the action before this one is up some milliseconds after its event.
+priv fn button_check() needs { Drags, std.sys.Clock } fails { Refused } {
+    for wait in [10i64, 10, 0] {
+        if ![0u32, 1, 2].any({ button => Drags.is_down(1, button) != 0 }) { return }
+        std.sys.Clock.sleep(std.time.millis(wait))
+    }
+    fail Refused { reply: refuse("user_busy", "The person holds a button of the mouse down just now. Nothing was sent.", "Try again in a moment.").because("pointer_in_use") }
+}
+
+pub fn blind_refusal() -> Reply { refuse("route_unavailable", "This macOS does not tell Blood Drive what is in front.", "Use the background, without delivery_mode.") }
+
+/// Refuses a point when its window moved after the agent aimed, or when it shows nowhere.
+priv fn point_check(w: Window, way: Way) needs { Mac } fails { Refused } {
+    let now = window(w.id) ?? return
+    if now.frame != w.frame { fail Refused { reply: refuse("px_frame_mismatch", "Window ${w.id} moved or changed its size just now. Nothing was sent.", "Read the window again, and take x and y from the new picture.") } }
+    if way == .Behind && is_put_away(now) { fail Refused { reply: refuse("window_minimized", "Window ${w.id} of ${w.app} is minimized or its app is hidden, so a click by position reaches nothing. Nothing was sent.", "Use an element_token from get_window_state, or show the window first.").because("minimized_or_hidden_window") } }
+}
+
+/// Whether a menu of an app is still open after this time.
+priv fn menu_stays(pid: i32, wait: u64) -> bool needs { Mac, std.sys.Clock } {
+    let until = std.sys.Clock.now() + wait
+    while !open_menus(pid).is_empty() {
+        if std.sys.Clock.now() >= until { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// Keeps in mind whose window must come back when the menus close that this app shows now.
+priv fn Desk.owe(d: Desk, before: Before, pid: i32, session: str) needs { Mac, std.sys.Clock } {
+    let menus = open_menus(pid)
+    let since = std.sys.Clock.now()
+    d.with { mut st => st.owed = .Some(Owed { before, pid, menus: menus.clone(), session: session.clone(), since }) }
+}
+
+/// The earlier app of the person that must come back, as long as the menu is open that keeps it away.
+priv fn Desk.debt(d: Desk) -> Option<Owed> needs { Mac, Front } {
+    let .Some(o) = d.with({ mut st => st.owed.clone() }) else { return .None }
+    if o.is_due(front_pid(), open_menus(o.pid)) { return .Some(o) }
+    d.with { mut st => st.owed = .None }
+    .None
+}
+
+/// The same for the visit that just began. The person could choose another app since the menu opened, and macOS can still be busy
+/// with that click. So the visit counts each click since then.
+priv fn Desk.debt_in_visit(d: Desk) -> Option<Owed> needs { Mac, Front } {
+    let o = d.debt() ?? return .None
+    d.with { mut st => st.count_since(o.since) }
+    .Some(o)
+}
+
+/// Gives the person's window back that waits for a menu, because nobody comes any more to close that menu. macOS closes it when
+/// another window comes to the front. Call it inside `act`.
+pub fn Desk.settle_debt(d: Desk) needs { Ground } {
+    let o = d.debt() ?? return
+    let turn = d.begin_turn(Aim { pid: o.pid, caller: o.session.clone() })
+    let _ = d.pay(turn, o.before)
+    d.end_turn(turn)
+}
+
+/// The same at the end of the session that opened the menu.
+pub fn Desk.settle_debt_of(d: Desk, session: str) needs { Ground } {
+    let owes = d.with { mut st => match st.owed { .Some(o) => o.session == session, .None => false } }
+    if owes { d.act() { d.settle_debt() } }
+}
+
+/// What comes back to the front when an action gives up: what the person has there now, or what an open menu keeps away.
+pub fn Desk.before(d: Desk) -> Before needs { Mac, Front } { match d.debt() { .Some(o) => o.before, .None => what_is_in_front() } }
+
+/// What came of giving the front back: the person has the earlier window, or macOS did not do it, or the person chose another app
+/// meanwhile and has that one.
+@derive(Copy, Eq)
+pub enum Paid { Back, Lost, Left }
+
+/// Gives the front window back to the person. A click of the person can fall between the last look at their hands and the moment
+/// in which macOS changes the front, and the earlier window then covers the app that they just chose. So the visit goes on
+/// meanwhile, and that app comes to the front again.
+pub fn Desk.pay(d: Desk, turn: u64, before: Before) -> Paid needs { Ground } {
+    d.with { mut st => st.owed = .None }
+    let own = d.with({ mut st => st.visit }).is_none()
+    if own { d.begin_visit(front_pid(), false) }
+    defer { if own { d.with { mut st => st.visit = .None } } }
+    d.put_front(turn, before.pid)
+    let hands = Fronting.find() ?? return .Lost
+    let calls = Calls.find() ?? return .Lost
+    let back = hands.give_back(calls, before)
+    let chosen = d.chosen_app()
+    if chosen == 0 || chosen == before.pid { return if back { .Back } else { .Lost } }
+    if front_pid() != chosen {
+        d.put_front(turn, chosen)
+        if !hands.give_back(calls, front_window_of(chosen)) { return .Lost }
+    }
+    .Left
+}
+
+/// Waits until the app has worked off the events. It answers a question only after the events that came before.
+priv fn settle(pid: i32) needs { Mac, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(75))
+    let app = Mac.ax_app(pid)
+    let _ = Mac.ax_timeout(app, 1.0)
+    let _ = attribute_text(app, "AXRole")
+    Mac.release(app)
+}
+
+/// The window under a point when it belongs to an app that is not in front. There the person's pointer would do the work
+/// of the background. The desktop, the Dock and the menu bar are nobody's window.
+pub fn Fronting.stranger_at(f: Fronting, at: Point) -> Option<Window> needs { Mac, Front, Sky, Hand } {
+    let w = window(f.window_at(at)) ?? return .None
+    if w.layer == 0 && w.pid != front_pid() && w.pid != Mac.pid() { .Some(w) } else { .None }
+}

@@ -1,0 +1,144 @@
+namespace drive
+
+/// A new CFString. The caller releases it.
+pub fn cf(s: str) -> u64 needs { Mac } { Mac.string(0, std.bytes.of_str(s), s.len().to_i64(), UTF8, 0) }
+
+/// A new CFArray that keeps each value. The caller releases it.
+pub fn cf_list(values: Vec<u64>) -> u64 needs { Mac } { Mac.array(0, values, values.len().to_i64(), Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"kCFTypeArrayCallBacks")) }
+
+/// The text of a string value, or nothing for any other kind of value.
+pub fn text_of(v: u64) -> str needs { Mac } {
+    if v == 0 || Mac.kind(v) != Mac.string_kind() { return "" }
+    let room = Mac.length(v) * 3 + 1
+    let raw: Vec<u8> = std.Vec.filled(room.to_u64(), 0u8)
+    if Mac.text(v, mut raw, room, UTF8) == 0 {
+        // An app that shortens a text can cut an emoji in two. macOS then gives no text at all, so a mark stands for the half.
+        let units: Vec<u16> = std.Vec.filled(Mac.length(v).to_u64(), 0u16)
+        Mac.units(v, 0, Mac.length(v), mut units)
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    let n: u64 = 0
+    while n < raw.len() && raw[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(raw[0..n])
+}
+
+pub fn number_of(v: u64) -> i64 needs { Mac } {
+    let out: i64 = 0
+    if v != 0 && Mac.kind(v) == Mac.number_kind() { let _ = Mac.number(v, 4, mut out) }
+    out
+}
+
+/// Any simple value as text: a string, a number, or `true` and `false`.
+pub fn plain(v: u64) -> str needs { Mac } {
+    if v == 0 { return "" }
+    let kind = Mac.kind(v)
+    if kind == Mac.string_kind() { return text_of(v) }
+    if kind == Mac.bool_kind() { return if Mac.truth(v) != 0 { "true" } else { "false" } }
+    if kind == Mac.number_kind() {
+        let f: f64 = 0.0
+        let _ = Mac.real(v, 13, mut f)
+        return if f == f.to_i64().to_f64() { "${f.to_i64()}" } else { "$f" }
+    }
+    ""
+}
+
+/// The bytes of a CFData.
+pub fn bytes_of(data: u64) -> std.bytes.Bytes needs { Mac } {
+    let n = Mac.data_len(data).to_u64()
+    let raw: Vec<u8> = std.Vec.filled(n, 0u8)
+    if n > 0 { let _ = Mac.copy_out(mut raw, Mac.data_at(data), n) }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(raw)
+    out
+}
+
+/// An answer that macOS gives later, on another thread, to a completion block of up to two arguments.
+///
+/// The `objc` package makes blocks only on one thread, so this lays out a global block by hand:
+/// isa, flags, invoke, descriptor, then our own two words, the kept value and a semaphore.
+@derive(Copy, Eq)
+pub struct Answer { pub block: u64, ready: u64 }
+
+/// In the place of the value: the wait is over, and nobody takes what comes now.
+const ANSWER_LATE: u64 = 1
+
+@c_fn("drive_answer")
+fn answered(block: u64, value: u64, _error: u64) needs { Mac } {
+    // The linker of Windows wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .MacOs {
+        let ready: u64 = 0
+        let _ = Mac.load(mut ready, block + 40, 8)
+        // Nobody takes an answer that comes after its time, so it is not kept.
+        let slot: u64 = 0
+        let _ = Mac.load(mut slot, block + 32, 8)
+        if value != 0 && slot != ANSWER_LATE { let _ = Mac.store(block + 32, [Mac.retain(value)], 8) }
+        let _ = Mac.signal(ready)
+    }
+}
+
+pub fn Answer.new() -> Answer needs { Mac } {
+    let ready = Mac.semaphore(0)
+    Answer { block: plain_block(Mac.answer_fn().raw(), ready), ready }
+}
+
+/// A block of six words that runs `code`. Its fifth word is 0 and the sixth is `last`; both are for the code.
+pub fn plain_block(code: u64, last: u64) -> u64 needs { Mac } {
+    let shape = Mac.cell(1, 16)
+    let _ = Mac.store(shape, [0, 48], 16)
+    let block = Mac.cell(1, 48)
+    let isa = Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"_NSConcreteGlobalBlock")
+    let _ = Mac.store(block, [isa, 0x10000000, code, shape, 0, last], 48)
+    block
+}
+
+/// Waits for the value, which the caller releases; 0 means none came. The block (64 bytes) stays allocated:
+/// macOS still uses it for a moment after it has given the answer, and freeing it here crashed the app. It can take the next answer.
+pub fn Answer.take(a: Answer, seconds: i64) -> u64 needs { Mac } {
+    if Mac.wait(a.ready, Mac.after(0, seconds * 1_000_000_000)) != 0 { return 0 }
+    let value: u64 = 0
+    let _ = Mac.load(mut value, a.block + 32, 8)
+    let _ = Mac.store(a.block + 32, [0], 8)
+    value
+}
+
+/// The same for one answer that must be there at a moment of `dispatch_time`, so that several waits share one limit. After that
+/// moment the block takes no answer any more: what macOS brings late is not kept, and nobody has to release it.
+pub fn Answer.take_until(a: Answer, until: u64) -> u64 needs { Mac } {
+    if Mac.wait(a.ready, until) != 0 { let _ = Mac.store(a.block + 32, [ANSWER_LATE], 8); return 0 }
+    let value: u64 = 0
+    let _ = Mac.load(mut value, a.block + 32, 8)
+    let _ = Mac.store(a.block + 32, [0], 8)
+    value
+}
+
+/// The same for a call whose only value is an error: whether macOS answered in time, and the error or 0. The caller releases it.
+pub fn Answer.outcome(a: Answer, seconds: i64) -> (bool, u64) needs { Mac } {
+    if Mac.wait(a.ready, Mac.after(0, seconds * 1_000_000_000)) != 0 { return (false, 0) }
+    let value: u64 = 0
+    let _ = Mac.load(mut value, a.block + 32, 8)
+    (true, value)
+}
+
+/// The path of the program behind a process, or nothing.
+pub fn program_of(pid: i32) -> str needs { Mac } {
+    let raw: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let n = Mac.path_of(pid, mut raw, 4096)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(raw[0..n.to_u64()]) }
+}
+
+/// The app bundle that holds this program, or nothing when it runs outside of one.
+pub fn own_bundle() -> str needs { Mac } {
+    let me = program_of(Mac.pid())
+    let at = me.find(".app/Contents/MacOS/") ?? 0
+    if at == 0 { "" } else { me[0..at + 4].clone() }
+}
+
+/// Starts this program once more with one of the hidden commands of `main`, and returns what it printed, up to `room` bytes.
+/// macOS asks for the same app, because the app starts it. Nothing when the program did not start or took too long.
+pub fn run_self(args: Vec<str>, seconds: u64, room: u64) -> Option<std.sys.BytesOutput> needs { Mac, std.sys.Process } {
+    let work = std.sys.command(program_of(Mac.pid()))
+    work.args = args.clone()
+    work.timeout_ns = seconds * 1_000_000_000
+    let got = std.sys.run_bytes(work, room) catch { std.sys.IoError { .. } => return .None }
+    if got.spawn.is_some() || got.truncated { .None } else { .Some(got) }
+}

@@ -1,0 +1,229 @@
+/// Static Linux binary builder (`build.py`) and driver unit-test runner (`unit.py`).
+namespace linux_harness
+
+const UNIT_LINUX_LAYER: str = "System.OnLinux(LinuxSeat { display: \"\", authority: \"\", bus: \"\", a11y: \"\", data: [], path: [] }, Shared.new_mutex<LinuxHeld>(LinuxHeld {}))"
+
+/// Maps a release artifact name to `(folder, entry)` matching `build.py`.
+pub fn build_entry_for(name: str) -> Option<(str, str)> {
+    match name {
+        "linux-proof" => .Some(("driver", "drive.linux.main"))
+        "blood-drive" => .Some(("driver", "drive.main"))
+        "blood-drive-vision" => .Some(("vision", "vision.main"))
+        _ => .None
+    }
+}
+
+/// Builds a static musl Linux binary for `cpu` (`aarch64` / `x86_64`) into `~/drive/out/<name>-<cpu>`.
+pub fn build_static_binary(cpu: str, name: str) -> str needs { HarnessSys, std.sys.Env } fails { HarnessFault } {
+    let .Some((folder, entry)) = build_entry_for(name) else {
+        fail HarnessFault { code: "unknown_target", message: "unknown build target: $name" }
+    }
+    let home = lh_drive_home()
+    let out_dir = std.path.join(home, "out")
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "mkdir_failed", message: "could not create $out_dir" },
+    }
+    let target = std.path.join(out_dir, "$name-$cpu")
+    let cwd = std.path.join(home, folder)
+
+    let fetch = std.sys.command("blood")
+    fetch.args = ["pkg", "fetch"]
+    fetch.cwd = cwd.clone()
+    let _ = std.sys.Process.run(fetch) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 },
+        std.sys.Nonzero { output, .. } => output,
+    }
+
+    let env = lh_env_map()
+    env.insert("BLOOD_CPU", "generic")
+    let cmd = std.sys.command("blood")
+    cmd.args = ["build", entry, "--target", "$cpu-unknown-linux-musl", "-o", target.clone()]
+    cmd.cwd = cwd
+    cmd.env = .Some(lh_env_vec(env))
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail HarnessFault { code: "build_failed", message: "failed to run blood build" },
+        std.sys.Nonzero { output, .. } => fail HarnessFault { code: "build_failed", message: "${output.stdout}${output.stderr}" },
+    }
+    target
+}
+
+/// CLI entrypoint for `linux-harness build NAME CPU [CPU...]`.
+pub fn run_build(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
+    if args.len() < 2u64 {
+        lh_eprintln("usage: linux-harness build <blood-drive|blood-drive-vision|linux-proof> CPU [CPU...]")
+        return 2u8
+    }
+    let name = args[0].clone()
+    for i in 1..args.len() {
+        let cpu = args[i].clone()
+        let file = build_static_binary(cpu, name) catch {
+            HarnessFault { message, .. } => {
+                lh_eprintln(message)
+                return 1u8
+            }
+        }
+        let size = match try std.sys.Fs.stat(file) {
+            .Ok(st) => st.len
+            .Err(_) => 0u64
+        }
+        let base_parts = file.split("/")
+        let fname = if base_parts.is_empty() { file.clone() } else { base_parts[base_parts.len() - 1u64].clone() }
+        let made = "$fname: $size bytes."
+        let probe = std.sys.command(file)
+        probe.args = if name != "linux-proof" { ["version"] } else { ["windows"] }
+        probe.env = .Some([])
+        let res = std.sys.Process.run(probe) catch {
+            std.sys.IoError { kind, .. } => {
+                // ENOEXEC = 8 on Linux
+                if kind is .Other { code: 8i32 } {
+                    lh_println("$made NOT STARTED: no emulation for $cpu on this machine, so nothing here proves that this program starts. Start it on a computer with $cpu.")
+                    continue
+                }
+                lh_eprintln("$made failed to start")
+                return 1u8
+            }
+            std.sys.Nonzero { output, .. } => {
+                if name != "linux-proof" {
+                    lh_eprintln("$made It does not start. ${output.stderr.trim()}")
+                    return 1u8
+                }
+                output
+            }
+        }
+        if name != "linux-proof" && res.stdout.trim().is_empty() {
+            lh_eprintln("$made It does not start: empty stdout. ${res.stderr.trim()}")
+            return 1u8
+        }
+        lh_println("$made Without a desktop it says ${res.stdout.trim()}")
+    }
+    0u8
+}
+
+/// Parses `passed=N` and `picked=M` from the final `listed=...` summary line of `blood test`.
+pub fn unit_parse_counts(output: str) -> (Option<u64>, Option<u64>) {
+    let last_listed = ""
+    for line in output.split("\n") {
+        if line.contains("listed=") {
+            last_listed = line.clone()
+        }
+    }
+    if last_listed.is_empty() { return (.None, .None) }
+    let passed: Option<u64> = .None
+    let picked: Option<u64> = .None
+    for tok in last_listed.split(" ") {
+        if tok.starts_with("passed=") {
+            passed = try std.num.parse_u64(tok[7..tok.len()].trim())
+        } else if tok.starts_with("picked=") {
+            picked = try std.num.parse_u64(tok[7..tok.len()].trim())
+        }
+    }
+    (passed, picked)
+}
+
+/// Rewrites `System.OnMac` test layer references to `LandPool.Empty, System.OnLinux(...)` for headless Linux unit runs.
+pub fn unit_rewrite_for_linux(text: str) -> str {
+    if !text.contains("System.OnMac") { return text.clone() }
+    text.replace("LandPool.Empty, System.OnMac", "System.OnMac")
+        .replace("System.OnMac", "LandPool.Empty, $UNIT_LINUX_LAYER")
+}
+
+priv fn unit_run_one(driver_dir: str, rel_file: str) -> (bool, u64, str) needs { std.sys.Process, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let cmd = std.sys.command("blood")
+    cmd.args = ["test", rel_file.clone()]
+    cmd.cwd = driver_dir.clone()
+    let ok_exit = true
+    let said = ""
+    let res = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => {
+            ok_exit = false
+            said = "failed to execute blood test"
+            std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+        }
+        std.sys.Nonzero { output, .. } => {
+            ok_exit = false
+            said = "${output.stdout}${output.stderr}"
+            output
+        }
+    }
+    if ok_exit {
+        said = "${res.stdout}${res.stderr}"
+    }
+    let elapsed_s = (std.sys.Clock.now() - began) / 1_000_000_000u64
+    let (passed_opt, picked_opt) = unit_parse_counts(said)
+    let passed = passed_opt ?? 0u64
+    let good = ok_exit && passed_opt.is_some() && passed_opt == picked_opt
+    let picked_s = match picked_opt { .Some(n) => "$n", .None => "?" }
+    let status = if good { "pass" } else { "FAIL" }
+    let line = "$status  $rel_file  $passed of $picked_s in $elapsed_s s"
+    if !good {
+        let tail_start = if said.len() > 3000u64 { said.len() - 3000u64 } else { 0u64 }
+        let safe_start = said.floor_char_boundary(tail_start)
+        line.push("\n${said[safe_start..said.len()]}")
+    }
+    (good, passed, line)
+}
+
+/// CLI entrypoint for `linux-harness unit [FILE...]`.
+pub fn run_unit(args: [str]) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let driver_dir = std.path.join(lh_drive_home(), "driver")
+    let subdirs = std.sys.Fs.list(driver_dir) catch {
+        std.sys.IoError { .. } => { lh_eprintln("cannot list $driver_dir"); return 1u8 }
+    }
+    let rel_files: Vec<str> = []
+    for d in subdirs {
+        if !(d.kind is .Dir) || d.name == "mac" { continue }
+        let sub_path = std.path.join(driver_dir, d.name)
+        let entries = std.sys.Fs.list(sub_path) ?? []
+        for e in entries {
+            if !e.name.ends_with("_tests.blood") { continue }
+            let rel = "${d.name}/${e.name}"
+            let full = std.path.join(driver_dir, rel)
+            let wanted = args.is_empty() || args.any({ nm => full.contains(nm) || rel.contains(nm) })
+            if wanted { rel_files.push(rel) }
+        }
+    }
+    rel_files.sort()
+    if rel_files.is_empty() {
+        lh_println("0 tests in 0 files, 0 files failed")
+        return 0u8
+    }
+    for rel in rel_files {
+        let full = std.path.join(driver_dir, rel)
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let rewritten = unit_rewrite_for_linux(text)
+        if rewritten != text {
+            std.sys.write_text(full, rewritten) ?? ()
+        }
+    }
+    let fetch = std.sys.command("blood")
+    fetch.args = ["pkg", "fetch"]
+    fetch.cwd = driver_dir.clone()
+    let _ = std.sys.Process.run(fetch) catch {
+        std.sys.IoError { .. } => std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: false, elapsed_ms: 0u64 },
+        std.sys.Nonzero { output, .. } => output,
+    }
+
+    // Run the first file solo to warm the Blood store, then the rest with concurrency 2.
+    let first_res = unit_run_one(driver_dir, rel_files[0])
+    lh_println(first_res.2)
+    let total_passed = first_res.1
+    let failed_files: u64 = if first_res.0 { 0u64 } else { 1u64 }
+
+    if rel_files.len() > 1u64 {
+        let rest = rel_files.slice(1u64, rel_files.len())
+        let rest_results = std.tasks.for_n_bounded(rest.len(), 2u64, { i =>
+            unit_run_one(driver_dir, rest[i])
+        })
+        for r in rest_results {
+            lh_println(r.2)
+            total_passed += r.1
+            if !r.0 { failed_files += 1u64 }
+        }
+    }
+    lh_println("$total_passed tests in ${rel_files.len()} files, $failed_files files failed")
+    if failed_files > 0u64 { 1u8 } else { 0u8 }
+}

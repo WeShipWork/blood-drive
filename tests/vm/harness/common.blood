@@ -1,0 +1,1113 @@
+/// Shared VM guest harness core: macOS FFI, Agent/Tools MCP stdio client, CheckLog,
+/// permission dialog counter (dialogs.py), System Settings hand (hand.py), and Setup Assistant (welcome.py).
+namespace vm_harness
+
+pub const BLOOD_PROGRAM: str = "/Applications/Blood Drive.app/Contents/MacOS/blood-drive"
+pub const CUA_PROGRAM: str = "/Applications/CuaDriver.app/Contents/MacOS/cua-driver"
+pub const VM_PASSWORD: str = "lume"
+pub const SIGTERM: i32 = 15
+pub const SIGINT: i32 = 2
+pub const SIGHUP: i32 = 1
+pub const SIGKILL: i32 = 9
+pub const SIGSTOP: i32 = 17
+pub const SIGCONT: i32 = 19
+
+@repr(C) @derive(Copy, std.Eq)
+pub struct VmRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Native macOS & POSIX FFI calls needed by display, cursor, moves, and process management.
+pub shareable extern service VmMac {
+    fn main_display() -> u32 = "CGMainDisplayID"
+    fn online_displays(room: u32, @ptr mut ids: [u32], mut n: u32) -> i32 = "CGGetOnlineDisplayList"
+    fn display_bounds(id: u32) -> VmRect = "CGDisplayBounds"
+    fn display_copy_mode(id: u32) -> u64 = "CGDisplayCopyDisplayMode"
+    fn display_copy_all_modes(id: u32, options: u64) -> u64 = "CGDisplayCopyAllDisplayModes"
+    fn mode_width(mode: u64) -> u64 = "CGDisplayModeGetWidth"
+    fn mode_height(mode: u64) -> u64 = "CGDisplayModeGetHeight"
+    fn mode_pixel_width(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn begin_display_config(mut cfg: u64) -> i32 = "CGBeginDisplayConfiguration"
+    fn config_display_origin(cfg: u64, id: u32, x: i32, y: i32) -> i32 = "CGConfigureDisplayOrigin"
+    fn config_display_mode(cfg: u64, id: u32, mode: u64, options: u64) -> i32 = "CGConfigureDisplayWithDisplayMode"
+    fn complete_display_config(cfg: u64, scope: u32) -> i32 = "CGCompleteDisplayConfiguration"
+    fn button_state(state: i32, button: u32) -> u8 = "CGEventSourceButtonState"
+    fn flags_state(state: i32) -> u64 = "CGEventSourceFlagsState"
+    fn key_state(state: i32, keycode: u16) -> u8 = "CGEventSourceKeyState"
+    fn cf_array_count(arr: u64) -> i64 = "CFArrayGetCount"
+    fn cf_array_at(arr: u64, idx: i64) -> u64 = "CFArrayGetValueAtIndex"
+    fn cf_release(cf: u64) = "CFRelease"
+    fn proc_listallpids(@ptr mut out: [i32], size: i32) -> i32 = "proc_listallpids"
+    fn proc_name(pid: i32, @ptr mut buf: [u8], size: u32) -> i32 = "proc_name"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn killpg(pgid: i32, sig: i32) -> i32 = "killpg"
+    fn waitpid(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid"
+    fn chmod(@ptr path: [u8], mode: u16) -> i32 = "chmod"
+    fn symlink(@ptr target: [u8], @ptr link_path: [u8]) -> i32 = "symlink"
+    fn ax_is_process_trusted() -> u8 = "AXIsProcessTrusted"
+    fn cg_preflight_screen_capture_access() -> u8 = "CGPreflightScreenCaptureAccess"
+    fn exit_now(code: i32) = "_exit"
+}
+
+// ============================================================================
+// Basic I/O, time, environment, and process helpers
+// ============================================================================
+
+pub fn out_print(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ()
+}
+
+pub fn out_println(s: str) needs { std.sys.Stdio } {
+    out_print("$s\n")
+}
+
+pub fn err_println(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn now_secs() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000_000.0
+}
+
+pub fn wall_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn wall_ms() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000.0
+}
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+pub fn sleep_secs(secs: f64) needs { std.sys.Clock } {
+    if secs <= 0.0 { return }
+    let ns = (secs * 1_000_000_000.0).to_i64()
+    if ns > 0 { std.sys.Clock.sleep(std.time.Duration { ns: ns }) }
+}
+
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+pub fn path_basename(p: str) -> str {
+    std.path.file_name(p) catch { NotFound => p.clone() }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/Users/lume"
+}
+
+pub fn drive_home() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), "drive")
+}
+
+pub fn env_with(extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let skip = Set.new<str>()
+    for p in extra { let _ = skip.insert(p.0.clone()) }
+    let out: Vec<str> = []
+    for p in std.sys.Env.vars() {
+        if !skip.contains(p.0) { out.push("${p.0}=${p.1}") }
+    }
+    for p in extra { out.push("${p.0}=${p.1}") }
+    out
+}
+
+pub fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number < 128 { 128 + number } else { 255 },
+        .Unknown => 1,
+    }
+}
+
+pub fn run_capture(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => return .Err("failed running $program ($path): ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+pub fn run_capture_timeout(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_secs: u64,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = timeout_secs * 1_000_000_000
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => return .Err("failed running $program ($path): ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+pub fn run_with_stdin_capture(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    input: str,
+    timeout_secs: u64,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    if timeout_secs > 0 { cmd.timeout_ns = timeout_secs * 1_000_000_000 }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("failed starting $program ($path): ${kind.message()}"),
+    }
+    if !input.is_empty() {
+        let _ = try { child.write_all(std.bytes.of_str(input))? }
+    }
+    let out = child.close() catch {
+        std.sys.IoError { kind, path } => return .Err("failed waiting for $program ($path): ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+pub fn run_quiet(program: str, args: Vec<str>) -> u8 needs { std.sys.Process } {
+    match run_capture(program, args, "", .None) {
+        .Ok(o) => exit_code(o.status),
+        .Err(_) => 1,
+    }
+}
+
+pub fn c_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b.push_byte(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn vm_chmod(path: str, mode: u16) -> bool needs { VmMac } {
+    let pb = c_bytes(path)
+    VmMac.chmod(pb.view_of(), mode) == 0
+}
+
+pub fn vm_symlink(target: str, link_path: str) -> bool needs { VmMac } {
+    let tb = c_bytes(target)
+    let lb = c_bytes(link_path)
+    VmMac.symlink(tb.view_of(), lb.view_of()) == 0
+}
+
+pub fn vm_kill(pid: i32, sig: i32) -> i32 needs { VmMac } {
+    VmMac.kill(pid, sig)
+}
+
+pub fn vm_killpg(pgid: i32, sig: i32) -> i32 needs { VmMac } {
+    VmMac.killpg(pgid, sig)
+}
+
+pub fn vm_waitpid_reap(pid: i32) needs { VmMac } {
+    let st: Vec<i32> = [0]
+    let _ = VmMac.waitpid(pid, mut st.slice_mut(0, 1), 0)
+}
+
+pub fn vm_waitpid_nohang(pid: i32) -> i32 needs { VmMac } {
+    let st: Vec<i32> = [0]
+    VmMac.waitpid(pid, mut st.slice_mut(0, 1), 1) // WNOHANG = 1 on macOS
+}
+
+pub fn make_temp_dir(prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let base = "/tmp"
+    let seed = std.sys.Clock.now()
+    for i in 0..1000 {
+        let dir = std.path.join(base, "$prefix-${seed + i}")
+        if !(std.sys.Fs.exists(dir) ?? false) {
+            std.sys.Fs.make_dir_all(dir) catch {
+                std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+            }
+            return .Ok(dir)
+        }
+    }
+    .Err("could not create temp dir with prefix $prefix")
+}
+
+pub fn write_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let v = std.bytes.of_str(text)
+    std.sys.Fs.write(path, v) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+pub fn write_bytes_file(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.write(path, data) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+pub fn append_text_file(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let prev = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let combined = prev.clone()
+    combined.push(text)
+    write_text_file(path, combined)
+}
+
+pub fn read_text_or(path: str, default: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => default.clone(),
+        std.Malformed { .. } => default.clone(),
+    }
+}
+
+pub fn copy_tree(src: str, dst: str) -> Result<(), str> needs { std.sys.Process } {
+    let out = run_capture("/bin/cp", ["-cR", src.clone(), dst.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        let out2 = run_capture("/bin/cp", ["-R", src.clone(), dst.clone()], "", .None)?
+        if !(out2.status is .Code { code: 0 }) {
+            return .Err("cp -R failed: ${out2.stderr}")
+        }
+    }
+    .Ok(())
+}
+
+pub fn list_rglob_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        out.push(e.name.clone())
+        if e.kind is .Dir {
+            for sub in list_rglob_names(std.path.join(dir, e.name)) {
+                out.push(sub.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn list_rglob_rel(root: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = if prefix.is_empty() { root.clone() } else { std.path.join(root, prefix) }
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name == ".DS_Store" { continue }
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        out.push(rel.clone())
+        if e.kind is .Dir {
+            for sub in list_rglob_rel(root, rel) {
+                out.push(sub.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn require_virtual_mac() -> Result<(), str> needs { std.sys.Process } {
+    let out = run_capture("sysctl", ["-n", "hw.model"], "", .None)?
+    if !out.stdout.starts_with("VirtualMac") {
+        return .Err("refused: tests run only in a virtual machine")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// CheckLog (holds / check / finish from common.py)
+// ============================================================================
+
+pub struct CheckLog {
+    pub bad: Vec<str>,
+}
+
+pub fn CheckLog.new() -> CheckLog {
+    CheckLog { bad: [] }
+}
+
+pub fn CheckLog.holds(mut log: CheckLog, what: str, good: bool, more: str) needs { std.sys.Stdio } {
+    if good {
+        out_println("pass  $what")
+    } else {
+        out_println("FAIL  $what: ${str_prefix(more, 900)}")
+        log.bad.push(what.clone())
+    }
+}
+
+pub fn CheckLog.check_bool(mut log: CheckLog, what: str, got: bool, wanted: bool) needs { std.sys.Stdio } {
+    log.holds(what, got == wanted, "got $got, wanted $wanted")
+}
+
+pub fn CheckLog.check_str(mut log: CheckLog, what: str, got: str, wanted: str) needs { std.sys.Stdio } {
+    log.holds(what, got == wanted, "got '$got', wanted '$wanted'")
+}
+
+pub fn CheckLog.check_i64(mut log: CheckLog, what: str, got: i64, wanted: i64) needs { std.sys.Stdio } {
+    log.holds(what, got == wanted, "got $got, wanted $wanted")
+}
+
+pub fn CheckLog.check_json(mut log: CheckLog, what: str, got: std.json.Value, wanted: std.json.Value) needs { std.sys.Stdio } {
+    let ok = json_eq(got, wanted)
+    log.holds(what, ok, "got ${str_prefix(json_dumps(got), 900)}, wanted ${json_dumps(wanted)}")
+}
+
+pub fn CheckLog.finish(log: CheckLog) -> u8 needs { std.sys.Stdio } {
+    if log.bad.is_empty() {
+        out_println("all passed")
+        0
+    } else {
+        out_println("${log.bad.len()} failed")
+        1
+    }
+}
+
+/// The token of the first row of a window that holds all these words.
+pub fn token_in(seen: std.json.Value, words: Vec<str>) -> Result<str, str> {
+    let tree = val_str(seen, "tree_markdown")
+    let snap = val_str(seen, "snapshot_id")
+    for line in splitlines(tree) {
+        if !line.contains("- [") { continue }
+        let ok = for w in words {
+            if !line.contains(w) { break false }
+        } else {
+            true
+        }
+        if ok {
+            let lb = line.find("[") catch { NotFound => continue }
+            let after = line[lb + 1..line.len()]
+            let rb = after.find("]") catch { NotFound => continue }
+            return .Ok("$snap:${after[0..rb]}")
+        }
+    }
+    .Err("no row with ${std.text.join(words, ", ")}: ${str_prefix(tree, 1500)}")
+}
+
+// ============================================================================
+// Driver descriptor (BLOOD / CUA)
+// ============================================================================
+
+pub struct Driver {
+    pub name: str,
+    pub program: str,
+    pub full_flags: Vec<str>,
+    pub stop_name: str,
+    pub version_args: Vec<str>,
+}
+
+pub fn blood_driver() -> Driver {
+    Driver {
+        name: "Blood Drive",
+        program: BLOOD_PROGRAM,
+        full_flags: ["--full"],
+        stop_name: "blood-drive",
+        version_args: ["version"],
+    }
+}
+
+pub fn cua_driver() -> Driver {
+    Driver {
+        name: "Cua Driver",
+        program: CUA_PROGRAM,
+        full_flags: ["--legacy-mcp"],
+        stop_name: "cua-driver",
+        version_args: ["--version"],
+    }
+}
+
+pub fn Driver.stop(d: Driver) needs { std.sys.Process, std.sys.Clock } {
+    let _ = run_quiet("pkill", ["-x", d.stop_name.clone()])
+    sleep_ms(500)
+}
+
+pub fn Driver.version_str(d: Driver) -> str needs { std.sys.Process } {
+    let .Ok(out) = run_capture(d.program, d.version_args, "", .None) else { return "" }
+    let trimmed = out.stdout.trim()
+    let parts = trimmed.split(" ")
+    if parts.is_empty() { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+// ============================================================================
+// MCP Stdio Agent (linear struct wrapping std.sys.IoChild)
+// ============================================================================
+
+pub struct CallTimed {
+    pub sc: std.json.Value,
+    pub text: str,
+    pub took_secs: f64,
+    pub is_error: bool,
+    pub reply: std.json.Value,
+}
+
+pub linear struct Agent {
+    pub name: str,
+    pub next: i64,
+    pub last_text: str,
+    priv child: std.sys.IoChild,
+    priv buf: std.bytes.Bytes,
+    priv pending: Vec<str>,
+    priv eof: bool,
+}
+
+pub fn Agent.spawn_raw(
+    words: Vec<str>,
+    name: str,
+    env: Option<Vec<str>>,
+    capture_stderr: bool,
+) -> Result<Agent, str> needs { std.sys.Process } {
+    if words.is_empty() { return .Err("Agent.spawn_raw: empty command") }
+    let cmd = std.sys.command(words[0])
+    cmd.args = words.slice(1, words.len())
+    cmd.env = env.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: if capture_stderr { .Capture } else { .Null },
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("failed spawning $name ($path): ${kind.message()}"),
+    }
+    .Ok(Agent {
+        name: name.clone(),
+        next: 0,
+        last_text: "",
+        child: move child,
+        buf: std.bytes.Bytes.new(),
+        pending: [],
+        eof: false,
+    })
+}
+
+pub fn Agent.connect(
+    words: Vec<str>,
+    name: str,
+    env: Option<Vec<str>>,
+) -> Result<Agent, str> needs { std.sys.Process, std.sys.Clock } {
+    let a = Agent.spawn_raw(words, name, env, false)?
+    let init_params = json_obj([
+        ("protocolVersion", json_str("2025-06-18")),
+        ("capabilities", json_empty_obj()),
+        ("clientInfo", json_obj([("name", json_str("drive-test")), ("version", json_str("1"))])),
+    ])
+    let init_res = a.ask("initialize", init_params)
+    if init_res is .Err(e) {
+        a.kill()
+        return .Err(e)
+    }
+    let notif_res = a.send("notifications/initialized", json_empty_obj(), .None)
+    if notif_res is .Err(e) {
+        a.kill()
+        return .Err(e)
+    }
+    .Ok(move a)
+}
+
+pub fn Agent.blood(full: bool, extra_env: Vec<(str, str)>) -> Result<Agent, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let words: Vec<str> = [BLOOD_PROGRAM, "mcp"]
+    if full { words.push("--full") }
+    let env = env_with(extra_env)
+    Agent.connect(words, "Blood Drive", .Some(env))
+}
+
+pub fn Agent.driver(d: Driver, full: bool, extra_env: Vec<(str, str)>) -> Result<Agent, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let words: Vec<str> = [d.program.clone(), "mcp"]
+    if full {
+        for f in d.full_flags { words.push(f.clone()) }
+    }
+    let env = env_with(extra_env)
+    Agent.connect(words, d.name.clone(), .Some(env))
+}
+
+pub fn Agent.pid(a: Agent) -> u32 {
+    a.child.pid()
+}
+
+pub fn Agent.send_raw(mut a: Agent, line: str) -> Result<(), str> {
+    let payload = line.clone()
+    payload.push("\n")
+    a.child.write_all(std.bytes.of_str(payload)) catch {
+        std.sys.IoError { kind, .. } => return .Err("${a.name} write failed: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+pub fn Agent.send(mut a: Agent, method: str, params: std.json.Value, id: Option<i64>) -> Result<(), str> {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("jsonrpc", json_str("2.0")),
+        ("method", json_str(method)),
+        ("params", params.clone()),
+    ]
+    if id is .Some(n) { pairs.push(("id", json_i64(n))) }
+    a.send_raw(json_dumps_compact(json_obj(pairs)))
+}
+
+pub fn Agent.start(mut a: Agent, tool: str, args: std.json.Value) -> Result<i64, str> {
+    a.next += 1
+    let id = a.next
+    let params = json_obj([("name", json_str(tool)), ("arguments", args.clone())])
+    a.send("tools/call", params, .Some(id))?
+    .Ok(id)
+}
+
+pub fn Agent.cancel(mut a: Agent, number: i64) -> Result<(), str> {
+    a.send("notifications/cancelled", json_obj([("requestId", json_i64(number))]), .None)
+}
+
+priv fn extract_lines(mut buf: std.bytes.Bytes, mut pending: Vec<str>) {
+    let view = buf.view_of()
+    let n = view.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if view[i] == 10 {
+            let line_bytes = view[start..i].to_vec()
+            let line = std.text.from_utf8(line_bytes) catch { std.Malformed { .. } => "" }
+            pending.push(line)
+            start = i + 1
+        }
+        i += 1
+    }
+    if start > 0 {
+        let rest = view[start..n].to_vec()
+        buf.clear()
+        buf.push_bytes(rest.view_of())
+    }
+}
+
+pub fn Agent.poll_lines(mut a: Agent) {
+    if a.eof { return }
+    let n = a.child.read_stdout_within(mut a.buf, 0) catch {
+        std.sys.IoError { .. } => return,
+    }
+    if n == 0 {
+        a.eof = true
+    } else {
+        extract_lines(mut a.buf, mut a.pending)
+    }
+}
+
+pub fn Agent.has_pending(mut a: Agent) -> bool {
+    a.poll_lines()
+    !a.pending.is_empty()
+}
+
+pub fn Agent.drain_pending(mut a: Agent) {
+    a.poll_lines()
+    a.pending.clear()
+}
+
+priv fn agent_next_line(mut a: Agent, deadline_ns: u64) -> Result<Option<str>, str> needs { std.sys.Clock } {
+    loop {
+        if !a.pending.is_empty() {
+            let first = a.pending[0].clone()
+            let rest = a.pending.slice(1, a.pending.len())
+            a.pending = rest
+            return .Ok(.Some(first))
+        }
+        if a.eof { return .Ok(.None) }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err("${a.name} timed out waiting for reply")
+        }
+        let rem = deadline_ns - now
+        let step = if rem > 200_000_000 { 200_000_000 } else { rem }
+        let read_res: Result<u64, std.sys.IoError> = try a.child.read_stdout_within(mut a.buf, step)
+        match read_res {
+            .Ok(0) => {
+                a.eof = true
+                extract_lines(mut a.buf, mut a.pending)
+                if a.pending.is_empty() { return .Ok(.None) }
+            }
+            .Ok(_) => extract_lines(mut a.buf, mut a.pending),
+            .Err(e) => {
+                if !(e.kind is .TimedOut) {
+                    a.eof = true
+                    return .Ok(.None)
+                }
+            }
+        }
+    }
+}
+
+pub fn Agent.end_within(mut a: Agent, number: i64, timeout_secs: f64) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let timeout_ns = (timeout_secs * 1_000_000_000.0).to_u64()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let maybe_line = agent_next_line(mut a, deadline)?
+        let .Some(line) = maybe_line else {
+            return .Err("${a.name} closed the connection")
+        }
+        if line.trim().is_empty() { continue }
+        let reply = parse_json_strict(line)?
+        if val_i64(reply, "id", -1) == number {
+            if reply.get_view("error") is .Some(err_v) {
+                return .Err("${a.name}: ${val_str(err_v.to_owned(), "message")}")
+            }
+            let res = match reply.get_view("result") {
+                .Some(rv) => rv.to_owned(),
+                .None => json_empty_obj(),
+            }
+            a.last_text = reply_text(res)
+            return .Ok(res)
+        }
+    }
+}
+
+pub fn Agent.end(mut a: Agent, number: i64) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    a.end_within(number, 60.0)
+}
+
+pub fn Agent.ask(mut a: Agent, method: str, params: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    a.next += 1
+    let id = a.next
+    a.send(method, params, .Some(id))?
+    a.end(id)
+}
+
+pub fn Agent.ask_within(mut a: Agent, method: str, params: std.json.Value, timeout_secs: f64) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    a.next += 1
+    let id = a.next
+    a.send(method, params, .Some(id))?
+    a.end_within(id, timeout_secs)
+}
+
+pub fn Agent.call_reply(mut a: Agent, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let params = json_obj([("name", json_str(tool)), ("arguments", args.clone())])
+    a.ask("tools/call", params)
+}
+
+pub fn Agent.call_timed(mut a: Agent, tool: str, args: std.json.Value) -> Result<CallTimed, str> needs { std.sys.Clock } {
+    let began = now_secs()
+    let reply = a.call_reply(tool, args)?
+    let took = now_secs() - began
+    let sc = match reply.get_view("structuredContent") {
+        .Some(v) => v.to_owned(),
+        .None => json_empty_obj(),
+    }
+    let text = reply_text(reply)
+    let is_err = val_bool(reply, "isError", false)
+    .Ok(CallTimed { sc: sc, text: text, took_secs: took, is_error: is_err, reply: reply })
+}
+
+pub fn Agent.call_sc(mut a: Agent, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let reply = a.call_reply(tool, args)?
+    match reply.get_view("structuredContent") {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Ok(reply),
+    }
+}
+
+pub fn Agent.call_told(mut a: Agent, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let reply = a.call_reply(tool, args)?
+    .Ok(told(reply))
+}
+
+pub fn Agent.call_code(mut a: Agent, tool: str, args: std.json.Value) -> str needs { std.sys.Clock } {
+    match a.call_told(tool, args) {
+        .Ok(d) => val_str(refusal(d), "code"),
+        .Err(_) => "",
+    }
+}
+
+pub fn Agent.dropped(mut a: Agent, tool: str, after_secs: f64, args: std.json.Value) -> Result<(), str> needs { std.sys.Clock } {
+    let num = a.start(tool, args)?
+    sleep_secs(after_secs)
+    a.cancel(num)
+}
+
+pub fn Agent.try_wait(mut a: Agent) -> Option<u8> {
+    let st = a.child.try_wait() catch { std.sys.IoError { .. } => return .None }
+    match st {
+        .Some(e) => .Some(exit_code(e)),
+        .None => .None,
+    }
+}
+
+pub fn Agent.wait_exit(move a: Agent, timeout_secs: u64) -> u8 needs { std.sys.Process } {
+    let Agent { name: _, next: _, last_text: _, child, buf: _, pending: _, eof: _ } = move a
+    child.close_stdin()
+    let waited = child.wait_within(timeout_secs * 1_000_000_000) catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match waited {
+        .Some(e) => {
+            child.abort()
+            exit_code(e)
+        }
+        .None => {
+            child.abort()
+            1
+        }
+    }
+}
+
+pub fn Agent.close(move a: Agent) -> Result<(), str> needs { std.sys.Process } {
+    let Agent { name, next: _, last_text: _, child, buf: _, pending: _, eof: _ } = move a
+    child.close_stdin()
+    let waited = child.wait_within(20_000_000_000) catch {
+        std.sys.IoError { kind, .. } => {
+            child.abort()
+            return .Err("$name close failed: ${kind.message()}")
+        }
+    }
+    match waited {
+        .Some(_) => {
+            child.abort()
+            .Ok(())
+        }
+        .None => {
+            child.abort()
+            .Err("$name did not exit within 20s")
+        }
+    }
+}
+
+pub fn Agent.kill(move a: Agent) needs { std.sys.Process } {
+    let Agent { name: _, next: _, last_text: _, child, buf: _, pending: _, eof: _ } = move a
+    child.abort()
+}
+
+// ============================================================================
+// Witness helper compilation & invocation
+// ============================================================================
+
+pub fn compile_guest_helper(name: str, compiler: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let home = drive_home()
+    let source = std.path.join(std.path.join(std.path.join(home, "vm"), "guest"), name)
+    let raw = std.sys.Fs.read(source) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path failed: ${kind.message()}"),
+    }
+    let hash12 = str_prefix(sha256_hex(raw.view_of()), 12)
+    let dot = name.find(".") catch { NotFound => name.len() }
+    let stem = name[0..dot]
+    let target = std.path.join(home, "$stem-$hash12")
+    if !(std.sys.Fs.exists(target) ?? false) {
+        let args = compiler.slice(1, compiler.len())
+        args.push(source)
+        args.push("-o")
+        args.push(target.clone())
+        let out = run_capture(compiler[0], args, "", .None)?
+        if !(out.status is .Code { code: 0 }) {
+            return .Err("compiling $name failed: ${out.stderr}")
+        }
+    }
+    .Ok(target)
+}
+
+pub fn witness_bin() -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    compile_guest_helper("witness.swift", ["swiftc", "-O"])
+}
+
+pub fn witness_state() -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let bin = witness_bin()?
+    let out = run_capture(bin, ["state"], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("witness state failed: ${out.stderr}")
+    }
+    parse_json_strict(out.stdout)
+}
+
+// ============================================================================
+// dialogs.py — Permission dialog counter
+// ============================================================================
+
+pub fn run_dialogs() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let look = "/tmp/drive-witness"
+    let src = std.path.join(std.path.join(std.path.join(drive_home(), "vm"), "guest"), "witness.swift")
+    let need_build = if !(std.sys.Fs.exists(look) ?? false) {
+        true
+    } else {
+        let st_bin = try std.sys.Fs.stat(look)
+        let st_src = try std.sys.Fs.stat(src)
+        match (st_bin, st_src) {
+            (.Ok(b), .Ok(s)) => b.modified.ns < s.modified.ns,
+            _ => true,
+        }
+    }
+    if need_build {
+        let res = run_capture("swiftc", ["-O", src, "-o", look.clone()], "", .None)
+        if res is .Err(e) { err_println(e); return 1 }
+    }
+    let .Ok(st_out) = run_capture(look, ["state"], "", .None) else { return 1 }
+    let .Ok(st_val) = parse_json_strict(st_out.stdout) else { return 1 }
+    let .Ok(pg) = run_capture("pgrep", ["-x", "universalAccessAuthWarn|UserNotificationCenter|CoreServicesUIAgent"], "", .None) else {
+        out_println("0")
+        return 0
+    }
+    let pids = Set.new<str>()
+    for line in splitlines(pg.stdout) {
+        let t = line.trim()
+        if !t.is_empty() { let _ = pids.insert(t) }
+    }
+    let count: u64 = 0
+    if st_val.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            let pid_s = "${val_i64(w, "pid", -1)}"
+            if pids.contains(pid_s) && val_bool(w, "shown", false) {
+                count += 1
+            }
+        }
+    }
+    out_println("$count")
+    0
+}
+
+// ============================================================================
+// hand.py — System Settings permission switch helper via Cua Driver
+// ============================================================================
+
+pub linear struct Hand {
+    pub agent: Agent,
+}
+
+pub fn Hand.open() -> Result<Hand, str> needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let env = env_with([
+        ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"),
+        ("CUA_DRIVER_RS_UPDATE_CHECK", "false"),
+    ])
+    let a = Agent.connect([CUA_PROGRAM, "mcp", "--legacy-mcp"], "Cua Driver", .Some(env))?
+    .Ok(Hand { agent: move a })
+}
+
+pub fn Hand.call(mut h: Hand, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    h.agent.call_sc(tool, args)
+}
+
+pub fn Hand.find_settings_window(mut h: Hand, sheet_only: bool) -> Option<std.json.Value> needs { std.sys.Clock } {
+    for _ in 0..20 {
+        let lw = match h.call("list_windows", json_empty_obj()) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+        if lw.get_view("windows") is .Some(wv) {
+            for w in list_items(wv.to_owned()) {
+                if val_str(w, "app_name") != "System Settings" || !val_bool(w, "is_on_screen", false) { continue }
+                let title = val_str(w, "title")
+                let height = val_f64(reach(w, "bounds"), "height", 0.0)
+                let ok = if sheet_only {
+                    title.is_empty()
+                } else {
+                    height > 500.0 && !title.is_empty() && title != "System Settings"
+                }
+                if ok { return .Some(w.clone()) }
+            }
+        }
+        sleep_ms(500)
+    }
+    .None
+}
+
+pub fn Hand.press(mut h: Hand, window: std.json.Value, control: str, value: Option<str>) -> bool needs { std.sys.Clock } {
+    let pid = val_i64(window, "pid", 0)
+    let wid = val_i64(window, "window_id", 0)
+    let re = regex.Matcher.compile("\\[(\\d+)\\] $control", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false,
+    }
+    for _ in 0..10 {
+        let args = json_obj([
+            ("pid", json_i64(pid)),
+            ("window_id", json_i64(wid)),
+            ("timeout_ms", json_i64(5000)),
+            ("include_screenshot", json_bool(false)),
+        ])
+        let seen = match h.call("get_window_state", args) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+        let tree = val_str(seen, "tree_markdown")
+        if re.captures(tree) is .Some(cap) {
+            if cap.text(tree, 1) is .Some(row_id) {
+                let tok = "${val_str(seen, "snapshot_id")}:$row_id"
+                match value {
+                    .None => { let _ = h.call("click", json_obj([("element_token", json_str(tok))])) }
+                    .Some(v) => { let _ = h.call("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(v))])) }
+                }
+                return true
+            }
+        }
+        sleep_ms(500)
+    }
+    false
+}
+
+pub fn Hand.switch_page(mut h: Hand, page: str) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let _ = run_quiet("pkill", ["-x", "System Settings"])
+    sleep_ms(1000)
+    let open_res = run_capture("open", ["x-apple.systempreferences:com.apple.preference.security?$page"], "", .None)?
+    if !(open_res.status is .Code { code: 0 }) {
+        return .Err("open System Settings failed")
+    }
+    let .Some(main_w) = h.find_settings_window(false) else {
+        return .Err("FAIL  System Settings shows no switch for Blood Drive: None")
+    }
+    if !h.press(main_w, "AXCheckBox \"Blood Drive\"", .None) {
+        return .Err("FAIL  System Settings shows no switch for Blood Drive: ${json_dumps(main_w)}")
+    }
+    if h.find_settings_window(true) is .Some(sheet) {
+        if h.press(sheet, "AXTextField \"Password\"", .Some(VM_PASSWORD)) {
+            let _ = h.press(sheet, "AXButton \"Modify Settings\"", .None)
+        }
+    }
+    sleep_ms(3000)
+    .Ok(())
+}
+
+pub fn Hand.close(move h: Hand) needs { std.sys.Process } {
+    let Hand { agent } = move h
+    let _ = agent.close()
+}
+
+// ============================================================================
+// welcome.py — Setup Assistant dismissal on cloned macOS VM
+// ============================================================================
+
+priv fn welcome_call(tool: str, args: std.json.Value) -> std.json.Value needs { std.sys.Process } {
+    let m = obj_map(args)
+    m.insert("session", json_str("welcome"))
+    let .Ok(out) = run_capture(BLOOD_PROGRAM, ["call", tool.clone(), json_dumps_compact(obj_from_map(m))], "", .None) else {
+        return json_empty_obj()
+    }
+    match parse_json_strict(out.stdout) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+}
+
+priv fn welcome_assistant_pid() -> Option<i64> needs { std.sys.Process } {
+    let .Ok(out) = run_capture("pgrep", ["-f", "Setup Assistant.app/Contents/MacOS/Setup Assistant"], "", .None) else {
+        return .None
+    }
+    for line in splitlines(out.stdout) {
+        let t = line.trim()
+        if !t.is_empty() {
+            let p: Option<i64> = try std.num.parse_i64(t)
+            if p is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+priv fn welcome_page(pid: i64) -> (Option<i64>, str, Vec<str>) needs { std.sys.Process } {
+    let lw = welcome_call("list_windows", json_obj([("pid", json_i64(pid))]))
+    let wid: Option<i64> = .None
+    if lw.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            let on_screen = val_bool(w, "is_on_screen", false)
+            let layer = val_i64(w, "layer", 0)
+            let h = val_f64(reach(w, "bounds"), "height", 0.0)
+            if on_screen && layer == 0 && h > 100.0 {
+                wid = .Some(val_i64(w, "window_id", 0))
+                break
+            }
+        }
+    }
+    let .Some(w_id) = wid else { return (.None, "", []) }
+    let st = welcome_call("get_window_state", json_obj([("pid", json_i64(pid)), ("window_id", json_i64(w_id))]))
+    (.Some(w_id), val_str(st, "snapshot_id"), splitlines(val_str(st, "tree_markdown")))
+}
+
+priv fn welcome_root(words: Vec<str>) needs { std.sys.Process } {
+    let args: Vec<str> = ["-S", "-p", ""]
+    for w in words { args.push(w.clone()) }
+    let _ = run_with_stdin_capture("sudo", args, "", .None, "$VM_PASSWORD\n", 30)
+}
+
+pub fn run_welcome() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let choices: Vec<str> = [
+        "Skip",
+        "Sign in Later in Settings",
+        "Other Sign-In Options",
+        "Not Now",
+        "Only Download Automatically",
+        "Continue",
+    ]
+    let idle: i64 = 0
+    while idle < 15 {
+        let .Some(pid) = welcome_assistant_pid() else { break }
+        let (win_opt, snap, rows) = welcome_page(pid)
+        let chosen: Option<str> = .None
+        for name in choices {
+            let quoted = "\"$name\""
+            for r in rows {
+                if r.contains(quoted) && r.trim().starts_with("- [") && !r.contains("enabled=false") {
+                    chosen = .Some(r.clone())
+                    break
+                }
+            }
+            if chosen.is_some() { break }
+        }
+        let .Some(row) = chosen else {
+            idle += 1
+            sleep_ms(2000)
+            continue
+        }
+        idle = 0
+        out_println("pressed ${str_prefix(row.trim(), 70)}")
+        let lb = row.find("[") catch { NotFound => continue }
+        let after = row[lb + 1..row.len()]
+        let rb = after.find("]") catch { NotFound => continue }
+        let row_id = after[0..rb]
+        if win_opt is .Some(win_id) {
+            let _ = welcome_call("click", json_obj([
+                ("pid", json_i64(pid)),
+                ("window_id", json_i64(win_id)),
+                ("element_token", json_str("$snap:$row_id")),
+            ]))
+        }
+        sleep_ms(2500)
+    }
+    for key in ["AutomaticCheckEnabled", "AutomaticDownload", "AutomaticallyInstallMacOSUpdates", "CriticalUpdateInstall", "ConfigDataInstall"] {
+        welcome_root(["defaults", "write", "/Library/Preferences/com.apple.SoftwareUpdate", key.clone(), "-bool", "false"])
+    }
+    for key in ["AutoSubmit", "ThirdPartyDataSubmit"] {
+        welcome_root(["defaults", "write", "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist", key.clone(), "-bool", "false"])
+    }
+    let _ = run_quiet("defaults", ["-currentHost", "write", "com.apple.screensaver", "idleTime", "-int", "0"])
+    if welcome_assistant_pid() is .Some(pid) {
+        let .Ok(out) = run_capture("defaults", ["read", "com.apple.SetupAssistant", "MiniBuddyLaunchReason"], "", .None) else {
+            err_println("failed reading MiniBuddyLaunchReason")
+            return 1
+        }
+        let reason = out.stdout.trim()
+        if reason != "0" {
+            let (_, _, rows) = welcome_page(pid)
+            let lim = if rows.len() < 6 { rows.len() } else { 6 }
+            err_println("Setup Assistant is not through: its reason to start is still $reason. Its page: ${std.text.join(rows.slice(0, lim), " | ")}")
+            return 1
+        }
+        let _ = write_text_file("out/restart", "")
+        out_println("Setup Assistant is through. The machine restarts.")
+    } else {
+        out_println("no Setup Assistant")
+    }
+    0
+}

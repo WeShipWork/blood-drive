@@ -1,0 +1,379 @@
+namespace drive
+
+// Gives a control on Linux a new value, and reads it back. Boxes, numbers and lists take it through accessibility while their window
+// stays covered. A text goes in at once where the toolkit allows that, and a page of Chromium gets it from the agent's own keyboard.
+// Which control takes which way follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-linux/src/tools).
+
+/// One new value on its way to one control of Linux.
+struct LinuxSetting { s: Setting, seat: LinuxSeat, n: A11yNode, kit: str }
+
+/// How long a control may take to show its new value, in milliseconds.
+const LINUX_TAKES: u64 = 700
+
+pub fn Setting.on_linux(s: Setting, d: Desk, c: Caller) -> Done needs { World } fails { Refused } {
+    let seat = System.seat()
+    let one = System.control(s.el) ?? { fail s.is_gone() }
+    let kit = ""
+    let rows: Vec<A11yNode> = []
+    let there = with_bus(seat) { mut b => try {
+        let now = b.look_again(one.node)? ?? return .Ok(false)
+        kit = b.toolkit(now)?
+        rows = b.read_tree(now.at, A11yWish { most: 3000, grain: now.grain, until: std.sys.Clock.now() + 2_000_000_000 })?.nodes
+        b.name_actions(mut rows)?
+        !rows.is_empty()
+    } }?
+    if !there { fail s.is_gone() }
+    // The label beside a field is its name, and the field itself has none.
+    let n = A11yNode { name: one.node.name.clone(), ..rows[0].clone() }
+    if !n.states.contains("enabled") && !n.states.contains("sensitive") && !n.states.contains("read only") { fail s.is_off() }
+    let w = LinuxSetting { s: s.clone(), seat, n, kit }
+    let below: Vec<A11yNode> = rows[1..rows.len()].to_vec()
+    let kind = linux_kind(w.n, below)
+    if kind != .Text { d.lead(s.t, .Click, RING_MS, 0.0) }
+    match kind {
+        .State => w.state(d, below)?
+        .Number => w.number(d)?
+        .Choice => w.choose(d, c, below)?
+        .Parts => w.parts(d, c, below)?
+        .Text => w.text(d, c)?
+        .Other => { fail s.nothing_to_set() }
+    }
+}
+
+/// Which way a control of Linux takes a value.
+@derive(Copy, Eq)
+pub enum LinuxKind { State, Number, Choice, Parts, Text, Other }
+
+/// Sorts a control by its role and by what it offers. `below` are the elements inside of it.
+pub fn linux_kind(n: A11yNode, below: Vec<A11yNode>) -> LinuxKind {
+    if n.is_switch() || n.states.contains("checkable") { return .State }
+    // A page gives this role to a text field with suggestions too, such as a search field. A real list holds no text of its own.
+    if n.role == "combo box" && !(n.states.contains("editable") && n.faces.contains("Text")) { return .Choice }
+    if n.faces.contains("Value") { return .Number }
+    if (LinuxField { node: .Some(n.clone()) }).takes_text() { return .Text }
+    // A page shows a date as one small field for each of its parts.
+    if below.any({ one => one.role == "spin button" }) { return .Parts }
+    .Other
+}
+
+/// Asks something on a connection of its own.
+priv fn with_bus(seat: LinuxSeat, f: (mut BusWire) -> Result<bool, WireFault>) -> bool needs { Wires } fails { Refused } { ask_control(seat, f) catch { why => fail why.refused() } }
+
+/// Changes something through accessibility, in a turn of its own. The next step must follow, so only the first one checks the tree.
+priv fn LinuxSetting.send(mut w: LinuxSetting, d: Desk, f: (mut BusWire) -> Result<bool, WireFault>) -> bool needs { Ground, Wires } fails { Refused } {
+    let seat = w.seat.clone()
+    let t = w.s.t.clone()
+    w.s.t = t.under_way()
+    d.act_on(seat, t, .Behind, false) { mut _x => try { ask_control(seat, f)? } }?.answer
+}
+
+/// 0 for off, 1 for on and 2 for mixed.
+pub fn linux_state(n: A11yNode) -> u64 {
+    if n.states.contains("indeterminate") { return 2 }
+    if n.states.contains("checked") || (n.role == "toggle button" && n.states.contains("pressed")) { 1 } else { 0 }
+}
+
+/// Presses a switch until it has the state.
+priv fn LinuxSetting.state(mut w: LinuxSetting, d: Desk, below: Vec<A11yNode>) -> Done needs { Ground, Wires } fails { Refused } {
+    // A button that opens a menu is a toggle button for GTK.
+    if w.n.role == "toggle button" && below.any({ one => one.role.contains("menu") }) { fail w.s.nothing_to_set() }
+    let goal = w.s.wanted_switch()?
+    let first = linux_state(w.n)
+    if first == goal { return w.s.same("it is ${state_word("$first")}") }
+    if w.n.role.starts_with("radio") && goal != 1 { fail w.s.stays_on() }
+    let now = first
+    let n = w.n.clone()
+    for _ in 0..3 {
+        // Chromium names the action by what it does next, such as "check" and "uncheck".
+        if linux_click(w.n) is .Some(act) {
+            if !(w.send(d) { mut b => try { b.act(n, act)? } }?) { fail Refused { reply: refuse("press_refused", "${w.s.who} refused the press.", "Click its position with x and y.") } }
+        } else { w.click(d, 1, 1)? }
+        let old = now
+        let _ = with_bus(w.seat) { mut b => try {
+            let until = std.sys.Clock.now() + LINUX_TAKES * 1_000_000
+            loop {
+                now = linux_state(b.look_again(n)? ?? return .Ok(false))
+                if now != old || std.sys.Clock.now() > until { break }
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            true
+        } }?
+        if now == goal { return w.s.done(.Confirmed, "it is ${state_word("$now")} now, and was ${state_word("$first")}", "committed") }
+        if now == old { break }
+    }
+    w.s.stuck(goal, "$first", "$now")
+}
+
+/// Reads one number of a control that has a value.
+pub fn BusWire.number_of(mut b: BusWire, n: A11yNode, name: str) -> f64 needs { Wires } fails { WireFault } { b.property(n.at, "$A11Y.Value", name)?.real() }
+
+/// Gives such a control another number. Some apps say yes and change nothing, so the caller reads it back.
+pub fn BusWire.set_number(mut b: BusWire, n: A11yNode, goal: f64) needs { Wires } fails { WireFault } {
+    let asked = b.put(n.at, BUS_PROPERTIES, "Set", [.Text { s: "$A11Y.Value" }, .Text { s: "CurrentValue" }, .WrappedReal { r: goal }])
+    let _ = b.reply_or_none(asked)?
+}
+
+/// Moves a slider or a field with a number.
+priv fn LinuxSetting.number(mut w: LinuxSetting, d: Desk) -> Done needs { Ground, Wires } fails { Refused } {
+    let n = w.n.clone()
+    let (least, most, first) = (0.0f64, 0.0f64, 0.0f64)
+    let _ = with_bus(w.seat) { mut b => try { least = b.number_of(n, "MinimumValue")?; most = b.number_of(n, "MaximumValue")?; first = b.number_of(n, "CurrentValue")?; true } }?
+    let goal = w.s.wanted_place(least, most)?
+    let width = if most > least { most - least } else { 1.0 }
+    if same_number(first, goal, width) { return w.s.same("it is ${number(first)}") }
+    let now = first
+    let _ = w.send(d) { mut b => try {
+        b.set_number(n, goal)?
+        let until = std.sys.Clock.now() + LINUX_TAKES * 1_000_000
+        loop {
+            now = b.number_of(n, "CurrentValue")?
+            if same_number(now, goal, width) || std.sys.Clock.now() > until { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        true
+    } }?
+    w.s.placed(first, now, goal, width)
+}
+
+/// Clicks the middle of the control. The buttons 4 and 5 are the wheel.
+priv fn LinuxSetting.click(mut w: LinuxSetting, d: Desk, button: u8, count: u64) needs { Ground, Wires } fails { Refused } {
+    let t = w.s.t.clone()
+    if !t.placed { fail no_spot(t, w.s.who) }
+    w.s.t = t.under_way()
+    let at = t.inside()
+    let _ = d.act_on(w.seat, t, .Behind, true) { mut x => try { let there = x.window_at(t.id)?; x.click(there, at.x.to_i64(), at.y.to_i64(), button, count, [])?; true } }?
+}
+
+/// Goes from one item of a closed list of Qt to another one with the wheel. Each step on the way is a choice for the app too. Its
+/// accessibility only marks the item in the list that is not open, and gives such a list no keyboard.
+priv fn LinuxSetting.step(mut w: LinuxSetting, d: Desk, from: u64, to: u64) needs { Ground, Wires } fails { Refused } {
+    if to > from { w.click(d, 5, to - from)? } else { w.click(d, 4, from - to)? }
+}
+
+/// The items of a list or a menu inside a control, in their order.
+pub fn linux_items(below: Vec<A11yNode>) -> Vec<A11yNode> { [one.clone() for one in below if (one.role.ends_with("menu item") || one.role == "list item") && !one.name.trim().is_empty()] }
+
+/// What a closed list shows as its choice. GTK tells it for the control, and a page marks the item.
+priv fn BusWire.chosen_in(mut b: BusWire, n: A11yNode, kit: str, items: Vec<A11yNode>) -> str needs { Wires } fails { WireFault } {
+    // The name of a list of Qt is its choice.
+    if kit == "Qt" { return (b.look_again(n)? ?? return "").name }
+    if n.faces.contains("Selection") {
+        let asked = b.put(n.at, "$A11Y.Selection", "GetSelectedChild", [.Whole { n: 0 }])
+        let r = b.reply_or_none(asked)?
+        if !r.is_empty() { if a11y_address(r[0]) is .Some(one) { return b.property(one, "$A11Y.Accessible", "Name")?.text() } }
+    }
+    for i in items { if b.look_again(i)? is .Some(now) { if now.states.contains("selected") { return now.name } } }
+    ""
+}
+
+/// Chooses an item while the list stays closed.
+priv fn LinuxSetting.choose(mut w: LinuxSetting, d: Desk, c: Caller, below: Vec<A11yNode>) -> Done needs { Ground, Wires } fails { Refused } {
+    let items = linux_items(below)
+    let (n, kit) = (w.n.clone(), w.kit.clone())
+    let old = ""
+    let _ = with_bus(w.seat) { mut b => try { old = b.chosen_in(n, kit, items)?; true } }?
+    let writes = below.find({ one => (LinuxField { node: .Some(one.clone()) }).takes_text() })
+    let at = items.find_index({ i => same_title(i.name, w.s.value) })
+    if same_title(old, w.s.value) && at.is_some() { return w.s.same("${quoted(old)} is selected") }
+    let at = at ?? {
+        // A list with a field takes any text.
+        if writes is .Some(field) { w.n = A11yNode { name: w.n.name.clone(), ..field.clone() }; return w.text(d, c)? }
+        if w.s.value.trim().is_empty() { fail Refused { reply: w.s.wrong("needs the title of an item.", "Send the title, such as \"$old\".") } }
+        fail Refused { reply: w.s.no_item([i.name.clone() for i in items], end_of_try("", "")) }
+    }
+    let item = items[at].clone()
+    if !item.states.contains("enabled") && !item.states.contains("sensitive") { fail Refused { reply: w.s.item_is_off(item.name, end_of_try("", "")) } }
+    let place = place_among(below, item)
+    let holder = below.find({ one => one.faces.contains("Selection") && one.depth + 1 == item.depth })
+    let now = old.clone()
+    // GTK counts the lines of the menu, and a page has an action for each item.
+    if kit == "Qt" { w.step(d, items.find_index({ i => i.name == old }) ?? 0, at)? } else {
+        let _ = w.send(d) { mut b => try {
+            if n.faces.contains("Selection") { let _ = b.ask(n.at, "$A11Y.Selection", "SelectChild", [.Whole { n: place }])? } else if linux_verb(item.actions, ["select"]) is .Some(i) { let _ = b.act(item, i)? } else if holder is .Some(list) { let _ = b.ask(list.at, "$A11Y.Selection", "SelectChild", [.Whole { n: place }])? }
+            true
+        } }?
+    }
+    let _ = with_bus(w.seat) { mut b => try {
+        let until = std.sys.Clock.now() + LINUX_TAKES * 1_000_000
+        loop {
+            now = b.chosen_in(n, kit, items)?
+            if same_title(now, item.name) || std.sys.Clock.now() > until { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        true
+    } }?
+    if same_title(now, item.name) { return chosen_done(w.s, now) }
+    fail Refused { reply: refuse("write_not_applied", "${w.s.who} did not take the item ${quoted(item.name)}. ${end_of_try(old, now)}", "Click it, read the window, and click the item in the list that opens.") }
+}
+
+/// The place of an item among its neighbors, with the lines that have no title.
+pub fn place_among(below: Vec<A11yNode>, item: A11yNode) -> i32 {
+    let at = 0i32
+    for one in below {
+        if one.at == item.at { return at }
+        if one.depth == item.depth { at += 1 } else if one.depth < item.depth { at = 0 }
+    }
+    0
+}
+
+/// Types a date into the small fields of a page.
+priv fn LinuxSetting.parts(mut w: LinuxSetting, d: Desk, c: Caller, below: Vec<A11yNode>) -> Done needs { Ground, Wires } fails { Refused } {
+    let wish = w.s.wanted_day()?
+    let small = [one.clone() for one in below if one.role == "spin button"]
+    let most: Vec<f64> = []
+    let _ = with_bus(w.seat) { mut b => try { for one in small { most.push(b.number_of(one, "MaximumValue")?) }; true } }?
+    let day = most.any({ m => m > 1000.0 })
+    let seen: Vec<PartKind> = []
+    let todo: Vec<(A11yNode, PartKind, i32)> = []
+    for i in 0..small.len() {
+        let kind = (if w.kit == WEBKIT { webkit_part(small[i].name) } else { part_kind(most[i], seen, day) }) ?? continue
+        seen.push(kind)
+        if part_goal(wish, kind) is .Some(goal) { todo.push((small[i].clone(), kind, goal)) }
+    }
+    if todo.is_empty() { fail w.s.no_parts() }
+    let shown: Vec<str> = []
+    let right = false
+    // A busy page can lose a digit, so the parts that are wrong get a second try.
+    for _ in 0..2u64 {
+        shown = []
+        right = w.type_parts(d, c, todo, mut shown)?
+        if right || d.over(c) { break }
+    }
+    w.s.dated(right, shown)
+}
+
+/// Types the parts of a date that do not hold their number yet, and reads all of them.
+priv fn LinuxSetting.type_parts(mut w: LinuxSetting, d: Desk, c: Caller, todo: Vec<(A11yNode, PartKind, i32)>, mut shown: Vec<str>) -> bool needs { Ground, Wires } fails { Refused } {
+    let seat = w.seat.clone()
+    for (part, kind, goal) in todo {
+        if d.over(c) { break }
+        // An empty part can tell the number that it would begin with, so its signs count too.
+        let holds = with_bus(seat) { mut b => try { b.number_of(part, "CurrentValue")? == goal.to_f64() && (std.num.parse_i32((b.text_of(part) ?? "").trim()) ?? -1) == goal } }?
+        if holds { continue }
+        let t = w.s.t.clone()
+        w.s.t = t.under_way()
+        let _ = d.act_on(seat, t, .Behind, false) { mut x => try {
+            let at = x.window_at(t.id)?
+            let _ = ask_control(seat) { mut b => try { let _ = give_keyboard(mut x, mut b, at, part, false)?; true } }?
+            x.type_text(at, [x_sign(one) for one in part_keys(kind, goal).chars()], 0)?
+            true
+        } }?
+        let _ = with_bus(seat) { mut b => try { b.reaches(part, goal.to_f64())? } }?
+    }
+    // A page can change a date as a whole after its last part came.
+    std.sys.Clock.sleep(std.time.millis(60))
+    with_bus(seat) { mut b => try {
+        let right = true
+        for (part, _, goal) in todo {
+            if !b.reaches(part, goal.to_f64())? { right = false }
+            shown.push(number(b.number_of(part, "CurrentValue")?))
+        }
+        right
+    } }?
+}
+
+/// Waits until a part of a date has its number. Each digit changes the number, so the time begins again after each change.
+priv fn BusWire.reaches(mut b: BusWire, n: A11yNode, goal: f64) -> bool needs { Wires } fails { WireFault } {
+    let last = b.number_of(n, "CurrentValue")?
+    let until = std.sys.Clock.now() + PART_WAIT
+    while last != goal {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let now = b.number_of(n, "CurrentValue")?
+        if now != last { last = now; until = std.sys.Clock.now() + PART_WAIT }
+    }
+    true
+}
+
+/// How long a page may show nothing new after a digit of a date, in nanoseconds.
+const PART_WAIT: u64 = 2_000_000_000
+
+/// Replaces a text as a person does: the new one takes the place of all of the old one, and Tab ends the work in a field of one line.
+/// Only then does an app take the new text over.
+priv fn LinuxSetting.text(mut w: LinuxSetting, d: Desk, c: Caller) -> Done needs { Ground, Wires } fails { Refused } {
+    let several = w.s.value.contains("\n") || w.s.value.contains("\r") || w.s.value.contains("\t")
+    let first = LinuxField { node: .Some(w.n.clone()), kit: w.kit.clone() }
+    if several && !first.is_multi() && !first.edits() { fail w.s.one_line() }
+    if first.is_web() && w.s.value.contains("\t") { fail Refused { reply: w.s.wrong("is a field of a page, where the key Tab leaves the field.", "Put the text on the clipboard with clipboard_write, click the field, press ctrl+a and then ctrl+v.") } }
+    d.lead(w.s.t, .Text, 300.0, 0.0)
+    let job = linux_writer_at(d, KeyAim { t: w.s.t.clone(), way: .Behind }, w.n, 0)?
+    let f = job.field.clone()
+    let above = w.above()
+    let web = f.kit == WEBKIT || f.kit == "Chromium" && above.any({ role => role.starts_with("document") })
+    // Such a dialog hears each key, and Tab there completes the name of a file.
+    let panel = above.contains("file chooser")
+    if f.edits() {
+        let n = w.n.clone()
+        let value = w.s.value.clone()
+        let _ = w.send(d) { mut b => try { let _ = b.write_text(n, value)?; true } }?
+        job.out.effect = .Confirmed
+    } else {
+        // A selection first, so that the new text does not join the old one.
+        if (f.value ?? "") != "" && !job.press(d, x_sign('a'), KEY_CTRL) { fail Refused { reply: job.lost() } }
+        if w.s.value.is_empty() { if !job.press(d, 0xffff, 0) { fail Refused { reply: job.lost() } } } else {
+            let _ = job.replace(d, c, w.s.value)
+            // The value takes the place of the whole text, so to write it once more adds nothing twice.
+            if web && !several && !f.is_secret() && job.out.fault.is_none() && w.lost_its_start(f)? {
+                if !job.press(d, x_sign('a'), KEY_CTRL) { fail Refused { reply: job.lost() } }
+                job.out.effect = .Confirmed
+                let _ = job.replace(d, c, w.s.value)
+            }
+        }
+        job.out.route = .Events
+    }
+    if job.out.fault is .Some(no) { fail Refused { reply: no.clone() } }
+    // Tab in the address bar of a browser chooses a suggestion. A page of Chromium behind the front hears that its window lost the keyboard
+    // after the last letter, and that ends the work in the field. Tab in the last field of a page would go on to the browser itself, which
+    // then comes to the front.
+    let told = web && f.kit == "Chromium" && System.front() != w.s.t.pid
+    let ends = !told && !f.is_multi() && (web || f.kit != "Chromium") && f.keyed && !panel && !c.stays
+    let moved = ends && job.out.effect != .SuspectedNoop && job.press(d, 0xff09, 0) && job.leaves(600)
+    let e = TextEnd { effect: job.out.effect, route: job.out.route, before: f.value.clone(), now: .None, says: "", web, secret: f.is_secret(), panel, ends, moved, draft: if ends { "" } else { f.draft_hint() } }
+    if e.secret { return w.s.written(e) }
+    let n = w.n.clone()
+    let value = w.s.value.clone()
+    let _ = with_bus(w.seat) { mut b => try {
+        // A page shows its text a while after the last key.
+        let until = std.sys.Clock.now() + if web { PAGE_WAIT } else { 300_000_000 }
+        loop {
+            e.now = .Some(b.text_of(n)?)
+            if fit_of(f.value, e.now, value) == .Whole || std.sys.Clock.now() > until || (e.now != f.value && !web) { break }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        true
+    } }?
+    e.says = text_words(e.now)
+    w.s.written(e)
+}
+
+/// Whether the page dropped the first letters of the value.
+priv fn LinuxSetting.lost_its_start(w: LinuxSetting, f: LinuxField) -> bool needs { Wires } fails { Refused } {
+    let (n, value) = (w.n.clone(), w.s.value.clone())
+    with_bus(w.seat) { mut b => try {
+        let until = std.sys.Clock.now() + 300_000_000
+        let now = Option<str>.None
+        loop {
+            now = .Some(b.text_of(n)?)
+            if fit_of(f.value, now, value) == .Whole || std.sys.Clock.now() > until { break }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        is_start_lost(now, value)
+    } }?
+}
+
+/// The roles of the elements around the control, from the inner one to the window.
+priv fn LinuxSetting.above(w: LinuxSetting) -> Vec<str> needs { Wires } {
+    let out: Vec<str> = []
+    let _ = ask_control(w.seat) { mut b => try {
+        let at = w.n.at.clone()
+        for _ in 0..60 {
+            let up = a11y_address(b.property(at, "$A11Y.Accessible", "Parent")?) ?? break
+            if up.path == A11Y_ROOT { break }
+            let role = b.put(up, "$A11Y.Accessible", "GetRoleName", [])
+            out.push(a11y_said(b.reply_or_none(role)?))
+            at = up
+        }
+        true
+    } } ?? false
+    out
+}

@@ -1,0 +1,417 @@
+namespace drive
+
+// How the drop travels from one point to another. The styles, the timings and their numbers follow cua-cursor-motion of
+// Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.), because the contract names them. All lengths are points.
+
+/// The steps of a move are 1/120 of a second apart, and the screen draws straight lines between them.
+const STEP_MS: f64 = 1000.0 / 120.0
+/// The size of a target that nobody told.
+const TARGET_SIZE: f64 = 24.0
+const FIXED_MS: f64 = 1430.0
+
+@derive(Copy, Eq) pub enum Style { SignatureArc, SpringSettle, Magnetic, CometSwoop, Adaptive, Classic }
+@derive(Copy, Eq) pub enum Timing { Native, Fitts, Fixed, Relaxed, Steady, Calm, Deliberate }
+
+pub fn Style.named(s: str) -> Option<Style> {
+    match s {
+        "signature_arc" => .Some(.SignatureArc)
+        "spring_settle" => .Some(.SpringSettle)
+        "magnetic" => .Some(.Magnetic)
+        "comet_swoop" => .Some(.CometSwoop)
+        "adaptive" => .Some(.Adaptive)
+        "classic" => .Some(.Classic)
+        _ => .None
+    }
+}
+pub fn Style.name(s: Style) -> str {
+    match s { .SignatureArc => "signature_arc", .SpringSettle => "spring_settle", .Magnetic => "magnetic", .CometSwoop => "comet_swoop", .Adaptive => "adaptive", .Classic => "classic" }
+}
+
+pub fn Timing.named(s: str) -> Option<Timing> {
+    match s {
+        "native" => .Some(.Native)
+        "fitts" => .Some(.Fitts)
+        "fixed" => .Some(.Fixed)
+        "relaxed" => .Some(.Relaxed)
+        "steady" => .Some(.Steady)
+        "calm" => .Some(.Calm)
+        "deliberate" => .Some(.Deliberate)
+        _ => .None
+    }
+}
+pub fn Timing.name(t: Timing) -> str {
+    match t { .Native => "native", .Fitts => "fitts", .Fixed => "fixed", .Relaxed => "relaxed", .Steady => "steady", .Calm => "calm", .Deliberate => "deliberate" }
+}
+
+/// Which effects an agent turned on or off. Nothing means the default of the style.
+@derive(Copy, Eq)
+pub struct Effects { pub trail: Option<bool> = .None, pub glow: Option<bool> = .None, pub magnet: Option<bool> = .None, pub ripple: Option<bool> = .None, pub squish: Option<bool> = .None }
+
+/// The settings of one cursor, with the defaults of the contract.
+@derive(Eq)
+pub struct Motion {
+    pub style: Style = .SignatureArc
+    pub timing: Timing = .Steady
+    pub effects: Effects = Effects {}
+    pub start_handle: f64 = 0.3
+    pub end_handle: f64 = 0.3
+    pub arc_size: f64 = 0.25
+    pub arc_flow: f64 = 0.0
+    pub spring: f64 = 0.72
+    pub glide_duration_ms: f64 = 0.0
+    pub dwell_after_click_ms: f64 = 80.0
+    pub idle_hide_ms: f64 = 15000.0
+    pub turn_radius: f64 = 80.0
+}
+
+// The drop has a trail, a ring and a squeeze by nature: art/cursor/drop.json draws them in its states. So these three are
+// on in each style until an agent turns them off. The glow and the light around the target belong to one style each.
+pub fn Motion.trail(m: Motion) -> bool { m.effects.trail ?? true }
+pub fn Motion.ripple(m: Motion) -> bool { m.effects.ripple ?? true }
+pub fn Motion.squish(m: Motion) -> bool { m.effects.squish ?? true }
+pub fn Motion.glow(m: Motion) -> bool { m.effects.glow ?? (m.style == .SpringSettle) }
+pub fn Motion.magnet(m: Motion) -> bool { m.effects.magnet ?? (m.style == .Magnetic) }
+
+@derive(Copy) pub struct Step { pub ms: f64, pub at: Point }
+
+/// One move: where the tip is at which time. `arrival` is when it first touches the target; a spring still swings after
+/// that. `lock` is when the target of the magnetic style pulls the drop in.
+pub struct Trip { pub steps: Vec<Step> = [], pub arrival: f64 = 0.0, pub lock: Option<f64> = .None }
+
+pub fn Trip.length(t: Trip) -> f64 { if t.steps.is_empty() { 0.0 } else { t.steps[t.steps.len() - 1].ms } }
+
+/// Where the tip is after `ms`. Before the start it is at the first step, and after the end at the last one.
+pub fn Trip.at(t: Trip, ms: f64) -> Point {
+    let last = t.steps.len() - 1
+    if ms <= t.steps[0].ms { return t.steps[0].at }
+    if ms >= t.steps[last].ms { return t.steps[last].at }
+    let (low, high) = (0u64, last)
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if t.steps[mid].ms <= ms { low = mid } else { high = mid }
+    }
+    let (a, b) = (t.steps[low], t.steps[high])
+    a.at.toward(b.at, (ms - a.ms) / (b.ms - a.ms))
+}
+
+/// Points per second, to the right and down.
+pub fn Trip.speed(t: Trip, ms: f64) -> Point {
+    let (a, b) = (t.at(ms - 8.0), t.at(ms + 8.0))
+    Point { x: (b.x - a.x) / 0.016, y: (b.y - a.y) / 0.016 }
+}
+
+pub fn Trip.stretch(mut t: Trip, by: f64) {
+    for s in mut t.steps { s.ms *= by }
+    t.arrival *= by
+    if t.lock is .Some(ms) { t.lock = .Some(ms * by) }
+}
+
+pub fn Trip.shift(mut t: Trip, by: Point) { for s in mut t.steps { s.at = Point { x: s.at.x + by.x, y: s.at.y + by.y } } }
+
+pub fn Point.toward(a: Point, b: Point, share: f64) -> Point { Point { x: a.x + (b.x - a.x) * share, y: a.y + (b.y - a.y) * share } }
+pub fn Point.far(a: Point, b: Point) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// Plans the move of one cursor. `size` is the shorter side of the target. `seed` picks the arc of a long adaptive move.
+pub fn Motion.plan(m: Motion, from: Point, to: Point, size: Option<f64>, seed: u64, still: bool) -> Trip {
+    if from.far(to) < 0.5 { return Trip { steps: [Step { ms: 0.0, at: to }] } }
+    // With reduced motion each move is one short, straight line.
+    if still { return finish(Track.line(from, to).glide(.Jerk, .Plain, 120.0), to, .None) }
+    let route = Hop { from, to, far: from.far(to), size: std.f64.max(size ?? TARGET_SIZE, 4.0) }
+    let timing: Timing = if m.is_fixed() { .Fixed } else { m.timing }
+    let fixed_ms = if m.glide_duration_ms > 0.0 { m.glide_duration_ms } else { FIXED_MS }
+    let trip = if m.style == .Classic { m.classic(route, timing, fixed_ms) } else { m.styled(route, timing, seed) }
+    let want = match timing {
+        .Native => 0.0
+        // The classic style walks at the speed for this time, and its spring comes on top.
+        .Fixed => if m.style == .Classic { 0.0 } else { fixed_ms }
+        .Fitts => route.usual()
+        .Deliberate => route.fitts(400.0, 120.0, 450.0, 1300.0)
+        .Relaxed | .Steady | .Calm => if trip.length() < timing.floor() { timing.floor() } else { 0.0 }
+    }
+    if want > 0.0 && trip.length() > 0.0 { trip.stretch(want / trip.length()) }
+    trip
+}
+
+/// Whether the agent chose the duration itself.
+pub fn Motion.is_fixed(m: Motion) -> bool { m.timing == .Fixed || (m.glide_duration_ms > 0.0 && (m.timing == .Native || m.timing == .Steady)) }
+
+/// The shortest move of the three slower timings.
+priv fn Timing.floor(t: Timing) -> f64 { match t { .Relaxed => 450.0, .Steady => 600.0, .Calm => 750.0, _ => 0.0 } }
+
+@derive(Copy) priv struct Hop { from: Point, to: Point, far: f64, size: f64 }
+
+/// Fitts' law: a far or a small target takes longer.
+priv fn Hop.fitts(r: Hop, base: f64, each: f64, least: f64, most: f64) -> f64 { std.f64.clamp(base + each * std.f64.log2(r.far / r.size + 1.0), least, most) }
+priv fn Hop.usual(r: Hop) -> f64 { r.fitts(150.0, 120.0, 300.0, 1000.0) }
+priv fn Hop.time(r: Hop, timing: Timing, scale: f64) -> f64 { std.f64.max(r.usual() * scale, timing.floor()) }
+
+/// Arcs bend up for a move to the right and for a move to the left, as an arm does.
+priv fn Hop.side(r: Hop) -> f64 { if r.to.x >= r.from.x { -1.0 } else { 1.0 } }
+
+priv fn Motion.styled(m: Motion, r: Hop, timing: Timing, seed: u64) -> Trip {
+    // The slower timings also start and stop more gently.
+    let gentle = timing.floor() > 0.0
+    match m.style {
+        .SignatureArc => finish(m.arc(r, 0.16, 0.15).glide(if gentle { .Sine } else { .Jerk }, .Past { share: std.f64.min(0.018, 8.0 / r.far), at: 0.82 }, r.time(timing, 1.1)), r.to, .None)
+        .SpringSettle => finish(m.arc(r, 0.12, 0.0).glide(if gentle { .Sine } else { .Jerk }, .Swing(std.f64.min(0.05, 6.0 / r.far)), r.time(timing, 1.35)), r.to, .None)
+        .CometSwoop => finish(m.arc(r, 0.24, 0.2).glide(if gentle { .Sine } else { .Cubic }, .Plain, r.time(timing, 1.15)), r.to, .None)
+        .Magnetic => r.magnetic()
+        _ => finish(r.adaptive(seed), r.to, .None)
+    }
+}
+
+/// The curve of the styles with an arc, with the handles, the size and the flow that the agent chose.
+priv fn Motion.arc(m: Motion, r: Hop, size: f64, flow: f64) -> Track {
+    r.arc(m.start_handle, m.end_handle, size * m.arc_size / 0.25, std.f64.clamp(flow + m.arc_flow, -1.0, 1.0))
+}
+
+priv fn Hop.arc(r: Hop, start: f64, end: f64, size: f64, flow: f64) -> Track {
+    let (dx, dy) = (r.to.x - r.from.x, r.to.y - r.from.y)
+    // To the side of the way, as long as the way.
+    let (sx, sy) = (-dy * size * r.side(), dx * size * r.side())
+    let lean = (flow + 1.0) / 2.0
+    let (near, late) = (1.0 - 0.5 * lean, 0.5 + 0.5 * lean)
+    Track.new(r.from, Point { x: r.from.x + dx * start + sx * near, y: r.from.y + dy * start + sy * near }, Point { x: r.to.x - dx * end + sx * late, y: r.to.y - dy * end + sy * late }, r.to)
+}
+
+/// A shallow curve through one point beside the middle.
+priv fn Hop.bow(r: Hop, amount: f64) -> Track {
+    let (dx, dy) = (r.to.x - r.from.x, r.to.y - r.from.y)
+    let top = Point { x: (r.from.x + r.to.x) / 2.0 - dy * amount * r.side(), y: (r.from.y + r.to.y) / 2.0 + dx * amount * r.side() }
+    Track.new(r.from, r.from.toward(top, 2.0 / 3.0), r.to.toward(top, 2.0 / 3.0), r.to)
+}
+
+/// A cubic curve that can be walked at an even speed. `walked[i]` is the length up to the share i / 256 of the curve.
+priv struct Track { a: Point, b: Point, c: Point, d: Point, walked: Vec<f64> }
+
+const TRACK_PARTS: u64 = 256
+
+priv fn Track.new(a: Point, b: Point, c: Point, d: Point) -> Track {
+    let t = Track { a, b, c, d, walked: [0.0] }
+    let (last, sum) = (a, 0.0f64)
+    for i in 1..=TRACK_PARTS {
+        let p = t.on(i.to_f64() / TRACK_PARTS.to_f64())
+        sum += last.far(p)
+        t.walked.push(sum)
+        last = p
+    }
+    t
+}
+
+priv fn Track.line(a: Point, b: Point) -> Track { Track.new(a, a.toward(b, 1.0 / 3.0), a.toward(b, 2.0 / 3.0), b) }
+
+priv fn Track.length(t: Track) -> f64 { t.walked[TRACK_PARTS] }
+
+priv fn Track.on(t: Track, u: f64) -> Point {
+    let v = 1.0 - u
+    let (a, b, c, d) = (v * v * v, 3.0 * v * v * u, 3.0 * v * u * u, u * u * u)
+    Point { x: a * t.a.x + b * t.b.x + c * t.c.x + d * t.d.x, y: a * t.a.y + b * t.b.y + c * t.c.y + d * t.d.y }
+}
+
+/// The point after this share of the length. A share above 1 goes on in the direction of the end.
+priv fn Track.at(t: Track, share: f64) -> Point {
+    if share >= 1.0 {
+        let back = t.on(0.999)
+        let far = back.far(t.d)
+        return if far < 0.000001 { t.d } else { t.d.toward(Point { x: t.d.x + (t.d.x - back.x) / far, y: t.d.y + (t.d.y - back.y) / far }, (share - 1.0) * t.length()) }
+    }
+    let want = std.f64.max(share, 0.0) * t.length()
+    let (low, high) = (0u64, TRACK_PARTS)
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if t.walked[mid] < want { low = mid } else { high = mid }
+    }
+    let part = t.walked[high] - t.walked[low]
+    t.on((low.to_f64() + if part > 0.0 { (want - t.walked[low]) / part } else { 0.0 }) / TRACK_PARTS.to_f64())
+}
+
+/// How the share of the way grows with the share of the time.
+@derive(Copy, Eq) priv enum Pace { Jerk, Cubic, Sine }
+
+/// What happens at the end: nothing, a little past the target and back, or a swing around it.
+@derive(Copy) priv enum Settle { Plain, Past { share: f64, at: f64 }, Swing(f64) }
+
+priv fn Pace.of(p: Pace, t: f64) -> f64 {
+    match p {
+        .Jerk => t * t * t * (10.0 - 15.0 * t + 6.0 * t * t)
+        .Cubic => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - std.f64.pow(2.0 - 2.0 * t, 3.0) / 2.0 }
+        .Sine => 0.5 - 0.5 * std.f64.cos(std.f64.PI * t)
+    }
+}
+
+priv fn Settle.of(s: Settle, pace: Pace, t: f64) -> f64 {
+    match s {
+        .Plain => pace.of(t)
+        .Past { share, at } => {
+            let (a, b) = (std.f64.max(at * 10.0, 1.5), std.f64.max((1.0 - at) * 10.0, 1.5))
+            let top = std.f64.pow(a / (a + b), a) * std.f64.pow(b / (a + b), b)
+            pace.of(t) + share * std.f64.pow(t, a) * std.f64.pow(1.0 - t, b) / top
+        }
+        .Swing(share) => {
+            let base = pace.of(std.f64.min(t / 0.68, 1.0))
+            if t <= 0.55 { return base }
+            let u = (t - 0.55) / 0.45
+            let fade = std.f64.exp(-2.6 * u) * (1.0 - u) * (1.0 - u) / (std.f64.exp(-2.6 * 0.12) * 0.77)
+            base + share * Pace.Jerk.of(std.f64.min(u / 0.18, 1.0)) * fade * std.f64.sin(std.f64.TAU * 1.3 * u)
+        }
+    }
+}
+
+priv fn Track.glide(t: Track, pace: Pace, settle: Settle, ms: f64) -> Vec<Step> {
+    let n = std.f64.max(std.f64.ceil(ms / STEP_MS), 2.0).to_u64()
+    [Step { ms: ms * i.to_f64() / n.to_f64(), at: t.at(settle.of(pace, i.to_f64() / n.to_f64())) } for i in 0..n + 1]
+}
+
+/// Sets the last step on the target and finds when the drop first came there.
+priv fn finish(move steps: Vec<Step>, to: Point, lock: Option<f64>) -> Trip {
+    let last = steps.len() - 1
+    steps[last].at = to
+    let arrival = steps[last].ms
+    for s in steps { if s.at.far(to) <= 1.0 { arrival = s.ms; break } }
+    Trip { steps, arrival, lock }
+}
+
+/// Even speed first, then the target pulls the drop in.
+priv fn Hop.magnetic(r: Hop) -> Trip {
+    let t = r.bow(0.04)
+    let whole = t.length()
+    let near = std.f64.min(40.0, whole / 2.0)
+    let steps: Vec<Step> = [Step { ms: 0.0, at: r.from }]
+    let (gone, speed, ms, dt) = (0.0f64, 0.0f64, 0.0f64, STEP_MS / 1000.0)
+    let lock: Option<f64> = .None
+    while gone < whole && ms < 4000.0 {
+        let left = whole - gone
+        if left > near { speed = std.f64.min(std.f64.min(1500.0, speed + 7000.0 * dt), 300.0 + 5.5 * (left - near)) } else {
+            if lock.is_none() { lock = .Some(ms) }
+            speed += 26000.0 * 0.45 * near / std.f64.max(left, 6.0) * dt
+        }
+        gone = std.f64.min(whole, gone + speed * dt)
+        ms += STEP_MS
+        steps.push(Step { ms, at: t.at(gone / whole) })
+    }
+    finish(steps, r.to, .Some(lock ?? ms))
+}
+
+/// Careful for a small target, a wide swoop for a long way, and a plain move otherwise.
+priv fn Hop.adaptive(r: Hop, seed: u64) -> Vec<Step> {
+    let plain = r.fitts(50.0, 150.0, 180.0, 1400.0)
+    if r.size < 16.0 { return r.careful(plain * 1.2) }
+    if r.far > 900.0 { return r.arc(0.3, 0.3, 0.25 + 0.1 * share_of(seed), 0.2).glide(.Cubic, .Plain, std.f64.clamp(350.0 + 0.35 * r.far, 450.0, 1100.0)) }
+    r.bow(0.02).glide(.Jerk, .Plain, plain)
+}
+
+/// Fast through the middle, then slow over the last part of the way. The speed belongs to the place, not to the time.
+priv fn Hop.careful(r: Hop, ms: f64) -> Vec<Step> {
+    let t = r.bow(0.03)
+    let parts: u64 = 600
+    let clock: Vec<f64> = [0.0]
+    let sum = 0.0
+    for i in 0..parts {
+        let s = (i.to_f64() + 0.5) / parts.to_f64()
+        let speed = if s < 0.4 { 0.04 + std.f64.sin(std.f64.PI * s / 0.8) } else if s < 0.85 { 1.0 - 0.65 * Pace.Sine.of((s - 0.4) / 0.45) } else { 0.02 + 0.35 * std.f64.sqrt((1.0 - s) / 0.15) }
+        sum += 1.0 / speed
+        clock.push(sum)
+    }
+    let n = std.f64.ceil(ms / STEP_MS).to_u64()
+    let steps: Vec<Step> = []
+    let part: u64 = 0
+    for i in 0..=n {
+        let want = sum * i.to_f64() / n.to_f64()
+        while part + 1 < parts && clock[part + 1] < want { part += 1 }
+        let share = std.f64.clamp((want - clock[part]) / (clock[part + 1] - clock[part]), 0.0, 1.0)
+        steps.push(Step { ms: ms * i.to_f64() / n.to_f64(), at: t.at((part.to_f64() + share) / parts.to_f64()) })
+    }
+    steps
+}
+
+/// A number from 0 to 1 that depends on the seed alone (mulberry32, public domain, Tommy Ettinger), so that a test can repeat a move.
+@overflow(wrap)
+priv fn share_of(seed: u64) -> f64 {
+    let a = seed.to_u32() + 0x6D2B79F5
+    let t = (a ^ (a >> 15)) * (1 | a)
+    t = (t + ((t ^ (t >> 7)) * (61 | t))) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+/// The tip points up and to the left, and the classic style leaves and arrives in that direction.
+const TIP_WAY: f64 = -0.75 * std.f64.PI
+
+/// A way of two turns with a straight line between them, the shortest of four. `r` is the radius of both turns.
+priv struct Turns { from: Point, r: f64, first: f64, last: f64, way: f64, turn1: f64, line: f64, turn2: f64 }
+
+priv fn Turns.length(t: Turns) -> f64 { (t.turn1 + t.turn2) * t.r + t.line }
+
+/// From 0 up to one full turn. Rounding must not make a full turn out of none.
+priv fn turn_of(a: f64) -> f64 {
+    let full = std.f64.rem_euclid(a, std.f64.TAU)
+    if full > std.f64.TAU - 0.000001 { 0.0 } else { full }
+}
+
+/// `first` and `last` are 1 for a turn to the right and -1 for a turn to the left.
+priv fn Turns.plan(from: Point, to: Point, r: f64) -> Turns {
+    let (ox, oy) = (-std.f64.sin(TIP_WAY) * r, std.f64.cos(TIP_WAY) * r)
+    let best = Turns { from, r, first: 1.0, last: 1.0, way: TIP_WAY, turn1: std.f64.INFINITY, line: 0.0, turn2: 0.0 }
+    for first in [1.0f64, -1.0f64] {
+        for last in [1.0f64, -1.0f64] {
+            // The line touches both circles, and its length and its angle come from the two middles.
+            let (dx, dy) = (to.x + ox * last - from.x - ox * first, to.y + oy * last - from.y - oy * first)
+            let apart = std.f64.hypot(dx, dy)
+            let across = if first == last { 0.0 } else { 2.0 * r }
+            if apart >= across {
+                let line = std.f64.sqrt(apart * apart - across * across)
+                let way = if apart < 0.000001 { TIP_WAY } else { std.f64.atan2(dy, dx) + first * std.f64.atan2(across, line) }
+                let one = Turns { from, r, first, last, way, turn1: turn_of(first * (way - TIP_WAY)), line, turn2: turn_of(last * (TIP_WAY - way)) }
+                if one.length() < best.length() { best = one }
+            }
+        }
+    }
+    best
+}
+
+/// The end of a turn that starts at `p` in the direction `way`.
+priv fn turned(p: Point, way: f64, side: f64, r: f64, angle: f64) -> Point {
+    let end = way + side * angle
+    Point { x: p.x + side * r * (std.f64.sin(end) - std.f64.sin(way)), y: p.y - side * r * (std.f64.cos(end) - std.f64.cos(way)) }
+}
+
+priv fn Turns.at(t: Turns, gone: f64) -> Point {
+    let one = t.turn1 * t.r
+    if gone <= one { return turned(t.from, TIP_WAY, t.first, t.r, gone / t.r) }
+    let out = turned(t.from, TIP_WAY, t.first, t.r, t.turn1)
+    let ahead = std.f64.min(gone - one, t.line)
+    let p = Point { x: out.x + std.f64.cos(t.way) * ahead, y: out.y + std.f64.sin(t.way) * ahead }
+    if gone <= one + t.line { return p }
+    turned(p, t.way, t.last, t.r, std.f64.min((gone - one - t.line) / t.r, t.turn2))
+}
+
+/// Leaves and arrives with the tip in front, then swings out on a spring.
+priv fn Motion.classic(m: Motion, r: Hop, timing: Timing, fixed_ms: f64) -> Trip {
+    let way = Turns.plan(r.from, r.to, std.f64.max(m.turn_radius, 1.0))
+    let whole = std.f64.max(way.length(), 1.0)
+    let steps: Vec<Step> = [Step { ms: 0.0, at: r.from }]
+    let (gone, ms, speed, dt) = (0.0f64, 0.0f64, 0.0f64, STEP_MS / 1000.0)
+    while gone < whole {
+        let u = gone / whole
+        let least = if u < 0.5 { 300.0 } else { 200.0 }
+        speed = if timing == .Fixed { whole / (fixed_ms / 1000.0) } else { least + (900.0 - least) * 16.0 * u * u * (1.0 - u) * (1.0 - u) }
+        gone += speed * dt
+        ms += STEP_MS
+        steps.push(Step { ms, at: if gone < whole { way.at(gone) } else { r.to } })
+    }
+    let arrival = ms
+    let push = (if timing == .Fixed { 200.0 } else { speed }) * 0.8
+    let (x, y, vx, vy, slow, fine) = (0.0f64, 0.0f64, push * std.f64.cos(TIP_WAY), push * std.f64.sin(TIP_WAY), 17.0 * m.spring / 0.72, dt / 4.0)
+    for _ in 0..600u64 {
+        for _ in 0..4u64 {
+            vx += (-400.0 * x - slow * vx) * fine
+            vy += (-400.0 * y - slow * vy) * fine
+            x += vx * fine
+            y += vy * fine
+        }
+        ms += STEP_MS
+        if std.f64.hypot(x, y) < 0.3 && std.f64.hypot(vx, vy) < 2.0 { break }
+        steps.push(Step { ms, at: Point { x: r.to.x + x, y: r.to.y + y } })
+    }
+    steps.push(Step { ms, at: r.to })
+    Trip { steps, arrival }
+}

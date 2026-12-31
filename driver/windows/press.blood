@@ -1,0 +1,320 @@
+namespace drive
+
+// The press of a control or of a point on Windows. A classic app and Chromium get messages, which reach a covered window. The controls of
+// all others work through UI Automation.
+
+/// Presses the target and says what changed.
+pub fn Press.on_windows(p: Press, a: Args, d: Desk, c: Caller, t: Aim) -> Reply needs { Ground, Panes } {
+    let way = way_of(a, t)
+    let w = d.watch(a, c, t.pid)
+    let done = (match t.row {
+        .Some(row) => p.on_windows_control(d, t, way, row)?
+        .None => p.on_windows_pane(d, t, way, t.who())?
+    }) catch { Refused { reply } => return reply }
+    done.aimed(t, a)
+    d.report(w, move done)
+}
+
+/// A control as it is now, without an object of its own.
+pub fn WinKit.node_now(k: WinKit, el: u64) -> Option<WinNode> needs { Panes } {
+    let now: u64 = 0
+    if el == 0 || WinCall.ask(slot(el, 9), el, k.request, mut now) < 0 || now == 0 { return .None }
+    let n = win_node(now, 0)
+    com_drop(now)
+    n.el = el
+    .Some(n)
+}
+
+/// What a word of an agent means for a control.
+@derive(Eq)
+pub enum WinAct { Click, Menu, Unknown, Run(str) }
+
+/// `action` is a word of the contract, or one that the row of the control shows.
+pub fn windows_action(action: str, able: Vec<str>) -> WinAct {
+    let word = std.text.lower(action).replace("_", "").replace(" ", "")
+    match word { "press" | "axpress" | "click" => return .Click, "showmenu" | "axshowmenu" => return .Menu, "collapse" => if able.contains("expand") { return .Run("collapse") }, _ => () }
+    if able.contains(word) && word != "text" && word != "scroll" && word != "setvalue" { .Run(word) } else { .Unknown }
+}
+
+/// The action that a click stands for, or nothing. A click on a row selects it, and only a double click opens it.
+pub fn WinNode.click_verb(n: WinNode) -> str {
+    if n.able.contains("toggle") { return "toggle" }
+    let row = match n.kind { "ListItem" | "TreeItem" | "DataItem" | "TabItem" | "RadioButton" => true, _ => false }
+    if row && n.able.contains("select") { return "select" }
+    if n.kind == "ComboBox" && n.able.contains("expand") { return if n.opened == "true" { "collapse" } else { "expand" } }
+    if n.kind == "MenuItem" && n.able.contains("expand") { return if n.opened == "true" { "collapse" } else { "expand" } }
+    if n.able.contains("invoke") { return "invoke" }
+    if n.able.contains("expand") { return if n.opened == "true" { "collapse" } else { "expand" } }
+    if n.able.contains("select") { "select" } else { "" }
+}
+
+/// Whether a click puts the text cursor into it.
+pub fn WinNode.takes_text(n: WinNode) -> bool { n.kind == "Edit" || (n.kind == "Document" && n.able.contains("set_value")) }
+
+/// Runs one action of a control. The number is what Windows answers: below 0 it is a fault.
+pub fn run_way(el: u64, verb: str) -> i32 needs { WinCore, WinCall } {
+    let (way, at): (WinWay, u64) = match verb { "toggle" => (.Toggle, 3), "select" => (.Choose, 3), "expand" => (.Open, 3), "collapse" => (.Open, 4), "old" => (.Old, 4), _ => (.Press, 3) }
+    let one = element_way(el, way)
+    if one == 0 { return if verb == "invoke" { run_way(el, "old") } else { -1 } }
+    defer { com_drop(one) }
+    WinCall.plain(slot(one, at), one)
+}
+
+/// The app works on the action and does not answer meanwhile, as it does while a dialog waits that the action opened.
+const STILL_AT_WORK: i64 = 0x8013_1505
+
+/// The state that an action changes, as a word.
+priv fn WinNode.state_of(n: WinNode, verb: str) -> str { match verb { "toggle" => n.checked.clone(), "select" => if n.kind == "RadioButton" { n.checked.clone() } else { n.chosen.clone() }, "expand" | "collapse" => n.opened.clone(), _ => "" } }
+
+priv fn state_words(verb: str, now: str) -> str {
+    match verb {
+        "toggle" => match now { "true" => "it is on now, and was off", "false" => "it is off now, and was on", _ => "it is neither on nor off now" }
+        "select" => "it is selected"
+        _ => if now == "true" { "it is open" } else { "it is closed" }
+    }
+}
+
+priv fn Press.on_windows_control(p: Press, d: Desk, t: Aim, way: Way, row: Row) -> Done needs { Ground, Panes } fails { Refused } {
+    let k = System.kit()
+    let who = Aim { row: .Some(row.clone()), ..t.clone() }.who()
+    let n = k.node_now(row.el) ?? { fail Refused { reply: refuse("stale_element_token", "$who is gone. Nothing was sent.", "Read the window again and use a new token.") } }
+    let act = windows_action(p.action, n.able)
+    if act == .Unknown { fail Refused { reply: refuse("invalid_arguments", "$who has no action ${p.action}.", "Use press or show_menu, or one of the actions that its row names.").because("unknown_action") } }
+    if !n.enabled { fail Refused { reply: refuse("element_disabled", "$who is disabled, so nothing was sent.", "Do first what the app needs to enable it, then read the window again.") } }
+    let menu = act == .Menu || p.button == .Right
+    let plain = p.keys == 0 && p.button == .Left && p.count == 1 && !menu
+    if plain && n.takes_text() { if act == .Click { return d.put_caret(t, way, n, who)? } }
+    // An item of an open list or menu: only a click chooses it and closes the list.
+    let loose = plain && act == .Click && t.placed && n.kind == "ListItem" && is_popup(pressed_window(t), pane_class(pressed_window(t)))
+    let verb = match act { .Run(one) => one.clone(), _ => if plain && !loose && !k.is_tab_button(n) { n.click_verb() } else { "" } }
+    if !verb.is_empty() {
+        let pane = element_fact(row.el, 30020, true).whole(0).to_u64()
+        let quick = act == .Click && pane != 0 && is_forms_button(pane_class(pane))
+        d.lead(t, .Click, RING_MS, 0.0)
+        let busy = false
+        // A button shows its effect in a text near it. The texts are read inside of the turn, right before the press, so that the press
+        // of another agent is not taken for this one.
+        let reads = verb == "invoke" && n.kind == "Button"
+        let beside: Vec<WinBeside> = []
+        let acted = try d.act_on_windows(t, way, false) { try {
+            if reads { beside = k.texts_beside(row.el, t.id.to_u64()) }
+            // A button of Windows Forms runs its work inside of the answer. A dialog that it opens would hold the call, and Windows describes
+            // no control of that dialog until the call ends.
+            if quick { if Win.post(pane, 0xF5, 0, 0) == 0 { fail walled_refusal(t) }; let _ = drained(pane, 1); return .Ok(true) }
+            let r = if verb == "select" { k.choose_entry(row.el, n.kind) } else { run_way(row.el, verb) }
+            busy = half_word(r.to_i64()).to_i64() == STILL_AT_WORK
+            r >= 0 || busy
+        } }
+        let sent = match acted { .Ok(s) => s, .Err(no) => { drop_beside(beside); fail no } }
+        if !sent.answer { drop_beside(beside) }
+        if !sent.answer { fail Refused { reply: refuse("press_refused", "$who refused the action $verb.", "Read its row for the actions that it offers, or click its position with x and y.") } }
+        let done = Done { effect: .Unverifiable, route: .Accessibility, foreground: way == .InFront, summary: if act == .Click { "Pressed $who" } else { "Sent $verb to $who" }, hint: "Read the window to see what changed.", patience: if opens_dialog(row.name) { PANEL_WAIT } else { ANSWER_WAIT } }
+        // A button that takes no keyboard ignores that message, and nothing tells the two kinds apart.
+        if quick && verb == "invoke" { done.hint = "Read the window to see what changed. When nothing did, click it with action \"invoke\"." }
+        let was = n.state_of(verb)
+        if !was.is_empty() && !busy {
+            let until = std.sys.Clock.now() + 500_000_000
+            loop {
+                let now = (k.node_now(row.el) ?? break).state_of(verb)
+                if (now != was && !now.is_empty()) || (verb == "select" && now == "true") { done.effect = .Confirmed; done.evidence = state_words(verb, now); done.hint = ""; break }
+                if std.sys.Clock.now() > until { break }
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+        }
+        // An app that hangs would hold each question for a second, and its texts would prove nothing.
+        if !beside.is_empty() && !busy && pane_answers(t.id.to_u64(), 150) {
+            let news = texts_changed(beside, p.quick)
+            if !news.is_empty() { done.effect = .Confirmed; done.evidence = news; done.hint = "" }
+        }
+        drop_beside(beside)
+        add_sentence(mut done.hint, sent.note())
+        return done
+    }
+    // A click on the middle of a slider would change its value, and nobody asked for that.
+    if plain && n.kind == "Slider" { fail Refused { reply: refuse("press_refused", "$who offers no press, so nothing was sent.", "Change it with set_value.") } }
+    if !t.placed { fail no_spot(t, who) }
+    let done = (if menu { Press { button: .Right, ..p.clone() } } else { p.clone() }).on_windows_pane(d, t, way, who)?
+    done
+}
+
+/// Puts the text cursor of a window into a field.
+priv fn Desk.put_caret(d: Desk, t: Aim, way: Way, n: WinNode, who: str) -> Done needs { Ground, Panes } fails { Refused } {
+    let pane = element_fact(n.el, 30020, true).whole(0).to_u64()
+    d.lead(t, .Click, RING_MS, 0.0)
+    let way_to: KeysWent = .Refused
+    let sent = d.act_on_windows(t, way, false) { way_to = keys_to_control(t, n.el, pane); .Ok(way_to == .Took) }?
+    if way_to == .Late { return Done { effect: .Unverifiable, route: .Accessibility, foreground: way == .InFront, summary: "Gave the keyboard to $who", hint: "The app still works on that. It can show a dialog now: call list_windows and look for one." } }
+    if !sent.answer { fail Refused { reply: refuse("press_refused", "$who does not take the keyboard. Nothing was sent.", "Click its position with x and y.") } }
+    let done = Done { effect: .Unverifiable, route: .Accessibility, foreground: way == .InFront, summary: "Put the text cursor into $who", hint: "Read the window to see where the text cursor is." }
+    if has_keys(t.id.to_u64(), n.el, pane, 300) { done.effect = .Confirmed; done.evidence = "the keyboard writes into it now"; done.hint = "" }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// What became of the wish for the keyboard. `Late`: the app still works on it.
+@derive(Copy, Eq)
+pub enum KeysWent { Took, Refused, Late }
+
+priv fn keys_went(yes: bool) -> KeysWent { if yes { .Took } else { .Refused } }
+
+/// Gives a control the keyboard of its window, which can stay behind. `pane` is the window of the control itself, or 0.
+pub fn keys_to_control(t: Aim, el: u64, pane: u64) -> KeysWent needs { Panes, System, std.sys.Clock } {
+    let top = t.id.to_u64()
+    if pane != 0 && pane != top {
+        let done = focus_pane(pane)
+        if done && keyed_pane(top) == pane { return .Took }
+        // An app that still works on the change would let the next call wait too.
+        if !done { return .Late }
+    }
+    // Chromium brings its window to the front when UI Automation gives a control the keyboard.
+    if pane_class(top).starts_with("Chrome_WidgetWin") && Win.front() != top { return keys_went(keys_to_page(top, el)) }
+    keys_went(WinCall.plain(slot(el, 3), el) >= 0)
+}
+
+/// The part of a window that gets its keys, also while the window is behind. 0 when Windows does not say it.
+pub fn keyed_pane(top: u64) -> u64 needs { Win } {
+    let pid: u32 = 0
+    // The struct GUITHREADINFO, which begins with its own size. The window with the keyboard stands at 16.
+    let all: Vec<u8> = Vec.filled(72, 0u8)
+    all[0] = 72
+    if Win.thread(Win.owner(top, mut pid), mut all) == 0 { return 0 }
+    let w: u64 = 0
+    for i in 0..8u64 { w = w | (all[16 + i].to_u64() << (i * 8)) }
+    w
+}
+
+/// Waits up to `ms` until a control has the keyboard of its window.
+pub fn has_keys(top: u64, el: u64, pane: u64, ms: u64) -> bool needs { Win, WinCore, WinCom, WinCall, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        if if pane != 0 && pane != top { keyed_pane(top) == pane } else { element_flag(el, 30008, true) } { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+}
+
+/// How long the control under a point gets to show what a click there did. The app takes the click out of its queue first, so this is
+/// longer than the wait after a press of the control itself.
+const WIN_POINT_WAIT: u64 = 300_000_000
+
+/// The control that has the window under a point for itself, with its facts and for the caller to let go, or nothing. A button, a check
+/// box and a radio button of a classic app are such windows. A page of a browser is one window for all its controls, and a question for
+/// it would switch its accessibility on.
+priv fn WinKit.control_of_pane(k: WinKit, top: u64, at: Point) -> Option<WinNode> needs { Panes } {
+    let pane = pane_under(top, at)
+    if pane.id == 0 || pane.id == top || pane.class.starts_with("Chrome_") { return .None }
+    let el = k.of_window(pane.id)
+    if el == 0 { .None } else { .Some(win_node(el, 0)) }
+}
+
+/// Clicks at the point of the target.
+priv fn Press.on_windows_pane(p: Press, d: Desk, t: Aim, way: Way, who: str) -> Done needs { Ground, Panes } fails { Refused } {
+    if !p.drawing.is_empty() { p.draw(d, t)? }
+    let done = Done { effect: .Unverifiable, route: if way == .Behind { .Events } else { .Global }, foreground: way == .InFront, summary: "${p.words()} $who", hint: "Read what changed before you click again, because a second click can undo the first." }
+    let button: u8 = match p.button { .Left => 1, .Middle => 2, .Right => 3 }
+    let plain = p.keys == 0 && p.button == .Left && p.count == 1
+    if way == .Behind {
+        let kit = deaf_kit(pane_under(t.id.to_u64(), t.at).class)
+        if !kit.is_empty() {
+            // The point becomes the control under it, when that one has an action for a click.
+            if plain { if t.window is .Some(w) { if System.control_at(w, t.at) is .Some(row) {
+                defer { System.let_go(row.el) }
+                let n = System.kit().node_now(row.el) ?? WinNode {}
+                if n.takes_text() || !n.click_verb().is_empty() { return p.on_windows_control(d, t, way, row)? }
+            } } }
+            fail Refused { reply: refuse("background_unavailable", "$kit drew this window, and it takes ${if plain { "a click by position" } else { "such a click" }} only from the person's own pointer. Nothing was sent.", "Click a control with its element_token, or ask the person and send delivery_mode \"foreground\".") }
+        }
+    }
+    // One plain click on a button or on a check box can be read back as a press of that control can: an agent that clicks the numbers
+    // of parse_visual_regions has no token, and it still learns that the click did something. The click goes to the point, as the agent
+    // asked. That a click at a point can be read back from the control under it is an idea of Cua Driver 0.90 (MIT, Copyright (c) 2026
+    // Cua AI, Inc.; platform-macos/src/os/click/hit_test.rs), which presses that control through accessibility.
+    let k = System.kit()
+    let under: Option<WinNode> = if plain { k.control_of_pane(pressed_window(t), t.at) } else { .None }
+    let n = under ?? WinNode {}
+    defer { com_drop(n.el) }
+    let verb = n.click_verb()
+    let was = if n.kind == "CheckBox" || n.kind == "RadioButton" { n.state_of(verb) } else { "" }
+    let beside: Vec<WinBeside> = []
+    d.lead(t, .Click, RING_MS, 0.0)
+    let acted = try d.act_on_windows(t, way, true) { try {
+        // The texts are read inside of the turn, right before the click, so that the press of another agent is not taken for this one.
+        if n.kind == "Button" && verb == "invoke" { beside = k.texts_beside(n.el, t.id.to_u64()) }
+        d.apart(t.id, t.at, button)
+        let good = if way == .Behind { p.post(t)? } else { click_as_person(t.at, p); true }
+        d.with { mut st => st.clicked = .Some((t.id, t.at, button, std.sys.Clock.now())) }
+        good
+    } }
+    let sent = match acted { .Ok(s) => s, .Err(no) => { drop_beside(beside); fail no } }
+    let wait = if p.quick { 0u64 } else { WIN_POINT_WAIT }
+    if sent.answer && !was.is_empty() {
+        let until = std.sys.Clock.now() + wait
+        loop {
+            let now = (k.node_now(n.el) ?? break).state_of(verb)
+            if now != was && !now.is_empty() { done.effect = .Confirmed; done.evidence = state_words(verb, now); done.hint = ""; break }
+            if std.sys.Clock.now() >= until { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+    }
+    // An app that hangs would hold each question for a second, and its texts would prove nothing.
+    if sent.answer && !beside.is_empty() && pane_answers(t.id.to_u64(), 150) {
+        let news = texts_changed_within(beside, wait)
+        if !news.is_empty() { done.effect = .Confirmed; done.evidence = news; done.hint = "" }
+    }
+    drop_beside(beside)
+    if !sent.answer { add_sentence(mut done.hint, "The app has not worked on the click yet.") }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// The window that a click at the point of the target goes to: an open list or menu of its app lies over the window itself.
+priv fn pressed_window(t: Aim) -> u64 needs { Win } {
+    match popups_of(t.pid).find({ w => pane_edges(w.to_u64()).has(t.at) }) { .Some(w) => w.to_u64(), .None => t.id.to_u64() }
+}
+
+/// Sends the click to the part of the window under the point.
+pub fn Press.post(p: Press, t: Aim) -> bool needs { Win, WinCore } fails { Refused } {
+    let pane = pane_under(pressed_window(t), t.at)
+    let part = pane_part(pane.id, t.at)
+    // The three buttons of a title bar. The rest of the frame follows the real pointer, and the app would wait for that one.
+    if part > 1 {
+        let what: u64 = match part { 8 => 0xF020, 9 => if Win.long(t.id.to_u64(), -16) & 0x100_0000 != 0 { 0xF120 } else { 0xF030 }, 20 => 0xF060, _ => 0 }
+        if what == 0 || p.button != .Left || p.count != 1 { fail Refused { reply: refuse("background_unavailable", "This point lies on the frame of window ${t.id}, which follows only the person's own pointer. Nothing was sent.", "Use set_window_frame to move or size the window, scroll for a scroll bar, invoke_menu for a menu, or ask the person and send delivery_mode \"foreground\".") } }
+        if Win.post(t.id.to_u64(), 0x112, what, 0) == 0 { fail walled_refusal(t) }
+        return drained(t.id.to_u64(), 1)
+    }
+    if is_forms_button(pane.class) && p.button == .Left && p.keys == 0 && pane_at(t.at) != pane.id {
+        for _ in 0..p.count.to_u64() { if Win.post(pane.id, 0xF5, 0, 0) == 0 { fail walled_refusal(t) } }
+        return drained(pane.id, p.count.to_u64())
+    }
+    if Win.post(pane.id, 0, 0, 0) == 0 && Win.lives(pane.id) != 0 { fail walled_refusal(t) }
+    post_click(pane, p.button, p.count.to_u64(), p.keys)
+}
+
+/// Clicks with the person's own pointer.
+pub fn click_as_person(at: Point, p: Press) needs { Win, WinCore } {
+    let _ = Win.put_pointer(at.x.round().to_i32(), at.y.round().to_i32())
+    WinCore.nap(15)
+    let (down, up) = button_flags(p.button)
+    let all: Vec<u64> = []
+    for one in held_keys(p.keys) { if one < 0xA0 { for x in key_input(one, false) { all.push(x) } } }
+    for _ in 0..p.count { for x in mouse_input(down, 0) { all.push(x) }; for x in mouse_input(up, 0) { all.push(x) } }
+    for one in held_keys(p.keys) { if one < 0xA0 { for x in key_input(one, true) { all.push(x) } } }
+    send_input(all)
+    WinCore.nap(15)
+}
+
+/// The flags for down and up. A person can have the two buttons the other way round, and Windows then turns these around as well.
+pub fn button_flags(b: Button) -> (u64, u64) needs { Win } {
+    if b == .Middle { return (32, 64) }
+    if (b == .Left) != (Win.metric(23) != 0) { (2, 4) } else { (8, 16) }
+}
+
+/// An event of the keyboard for a virtual key. The app in front gets it, so the place of the key comes from the layout of that app.
+pub fn key_input(code: u64, up: bool) -> Vec<u64> needs { Win } {
+    let scan = Win.scan(code.to_u32(), 0, layout_of(Win.front())).to_u64()
+    [1, code | ((scan & 0xFF) << 16) | ((if up { 2u64 } else { 0 }) | (if is_far_key(code) { 1u64 } else { 0 })) << 32, 0, 0, 0]
+}
+
+/// Whether a key belongs to the block between the letters and the numbers. Without this mark, Windows takes it for one of the numbers.
+pub fn is_far_key(code: u64) -> bool { (code >= 0x21 && code <= 0x28) || code == 0x2D || code == 0x2E || code == 0x5B || code == 0x5C || code == 0xA3 || code == 0xA5 }

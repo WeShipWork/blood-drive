@@ -1,0 +1,180 @@
+namespace drive
+
+/// The window that takes the keys of an app. A sheet counts as the window that it belongs to.
+pub fn keyed_window(app: u64) -> u32 needs { Mac } { focused_pair(app).0 }
+
+/// The same, and the sheet itself.
+priv fn focused_pair(app: u64) -> (u32, u32) needs { Mac } {
+    let el = attribute(app, "AXFocusedWindow")
+    if el == 0 { return (0, 0) }
+    defer { Mac.release(el) }
+    if attribute_text(el, "AXRole") == "AXSheet" {
+        let above = attribute(el, "AXParent")
+        if above != 0 {
+            defer { Mac.release(above) }
+            return (window_id_of(above), window_id_of(el))
+        }
+    }
+    (window_id_of(el), 0)
+}
+
+/// How long an app may take for one answer while its window comes forward.
+const BRING_LIMIT: f32 = 1.0
+
+/// Whether an app leaves a question without an answer until the limit. Its main thread is then busy, and nothing that asks it can
+/// work. An app that only starts refuses at once. The limit stays for the questions after this one.
+pub fn is_frozen(app: u64) -> bool needs { Mac, std.sys.Clock } {
+    let _ = Mac.ax_timeout(app, BRING_LIMIT)
+    let key = cf("AXRole")
+    defer { Mac.release(key) }
+    let v: u64 = 0
+    let asked = std.sys.Clock.now()
+    let code = Mac.ax_copy(app, key, mut v)
+    if v != 0 { Mac.release(v) }
+    code == CANNOT_COMPLETE && std.sys.Clock.now() - asked > (BRING_LIMIT.to_f64() * 750_000_000.0).to_u64()
+}
+
+/// Asks macOS alone to bring a window of a frozen app forward. Its app cannot say whether the window has the keyboard.
+pub fn bring_frozen(d: Desk, pid: i32, id: u32, mut asked: bool) -> Stand needs { Mac, Front, std.sys.Clock } {
+    d.act() {
+        if put_in_front(pid, id) { asked = true }
+        activate(pid)
+    }
+    let until = std.sys.Clock.now() + 1_000_000_000
+    let p = Stand {}
+    while true {
+        std.sys.Clock.sleep(std.time.millis(60))
+        p = stand_on_screen(pid, id)
+        if (p.front == pid && (id == 0 || p.first == id)) || std.sys.Clock.now() >= until { return p }
+    }
+    p
+}
+
+pub fn stand_of(app: u64, pid: i32, id: u32) -> Stand needs { Mac, Front } {
+    let (focused, sheet) = focused_pair(app)
+    let p = stand_on_screen(pid, id)
+    p.focused = focused
+    p.sheet = sheet
+    p
+}
+
+/// What macOS shows without a question to the app.
+priv fn stand_on_screen(pid: i32, id: u32) -> Stand needs { Mac, Front } {
+    stand_in(windows(), front_pid(), pid, id)
+}
+
+/// Brings one window forward: from behind, from the Dock, from a hidden app and from another Space. Asks again until three
+/// reads in a row show the window ready, and gives up after `seconds` or when the person went to another app. The way to another
+/// Space takes macOS more than a second, and a new request on the way stops it. `asked` says whether macOS took the request.
+/// Call it in the queue `THE_FRONT`, where no other agent sends such a request. Only the requests themselves run in the queue
+/// of all agents.
+pub fn bring_window(d: Desk, app: u64, pid: i32, id: u32, seconds: u64, mut asked: bool) -> Stand needs { Ground } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    let last = Stand {}
+    let stay: Option<Visit> = .None
+    let again: u64 = 0
+    let good: u64 = 0
+    while true {
+        if std.sys.Clock.now() >= again && good == 0 {
+            if push_window(d, app, pid, id) { asked = true }
+            again = std.sys.Clock.now() + if last.visible { 700_000_000 } else { 1_800_000_000 }
+        }
+        std.sys.Clock.sleep(std.time.millis(60))
+        let ask = Patience { limit: BRING_LIMIT }
+        last = ask.time() { stand_of(app, pid, id) }
+        if ask.gone { return last }
+        if d.has_gone(mut stay, last.front, pid) { last.left = true; return last }
+        if last.is_ready(pid, id) { good += 1 } else { good = 0 }
+        // On the way out of another Space, a window of the app there lies on top for a moment.
+        if good > 0 && good < 20 && (last.top_pid != pid || !in_this_space(id)) { continue }
+        if good >= 3 || std.sys.Clock.now() >= until { return last }
+    }
+    last
+}
+
+/// Whether the person left an app that comes forward. Before it was in front once, nobody can leave it.
+pub fn Desk.has_gone(d: Desk, mut stay: Option<Visit>, front: i32, pid: i32) -> bool needs { Ground } {
+    if stay is .Some(v) {
+        let now = v
+        let left = d.look_again(mut now)
+        stay = .Some(now)
+        return left
+    }
+    if front == pid { stay = .Some(d.new_visit(pid, false)) }
+    false
+}
+
+/// The window that an app brings along: the one with the keys, or its first one on the screen. 0 when it has none there.
+pub fn window_of_app(app: u64, pid: i32) -> u32 needs { Mac, std.sys.Clock } {
+    let hidden = attribute_text(app, "AXHidden") == "true"
+    show_app(app)
+    let until = std.sys.Clock.now() + if hidden { 1_500_000_000 } else { 0 }
+    while true {
+        let all = windows()
+        let id = keyed_window(app)
+        if all.any({ w => w.id == id && w.visible && w.layer == 0 }) { return id }
+        id = first_window(all, pid)
+        if id != 0 || std.sys.Clock.now() >= until { return id }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    0
+}
+
+/// How long a window gets for its way out of the Dock or from another Space, before the next request.
+const WAY_LIMIT: u64 = 1_500_000_000
+
+/// One round of requests. The order comes from Cua Driver (tools/bring_to_front.rs), which leaves out the first two steps.
+/// The input of the other agents goes on between the requests.
+priv fn push_window(d: Desk, app: u64, pid: i32, id: u32) -> bool needs { Ground } {
+    d.act() { show_app(app) }
+    let el = window_anywhere(app, pid, id)
+    if el != 0 { let _ = Mac.ax_timeout(el, BRING_LIMIT) }
+    if el != 0 && attribute_text(el, "AXMinimized") == "true" {
+        let _ = d.act() { set_flag(el, "AXMinimized", false) }
+        let until = std.sys.Clock.now() + WAY_LIMIT
+        while attribute_text(el, "AXMinimized") == "true" && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(40)) }
+    }
+    // Only the public request takes the person to another Space, and only while the app is not in front yet.
+    if !on_screen(id) && front_pid() != pid {
+        d.act() { activate(pid) }
+        let until = std.sys.Clock.now() + WAY_LIMIT
+        while !on_screen(id) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+    if el == 0 { el = window_anywhere(app, pid, id) }
+    if el != 0 { let _ = Mac.ax_timeout(el, BRING_LIMIT) }
+    let took = d.act() { give_front(pid, id, el) }
+    if el != 0 { Mac.release(el) }
+    took
+}
+
+priv fn give_front(pid: i32, id: u32, el: u64) -> bool needs { Mac, Front } {
+    let took = put_in_front(pid, id)
+    activate(pid)
+    if el == 0 { return took }
+    let action = cf("AXRaise")
+    let _ = Mac.ax_act(el, action)
+    Mac.release(action)
+    let _ = set_flag(el, "AXMain", true)
+    let _ = set_flag(el, "AXFocused", true)
+    took
+}
+
+/// Whether the person sees the Space of this window now. True when macOS does not say.
+pub fn in_this_space(id: u32) -> bool needs { Mac, Space } {
+    let all = Spaces.find() ?? return true
+    let homes = all.holding(id)
+    homes.is_empty() || homes.contains(all.current)
+}
+
+pub fn on_screen(id: u32) -> bool needs { Mac } { match window(id) { .Some(w) => w.visible, .None => false } }
+
+/// Ends the hiding of an app. Its windows come back, and nothing else changes.
+pub fn show_app(app: u64) needs { Mac } { if attribute_text(app, "AXHidden") == "true" { let _ = set_flag(app, "AXHidden", false) } }
+
+/// The public request of AppKit. The private one moves the front, and only this one makes the app active for itself.
+pub fn activate(pid: i32) needs { Mac } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let app = running_app(pid)
+    if app != 0 { let _ = Mac.send1(app, Mac.sel(c"activateWithOptions:"), 1) }
+}

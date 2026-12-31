@@ -1,0 +1,207 @@
+namespace drive
+
+// How macOS uses an item of a menu bar. The window only believes that it has the keyboard, because items such as Copy need that. The
+// route follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/tools/invoke_menu.rs).
+
+/// Uses the item that `path` names, for one window.
+pub fn menu_on_mac(a: Args, d: Desk, c: Caller, w: Window, path: Vec<str>) -> Reply needs { World } {
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    // A wrong path must not touch the focus of the app.
+    let first = find_waiting(app, path)
+    if first.refusal() is .Some(no) { return no }
+    Mac.release(first.el)
+    let aim = Aim { pid: w.pid, id: w.id, window: .Some(w.clone()), menus: true, caller: c.session.clone(), call: c.clone() }
+    let pick = Pick { app, pid: w.pid, window: w.id, name: std.text.join(path, " > "), path: path.clone(), session: a.text("session"), aim }
+    let foreground = a.text("delivery_mode") == "foreground"
+    d.queue_unless_over(c, "app ${w.pid}") {
+        // The call before this one can have left a guard over the app.
+        if foreground { d.let_front(w.pid) }
+        if foreground || front_pid() == w.pid { pick.use(a, d, c, foreground) } else { d.behind(w.pid) { pick.use(a, d, c, false) } }
+    } ?? no_longer_wanted()
+}
+
+struct Pick { app: u64, pid: i32, window: u32, name: str, path: Vec<str>, session: str, aim: Aim }
+
+/// Uses the item and says what changed.
+priv fn Pick.use(p: Pick, a: Args, d: Desk, c: Caller, foreground: bool) -> Reply needs { World } {
+    let before = d.watch(a, c, p.pid)
+    let done = (if foreground { p.in_front(d)? } else { p.behind(d)? }) catch { Refused { reply } => return reply }
+    if opens_dialog(p.path[p.path.len() - 1]) { done.patience = PANEL_WAIT }
+    d.report(before, done)
+}
+
+/// Finds the item of an app that can be busy, for example with a large window: a page with 5000 elements
+/// takes the test app about 10 seconds. No other agent waits for this.
+priv fn find_waiting(app: u64, path: Vec<str>) -> MenuWay needs { World } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let way = find_item(app, path, 2.0)
+    while way.frozen && std.sys.Clock.now() < until { way = find_item(app, path, 2.0) }
+    way
+}
+
+/// The time for one answer while all other agents wait. The app answered a moment before, so only a frozen one needs more.
+const SHORT: f32 = 0.5
+
+priv fn Pick.behind(p: Pick, d: Desk) -> Done needs { World } fails { Refused } {
+    let active = front_pid() == p.pid
+    if active && keyed_window(p.app) != p.window { fail Refused { reply: refuse("background_unavailable", "The person works in another window of this app, and the menu acts on that one.", "Use a menu item for the window that has the keyboard, or ask the person and send delivery_mode \"foreground\".").because("window_not_key") } }
+    // The person can have come to the app in the meantime, and then the window keeps the keyboard.
+    defer { if !active { d.act() { if front_pid() != p.pid { tell_focus(p.pid, p.window, false) } } } }
+    // Items such as Copy and Minimize act on the window with the keyboard, and are disabled when the app has none.
+    if !active {
+        let _ = shut_first_run(d, p.app, p.pid, p.window)
+        d.act() { tell_focus(p.pid, p.window, true) }
+        let _ = comes_true(800_000_000, 40) { keyed_window(p.app) == p.window }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // An app looks again whether its items are enabled only when nobody read the menu for a while, so a loop that reads
+    // all the time gets the old answer for ever. The time grows for an app that is busy.
+    let way = find_waiting(p.app, p.path)
+    for wait in [700i64, 1200] {
+        if (way.fault.is_empty() && way.enabled) || way.frozen { break }
+        if way.el != 0 { Mac.release(way.el) }
+        std.sys.Clock.sleep(std.time.millis(wait))
+        way = find_waiting(p.app, p.path)
+    }
+    defer { if way.el != 0 { Mac.release(way.el) } }
+    if way.refusal() is .Some(no) { fail Refused { reply: no } }
+    if !way.enabled && keyed_window(p.app) == p.window { fail Refused { reply: refuse("background_unavailable", "Nothing was sent: ${p.name} is disabled.", "Do first what the app needs to enable it. If the item works only for the app in front, ask the person and send delivery_mode \"foreground\".") } }
+    if way.enabled { if p.press(d, way.el, false)? is .Some(s) { return p.watch(s, way.el, false)? } }
+    fail Refused { reply: refuse("background_unavailable", "Nothing was sent: window ${p.window} did not take the keyboard inside its app. A dialog or another window can hold it.", "Read list_windows with this pid, and answer the dialog first.").because("window_not_key") }
+}
+
+priv fn Pick.in_front(p: Pick, d: Desk) -> Done needs { World } fails { Refused } {
+    // This change of the front is ours, so the next action must not name it as a surprise.
+    let turn = d.begin_turn(p.aim)
+    defer { d.end_turn(turn) }
+    let asked = false
+    // While this waits, another agent can have its app in front, and the person can go to another app. So look at the front only
+    // when the turn has come.
+    let (before, place) = d.queue_unless_over(p.aim.call, THE_FRONT) {
+        let was = d.act() { d.before() }
+        d.put_front(turn, p.pid)
+        (was, bring_window(d, p.app, p.pid, p.window, 5, mut asked))
+    } ?? fail Refused { reply: no_longer_wanted() }
+    p.with_window(d, place) catch { Refused { reply } => {
+        // The window stays in front for the work that the item began. After a refusal there is none, so the person gets the
+        // earlier window back, but not when the person went on to another app.
+        if front_pid() == p.pid && (before.pid != p.pid || before.window != p.window) { let _ = d.act() { d.pay(turn, before) } }
+        fail Refused { reply }
+    } }
+}
+
+/// Uses the item in the window that came to the front.
+priv fn Pick.with_window(p: Pick, d: Desk, place: Stand) -> Done needs { World } fails { Refused } {
+    if place.left { fail Refused { reply: left_refusal() } }
+    if !place.is_ready(p.pid, p.window) { fail Refused { reply: refuse("background_unavailable", "Nothing was sent: window ${p.window} did not come to the front.", "Read list_windows, and answer a dialog of the app first.").because("window_not_key") } }
+    let way = find_waiting(p.app, p.path)
+    if way.refusal() is .Some(no) { fail Refused { reply: no } }
+    defer { Mac.release(way.el) }
+    if !way.enabled { fail Refused { reply: refuse("menu_path_unavailable", "Nothing was sent: ${p.name} is disabled, also with the window in front.", "Do first what the app needs to enable it.") } }
+    if p.press(d, way.el, true)? is .Some(s) { return p.watch(s, way.el, true)? }
+    fail Refused { reply: refuse("background_unavailable", "Nothing was sent: window ${p.window} lost the keyboard again.", "Another agent or the person took the front. Try again.").because("window_not_key") }
+}
+
+/// The path of the file that the window shows, or nothing.
+priv fn Pick.document(p: Pick) -> str needs { World } {
+    let el = window_anywhere(p.app, p.pid, p.window)
+    if el == 0 { return "" }
+    defer { Mac.release(el) }
+    let target = attribute_text(el, "AXDocument")
+    if target.is_empty() { return "" }
+    let path = local_target(target, "")
+    if path.starts_with("/") { path } else { "" }
+}
+
+/// When a file changed for the last time, or 0.
+priv fn written_at(path: str) -> i64 needs { std.sys.Fs } {
+    if path.is_empty() { return 0 }
+    try { std.sys.Fs.stat(path)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// Whether a file was written after the first of two looks. A file that is gone was not written: an app that writes a new
+/// file in its place can be between the two steps.
+pub fn is_written(before: i64, now: i64) -> bool { now != 0 && now != before }
+
+/// The wait for an effect that macOS shows for certain, such as a window in the Dock. A busy app takes a second to begin.
+const SLOW: u64 = 2_000_000_000
+
+/// How long to look for an effect. Each language has its own word for an item, and all have the same shortcut: Command with
+/// Q quits, with M sends the window to the Dock, with H hides the app. Any other item often shows nothing, so the look is short. An item
+/// that opens a dialog changes nothing else, and `Desk.report` waits for the dialog.
+pub fn patience_for(key: str, modifiers: str) -> u64 {
+    let command = ((std.num.parse_u64(modifiers) ?? 8) & 8) == 0
+    if key == "Q" && command || (key == "M" || key == "H") && modifiers == "0" { SLOW } else { ANSWER_WAIT }
+}
+
+/// What was so right before the press, and the answer of macOS to it.
+struct Pressed { code: i32, shown: bool, mark: str, hidden: bool, born: u64, quits: bool, file: str, written: i64, patience: u64 }
+
+/// Presses the item, or does nothing when the window lost the keyboard in the meantime.
+priv fn Pick.press(p: Pick, d: Desk, el: u64, foreground: bool) -> Option<Pressed> needs { World } fails { Refused } {
+    let key_of = attribute_text(el, "AXMenuItemCmdChar")
+    let keys = attribute_text(el, "AXMenuItemCmdModifiers")
+    let file = if key_of == "S" && keys == "0" { p.document() } else { "" }
+    // Each language has its own word for Quit, and all have Command and Q. The 8 stands for a shortcut without Command.
+    let quits = key_of == "Q" && ((std.num.parse_u64(keys) ?? 8) & 8) == 0
+    let patience = if file.is_empty() { patience_for(key_of, keys) } else { SLOW }
+    let s = Pressed { code: 0, shown: on_screen(p.window), mark: attribute_text(el, "AXMenuItemMarkChar"), hidden: attribute_text(p.app, "AXHidden") == "true", born: born_at(p.pid), quits, file, written: written_at(file), patience }
+    let offered = action_names(el)
+    let wire = if offered.contains("AXPress") { "AXPress" } else { "AXPick" }
+    let key = cf(wire)
+    defer { Mac.release(key) }
+    let _ = Mac.ax_timeout(p.app, SHORT)
+    let _ = Mac.ax_timeout(el, SHORT)
+    let held = false
+    let quiet = KeyItem { el: Mac.retain(el), title: attribute_text(el, "AXTitle"), enabled: true }
+    if key_of == "T" && keys == "0" && !foreground && runs_chromium(p.pid) { quiet = quiet_new_tab(p.app, move quiet) }
+    defer { Mac.release(quiet.el) }
+    let _ = d.deliver(p.aim, .Behind, false) { if keyed_window(p.app) == p.window && (!foreground || front_pid() == p.pid) {
+        held = true
+        s.code = Mac.ax_act(quiet.el, key)
+    } }?
+    if held { .Some(s) } else { .None }
+}
+
+/// Looks for what macOS itself shows of the effect: a check mark, a hidden app, an ended one, a window that left the screen,
+/// or a file that the app wrote.
+priv fn Pick.watch(p: Pick, s: Pressed, el: u64, foreground: bool) -> Done needs { World } fails { Refused } {
+    if s.code != 0 && s.code != CANNOT_COMPLETE { fail Refused { reply: refuse("menu_path_unavailable", "${p.name} refused the press (code ${s.code}).", "Read the window, and use the shortcut of the item with press_key.") } }
+    let evidence = ""
+    let el_window = window_element(p.app, p.window)
+    defer { if el_window != 0 { Mac.release(el_window) } }
+    if el_window != 0 { let _ = Mac.ax_timeout(el_window, SHORT) }
+    let until = std.sys.Clock.now() + if s.code != 0 { SLOW } else { s.patience }
+    let leaves = false
+    while evidence.is_empty() && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(50))
+        if born_at(p.pid) != s.born { break }
+        if !s.file.is_empty() {
+            if is_written(s.written, written_at(s.file)) { evidence = "${s.file} was written" }
+            continue
+        }
+        let ask = Patience { limit: SHORT }
+        let hidden = ask.time() { attribute_text(p.app, "AXHidden") } == "true"
+        if hidden && !s.hidden { evidence = "the app is hidden"; break }
+        if ask.gone { continue }
+        if s.shown && !on_screen(p.window) { evidence = "window ${p.window} is not on the screen any more"; break }
+        // The window flies into the Dock for a while.
+        if s.shown && !leaves && el_window != 0 && attribute_text(el_window, "AXMinimized") == "true" { leaves = true; until += SLOW }
+        let way = find_item(p.app, p.path, SHORT)
+        if way.el == 0 { continue }
+        let now = ask.time() { attribute_text(way.el, "AXMenuItemMarkChar") }
+        Mac.release(way.el)
+        if !ask.gone && now != s.mark { evidence = if now.is_empty() { "its check mark is gone" } else { "it has the mark $now now" } }
+    }
+    // The end of an app also takes its windows and its marks away, a moment before the process is gone.
+    if !evidence.is_empty() { std.sys.Clock.sleep(std.time.millis(50)) }
+    let ended = born_at(p.pid) != s.born
+    let summary = "Used ${p.name} of the menu bar${if foreground { ", with window ${p.window} in front, where it stays" } else { "" }}"
+    if ended && s.quits { evidence = "the app ended" }
+    // Only an item that quits the app proves something with the end of the app. After any other one, it is a crash or a surprise.
+    if ended && !s.quits { return Done { effect: .Unverifiable, route: .Accessibility, foreground, summary: "$summary, and then the app ended. It can have crashed", hint: "Check whether the work was saved. Start the app again with launch_app." } }
+    if !evidence.is_empty() { return Done { effect: .Confirmed, route: .Accessibility, foreground, summary, evidence } }
+    let hint = if s.code == CANNOT_COMPLETE { "The app did not answer in time. It can show a dialog now. Read list_windows before you try again." } else { "Read the window to see what changed." }
+    Done { effect: .Unverifiable, route: .Accessibility, foreground, summary, hint, pid: p.pid, window: p.window, session: p.session.clone() }
+}

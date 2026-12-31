@@ -1,0 +1,135 @@
+namespace drive
+
+/// macOS asks the person for a password or for a permission in windows of its own programs. An agent that could answer them
+/// could give itself any right, so no action reaches such a window. `Desk.deliver` asks here before each action.
+/// The list of programs and the way to know a consent alert follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+/// platform-macos/src/security_prompt.rs and cua-driver-core/src/security_prompt.rs).
+shareable extern service Prompt {
+    fn size(dict: u64) -> i64 = "CFDictionaryGetCount"
+    fn entries(dict: u64, @ptr mut keys: [u64], @ptr mut values: [u64]) = "CFDictionaryGetKeysAndValues"
+    fn dict_kind() -> u64 = "CFDictionaryGetTypeID"
+}
+
+/// Programs that show nothing but such prompts: passwords and keychain, Touch ID, unknown apps, location, control of the Mac, and the lock screen.
+priv const PROMPTERS: str = "SecurityAgent,coreautha,LocalAuthenticationRemoteService,CoreServicesUIAgent,CoreLocationAgent,universalAccessAuthWarn,loginwindow"
+
+/// Shows the questions about privacy, and also harmless notices of other programs.
+priv const NOTICES: str = "UserNotificationCenter"
+
+/// The refusal for input to a process, or to a point of the screen, that could answer a prompt.
+pub fn prompt_refusal(pid: i32, at: Option<Point>) -> Option<Reply> needs { Mac, Prompt } {
+    if pid > 0 && asks_person(pid, 0) { return .Some(prompt_reply(pid)) }
+    let .Some(p) = at else { return .None }
+    // Each prompt under the point counts, also one behind a window that lets clicks through.
+    for w in windows() {
+        if w.visible && w.frame.has(p) && asks_person(w.pid, w.id) { return .Some(prompt_reply(w.pid)) }
+    }
+    .None
+}
+
+/// The refusal for keys on the keyboard of the whole Mac while a prompt shows. macOS gives them to the prompt, whatever app
+/// is in front.
+pub fn any_prompt() -> Option<Reply> needs { Mac, Prompt, Front } {
+    for w in windows() { if w.visible && asks_person(w.pid, w.id) { return .Some(prompt_reply(w.pid)) } }
+    let front = front_pid()
+    if front > 0 && asks_person(front, 0) { return .Some(prompt_reply(front)) }
+    .None
+}
+
+pub fn Rect.has(r: Rect, p: Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height }
+
+priv fn prompt_reply(pid: i32) -> Reply needs { Mac } {
+    refuse("security_prompt_protected", "${program_name(pid)} shows a password or permission prompt of macOS there. Only the person may answer it, so nothing was sent.", "Ask the person to answer the prompt, then read the window again.")
+}
+
+priv fn program_name(pid: i32) -> str needs { Mac } {
+    let parts = program_of(pid).split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether a process asks the person something. `window` narrows a notice to one of its windows; 0 means any.
+priv fn asks_person(pid: i32, window: u32) -> bool needs { Mac, Prompt } {
+    let name = program_name(pid)
+    if name.is_empty() { return false }
+    if PROMPTERS.split(",").contains(name) { return true }
+    if name != NOTICES { return false }
+    let labels = consent_labels()
+    for w in windows() {
+        if w.pid == pid && w.visible && (window == 0 || w.id == window) && (Notice.read(w)).asks(labels) { return true }
+    }
+    false
+}
+
+/// What a notice shows. `whole` is false when a part of it did not answer.
+pub struct Notice { pub buttons: Vec<str> = [], pub secret: bool = false, pub whole: bool = true }
+
+/// A notice that nobody can read could be a question, so it counts as one.
+pub fn Notice.asks(n: Notice, labels: Vec<str>) -> bool {
+    n.secret || !n.whole || n.buttons.is_empty() || labels.is_empty() || n.buttons.any({ b => b.trim().is_empty() || labels.contains(b.trim()) })
+}
+
+priv fn Notice.read(w: Window) -> Notice needs { Mac } {
+    let n = Notice { whole: false }
+    if Mac.trusted() == 0 { return n }
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 0.25)
+    let todo: Vec<u64> = []
+    for el in children(app, "AXWindows") { if window_id_of(el) == w.id { todo.push(el); n.whole = true } else { Mac.release(el) } }
+    let looked: u64 = 0
+    while !todo.is_empty() {
+        let el = todo.pop() ?? break
+        looked += 1
+        match attribute_text(el, "AXRole") {
+            "AXButton" => {
+                let title = attribute_text(el, "AXTitle")
+                n.buttons.push(if title.trim().is_empty() { attribute_text(el, "AXDescription") } else { title })
+            }
+            "AXTextField" => if attribute_text(el, "AXSubrole") == "AXSecureTextField" { n.secret = true }
+            "" => n.whole = false
+            _ => ()
+        }
+        if looked < 200 { for kid in children(el, "AXChildren") { todo.push(kid) } } else { n.whole = false }
+        Mac.release(el)
+    }
+    n
+}
+
+/// The words on the buttons of the permission questions, in each language of macOS. Empty when a table is missing.
+pub fn consent_labels() -> Vec<str> needs { Mac, Prompt } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let all: Vec<str> = []
+    for table in ["/System/Library/PrivateFrameworks/TCC.framework/Resources/Localizable.loctable|REQUEST_ACCESS_|NOTIFY_BUTTON_", "/System/Library/Frameworks/NetworkExtension.framework/Resources/Localizable.loctable|ALLOW_BUTTON|DONT_ALLOW_BUTTON"] {
+        let parts = table.split("|")
+        let some = labels_in(parts[0], parts.slice(1, parts.len()))
+        if some.is_empty() { return [] }
+        for label in some { if !all.contains(label) { all.push(label.clone()) } }
+    }
+    all
+}
+
+/// The short texts of a table whose keys start with one of `starts`. A longer text is a sentence and no button.
+priv fn labels_in(path: str, starts: Vec<str>) -> Vec<str> needs { Mac, Prompt } {
+    let out: Vec<str> = []
+    let name = cf(path)
+    defer { Mac.release(name) }
+    let languages = Mac.send1(Mac.class(c"NSDictionary"), Mac.sel(c"dictionaryWithContentsOfFile:"), name)
+    for (_, texts) in entries_of(languages) {
+        for (key, value) in entries_of(texts) {
+            let k = text_of(key)
+            let v = text_of(value)
+            if !v.is_empty() && v.len() <= 160 && !v.contains("%") && starts.any({ s => k.starts_with(s) }) { out.push(v.trim()) }
+        }
+    }
+    out
+}
+
+priv fn entries_of(dict: u64) -> Vec<(u64, u64)> needs { Mac, Prompt } {
+    if dict == 0 || Mac.kind(dict) != Prompt.dict_kind() { return [] }
+    let n = Prompt.size(dict).to_u64()
+    let keys: Vec<u64> = std.Vec.filled(n, 0u64)
+    let values: Vec<u64> = std.Vec.filled(n, 0u64)
+    if n > 0 { Prompt.entries(dict, mut keys, mut values) }
+    [(keys[i], values[i]) for i in 0..n]
+}

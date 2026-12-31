@@ -1,0 +1,119 @@
+namespace drive
+
+const UPDATE_PLACE: str = "WeShipWork/blood-drive"
+const UPDATE_SECONDS: i64 = 6
+
+/// What the list of releases says. `why` is empty when the question got an answer. `install` is the command that installs the release on this
+/// computer, and it is empty when the release has nothing for it.
+pub struct Update { pub latest: str = "", pub install: str = "", pub code: str = "", pub why: str = "", pub next: str = "" }
+
+/// Asks GitHub for the newest release, and only when somebody calls this. The request tells GitHub nothing about the person
+/// but the address of the network, which every request shows.
+pub fn check_for_update(_a: Args, d: Desk, _c: Caller) -> Reply needs { World } {
+    let place = d.with { mut st => st.releases.clone() }
+    if place.is_empty() { place = "https://api.github.com/repos/$UPDATE_PLACE/releases/latest" }
+    let found = if is_safe_address(place) { read_release(fetch(place, UPDATE_SECONDS, FETCH_ROOM) { false }, archive_kind()) } else { open_list() }
+    let newer = is_newer(found.latest, VERSION)
+    let page = "https://github.com/$UPDATE_PLACE/releases/tag/v${found.latest}"
+    let o = Out.new()
+    o.object("")
+    o.put("current_version", VERSION)
+    o.put("current_channel", "stable")
+    o.put("selected_channel", "stable")
+    if found.latest.is_empty() { o.none("latest_version") } else { o.put("latest_version", found.latest) }
+    o.flag("update_available", newer)
+    o.put("status", if newer { "update_available" } else if !found.latest.is_empty() { "up_to_date" } else if found.code == "no_release" { "no_release" } else { "unknown" })
+    o.put("source", "github_releases")
+    o.put("checked_at", utc(std.sys.Clock.wall()))
+    o.flag("cache_hit", false)
+    if newer && !found.install.is_empty() { o.put("install_command", found.install) } else { o.none("install_command") }
+    if newer { o.put("release_notes_url", page) } else { o.none("release_notes_url") }
+    if found.why.is_empty() { o.none("error") } else { o.put("error", found.why); o.put("code", found.code); o.put("hint", found.next) }
+    o.end_object()
+    let say = if newer { "Blood Drive ${found.latest} is out, and this is $VERSION. What is new: $page\n${if found.install.is_empty() { "The person downloads it from that page." } else { "The person installs it with: ${found.install}" }}" }
+        else if !found.latest.is_empty() { "Blood Drive $VERSION is up to date. The newest release is ${found.latest}." }
+        else { "${found.why} This is Blood Drive $VERSION, and it is not known whether a newer one exists.\nNext: ${found.next}" }
+    if found.code == "no_release" { say = "${found.why} This is Blood Drive $VERSION.\nNext: ${found.next}" }
+    Reply.of(say, o)
+}
+
+/// The command for a script that a release carries. The address is ours, and no text of the server goes into a command but the three numbers
+/// of the version. The one for Windows works in PowerShell, in the old command prompt and in a shell of Unix there.
+priv fn install_line(script: str, version: str) -> str {
+    if script == "install.ps1" { "powershell -c \"irm https://github.com/$UPDATE_PLACE/releases/download/v$version/install.ps1 | iex\"" } else { "curl -fsSL https://github.com/$UPDATE_PLACE/releases/download/v$version/install.sh | sh" }
+}
+
+/// How the archive of a release for this computer ends. In front of it stands `Blood-Drive-`, then the version.
+priv fn archive_kind() -> str needs { std.sys.Fs } { match std.os.target() { .MacOs => ".zip", .Windows => "-windows-$WINDOWS_CHIP.zip", _ => "-linux-${chip_of(std.sys.Fs.read("/proc/self/exe") ?? [])}.tar.gz" } }
+
+/// The answer when the person names an open address for the list of releases. Nobody asks that address.
+pub fn open_list() -> Update { Update { code: "address_refused", why: "BLOOD_DRIVE_RELEASES names an address without encryption.", next: "The person who starts Blood Drive uses an https address, or removes BLOOD_DRIVE_RELEASES." } }
+
+/// Encrypted, or on this computer. After the address of this computer comes only a port: `http://127.0.0.1:x@host/` is an
+/// address of another computer, with a name and a password.
+pub fn is_safe_address(a: str) -> bool {
+    if a.starts_with("https://") { return true }
+    let here = "http://127.0.0.1:"
+    if !a.starts_with(here) { return false }
+    let parts = a[here.len()..a.len()].clone().split("/")
+    let port = parts[0]
+    !port.is_empty() && port.len() <= 5 && std.bytes.of_str(port).all({ b => b >= '0' && b <= '9' })
+}
+
+/// Turns the answer of the server into what it says about releases. `kind` is the end of the name of the archive for this computer.
+pub fn read_release(got: Fetched, kind: str) -> Update {
+    if got.status == 0 { return no_answer(got.trouble) }
+    if !is_safe_address(got.place) { return Update { code: "address_refused", why: "The server sent Blood Drive on to an address without encryption, so Blood Drive did not use the answer.", next: "Tell the person. Something between this computer and GitHub may change the traffic." } }
+    if got.status == 404 {
+        return Update { code: "no_release", why: "GitHub shows no release of Blood Drive. There is none yet, or the repository is private.", next: "Nothing to do. A person who has the source can build a newer version." }
+    }
+    if got.status == 403 || got.status == 429 {
+        return Update { code: "rate_limited", why: "GitHub refused the question, most likely because this network asked too often.", next: "Call check_for_update again in an hour." }
+    }
+    if got.status != 200 { return Update { code: "server_error", why: "GitHub answered with the error ${got.status}.", next: "Call check_for_update again later." } }
+    let a = Args.parse(std.text.from_utf8_lossy(got.body.view_of())) catch { std.json.Bad { .. } => return unreadable() }
+    let tag = a.text("tag_name")
+    if !tag.starts_with("v") || version_parts(tag[1..tag.len()]).is_none() { return unreadable() }
+    let out = Update { latest: tag[1..tag.len()].clone() }
+    // The installer loads the archive of its own version. A release that lost one of the two cannot install.
+    let files = a.part("assets").value
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i < files.len() {
+        if files.at_view(i) is .Some(one) { if one.get_view("name") is .Some(name) { names.push(name.as_str() ?? "") } }
+        i += 1
+    }
+    let script = if kind.starts_with("-windows-") { "install.ps1" } else { "install.sh" }
+    if names.contains(script) && names.contains("Blood-Drive-${out.latest}$kind") { out.install = install_line(script, out.latest) }
+    out
+}
+
+priv fn unreadable() -> Update { Update { code: "unreadable_answer", why: "The answer of the server is not a release that Blood Drive can read.", next: "Call check_for_update again later. A network that asks for a login page can also cause this." } }
+
+/// Numbers below 0 are those of NSURLError. Those above 0 come from the network of the system itself: down, unreachable, not allowed.
+priv fn no_answer(trouble: i64) -> Update {
+    if trouble == FETCH_LATE { return Update { code: "update_check_timed_out", why: "GitHub did not answer in $UPDATE_SECONDS seconds.", next: "Call check_for_update again later." } }
+    if trouble == FETCH_TOO_LONG { return unreadable() }
+    if trouble == FETCH_NO_CURL { return Update { code: "curl_missing", why: "Blood Drive asks GitHub with the program curl, and this computer has none.", next: "$CURL_BACK, then call check_for_update again." } }
+    if trouble <= -1200 && trouble >= -1206 { return Update { code: "certificate_refused", why: "The server could not prove that it is GitHub, so Blood Drive did not use its answer.", next: "Tell the person. Something between this computer and GitHub reads the traffic, or the clock of the computer is wrong." } }
+    if trouble > 0 || [-1009i64, -1003, -1004, -1005, -1006].any({ n => n == trouble }) { return Update { code: "network_unavailable", why: "Blood Drive could not reach GitHub.", next: "Check the network of the computer, then call check_for_update again." } }
+    Update { code: "network_error", why: "The question to GitHub failed with the error ${if std.os.target() is .MacOs { "$trouble of macOS" } else { "${-trouble} of curl" }}.", next: "Check the network of the computer, then call check_for_update again." }
+}
+
+/// The three numbers of a version such as 1.12.0, and nothing for any other text.
+pub fn version_parts(v: str) -> Option<(u64, u64, u64)> {
+    let parts = v.split(".")
+    if parts.len() != 3 || v.len() > 32 { return .None }
+    let n: Vec<u64> = []
+    for p in parts {
+        for b in std.bytes.of_str(p) { if b < '0' || b > '9' { return .None } }
+        n.push(std.num.parse_u64(p) ?? return .None)
+    }
+    .Some((n[0], n[1], n[2]))
+}
+
+pub fn is_newer(latest: str, current: str) -> bool {
+    let (a, b, c) = version_parts(latest) ?? return false
+    let (x, y, z) = version_parts(current) ?? return false
+    a > x || (a == x && (b > y || (b == y && c > z)))
+}

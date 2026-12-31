@@ -1,0 +1,99 @@
+namespace drive
+
+// The item of the menu bar behind a shortcut. The press of the item does the same as the shortcut, and it tells whether the
+// item is there and whether it works now. The rules follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-macos/src/tools/menu_equivalent.rs): the Apple menu counts not, and an item that works wins over a disabled one.
+
+/// An item with the shortcut that it shows. `keys` has the bits of macOS: 1 Shift, 2 Option, 4 Control,
+/// 8 without Command, 16 Globe, which is the fn key. The items under Window > Move & Resize have Globe and Control.
+pub struct MenuKey { pub letter: str = "", pub code: i64 = -1, pub keys: i64 = 0 }
+
+/// Whether a shortcut means this item.
+pub fn MenuKey.fits(m: MenuKey, name: str, code: u16, flags: u64) -> bool {
+    let has = (if (m.keys & 8) == 0 { KEY_CMD } else { 0u64 }) | (if (m.keys & 1) != 0 { KEY_SHIFT } else { 0u64 }) | (if (m.keys & 2) != 0 { KEY_OPTION } else { 0u64 }) | (if (m.keys & 4) != 0 { KEY_CTRL } else { 0u64 }) | (if (m.keys & 16) != 0 { KEY_FN } else { 0u64 })
+    let wanted = flags & (KEY_CMD | KEY_SHIFT | KEY_OPTION | KEY_CTRL | KEY_FN)
+    let letter = std.text.lower(m.letter)
+    if std.text.char_count(name) == 1 && !letter.is_empty() {
+        if letter != std.text.lower(name) { return false }
+        // The sign ? needs Shift on many keyboards, and an app names it with or without.
+        return has == wanted || (std.text.lower(letter) == std.text.upper(letter) && (has | KEY_SHIFT) == (wanted | KEY_SHIFT))
+    }
+    std.text.char_count(name) > 1 && m.code == code.to_i64() && has == wanted
+}
+
+/// The most items that one search looks at.
+const MENU_KEYS_READ: u64 = 2000
+
+/// What a search found: the item for the caller to release, its title, and whether it works now.
+pub struct KeyItem { pub el: u64 = 0, pub title: str = "", pub enabled: bool = false }
+
+/// Finds the item for a shortcut in the menu bar of an app.
+pub fn item_for_keys(app: u64, k: KeyWish, code: u16) -> KeyItem needs { Mac, std.sys.Clock } {
+    let bar = attribute(app, "AXMenuBar")
+    if bar == 0 { return KeyItem {} }
+    defer { Mac.release(bar) }
+    let names = [cf(n) for n in ["AXMenuItemCmdChar", "AXMenuItemCmdVirtualKey", "AXMenuItemCmdModifiers", "AXEnabled", "AXTitle", "AXChildren"]]
+    let all = cf_list(names)
+    defer { Mac.release(all); for n in names { Mac.release(n) } }
+    let best = KeyItem {}
+    let looks: u64 = 0
+    let until = std.sys.Clock.now() + 4_000_000_000
+    let tops = children(bar, "AXChildren")
+    let todo: Vec<u64> = []
+    for i in 0..tops.len() { if i == 0 { Mac.release(tops[i]) } else { todo.push(tops[i]) } }
+    while !todo.is_empty() {
+        let el = todo.pop() ?? break
+        looks += 1
+        let v: u64 = 0
+        if looks <= MENU_KEYS_READ && !best.enabled && std.sys.Clock.now() < until && Mac.ax_copy_many(el, all, 0, mut v) == 0 && v != 0 {
+            let one = MenuKey { letter: text_of(Mac.at(v, 0)), code: if Mac.kind(Mac.at(v, 1)) == Mac.number_kind() { number_of(Mac.at(v, 1)) } else { -1 }, keys: number_of(Mac.at(v, 2)) }
+            let has_keys = !one.letter.is_empty() || one.code >= 0
+            if has_keys && one.fits(k.name, code, k.flags) {
+                let enabled = plain(Mac.at(v, 3)) != "false"
+                if best.el == 0 || enabled {
+                    if best.el != 0 { Mac.release(best.el) }
+                    best = KeyItem { el: Mac.retain(el), title: text_of(Mac.at(v, 4)), enabled }
+                }
+            }
+            let kids = Mac.at(v, 5)
+            if Mac.kind(kids) == Mac.array_kind() { for i in 0..Mac.count(kids).to_u64() { todo.push(Mac.retain(Mac.at(kids, i.to_i64()))) } }
+        }
+        if v != 0 { Mac.release(v) }
+        Mac.release(el)
+    }
+    best
+}
+
+/// The item of Chromium that opens a new tab and leaves its window where it is. "New Tab" brings the browser to the front, whatever the
+/// input was: `NewTab` in chrome/browser/ui/browser_commands.cc navigates with `kShowWindow`. "New Tab to the Right", the first item of the
+/// menu Tab, opens the same empty tab without that word. The item has no shortcut, and its name holds that of "New Tab" in each language
+/// that we take it in. Any other browser keeps `item`. The caller gives `item` away and releases the answer.
+pub fn quiet_new_tab(app: u64, move item: KeyItem) -> KeyItem needs { Mac } {
+    let bar = attribute(app, "AXMenuBar")
+    if bar == 0 { return item }
+    defer { Mac.release(bar) }
+    let name = std.text.lower(item.title.trim())
+    let found = KeyItem {}
+    for top in children(bar, "AXChildren") {
+        for menu in if found.el == 0 { children(top, "AXChildren") } else { [] } {
+            let first = true
+            for one in children(menu, "AXChildren") {
+                if first && found.el == 0 {
+                    let title = attribute_text(one, "AXTitle")
+                    let other = std.text.lower(title.trim())
+                    if other != name && other.contains(name) && attribute_text(one, "AXMenuItemCmdChar").is_empty() && attribute_text(one, "AXEnabled") != "false" { found = KeyItem { el: Mac.retain(one), title, enabled: true } }
+                }
+                first = false
+                Mac.release(one)
+            }
+            Mac.release(menu)
+        }
+        Mac.release(top)
+    }
+    if found.el == 0 || name.is_empty() { if found.el != 0 { Mac.release(found.el) }; return item }
+    Mac.release(item.el)
+    found
+}
+
+/// The shortcut for a new tab.
+pub const NEW_TAB: KeyWish = KeyWish { name: "t", letter: 116, flags: KEY_CMD }

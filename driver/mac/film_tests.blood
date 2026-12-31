@@ -1,0 +1,212 @@
+namespace drive
+
+/// An empty picture, as the encoder of a video takes it. The test machine looks at real ones.
+priv fn film_picture() -> u64 needs { Film } {
+    let out: u64 = 0
+    // 32-bit BGRA.
+    let _ = Film.new_image(0, 320, 200, 0x42475241, 0, mut out)
+    out
+}
+
+priv fn film_folder() -> str needs { std.sys.Fs } {
+    let folder = "/tmp/blood-drive-film-test-${std.sys.Fs.temp_seed("film").1}"
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+    folder
+}
+
+priv fn holds(path: str, word: str) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? return false
+    let wanted = std.bytes.of_str(word)
+    let i: u64 = 0
+    while i + 4 <= raw.len() { if std.bytes.eq(raw[i..i + 4], wanted) { return true }; i += 1 }
+    false
+}
+
+test "a video lasts as long as the recording, also when the screen rests" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac } {
+        let folder = film_folder()
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let path = "$folder/recording.mp4"
+        let reel = Reel.open(path, 320, 200, 1000) catch { NoFilm { .. } => { assert false; return } }
+        // The folder can be open to all users of the Mac.
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        let image = film_picture()
+        reel_add(reel.cell, image, 1200)
+        assert reel.beat(1300) == ""
+        for i in 0..8u64 { assert reel.beat(1800 + i * 500) == "" }
+        // A picture that comes too late changes nothing.
+        let last = reel_word(reel.cell, REEL_AT)
+        reel_add(reel.cell, image, 1500)
+        assert last > 501 && reel_word(reel.cell, REEL_AT) == last
+        let end = reel.close(6000, false)
+        assert end.whole
+        assert end.ms == 5000
+        Mac.release(image)
+        assert holds(path, "moov") && std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+    } }
+}
+
+test "a video takes no picture until somebody knows what is on the clipboard" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac } {
+        let folder = film_folder()
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let reel = Reel.open("$folder/recording.mp4", 320, 200, 1000) catch { NoFilm { .. } => { assert false; return } }
+        let (one, two) = (film_picture(), film_picture())
+        reel_add(reel.cell, one, 1200)
+        reel.hold(true)
+        reel_add(reel.cell, two, 1400)
+        assert reel.beat(1900) == "" && reel_word(reel.cell, REEL_LAST) == one && reel_word(reel.cell, REEL_AT) == 1
+        // A second thread that looks at the same time and is done first does not let go for this one.
+        reel.hold(true)
+        reel.hold(false)
+        reel_add(reel.cell, two, 1950)
+        assert reel_word(reel.cell, REEL_LAST) == one
+        reel.hold(false)
+        assert reel_word(reel.cell, REEL_ASKED) == 1
+        reel_add(reel.cell, two, 2000)
+        assert reel_word(reel.cell, REEL_LAST) == two && reel_word(reel.cell, REEL_AT) == 1001
+        // After a secret, no end of a hold opens the video again.
+        reel.hold(true)
+        reel.seal()
+        reel.hold(false)
+        reel_add(reel.cell, one, 2200)
+        assert reel_word(reel.cell, REEL_LAST) == two && reel_word(reel.cell, REEL_AT) == 1001
+        assert reel.close(2500, false).whole
+        Mac.release(one)
+        Mac.release(two)
+    } }
+}
+
+test "a video without a picture says so" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac } {
+        let folder = film_folder()
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        let reel = Reel.open("$folder/recording.mp4", 320, 200, 0) catch { NoFilm { .. } => { assert false; return } }
+        assert !reel.close(10, false).whole
+        assert (try Reel.open("$folder/no/recording.mp4", 320, 200, 0)).is_err()
+    } }
+}
+
+test "the size of a video is even, and the encoder can take it" {
+    assert film_size(1920.0, 1080.0) == (1920, 1080)
+    assert film_size(1441.0, 901.0) == (1440, 900)
+    assert film_size(5120.0, 2880.0) == (4096, 2304)
+    assert film_size(0.0, 0.0) == (2, 2)
+}
+
+test "a secret stops the pictures of all videos at once, and no other look at the clipboard opens one again" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.with_prefix("drive-tape")?
+        defer { place.close() ?? () }
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        for key in ["@1", "@2"] {
+            let reel = Reel.open("${place.path()}/$key.mp4", 320, 200, 1000) catch { NoFilm { .. } => { assert false; return } }
+            let t = tape(key)
+            t.film.reel = .Some(reel)
+            let _ = d.with { mut st => st.add_tape(t, 1) }
+        }
+        let reels = d.with { mut st => st.reels() }
+        // One thread reads a secret. Another one holds the videos too, reads a plain text after it, and lets go.
+        for reel in reels { reel.hold(true); reel.hold(true) }
+        assert d.sound_alarm("A password came") == [1, 2]
+        for reel in reels { reel.hold(false); reel.hold(false) }
+        let image = film_picture()
+        for reel in reels {
+            reel_add(reel.cell, image, 2000)
+            assert reel.close(6000, false).ms == 0
+        }
+        Mac.release(image)
+        // The files are closed here, so the end of the recordings has no video to close.
+        d.with { mut st => for t in mut st.tapes.live { t.film.reel = .None } }
+    } }
+}
+
+test "a video that starts while another thread finds a password on the clipboard takes no more pictures" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.with_prefix("drive-tape")?
+        defer { place.close() ?? () }
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let reel = Reel.open("${place.path()}/recording.mp4", 320, 200, 1000) catch { NoFilm { .. } => { assert false; return } }
+        let id = d.with { mut st => st.add_tape(tape("@1"), 1) }
+        // The other thread knows it already, and it has not ended the videos yet. This test only counts the changes of the clipboard.
+        let (seen, _) = System.clip_look()
+        d.with { mut st => { st.tapes.clip = seen; st.tapes.secret_clip = true } }
+        assert d.adopt_film(id, Reeling { reel: .Some(reel) }, 0)
+        assert d.with { mut st => st.reels().is_empty() && st.tapes.live[0].film.error.contains("clipboard") }
+    } }
+}
+
+test "a recording that ends while its video still waits for its turn after a password says why the video stopped" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.os.Libc } {
+        let place = std.test.TempDir.with_prefix("drive-tape")?
+        defer { place.close() ?? () }
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let t = tape("@1")
+        t.owner = "@1"
+        t.folder = place.path().clone()
+        t.born = film_clock() - 5000
+        let id = d.start_tape(t) catch { Refused { .. } => { assert false; return } }
+        let reel = Reel.open(t.video(), 320, 200, t.born) catch { NoFilm { .. } => { assert false; return } }
+        assert d.with { mut st => st.set_film(id, Reeling { reel: .Some(reel) }) }
+        let image = film_picture()
+        reel_add(reel.cell, image, t.born + 100)
+        Mac.release(image)
+        // The video of another agent closes first, and the agent of this one stops meanwhile.
+        for why in ["A password came.", "Another one came."] { assert d.sound_alarm(why) == [id] }
+        let r = stop_recording(Args.parse("{}")?, d, Caller { session: "@1", client: .Mcp })
+        assert Args.parse(r.data)?.text("last_error") == "A password came." && !Args.parse(r.data)?.text("last_video_path").is_empty()
+        assert member(std.sys.Fs.read_text("${t.folder}/session.json")?, "video.error") == "\"A password came.\""
+    } }
+}
+
+/// Keeps every look at the clipboard waiting until a video has joined its recording, and shows it one more picture. True when the video
+/// did not take it.
+priv fn show_while_nobody_looks(move state: Shared<Mutex<State>>, move locks: Shared<Locks>, cell: u64, ready: std.sync.Channel<()>) -> bool needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    let image = film_picture()
+    let refused = d.copying({ =>
+        let _ = ready.send(())
+        while d.with({ mut st => st.reels().is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)) }
+        reel_add(cell, image, film_clock())
+        reel_word(cell, REEL_LAST) != image
+    })
+    Mac.release(image)
+    d.close()
+    refused
+}
+
+test "a video that joins its recording takes no picture before somebody has looked at the clipboard once more" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.with_prefix("drive-tape")?
+        defer { place.close() ?? () }
+        let Desk { state, locks } = Desk.new("/", "/")
+        defer { Shared.release_mutex(move state); Shared.release(move locks) }
+        let d = Desk { state: state.share(), locks: locks.share() }
+        defer { d.close() }
+        let born = film_clock() - 1000
+        let reel = Reel.open("${place.path()}/recording.mp4", 320, 200, born) catch { NoFilm { .. } => { assert false; return } }
+        // Every video has its first picture before it joins.
+        let image = film_picture()
+        reel_add(reel.cell, image, born + 100)
+        Mac.release(image)
+        let id = d.with { mut st => st.add_tape(tape("@1"), 1) }
+        // Nobody asks what is on the clipboard of this Mac: a plain text is known already.
+        let (seen, _) = System.clip_look()
+        d.with { mut st => st.tapes.clip = seen }
+        let ready = std.sync.Channel.new<()>(1)
+        scope {
+            let other = fork { show_while_nobody_looks(state.share(), locks.share(), reel.cell, ready) }
+            // The other thread has the clipboard before this one asks for it.
+            let _ = ready.recv() ?? ()
+            assert d.adopt_film(id, Reeling { reel: .Some(reel) }, 0)
+            assert other.join_ok()
+        }
+        std.sync.Channel.release(move ready)
+        assert reel_word(reel.cell, REEL_HELD) == 0
+        assert reel.close(film_clock(), false).whole
+        d.with { mut st => st.tapes.live[0].film.reel = .None }
+    } }
+}

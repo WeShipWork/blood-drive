@@ -1,0 +1,177 @@
+namespace drive
+
+// How a drag runs on Linux, and how Blood Drive knows what it changed. The agent's own pointer drags in a covered window, so the
+// person's pointer stays. Drag and drop works there too, because the way through the windows above goes along (x11_haul.blood).
+
+/// Drags on Linux, and says what changed.
+pub fn haul_on_linux(d: Desk, c: Caller, t: Aim, way: Way, h: Haul) -> Done needs { World } fails { Refused } {
+    let seat = System.seat()
+    let done = h.sent(t, way)
+    if way == .Behind { done.route = .Events }
+    if way != .Behind { if prompt_at_on_linux(seat, h.to) is .Some(no) { fail Refused { reply: no } } }
+    if way == .Pointer { if stranger_on_linux(h.to) is .Some(w) { fail Refused { reply: stranger_refusal(h.to, w) } } }
+    let proof = LinuxHaul.of(seat, t)
+    let out = XHauled {}
+    d.lead(t, .Idle, 0.0, 0.0)
+    let sent = d.act_on(seat, t, way, true) { mut x => try {
+        let held = x.modifier_keys(h.keys)?
+        let button = h.button.on_linux()
+        let steps = h.steps.to_i64()
+        show_haul(d, t, h)
+        proof.begin()
+        let began = std.sys.Clock.now()
+        if way == .Behind {
+            let w = x.window_at(t.id)?
+            let (from, to) = (t.inside(), Aim { at: h.to, ..t.clone() }.inside())
+            let via: Vec<(i64, i64)> = []
+            for p in h.via { let at = Aim { at: p, ..t.clone() }.inside(); via.push((at.x.to_i64(), at.y.to_i64())) }
+            x.haul(w, XHaul { from: (from.x.to_i64(), from.y.to_i64()), to: (to.x.to_i64(), to.y.to_i64()), button, held, steps, via }, mut out) { i => d.pace(c, began + h.due(i.to_u64())) { until => sleep_until(until); false }; d.over(c) }?
+        } else {
+            if way == .InFront { if x.other_at(t.id, h.to)? { fail WireFault { code: "target_occluded", message: "Another window lies over the drop point, also with window ${t.id} in front." } } }
+            x.refuse_grip(h.keys)?
+            x.haul_as_person(t.id, if way == .InFront { t.id } else { 0 }, XHaul { from: (h.from.x.to_i64(), h.from.y.to_i64()), to: (h.to.x.to_i64(), h.to.y.to_i64()), button, held, steps, via: [(p.x.to_i64(), p.y.to_i64()) for p in h.via] }, mut out) { i => d.pace(c, began + h.due(i.to_u64())) { until => sleep_until(until); false }; d.over(c) }?
+        }
+        // COSMIC tells a new place of a window up to 150 ms late.
+        proof.look(if out.carried || (way != .Behind && x.is_cosmic()) { 300 } else { 60 })
+        true
+    } }?
+    if out.stopped || out.gone || out.left { stop_haul(d, t, h.from) }
+    let end: HaulEnd = if out.gone { .Vanished } else if out.left { .Left } else if out.stopped { .Stopped } else if out.strayed { .Shy } else if out.lifted && out.blocked { .Adrift } else if out.lifted { .Carried } else if out.silent { .Silent } else { .Arrived }
+    if end.cut_short(mut done, sent.note()) { return done }
+    if end is .Adrift { fail Refused { reply: refuse("background_unavailable", "The app started a drag and drop session, and a window that lets nothing through came over the drop point. The driver ended the session. Nothing dropped, and the button is up.", "Read the window again, and drop at another point.").with("reason", "\"drag_and_drop_session\"") } }
+    if end is .Shy { fail Refused { reply: refuse("background_unavailable", "The app started a drag and drop session with the pointer of the person, as pages of WebKitGTK do, and not with the one of the agent. So the driver ended the session. Nothing dropped, and the button is up.", "Use a way without a drag: cut and paste, a menu, or a button. If the person agrees that the window comes to the front for a moment, send the drag again with delivery_mode \"foreground\".").with("reason", "\"drag_and_drop_session\"") } }
+    done.evidence = proof.change(d)
+    if end is .Silent && done.evidence.is_empty() { done.waits_in(match t.window { .Some(w) => "${w.app} (pid ${w.pid})", .None => "The app" }, "drag"); return done }
+    if end is .Carried { done.summary = "${done.summary}, as drag and drop" }
+    if !done.evidence.is_empty() { done.effect = .Confirmed; done.hint = "" } else if proof.mixed {
+        done.hint = "Something changed there after the drag, but another agent worked in the same app at that moment, so the change can be its work. ${done.hint}"
+    } else if out.carried {
+        done.effect = .SuspectedNoop
+        done.hint = "The window is still in its old place. Use set_window_frame, which says why it stays."
+    } else if proof.slides {
+        done.effect = .SuspectedNoop
+        done.hint = "Its value is still ${proof.was}. Start the drag on its knob, or use set_value."
+    } else if !proof.shy.is_empty() && way == .Behind {
+        // These take the pointer of the person for drag and drop, and the compositor then ends the drag. Nobody tells us.
+        done.hint = "${proof.shy} drops nothing that the pointer of the agent drags. If this was drag and drop, use cut and paste, a menu or a button, or send the drag again with delivery_mode \"foreground\" if the person agrees that the window comes to the front for a moment. ${done.hint}"
+    }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// The number of a button in X.
+pub fn Button.on_linux(b: Button) -> u8 { match b { .Left => 1, .Middle => 2, .Right => 3 } }
+
+/// Whether another window than this one takes the input at a point of the screen.
+priv fn XWire.other_at(mut x: XWire, id: u32, at: Point) -> bool needs { Wires } fails { WireFault } {
+    let (root, w) = (x.root, x.window_at(id)?)
+    if x.has_sway() || x.seat.is_told() || is_land(id) { return x.covers(w)?.any({ r => r.has(at) }) }
+    let n = x.ask_place(root, root, at.x.to_i64(), at.y.to_i64())
+    let top = std.bytes.load_u32_le(x.reply(n)?, 8)
+    top != w.top && top != 0
+}
+
+/// What a drag can change that the app tells about: the number of a slider, the selected part of a text, or the place of a window.
+/// Other agents work before and after the turn of this one, so the state before it is read in the turn (`begin`), and so is the first
+/// look at the change (`look`). `mixed` says that a change came while another agent worked there.
+struct LinuxHaul { seat: LinuxSeat, node: Option<A11yNode> = .None, slides: bool = false, was: str = "", frame: Option<Rect> = .None, id: u32 = 0, pid: i32 = 0, caller: str = "", since: u64 = 0, seen: str = "", moved: bool = false, mixed: bool = false, shy: str = "" }
+
+/// Finds the element under the start that would show a change.
+fn LinuxHaul.of(seat: LinuxSeat, t: Aim) -> LinuxHaul needs { Wires } {
+    let p = LinuxHaul { seat: seat.clone() }
+    let w = match t.window { .Some(w) => w.clone(), .None => return p }
+    p.id = w.id
+    p.pid = w.pid
+    p.caller = t.caller.clone()
+    let x = XWire.open(seat) catch { WireFault { .. } => return p }
+    defer { x.close() }
+    let pane = x.window_at(w.id) catch { WireFault { .. } => return p }
+    let here = Point { x: t.at.x - w.frame.x, y: t.at.y - w.frame.y }
+    let _ = ask_control(seat) { mut b => try {
+        let start = b.window_node(pane)?
+        let nodes = b.read_window(start, pane, A11yWish { most: 8000, until: std.sys.Clock.now() + 2_000_000_000, menus: false }, 500)?.nodes
+        let map = roll_map(nodes, Roll { upright: true, ahead: true, pages: false, amount: 1 }, false)
+        let at = map.at(here) ?? return .Ok(false)
+        if is_land(w.id) { p.shy = if nodes[at].kit == WEBKIT { "A page of WebKitGTK" } else if b.toolkit(nodes[at])? == "Qt" { "An app of Qt" } else { "" } }
+        for _ in 0..4u64 {
+            let n = nodes[at].clone()
+            p.slides = n.faces.contains("Value") && (match n.role { "slider" | "scroll bar" | "split pane" | "dial" => true, _ => false })
+            if p.slides || (n.faces.contains("Text") && (a11y_holds_text(n) || SELECTS.contains(n.role))) { p.node = .Some(n); break }
+            at = map.above[at]
+            if at == NO_NODE { break }
+        }
+        true
+    } } ?? false
+    p
+}
+
+/// Texts that nobody writes into, and whose signs a drag can select.
+const SELECTS: Vec<str> = ["label", "static", "paragraph", "heading", "section", "document text", "document web"]
+
+/// The number or the selected text now. What it was, when the app does not answer.
+priv fn LinuxHaul.text_now(p: LinuxHaul) -> str needs { Wires } {
+    let n = p.node ?? return ""
+    let now = p.was.clone()
+    let _ = ask_control(p.seat) { mut b => try {
+        if p.slides { now = number(b.number_of(n, "CurrentValue")?) } else {
+            let (from, to) = b.selection_in(n)?
+            now = if from >= to { "" } else { a11y_said(b.ask(n.at, "$A11Y.Text", "GetText", [.Whole { n: from.to_i32() }, .Whole { n: to.to_i32() }])?) }
+        }
+        true
+    } } ?? false
+    now
+}
+
+/// Reads the state right before the press.
+fn LinuxHaul.begin(mut p: LinuxHaul) needs { System, Wires } {
+    p.since = std.sys.Clock.now()
+    p.frame = match System.window(p.id) { .Some(w) => .Some(w.frame), .None => .None }
+    p.was = p.text_now()
+}
+
+/// Looks right after the release, before another agent gets its turn. The place of the window counts only here: later anybody can move it.
+fn LinuxHaul.look(mut p: LinuxHaul, wait_ms: u64) needs { System, Wires } {
+    let until = std.sys.Clock.now() + wait_ms * 1_000_000
+    loop {
+        let last = p.seen.clone()
+        p.seen = p.differs()
+        if std.sys.Clock.now() >= until || (!last.is_empty() && p.seen == last) { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    p.frame = .None
+}
+
+/// What is different now, in words.
+priv fn LinuxHaul.differs(mut p: LinuxHaul) -> str needs { System, Wires } {
+    if p.frame is .Some(old) { if System.window(p.id) is .Some(w) { if w.frame != old {
+        p.moved = true
+        let f = w.frame
+        if f.width != old.width || f.height != old.height { return "the window is at (${number(f.x)}, ${number(f.y)}) now and has the size ${number(f.width)} by ${number(f.height)}" }
+        return "the window is at (${number(f.x)}, ${number(f.y)}) now, and was at (${number(old.x)}, ${number(old.y)})"
+    } } }
+    if p.node.is_none() { return "" }
+    let now = p.text_now()
+    if now == p.was { return "" }
+    if p.slides { "its value is $now, and was ${p.was}" } else if now.is_empty() { "the text there is not selected any more" } else { "the selected text is \"${short_text(now)}\"" }
+}
+
+/// What the drag changed, in words. Empty when nothing shows it. It waits a moment, because an app can be slow. A change that comes only
+/// while another agent works in the same app proves nothing about this drag.
+fn LinuxHaul.change(mut p: LinuxHaul, d: Desk) -> str needs { System, Wires } {
+    if p.moved || p.node.is_none() { return p.seen.clone() }
+    let until = std.sys.Clock.now() + 400_000_000
+    let late = p.seen.clone()
+    while late.is_empty() && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(25))
+        late = p.differs()
+    }
+    if late.is_empty() { return "" }
+    std.sys.Clock.sleep(std.time.millis(120))
+    let rest = p.differs()
+    let (caller, pid, since, now) = (p.caller.clone(), p.pid, p.since, std.sys.Clock.now())
+    if d.with({ mut st => st.others_on(caller, pid, since, now) }) {
+        p.mixed = p.seen.is_empty()
+        return p.seen.clone()
+    }
+    rest
+}

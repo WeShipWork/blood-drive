@@ -1,0 +1,692 @@
+/// Port of tests/vm/calc.py: set_value, clicks, sheet tabs, tables, combined `computer` tool,
+/// and mid-edit cancellation on LibreOffice Calc behind the app of the person.
+namespace vm_harness
+
+priv const CALC_NAME: str = "LibreOffice_26.8.4_MacOS_aarch64.dmg"
+priv const CALC_URL_1: str = "https://download.documentfoundation.org/libreoffice/stable/26.8.4/mac/aarch64/LibreOffice_26.8.4_MacOS_aarch64.dmg"
+priv const CALC_URL_2: str = "https://downloadarchive.documentfoundation.org/libreoffice/old/26.8.4.2/mac/aarch64/LibreOffice_26.8.4_MacOS_aarch64.dmg"
+priv const CALC_SIGNER: str = "=anchor apple generic and certificate leaf[subject.OU] = \"7P5S3ZLCN7\""
+priv const CALC_SECTORS: u64 = 900 * 1024 * 2
+
+priv fn calc_write_workbook(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let spaces = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\""
+    let sheets = ""
+    for name in ["Bags", "My Sheet", "Budget"] {
+        sheets.push("<table:table table:name=\"$name\"><table:table-row><table:table-cell/></table:table-row></table:table>")
+    }
+    let xml = "<?xml version=\"1.0\"?><office:document $spaces office:version=\"1.3\" office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\"><office:body><office:spreadsheet>$sheets</office:spreadsheet></office:body></office:document>"
+    write_text_file(path, xml)?
+    .Ok(path.clone())
+}
+
+priv fn calc_merge_target(target: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(target)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+priv fn calc_tree(mut a: Agent, target: std.json.Value) -> Result<str, str> needs { std.sys.Clock } {
+    let res = a.call_timed("get_window_state", calc_merge_target(target, [("include_screenshot", json_bool(false))]))?
+    .Ok(val_str(res.sc, "tree_markdown"))
+}
+
+priv fn calc_token(mut a: Agent, target: std.json.Value, text: str) -> Result<str, str> needs { std.sys.Clock } {
+    let cell_re = regex.Matcher.compile("^\"?([A-Z]+[0-9]+)\"?$", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .Err("regex compile failed"),
+    }
+    if cell_re.captures(text) is .Some(cap) {
+        if cap.text(text, 1) is .Some(cell_name) {
+            let res = a.call_timed("get_window_state", calc_merge_target(target, [
+                ("include_screenshot", json_bool(false)),
+                ("query", json_str("\"$cell_name\"")),
+            ]))?
+            let tree = val_str(res.sc, "tree_markdown")
+            let snap = val_str(res.sc, "snapshot_id")
+            let needle = "AXTextField \"$cell_name\""
+            for line in splitlines(tree) {
+                if line.contains(needle) {
+                    let lb = line.find("[") catch { NotFound => continue }
+                    let after = line[lb + 1..line.len()]
+                    let rb = after.find("]") catch { NotFound => continue }
+                    return .Ok("$snap:${after[0..rb]}")
+                }
+            }
+            return .Err("cell $cell_name not found in tree: ${str_prefix(tree, 2000)}")
+        }
+    }
+    kb_token(mut a, target, text)
+}
+
+priv fn calc_write(mut a: Agent, target: std.json.Value, name: str, value: str) -> Result<CallTimed, str> needs { std.sys.Clock } {
+    let tok = calc_token(mut a, target, name)?
+    a.call_timed("set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(value))]))
+}
+
+priv fn calc_b3_row(mut a: Agent, target: std.json.Value) -> Result<str, str> needs { std.sys.Clock } {
+    let tree = calc_tree(mut a, target)?
+    for line in splitlines(tree) {
+        if line.contains("\"B3\"") && line.contains("AXTextField") {
+            return .Ok(line.clone())
+        }
+    }
+    .Err("B3 row not found")
+}
+
+priv fn calc_shows_sheet(mut a: Agent, target: std.json.Value, name: str) -> Result<bool, str> needs { std.sys.Clock } {
+    let tree = calc_tree(mut a, target)?
+    for line in splitlines(tree) {
+        if line.contains("AXTable ") && line.contains("$name\"") { return .Ok(true) }
+    }
+    .Ok(false)
+}
+
+priv fn calc_where(mut a: Agent, target: std.json.Value) -> Result<str, str> needs { std.sys.Clock } {
+    let tree = calc_tree(mut a, target)?
+    for line in splitlines(tree) {
+        if line.contains("[id=pos_window") {
+            if (try line.find("= \"")) is .Ok(pos) {
+                let after = line[pos + 3..line.len()]
+                if (try after.find("\"")) is .Ok(q) {
+                    return .Ok(after[0..q].clone())
+                }
+            }
+        }
+    }
+    .Err("pos_window not found in tree")
+}
+
+priv fn calc_sheets(mut a: Agent, target: std.json.Value, verbose: bool) -> Result<(), str> needs { std.sys.Clock, std.sys.Stdio } {
+    if verbose {
+        let tree = calc_tree(mut a, target)?
+        for line in splitlines(tree) {
+            if line.contains("AXRadioButton") || line.contains("AXTable") || line.contains("id=add") || line.contains("AXWindow") || line.contains("pos_window") {
+                out_println(line)
+            }
+        }
+    }
+    for name in ["My Sheet", "Bags", "Budget", "Budget"] {
+        let tok = calc_token(mut a, target, "AXRadioButton \"$name\"")?
+        let said = a.call_timed("click", json_obj([("element_token", json_str(tok))]))?
+        if val_str(said.sc, "effect") != "confirmed" || !calc_shows_sheet(mut a, target, name)? {
+            return .Err("sheet click $name failed: ${said.text}")
+        }
+    }
+    let addr_cases: Vec<(str, str, str)> = [
+        ("Bags.B7", "Bags", "B7"),
+        ("$$Budget.$$C$$4", "Budget", "C4"),
+        ("'my sheet'!A2", "My Sheet", "A2"),
+    ]
+    for ac in addr_cases {
+        let (val, name, expected_cell) = ac.clone()
+        let said = calc_write(mut a, target, "pos_window", val)?
+        if val_str(said.sc, "effect") != "confirmed" || !calc_shows_sheet(mut a, target, name)? {
+            return .Err("pos_window $val failed: ${said.text}")
+        }
+        let t = calc_tree(mut a, target)?
+        if !t.contains("= \"$expected_cell\" [id=pos_window") {
+            return .Err("pos_window did not show $expected_cell for $val")
+        }
+    }
+    let pid = val_i64(target, "pid", 0)
+    let wid = val_i64(target, "window_id", 0)
+    let script = "const app = await drive.getApp({pid: $pid, windowId: $wid}); await app.click({role: \"AXRadioButton\", name: \"Budget\"}); await app.sleep(1); return 1;"
+    let said_s = a.call_timed("run_script", json_obj([("script", json_str(script))]))?
+    if !calc_shows_sheet(mut a, target, "Budget")? {
+        return .Err("run_script Budget failed: ${said_s.text}")
+    }
+    // Click point on tab
+    let seen = a.call_timed("get_window_state", calc_merge_target(target, [("tree_format", json_str("elements"))]))?
+    let place: Option<std.json.Value> = .None
+    if seen.sc.get_view("elements") is .Some(ev) {
+        for el in list_items(ev.to_owned()) {
+            if val_str(el, "role") == "AXRadioButton" && val_str(el, "title") == "My Sheet" {
+                if el.get_view("screenshot_frame") is .Some(sf) { place = .Some(sf.to_owned()); break }
+            }
+        }
+    }
+    let .Some(pl) = place else { return .Err("My Sheet tab screenshot_frame not found") }
+    let px = val_i64(pl, "x", 0) + val_i64(pl, "w", 0) / 2
+    let py = val_i64(pl, "y", 0) + val_i64(pl, "h", 0) / 2
+    let said_p = a.call_timed("click", calc_merge_target(target, [("x", json_i64(px)), ("y", json_i64(py))]))?
+    if val_str(said_p.sc, "effect") != "confirmed" || !calc_shows_sheet(mut a, target, "My Sheet")? {
+        return .Err("tab point click failed: ${said_p.text}")
+    }
+    let add_tok = calc_token(mut a, target, "[id=add ")?
+    let said_add = a.call_timed("click", json_obj([("element_token", json_str(add_tok))]))?
+    out_println("      the button for a new sheet: ${said_add.text}")
+    let bud_tok = calc_token(mut a, target, "AXRadioButton \"Budget\"")?
+    let _ = a.call_timed("click", json_obj([("element_token", json_str(bud_tok))]))?
+    let bad_sheet = calc_write(mut a, target, "pos_window", "Nowhere.B2")?
+    if val_str(bad_sheet.sc, "code") != "sheet_not_found" || !bad_sheet.text.contains("My Sheet") || !calc_shows_sheet(mut a, target, "Budget")? {
+        return .Err("Nowhere.B2 did not return sheet_not_found: ${bad_sheet.text}")
+    }
+    let back = calc_write(mut a, target, "pos_window", "Bags.A1")?
+    if val_str(back.sc, "effect") != "confirmed" {
+        return .Err("Bags.A1 failed: ${back.text}")
+    }
+    .Ok(())
+}
+
+priv fn calc_split_cell_addr(at: str) -> (str, i64) {
+    let col = ""
+    let row_s = ""
+    for i in 0..at.len() {
+        let b = at.byte(i)
+        if b >= 65 && b <= 90 {
+            col.push(at[i..i + 1])
+        } else if b >= 48 && b <= 57 {
+            row_s.push(at[i..i + 1])
+        }
+    }
+    let row = std.num.parse_i64(row_s) catch { std.Malformed => 0, std.Overflow => 0 }
+    (col, row)
+}
+
+priv fn calc_clicks(mut a: Agent, target: std.json.Value) -> Result<(), str> needs { std.sys.Clock } {
+    let c4_tok = calc_token(mut a, target, "\"C4\"")?
+    let said = a.call_timed("click", json_obj([("element_token", json_str(c4_tok))]))?
+    let w_after = calc_where(mut a, target)?
+    if val_str(said.sc, "effect") != "confirmed" || w_after != "C4" {
+        return .Err("click C4 failed: ${said.text} where=$w_after")
+    }
+    let _ = a.call_timed("get_window_state", target)?
+    let seen: Vec<str> = []
+    let pts: Vec<(i64, i64)> = [(300, 400), (500, 480)]
+    for pt in pts {
+        let s = a.call_timed("click", calc_merge_target(target, [("x", json_i64(pt.0)), ("y", json_i64(pt.1))]))?
+        if val_str(s.sc, "effect") != "confirmed" { return .Err("point click failed: ${s.text}") }
+        seen.push(calc_where(mut a, target)?)
+    }
+    let (c1, r1) = calc_split_cell_addr(seen[0])
+    let (c2, r2) = calc_split_cell_addr(seen[1])
+    if !(c1 < c2 && r1 < r2) {
+        return .Err("expected increasing cell coords, got ${seen[0]} then ${seen[1]}")
+    }
+    let rc = a.call_timed("click", calc_merge_target(target, [("x", json_i64(300)), ("y", json_i64(400)), ("button", json_str("right"))]))?
+    if val_str(rc.sc, "code") != "background_unavailable" {
+        return .Err("right click expected background_unavailable, got ${json_dumps(rc.sc)}")
+    }
+    .Ok(())
+}
+
+priv fn calc_table(mut a: Agent, target: std.json.Value) -> Result<(), str> needs { std.sys.Clock, std.sys.Stdio } {
+    let e5 = calc_token(mut a, target, "\"E5\"")?
+    let _ = a.call_timed("click", json_obj([("element_token", json_str(e5))]))?
+    let began = now_secs()
+    let said = a.call_timed("type_text", calc_merge_target(target, [("text", json_str("Ada\t12\tO neg\nGrace\t7\tAB pos\n"))]))?
+    let took = now_secs() - began
+    out_println("      six cells in $took s: ${said.text}")
+    if took >= 2.8 {
+        return .Err("Calc ignores text through accessibility, took $took s >= 2.8 s")
+    }
+    let shown = calc_tree(mut a, target)?
+    for pair in [("E5", "Ada"), ("F5", "12"), ("G5", "O neg"), ("E6", "Grace"), ("F6", "7"), ("G6", "AB pos")] {
+        let needle = "\"${pair.0}\" = \"${pair.1}\""
+        if !shown.contains(needle) {
+            return .Err("missing $needle in Calc table tree")
+        }
+    }
+    .Ok(())
+}
+
+priv fn calc_last_view(text: str) -> Result<i64, str> {
+    let re = regex.Matcher.compile("View (\\d+):", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .Err("regex failed"),
+    }
+    let last: Option<i64> = .None
+    let pos: u64 = 0
+    while pos < text.len() {
+        let slice = text[pos..text.len()]
+        let .Some(cap) = re.captures(slice) else { break }
+        if cap.text(slice, 1) is .Some(num_s) {
+            let parsed: Option<i64> = try std.num.parse_i64(num_s)
+            if parsed is .Some(v) { last = .Some(v) }
+        }
+        let .Some((_, end_i)) = cap.group(0) else { break }
+        if end_i == 0 { break }
+        pos += end_i
+    }
+    match last {
+        .Some(v) => .Ok(v),
+        .None => .Err("no View N: found in ${str_suffix(text, 800)}"),
+    }
+}
+
+priv fn calc_three(mut a_tree: Agent, target: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let agent = connect_case_agent(blood_driver(), false)?
+    let res = calc_three_body(mut agent, mut a_tree, target)
+    let _ = agent.close()
+    res
+}
+
+priv fn calc_three_body(mut agent: Agent, mut a_tree: Agent, target: std.json.Value) -> Result<(), str> needs { std.sys.Clock, std.sys.Stdio } {
+    let wid = val_i64(target, "window_id", 0)
+    let r1 = agent.call_reply("computer", json_obj([("window", json_i64(wid))]))?
+    let said = reply_text(r1)
+    if !said.contains("Selected LibreOffice") || !said.contains("Write a cell by its name") || !said.contains("empty cells: all others up to") || !said.contains("RadioButton \"Budget\"") {
+        return .Err("computer select failed: ${str_suffix(said, 1500)}")
+    }
+    out_println("      a sheet in ${said.len()} characters")
+    let v1 = calc_last_view(said)?
+    let r2 = agent.call_reply("computer", json_obj([
+        ("view", json_i64(v1)),
+        ("actions", json_list([json_obj([("read", json_obj([("query", json_str("TextField"))]))])])),
+    ]))?
+    let found = reply_text(r2)
+    out_println("      its fields in ${found.len()} characters")
+    if !found.contains("empty cells: all others up to") || found.len() >= 4000 {
+        return .Err("fields query unexpected: ${str_prefix(found, 2000)}")
+    }
+    let v2 = calc_last_view(found)?
+    let r3 = agent.call_reply("computer", json_obj([
+        ("view", json_i64(v2)),
+        ("actions", json_list([json_obj([("read", json_obj([("query", json_str("D9"))]))])])),
+    ]))?
+    let said3 = reply_text(r3)
+    if !said3.contains("TextField \"D9\"") {
+        return .Err("D9 query missing: ${str_prefix(said3, 1500)}")
+    }
+
+    let actions: Vec<std.json.Value> = []
+    let expected_cells: Vec<(str, str)> = []
+    for row in 11..14 {
+        let cols: Vec<(str, str, str)> = [
+            ("B$row", "scheduled", "scheduled"),
+            ("C$row", "'11:00", "11:00"),
+            ("D$row", "Room $row", "Room $row"),
+            ("E$row", "Ada", "Ada"),
+        ]
+        for c in cols {
+            actions.push(json_obj([("set", json_obj([("name", json_str(c.0)), ("value", json_str(c.1))]))]))
+            expected_cells.push((c.0.clone(), c.2.clone()))
+        }
+    }
+    let began = now_secs()
+    let v3 = calc_last_view(said3)?
+    let r4 = agent.call_reply("computer", json_obj([("view", json_i64(v3)), ("actions", json_list(actions))]))?
+    let said4 = reply_text(r4)
+    out_println("      ${expected_cells.len()} cells by name in one call in ${now_secs() - began} s")
+    if !said4.contains("empty cells: all others up to") && !said4.contains("Changes") {
+        return .Err("batch set unexpected: ${str_prefix(said4, 1500)}")
+    }
+    let cur_tree = calc_tree(mut a_tree, target)?
+    for ec in expected_cells {
+        if !cur_tree.contains("\"${ec.0}\" = \"${ec.1}\"") {
+            return .Err("missing ${ec.0}=${ec.1} after batch set")
+        }
+    }
+
+    let v4 = calc_last_view(said4)?
+    let r5 = agent.call_reply("computer", json_obj([
+        ("view", json_i64(v4)),
+        ("actions", json_list([
+            json_obj([("set", json_obj([("name", json_str("B11")), ("value", json_str("gone"))]))]),
+            json_obj([("key", json_str("delete"))]),
+            json_obj([("set", json_obj([("name", json_str("B12")), ("value", json_str(""))]))]),
+        ])),
+    ]))?
+    let said5 = reply_text(r5)
+    let t5 = calc_tree(mut a_tree, target)?
+    if said5.contains("Delete Contents") || said5.contains("not run") || t5.contains("TextField \"B12\" =") || t5.contains("TextField \"B11\" =") {
+        return .Err("delete after set failed: ${str_prefix(said5, 1500)}")
+    }
+
+    let v5 = calc_last_view(said5)?
+    let r6 = agent.call_reply("computer", json_obj([
+        ("view", json_i64(v5)),
+        ("actions", json_list([
+            json_obj([("set", json_obj([("name", json_str("BA11")), ("value", json_str("far"))]))]),
+            json_obj([("set", json_obj([("name", json_str("B12")), ("value", json_str("near"))]))]),
+            json_obj([("click", json_obj([("name", json_str("BC90"))]))]),
+            json_obj([("set", json_obj([("name", json_str("B12")), ("value", json_str(""))]))]),
+        ])),
+    ]))?
+    let said6 = reply_text(r6)
+    if said6.contains("not run") || said6.contains("not sent") || !said6.contains("4. set") {
+        return .Err("out-of-view batch failed: ${str_prefix(said6, 1500)}")
+    }
+    .Ok(())
+}
+
+priv fn calc_cancelled(mut scene: Scene, target: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let a = connect_tools()?
+    let b = match connect_tools() {
+        .Ok(v) => move v,
+        .Err(e) => { a.kill(); return .Err(e) }
+    }
+    let res = calc_cancelled_body(mut scene, mut a, mut b, target)
+    let _ = a.close()
+    let _ = b.close()
+    res
+}
+
+priv fn calc_cancelled_body(mut scene: Scene, mut a: Agent, mut b: Agent, target: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks } {
+    let w0 = calc_write(mut a, target, "B3", "old")?
+    if val_str(w0.sc, "effect") != "confirmed" { return .Err("initial B3=old failed") }
+
+    let d1 = scene.fill(json_obj([
+        ("pid", json_str("$$Canvas.pid")),
+        ("window_id", json_str("$$Canvas.window")),
+        ("from_x", json_str("$$Canvas.canvas.x-80")),
+        ("from_y", json_str("$$Canvas.canvas.y")),
+        ("to_x", json_str("$$Canvas.canvas.x+80")),
+        ("to_y", json_str("$$Canvas.canvas.y")),
+        ("steps", json_i64(20)),
+    ]))
+    let d2 = scene.fill(json_obj([
+        ("pid", json_str("$$Easel.pid")),
+        ("window_id", json_str("$$Easel.window")),
+        ("from_x", json_str("$$Easel.canvas.x-80")),
+        ("from_y", json_str("$$Easel.canvas.y")),
+        ("to_x", json_str("$$Easel.canvas.x+80")),
+        ("to_y", json_str("$$Easel.canvas.y")),
+        ("steps", json_i64(20)),
+    ]))
+    let env1 = env_with(driver_extra_env())
+    let env2 = env1.clone()
+    let stop_flag = Shared.new_atomic<bool>(false)
+    let ok_flag = Shared.new_atomic<bool>(false)
+    let body_res: Result<(), str> = .Ok(())
+    scope {
+        let t1 = fork { kb_drag_loop(d1, 1500, stop_flag.share(), ok_flag.share(), env1) }
+        let t2 = fork { kb_drag_loop(d2, 1500, stop_flag.share(), ok_flag.share(), env2) }
+        let wait_ok = now_secs() + 10.0
+        while now_secs() < wait_ok && !ok_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+            sleep_ms(50)
+        }
+        let half_str = ""
+        for _ in 0..160 { half_str.push("half ") }
+        let cases: Vec<(str, str, str, str)> = [
+            ("B3", half_str, "half half", "old"),
+            ("pos_window", "ABC123", "abc", "old"),
+            ("B3", "whole", "whole", "whole"),
+        ]
+        for c in cases {
+            let (name, value, part, left) = c.clone()
+            let tok = match calc_token(mut a, target, name) {
+                .Ok(t) => t,
+                .Err(e) => { body_res = .Err(e); break }
+            }
+            if kb_begin(mut a, "set_value", json_obj([("element_token", json_str(tok)), ("value", json_str(value))])) is .Err(e) {
+                body_res = .Err(e)
+                break
+            }
+            let w_typed = now_secs() + 40.0
+            let saw_typed = false
+            while now_secs() < w_typed {
+                if calc_tree(mut b, target) is .Ok(tr) {
+                    for line in splitlines(tr) {
+                        if line.contains("AXTextArea") && line.contains(part) { saw_typed = true; break }
+                    }
+                }
+                if saw_typed { break }
+                sleep_ms(100)
+            }
+            if !saw_typed { body_res = .Err("never saw $part in $name"); break }
+            if kb_is_answered(mut a) { body_res = .Err("$value was done too fast for this test"); break }
+            let _ = kb_cancel(mut a)
+            let w_gone = now_secs() + 30.0
+            let is_gone = false
+            while now_secs() < w_gone {
+                if calc_tree(mut b, target) is .Ok(tr) {
+                    let still = false
+                    for line in splitlines(tr) {
+                        if line.contains("AXTextArea") && line.contains(part) { still = true; break }
+                    }
+                    if !still { is_gone = true; break }
+                }
+                sleep_ms(100)
+            }
+            if !is_gone { body_res = .Err("edit in $name did not end after cancel"); break }
+            sleep_secs(1.0)
+            let row_s = match calc_b3_row(mut b, target) {
+                .Ok(r) => r,
+                .Err(e) => { body_res = .Err(e); break }
+            }
+            if !row_s.contains("= \"$left\"") {
+                body_res = .Err("after cancel expected B3=$left, got $row_s")
+                break
+            }
+            if name != "B3" {
+                let tr_after = match calc_tree(mut b, target) { .Ok(v) => v, .Err(_) => "" }
+                if !tr_after.contains("= \"B3\" [id=pos_window") {
+                    body_res = .Err("pos_window did not revert to B3")
+                    break
+                }
+            }
+        }
+        stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+        let () = t1.join_ok()
+        let () = t2.join_ok()
+    }
+    Shared.release_atomic(move stop_flag)
+    Shared.release_atomic(move ok_flag)
+    body_res
+}
+
+priv fn calc_cells(mut scene: Scene, room: str, office: str, verbose: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    let program = std.path.join(office, "LibreOffice.app/Contents/MacOS/soffice")
+    let wb = calc_write_workbook(std.path.join(room, "bags.fods"))?
+    let prof_uri = "file://${std.path.join(room, "profile")}"
+    let _ = scene.spawn([program, "--calc", "--norestore", "--nologo", "--nofirststartwizard", "-env:UserInstallation=$prof_uri", wb])?
+
+    let a = connect_tools()?
+    let res = calc_cells_body(mut scene, mut a, verbose)
+    let _ = a.close()
+    res
+}
+
+priv fn calc_cells_body(mut scene: Scene, mut a: Agent, verbose: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    let w_end = now_secs() + 120.0
+    let calc_win: Option<std.json.Value> = .None
+    while now_secs() < w_end {
+        if a.call_timed("list_windows", json_empty_obj()) is .Ok(lw) {
+            if lw.sc.get_view("windows") is .Some(wv) {
+                for w in list_items(wv.to_owned()) {
+                    if val_str(w, "app_name") == "LibreOffice" && val_str(w, "title").starts_with("bags") {
+                        calc_win = .Some(w.clone())
+                        break
+                    }
+                }
+            }
+        }
+        if calc_win.is_some() { break }
+        sleep_ms(100)
+    }
+    let .Some(w) = calc_win else { return .Err("never saw window of Calc") }
+    sleep_secs(3.0)
+    for app in kb_canvases_apps() { scene.start_app(app)? }
+    scene.start_app(kb_cover_app())?
+    sleep_secs(1.0)
+
+    let target = json_obj([
+        ("pid", json_i64(val_i64(w, "pid", 0))),
+        ("window_id", json_i64(val_i64(w, "window_id", 0))),
+    ])
+    let front = val_str(witness_state()?, "front")
+
+    let c_end = now_secs() + 20.0
+    let saw_b3 = false
+    while now_secs() < c_end {
+        if calc_tree(mut a, target) is .Ok(tr) {
+            if tr.contains("B3") { saw_b3 = true; break }
+        }
+        sleep_ms(100)
+    }
+    if !saw_b3 { return .Err("never saw cells (B3)") }
+
+    let small = a.call_timed("get_window_state", calc_merge_target(target, [("include_screenshot", json_bool(false))]))?
+    let text = val_str(small.sc, "tree_markdown")
+    let snap = val_str(small.sc, "snapshot_id")
+    let empty_pos = text.find("- empty cells: ") catch { NotFound => return .Err("missing - empty cells:") }
+    let tab_pos = text.find("AXRadioButton \"Bags\"") catch { NotFound => return .Err("missing AXRadioButton Bags") }
+    if empty_pos >= tab_pos { return .Err("empty cells not before Bags tab") }
+    if !text.contains("(other sheets: \"My Sheet\", \"Budget\")") { return .Err("missing other sheets note") }
+
+    let cell_pair_re = regex.Matcher.compile("([A-Z]+[0-9]+) \\[([0-9]+)\\]", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .Err("regex failed"),
+    }
+    let .Some(m0) = cell_pair_re.captures(text) else { return .Err("no cell [row] in tree") }
+    let first_name = m0.text(text, 1) ?? ""
+    let first_row = m0.text(text, 2) ?? ""
+    let s_far = a.call_timed("set_value", json_obj([("element_token", json_str("$snap:$first_row")), ("value", json_str("far"))]))?
+    if val_str(s_far.sc, "effect") != "confirmed" || !calc_tree(mut a, target)?.contains("\"$first_name\" = \"far\"") {
+        return .Err("far cell set failed: ${s_far.text}")
+    }
+    let s_clr = calc_write(mut a, target, "\"$first_name\"", "")?
+    if val_str(s_clr.sc, "effect") != "confirmed" { return .Err("clear $first_name failed") }
+
+    if verbose { out_println(str_prefix(calc_tree(mut a, target)?, 6000)) }
+    let w_b2 = calc_write(mut a, target, "B2", "Plasma and platelets")?
+    if val_str(w_b2.sc, "effect") != "confirmed" { return .Err("B2 write failed") }
+
+    for val in ["7 bags", "Plasma", "Zoë 🩸 é", ""] {
+        let said = calc_write(mut a, target, "B3", val)?
+        if val_str(said.sc, "effect") != "confirmed" || val_str(said.sc, "committed") != "committed" {
+            return .Err("B3=$val failed: ${said.text}")
+        }
+        let r_b3 = calc_b3_row(mut a, target)?
+        if !val.is_empty() {
+            if !r_b3.contains("= \"$val\"") { return .Err("B3 row missing $val: $r_b3") }
+        } else {
+            let lb = r_b3.find("[") catch { NotFound => 0 }
+            if r_b3[lb..r_b3.len()].contains("=") { return .Err("B3 not empty: $r_b3") }
+        }
+    }
+
+    let b_num = now_secs()
+    let s_num = calc_write(mut a, target, "B4", "392.40")?
+    let t_num = now_secs() - b_num
+    out_println("      a number that Calc writes in its own way in $t_num s: ${json_dumps(reach(s_num.sc, "evidence"))}")
+    if !json_dumps(reach(s_num.sc, "evidence")).contains("392.4") || t_num >= 1.5 || val_str(s_num.sc, "effect") != "confirmed" {
+        return .Err("number 392.40 check failed: $t_num s ${s_num.text}")
+    }
+
+    let b_long = now_secs()
+    let long_val = "DISCREPANCY: bag 4827 has 846.50 ml in the book and 864.50 ml on the scale, Zoë 🩸"
+    let s_long = calc_write(mut a, target, "B4", long_val)?
+    let t_long = now_secs() - b_long
+    out_println("      ${long_val.len()} bytes in $t_long s")
+    if val_str(s_long.sc, "effect") != "confirmed" || t_long >= 1.5 {
+        return .Err("long value failed: $t_long s ${s_long.text}")
+    }
+
+    let pid = val_i64(target, "pid", 0)
+    let wid = val_i64(target, "window_id", 0)
+    for cname in ["AZ300", "B4"] {
+        let sc_str = "const app = await drive.getApp({pid: $pid, windowId: $wid}); return (await app.setValue({role: \"textfield\", name: \"$cname\"}, \"far\")).effect;"
+        let r = a.call_timed("run_script", json_obj([("script", json_str(sc_str))]))?
+        if !json_dumps(r.sc).contains("confirmed") || !calc_tree(mut a, target)?.contains("\"$cname\" = \"far\"") {
+            return .Err("run_script setValue $cname failed: ${r.text}")
+        }
+        let _ = calc_write(mut a, target, cname, "")?
+    }
+
+    let _ = calc_write(mut a, target, "pos_window", "A1")?
+    let s_form = calc_write(mut a, target, "B4", "=3*4")?
+    if val_str(s_form.sc, "effect") != "confirmed" || !json_dumps(reach(s_form.sc, "evidence")).contains("reads \"12\"") {
+        return .Err("=3*4 check failed: ${s_form.text}")
+    }
+    for formula in ["=if(1=1,\"\",\"x\")", "=nosuchname(1)"] {
+        let sf = calc_write(mut a, target, "B4", formula)?
+        if val_str(sf.sc, "effect") != "confirmed" || !val_str(sf.sc, "hint").contains("look at the cell in the picture") {
+            return .Err("formula $formula check failed: ${sf.text}")
+        }
+    }
+
+    let box_tok = calc_token(mut a, target, "pos_window")?
+    for pair in [("C5", "C5"), ("aa120", "AA120"), ("B2", "B2")] {
+        let sb = a.call_timed("set_value", json_obj([("element_token", json_str(box_tok)), ("value", json_str(pair.0))]))?
+        if val_str(sb.sc, "effect") != "confirmed" || !calc_tree(mut a, target)?.contains("= \"${pair.1}\" [id=pos_window") {
+            return .Err("pos_window ${pair.0} failed: ${sb.text}")
+        }
+        box_tok = calc_token(mut a, target, "pos_window")?
+    }
+
+    calc_sheets(mut a, target, verbose)?
+    if val_str(calc_write(mut a, target, "pos_window", "nowhere")?.sc, "code") != "invalid_arguments" {
+        return .Err("pos_window nowhere did not return invalid_arguments")
+    }
+    if val_str(calc_write(mut a, target, "B3", "a\tb")?.sc, "code") != "invalid_arguments" {
+        return .Err("B3 tab did not return invalid_arguments")
+    }
+    calc_cancelled(mut scene, target)?
+    calc_clicks(mut a, target)?
+    calc_table(mut a, target)?
+    calc_three(mut a, target)?
+
+    let now_front = val_str(witness_state()?, "front")
+    if now_front != front || !kb_strangers(scene, "Cover").is_empty() {
+        return .Err("front changed or stranger keys reached Cover: $now_front")
+    }
+    .Ok(())
+}
+
+pub fn run_calc(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let verbose = args.contains("-v")
+    let _ = run_quiet("pkill", ["-x", "universalAccessAuthWarn"])
+    let disk = match run_capture("hdiutil", ["attach", "-nomount", "ram://$CALC_SECTORS"], "", .None) {
+        .Ok(o) => {
+            if !(o.status is .Code { code: 0 }) { err_println("hdiutil failed: ${o.stderr}"); return 1 }
+            o.stdout.trim()
+        }
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let office = match make_temp_dir("drive-calc") {
+        .Ok(d) => d,
+        .Err(e) => { let _ = run_quiet("hdiutil", ["detach", "-force", disk]); err_println(e); return 1 }
+    }
+    defer {
+        blood_driver().stop()
+        let _ = run_quiet("pkill", ["-9", "-f", "LibreOffice.app/Contents/MacOS/soffice"])
+        for one in [office.clone(), disk.clone()] {
+            for _ in 0..5 {
+                if run_quiet("hdiutil", ["detach", "-force", one.clone()]) == 0 { break }
+                sleep_secs(1.0)
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(office)
+    }
+
+    if run_quiet("diskutil", ["erasevolume", "HFS+", "drive-calc", disk.clone()]) != 0 {
+        err_println("diskutil erasevolume failed")
+        return 1
+    }
+    let room = "/Volumes/drive-calc"
+    let image = std.path.join(home_dir(), CALC_NAME)
+    if !(std.sys.Fs.exists(image) ?? false) {
+        image = std.path.join(room, CALC_NAME)
+        let ok_dl = run_quiet("curl", ["-fsSL", "--max-time", "400", "-o", image.clone(), CALC_URL_1]) == 0
+            || run_quiet("curl", ["-fsSL", "--max-time", "400", "-o", image.clone(), CALC_URL_2]) == 0
+        if !ok_dl {
+            err_println("LibreOffice did not come: is the machine on the network? Else copy $CALC_NAME into its home folder.")
+            return 1
+        }
+    }
+    if run_quiet("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", office.clone(), image.clone()]) != 0 {
+        err_println("hdiutil attach LibreOffice failed")
+        return 1
+    }
+    if run_quiet("codesign", ["--verify", "-R", CALC_SIGNER, std.path.join(office, "LibreOffice.app")]) != 0 {
+        err_println("FAIL  cells: The Document Foundation did not sign this LibreOffice")
+        return 1
+    }
+
+    blood_driver().stop()
+    let scene_res = Scene.open(json_obj([("apps", json_list([]))]), Map.new<str, std.json.Value>(), .None)
+    match scene_res {
+        .Err(e) => { out_println("FAIL  cells: $e"); 1 }
+        .Ok(scene) => {
+            let res = calc_cells(mut scene, room, office, verbose)
+            scene.close()
+            match res {
+                .Ok(()) => { out_println("pass  cells"); 0 }
+                .Err(e) => { out_println("FAIL  cells: ${str_prefix(e, 1500)}"); 1 }
+            }
+        }
+    }
+}

@@ -1,0 +1,421 @@
+namespace drive
+
+/// Runs a call of run_steps against a pretend app: pid 42, window 7, a "Name" field, a "Save" button and the text "Saved". It moves
+/// nothing. `sent` holds every call that would reach the driver.
+priv struct Batch { reply: Reply, sent: Vec<str> }
+
+priv fn batch(json: str) -> Batch needs { System, std.sys.Clock } { batch_until(json, 1000, "") }
+
+/// `most` is the number of calls after which the agent cancels, and `refused` the JSON of the refusal for a click in the background.
+priv fn batch_until(json: str, most: u64, refused: str) -> Batch needs { System, std.sys.Clock } {
+    let d = Desk.new("/", "/")
+    let a = run_steps_args(Args.parse(json) ?? no_step_args())
+    let schema = listed(true).filter({ t => t.contains("\"name\":\"run_steps\"") })
+    assert schema.len() == 1
+    let rules = (Args.parse(schema[0]) ?? no_step_args()).part("inputSchema").value.encode()
+    if vet("run_steps", rules, "", a) is .Some(reply) { d.close(); return Batch { reply, sent: [] } }
+    let plan = StepPlan { session: session_label(a), fallback: a.flag("foreground_fallback", false), pause: (a.int("delay_ms") ?? 0).to_u64(), place: ScriptPlace.of(a) }
+    let sent: Vec<str> = []
+    let look: Option<Args> = if a.has("observe") { .Some(a.part("observe")) } else { .None }
+    plan.read(a.part("_steps").value, a.text("delivery_mode"), look) catch { StepFault { step, why } => { d.close(); return Batch { reply: Reply { text: "step ${match step { .Some(i) => "$i", .None => "-" }}: $why", failed: true }, sent } } }
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let reply = plan.run(d, "a", { name, args =>
+        count.store(count.load(.Acquire) + 1, .Release)
+        sent.push("$name ${args.value.encode()}")
+        pretend(name, args, refused)
+    }) { count.load(.Acquire) >= most }
+    d.close()
+    Batch { reply, sent }
+}
+
+priv fn pretend(name: str, a: Args, refused: str) -> Reply {
+    if name == "click" && !refused.is_empty() && a.text("delivery_mode") != "foreground" { return Reply { text: "no\nNext: nothing", data: refused.clone(), failed: true } }
+    if name == "click" && a.text("element_token") == "s00000001:1" { return refuse("stale_element_token", "Nothing is known under s00000001:1.", "Read the window again.") }
+    let back = Args.parse(fake_tool(name, a)) ?? no_step_args()
+    Reply { text: "$name done", data: back.json("structuredContent"), failed: back.flag("isError", false) }
+}
+
+/// The plan of these steps in window 7, for a test that answers the calls itself.
+priv fn planned(steps: str) -> StepPlan {
+    let plan = StepPlan { place: draft() }
+    let list = std.json.Value.parse("[$steps]") ?? .Null
+    plan.read(list, "", .None) catch { StepFault { why, .. } => { dbg(why); assert false } }
+    plan
+}
+
+/// The calls that act or that end the batch, without the reads of the search.
+priv fn Batch.acts(b: Batch) -> Vec<str> { b.sent.filter { s => !s.starts_with("list_") && !s.contains("full_output") } }
+
+priv fn Batch.said(b: Batch, part: str) -> bool { b.reply.text.contains(part) }
+
+test "steps in every form reach the tools in order, with the window of the batch" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let b = batch(r#"{"pid":42,"window_id":7,"steps":[{"tool":"click","args":{"name":"Save"}},{"tool":"double_click","x":3,"y":4},{"right_click":{"element_token":"s00000009:2"}},{"click":{"role":"button","label":"save","button":"right"}}]}"#)
+        assert !b.reply.failed
+        assert b.acts() == [
+            r#"click {"pid":42,"window_id":7,"element_token":"s00000009:2"}"#
+            r#"click {"x":3,"y":4,"count":2,"pid":42,"window_id":7}"#
+            r#"click {"element_token":"s00000009:2","button":"right"}"#
+            r#"click {"button":"right","pid":42,"window_id":7,"element_token":"s00000009:2"}"#
+        ]
+        assert b.said("run_steps: 4/4 steps ok\n1. click ok: click done; on [2] AXButton \"Save\" in window 7")
+        let data = Args.parse(b.reply.data)?
+        assert data.flag("ok", false) && data.int("total") == .Some(4) && data.int("executed") == .Some(4) && !data.has("failed_step") && !data.has("observation")
+    } }
+}
+
+test "the batch stops at the first step that fails and says what ran" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let b = batch(r#"{"app":"Notes","steps":[{"click":{"name":"Save"}},{"timeout_ms":50,"click":{"name":"Nowhere"}},{"click":{"name":"Save"}}],"observe":{}}"#)
+        assert b.reply.failed
+        assert b.said("run_steps: step 2 of 3 failed; 1 step(s) ran before it, 1 not run")
+        assert b.said("2. click ERROR (find): no element \"Nowhere\" in Notes window 7")
+        assert b.sent.filter({ s => s.starts_with("click ") }).len() == 1
+        let data = Args.parse(b.reply.data)?
+        assert data.int("failed_step") == .Some(1) && data.int("executed") == .Some(2)
+        let last = Args { value: data.part("steps").value.at(1)? }
+        assert last.text("code") == "not_found" && last.text("phase") == "find"
+        // The agent sees where the app was left.
+        assert data.part("observation").flag("ok", false)
+        assert b.sent[b.sent.len() - 1] == r#"get_window_state {"include_screenshot":false,"since":"latest","pid":42,"window_id":7}"#
+    } }
+}
+
+test "a wrong step stops the whole batch before anything runs, and the answer names the step" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let ok = r#"{"click":{"window_id":7,"name":"Save"}}"#
+        for one in [
+            (r#"{"click":{"name":"Save"},"right_click":{}}"#, "step 1: one action for each step, not click, right_click")
+            (r#"{"tool":"launch_app","args":{"name":"Notes"}}"#, "step 1: launch_app cannot run in a batch")
+            (r#"{"tool":"click","args":{"x":1},"y":2}"#, "step 1: unknown member y beside args")
+            (r#"{"args":{"x":1}}"#, "step 1: args without tool")
+            (r#"{}"#, "step 1: is empty")
+            (r#""click""#, "step 1: must be an object")
+            (r#"{"click":{"name":"Save","element_token":"s00000009:2"}}"#, "step 1: click: name the control by role and name, or by element_token, not both")
+            (r#"{"click":{"app":"Notes","element_token":"s00000009:2"}}"#, "step 1: click: element_token carries its window")
+            (r#"{"click":{"name":"Save","label":"Save"}}"#, "step 1: click: give `name` or `label`, not both")
+            (r#"{"click":{"count":"two","x":1,"y":1}}"#, "step 1: click: count must be integer")
+            (r#"{"click":{"text":"Save"}}"#, "step 1: click: text is not an input. The inputs are")
+            (r#"{"click":{"session":"other","name":"Save"}}"#, "step 1: the session of the step differs")
+            (r#"{"click":{"_secret":1}}"#, "step 1: a member that starts with _ is reserved")
+            (r#"{"expect":[{"gone":true,"text":"a","value":"b"}]}"#, "step 1: expect[0]:")
+            (r#"{"expect":[{"color":"red"}]}"#, "step 1: an unknown name is not an input of expect[0]")
+            (r#"{"wait_for":{"gone":true}}"#, "step 1: wait_for: a check needs `role`, `name` or `text`")
+            (r#"{"expect":[{"text":"a"},{"text":"a"},{"text":"a"},{"text":"a"},{"text":"a"}]}"#, "step 1: expect must hold 1 to 4 checks")
+            (r#"{"click":{"name":"Save"},"timeout_ms":10001}"#, "step 1: timeout_ms must be")
+        ] {
+            let b = batch("{\"steps\":[$ok,${one.0}]}")
+            assert b.sent.is_empty()
+            if !b.reply.text.starts_with(one.1) { dbg(b.reply.text.clone()) }
+            assert b.reply.text.starts_with(one.1)
+        }
+        assert batch(r#"{"steps":[]}"#).reply.text.contains("steps must hold 1 to 64 items")
+        assert batch("{\"steps\":[${std.text.join([ok.clone() for _i in 0..65], ",")}]}").reply.text.contains("not 65")
+        assert batch(r#"{"steps":[{"click":{"name":"Save"}}]}"#).reply.text.contains("step 0: names an element but no window")
+        assert batch(r#"{"steps":[{"click":{"scope":"desktop","x":1,"y":1}}],"observe":{}}"#).reply.text.contains("observe needs pid and window_id")
+        assert batch(r#"{"pid":42,"window_id":7,"steps":[{"get_window_state":{}}]}"#).reply.text.contains("step 0: get_window_state reads, and a step acts")
+    } }
+}
+
+test "a refused batch never repeats a name that Blood Drive does not know" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        for step in [r#"{"tool":"click","args":{"x":1},"hunter2":2}"#, r#"{"args":{"x":1},"hunter2":{}}"#, r#"{"click":{"x":1},"hunter2":{}}"#, r#"{"hunter2":1}"#, r#"{"hunter2":{"x":1}}"#, r#"{"tool":"hunter2"}"#, r#"{"click":{"_hunter2":1}}"#, r#"{"click":{"session":"hunter2","x":1}}"#, r#"{"click":{"hunter2":1,"x":1,"y":1}}"#, r#"{"expect":[{"hunter2":1}]}"#] {
+            let b = batch("{\"pid\":42,\"window_id\":7,\"steps\":[$step]}")
+            assert b.reply.failed && b.sent.is_empty() && b.reply.text.starts_with("step 0: ") && !b.reply.text.contains("hunter2")
+        }
+        assert batch(r#"{"pid":42,"window_id":7,"steps":[{"clik":{"x":1,"y":1}}]}"#).reply.text.starts_with("step 0: an unknown name (perhaps click) cannot run in a batch")
+    } }
+}
+
+priv fn meant(name: str, json: str) -> str {
+    let m = step_meaning(name, Args.parse(json) ?? no_step_args())
+    "${m.0} ${m.1.value.encode()}"
+}
+
+test "other names of a tool mean the same" {
+    assert meant("press", r#"{"key":"a"}"#) == r#"press_key {"key":"a"}"#
+    assert meant("press", r#"{"name":"Save"}"#) == r#"click {"name":"Save"}"#
+    assert meant("down", "{}") == r#"press_key {"key":"down"}"#
+    assert meant("type", r#"{"text":"hi"}"#) == r#"type_text {"text":"hi"}"#
+    assert meant("set", r#"{"value":"1"}"#) == r#"set_value {"value":"1"}"#
+    assert meant("triple_click", r#"{"x":1,"y":2}"#) == r#"click {"x":1,"y":2,"count":3}"#
+    for name in ["hover", "move_cursor", "mouse_move"] { assert meant(name, r#"{"x":1,"y":2}"#) == r#"hover {"x":1,"y":2}"# }
+    // The tools that click and press_key replaced keep their names in a batch.
+    assert meant("double_click", r#"{"x":1,"y":2}"#) == r#"click {"x":1,"y":2,"count":2}"#
+    assert meant("right_click", r#"{"x":1,"y":2}"#) == r#"click {"x":1,"y":2,"button":"right"}"#
+    assert meant("hotkey", r#"{"keys":["cmd","shift","z"]}"#) == r#"press_key {"key":"z","modifiers":["cmd","shift"]}"#
+    assert meant("hotkey", r#"{"window_id":7,"keys":["s","cmd"]}"#) == r#"press_key {"window_id":7,"key":"s","modifiers":["cmd"]}"#
+    assert meant("hotkey", r#"{"keys":[]}"#) == r#"press_key {}"#
+    // A sign that needs shift is text. With a modifier it is a shortcut.
+    assert meant("press_key", r#"{"key":"asterisk"}"#) == r#"type_text {"text":"*"}"#
+    assert meant("press_key", r#"{"key":"?"}"#) == r#"type_text {"text":"?"}"#
+    assert meant("press_key", r#"{"key":"+","modifiers":["cmd"]}"#) == r#"press_key {"key":"+","modifiers":["cmd"]}"#
+    assert meant("press_key", r#"{"key":"5"}"#) == r#"press_key {"key":"5"}"#
+}
+
+test "the zoom of a script is a read of a part of the window, in pixels of its last picture" {
+    let a = Args.parse(r#"{"pid":42,"window_id":7,"x1":10,"y1":20,"x2":110,"y2":70.5,"max_image_dimension":800}"#)?
+    assert zoom_args(a, .Some(Point { x: 1366.0, y: 768.0 })).value.encode() == r#"{"pid":42,"window_id":7,"max_image_dimension":800,"region":{"x":10,"y":20,"width":100,"height":50.5},"coordinate_space":{"width":1366,"height":768},"include_accessibility_tree":false}"#
+    // The size that the script names counts, and a tree that it asks for stays out: the tokens of the last read must stay valid.
+    let own = Args.parse(r#"{"window_id":7,"x1":0,"y1":0,"x2":9,"y2":9,"coordinate_space":{"width":500,"height":400},"include_accessibility_tree":true}"#)?
+    assert zoom_args(own, .None).value.encode() == r#"{"window_id":7,"coordinate_space":{"width":500,"height":400},"region":{"x":0,"y":0,"width":9,"height":9},"include_accessibility_tree":false}"#
+}
+
+test "reads at the end become the observation and the reads after it, and reads in between are left out" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let b = batch(r#"{"pid":42,"window_id":7,"observe":{"max_elements":9},"steps":[{"get_window_state":{}},{"click":{"name":"Save"}},{"get_window_state":{"max_elements":5,"query":"Save"}},{"list_windows":{}}]}"#)
+        assert !b.reply.failed
+        let acts = b.acts()
+        assert acts.len() == 2
+        assert acts[1] == r#"get_window_state {"query":"Save","include_screenshot":true,"max_elements":9,"since":"latest","pid":42,"window_id":7}"#
+        assert b.sent[b.sent.len() - 1].starts_with("list_windows ")
+        assert b.said("1. get_window_state ok: skipped")
+        let data = Args.parse(b.reply.data)?
+        assert data.part("observation").flag("ok", false) && data.json("reads").contains("\"tool\":\"list_windows\",\"ok\":true")
+        // Without observe, a read in the middle still says that the agent wants to look.
+        assert batch(r#"{"pid":42,"window_id":7,"steps":[{"click":{"name":"Save"}},{"get_window_state":{}},{"click":{"name":"Save"}}]}"#).sent.filter({ s => s.contains("\"since\":\"latest\"") }).len() == 1
+        // A full read has no `since`.
+        assert batch(r#"{"pid":42,"window_id":7,"observe":{"since":null},"steps":[{"click":{"name":"Save"}}]}"#).acts()[1] == r#"get_window_state {"include_screenshot":false,"pid":42,"window_id":7}"#
+        assert batch(r#"{"pid":42,"window_id":7,"observe":true,"steps":[{"click":{"name":"Save"}}]}"#).acts().len() == 3
+        assert batch(r#"{"pid":42,"window_id":7,"observe":false,"steps":[{"click":{"name":"Save"}}]}"#).acts().len() == 1
+    } }
+}
+
+test "checks wait before and after an action, and a check that fails says that the action was sent" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let b = batch(r#"{"pid":42,"window_id":7,"steps":[{"wait_for":{"text":"Saved"},"click":{"name":"Save"},"expect":[{"role":"textfield","name":"Name","value":"Ada"},{"gone":true,"text":"Error"}]},{"expect":{"text":"Saved"}}]}"#)
+        assert !b.reply.failed
+        let first = Args { value: Args.parse(b.reply.data)?.part("steps").value.at(0)? }
+        assert first.part("wait_for").flag("ok", false) && first.part("expect").value.len() == 2
+        assert Args { value: first.part("expect").value.at(0)? }.text("observed") == "[1] AXTextField \"Name\" value=\"Ada\""
+        assert b.said("2. expect ok: 1 check(s) held")
+        let bad = batch(r#"{"pid":42,"window_id":7,"steps":[{"click":{"name":"Save"},"expect":[{"text":"Saved"},{"text":"Lost","timeout_ms":0}]}]}"#)
+        assert bad.reply.failed && bad.said("1. click ERROR (expect): the action was sent, but expect 2 of 2: no element with text \"Lost\"")
+        let never = batch(r#"{"pid":42,"window_id":7,"steps":[{"wait_for":{"text":"Lost","timeout_ms":0},"click":{"name":"Save"}}]}"#)
+        assert never.said("1. click ERROR (wait_for)") && never.sent.filter({ s => s.starts_with("click") }).is_empty()
+    } }
+}
+
+test "a check looks at the window that its action named, not at the window of the batch" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        // Window 7 of the batch shows "Saved", and window 8, which gets the click, does not.
+        let there = r#""click":{"target":{"kind":"window","pid":43,"window_id":8},"x":1,"y":1}"#
+        let wrong = batch("{\"pid\":42,\"window_id\":7,\"steps\":[{$there,\"expect\":[{\"text\":\"Saved\",\"timeout_ms\":0}]},{\"click\":{\"x\":2,\"y\":2}}]}")
+        assert wrong.reply.failed && wrong.said("1. click ERROR (expect): the action was sent, but no element with text \"Saved\" in window 8")
+        // The next step has the window of the batch again, and so has its check.
+        let right = batch("{\"pid\":42,\"window_id\":7,\"steps\":[{$there,\"expect\":[{\"name\":\"Only 8\"}]},{\"click\":{\"x\":2,\"y\":2},\"expect\":[{\"text\":\"Saved\"}]},{\"expect\":[{\"text\":\"Saved\"}]}]}")
+        assert !right.reply.failed && right.acts()[1].contains("\"window_id\":7")
+        // A batch for a whole app looks in all its windows, because an action can open a dialog. Another app is not one of them.
+        assert !batch("{\"app\":\"Two\",\"steps\":[{$there,\"expect\":[{\"name\":\"Only 9\"}]}]}").reply.failed
+        assert batch("{\"app\":\"Notes\",\"steps\":[{$there,\"expect\":[{\"text\":\"Saved\",\"timeout_ms\":0}]}]}").reply.failed
+        // A control that came back under a new token can stand in another window than the one of the batch.
+        let back = click_old("a", 0, stale(), ScriptPlace { pid: .Some(43), window: .Some(8) }, ",\"expect\":[{\"text\":\"Saved\",\"timeout_ms\":0}]")
+        assert !back.reply.failed && back.said("is there again as [2] AXButton")
+    } }
+}
+
+test "a control is gone only when a read shows the whole window" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let hung = batch(r#"{"pid":42,"window_id":5,"steps":[{"click":{"x":1,"y":1},"expect":[{"name":"Save","gone":true,"timeout_ms":0}]},{"click":{"x":2,"y":2}}]}"#)
+        assert hung.reply.failed && hung.said("1. click ERROR (expect): the action was sent, but nobody can say that element \"Save\" is gone") && hung.acts().len() == 1
+        assert hung.reply.data.contains("\"code\":\"app_unresponsive\"")
+        let far = batch(r#"{"pid":42,"window_id":6,"steps":[{"expect":[{"name":"Near"},{"name":"Far"},{"name":"Lost","gone":true},{"name":"Far","gone":true,"timeout_ms":0}]}]}"#)
+        assert far.said("expect 4 of 4: element \"Far\" is still shown")
+        // A role alone has no word to search for, so the deep read takes everything.
+        assert !batch(r#"{"pid":42,"window_id":6,"steps":[{"expect":[{"role":"slider","gone":true}]}]}"#).reply.failed
+    } }
+}
+
+test "a step whose tool this build does not have stops the batch before anything runs" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        for last in ["{\"click\":{\"x\":2,\"y\":2}}", "{\"list_windows\":{}}"] {
+            let b = batch("{\"pid\":42,\"window_id\":7,\"steps\":[{\"click\":{\"x\":1,\"y\":1}},{\"get_browser_state\":{}},$last]}")
+            assert b.sent.is_empty() && b.reply.text == "step 1: Blood Drive does not have the tool get_browser_state yet"
+        }
+        let wrong = batch(r#"{"pid":42,"window_id":7,"steps":[{"click":{"x":1,"y":1}},{"verify_state":{"typo":"yes"}},{"click":{"x":2,"y":2}}]}"#)
+        assert wrong.sent.is_empty() && wrong.reply.text.starts_with("step 1: verify_state:")
+    } }
+}
+
+test "a check with verify_state runs in its place, and nothing goes on when it does not hold" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        // The plan is made by hand, so the test does not depend on the tools of the build.
+        let look = Args.parse(r#"{"pid":42,"window_id":7,"expect":[{"window":{"exists":true}}]}"#)?
+        for one in [("satisfied", ""), ("unsatisfied", "unexpected_state"), ("unknown", "unexpected_state"), ("", "permission_denied")] {
+            let plan = planned(r#"{"click":{"x":1,"y":1}},{"click":{"x":2,"y":2}}"#)
+            plan.steps = [plan.steps[0].clone(), BatchStep { read: "verify_state", proof: .Some(look.clone()) }, plan.steps[1].clone()]
+            let d = Desk.new("/", "/")
+            let sent: Vec<str> = []
+            let r = plan.run(d, "a", { name, args =>
+                sent.push(name.clone())
+                if name != "verify_state" { pretend(name, args, "") } else if one.0 == "" { refuse("permission_denied", "Not allowed.", "Ask first.") } else { Reply { text: "verify_state: ${one.0}\nexpect[0] is open", data: "{\"status\":\"${one.0}\"}" } }
+            }) { false }
+            d.close()
+            assert r.failed == !one.1.is_empty() && sent.len() == if r.failed { 2 } else { 3 }
+            let step = Args { value: Args.parse(r.data)?.part("steps").value.at(1)? }
+            assert step.text("code") == one.1 && step.text("phase") == if r.failed { "expect" } else { "" } && step.part("state").text("status") == one.0
+        }
+    } }
+}
+
+test "the read before the first step takes no picture, because x and y belong to the last picture of the agent" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        for end in [r#""observe":{"include_screenshot":true,"screenshot_out_file":"/tmp/a.png"},"steps":[{"click":{"x":1,"y":1}}]"#, r#""steps":[{"click":{"x":1,"y":1}},{"get_window_state":{}}]"#] {
+            let b = batch("{\"pid\":42,\"window_id\":7,$end}")
+            assert !b.reply.failed && b.sent.len() == 3
+            assert b.sent[0].starts_with("get_window_state") && b.sent[0].contains("\"include_screenshot\":false") && !b.sent[0].contains("out_file")
+            assert b.sent[1].starts_with("click") && b.sent[2].contains("\"include_screenshot\":true")
+        }
+        // Without a tree there is nothing to compare.
+        assert batch(r#"{"pid":42,"window_id":7,"observe":{"include_screenshot":true,"include_accessibility_tree":false},"steps":[{"click":{"x":1,"y":1}}]}"#).sent.len() == 2
+    } }
+}
+
+test "only a refusal of the background is tried again in the foreground, and only when the agent allows it" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let steps = r#""pid":42,"window_id":7,"steps":[{"click":{"x":1,"y":1}}]"#
+        let no = r#"{"code":"background_unavailable","hint":"Use the front."}"#
+        let kept = batch_until("{$steps}", 1000, no)
+        assert kept.reply.failed && kept.sent.len() == 1 && kept.said("\"foreground_fallback\":true")
+        let front = batch_until("{\"foreground_fallback\":true,$steps}", 1000, no)
+        assert !front.reply.failed && front.sent.len() == 2 && front.sent[1].contains("\"delivery_mode\":\"foreground\"") && front.said("it ran in the foreground")
+        // The agent asked for the background, or the action can have arrived.
+        assert batch_until("{\"foreground_fallback\":true,\"delivery_mode\":\"background\",$steps}", 1000, no).sent.len() == 1
+        assert batch_until("{\"foreground_fallback\":true,$steps}", 1000, r#"{"code":"background_unavailable","effect":"unverifiable"}"#).sent.len() == 1
+        assert batch_until("{\"foreground_fallback\":true,$steps}", 1000, r#"{"code":"window_not_found"}"#).sent.len() == 1
+        // A reason names a cause that the foreground does not always end, so only a hint that names the foreground counts then.
+        assert batch_until("{\"foreground_fallback\":true,$steps}", 1000, r#"{"code":"background_unavailable","reason":"no_focused_text_input","hint":"Send the element_token of a text field."}"#).sent.len() == 1
+        assert batch_until("{\"foreground_fallback\":true,$steps}", 1000, r#"{"code":"background_unavailable","reason":"window_not_key","hint":"Ask the person and send delivery_mode \"foreground\"."}"#).sent.len() == 2
+        assert batch("{\"delivery_mode\":\"foreground\",$steps}").sent[0].contains("\"delivery_mode\":\"foreground\"")
+    } }
+}
+
+test "a refusal that names what is in the way brings a read of it" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let steps = r#"{"pid":42,"window_id":7,"steps":[{"click":{"x":1,"y":1}}]}"#
+        let sheet = batch_until(steps, 1000, r#"{"code":"target_occluded","reason":"behind_sheet","sheet_window_id":9}"#)
+        assert sheet.sent[sheet.sent.len() - 1] == r#"get_window_state {"since":"latest","pid":42,"window_id":9,"include_screenshot":false}"# && sheet.said("window 9 of the same app is in the way")
+        let blind = batch_until(steps, 1000, r#"{"code":"screenshot_context_missing"}"#)
+        assert blind.sent[blind.sent.len() - 1].ends_with(r#""window_id":7,"include_screenshot":true}"#)
+    } }
+}
+
+test "a batch stops when the agent cancels it, and reads nothing more" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let b = batch_until(r#"{"pid":42,"window_id":7,"delay_ms":2000,"steps":[{"click":{"x":1,"y":1}},{"click":{"x":2,"y":2}}],"observe":{}}"#, 2, "")
+        assert b.reply.failed && b.acts().len() == 2 && b.said("step 2 of 2 failed")
+        assert Args { value: Args.parse(b.reply.data)?.part("steps").value.at(1)? }.text("code") == "cancelled"
+    } }
+}
+
+test "no action goes out after the agent cancelled or the time was over, also between the search and the action" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let found = batch_until(r#"{"pid":42,"window_id":7,"steps":[{"click":{"name":"Save"}}]}"#, 1, "")
+        assert found.sent.len() == 1 && found.said("1. click ERROR (cancelled): the agent cancelled")
+        // The first try was refused, and nobody waits for the second one.
+        let front = batch_until(r#"{"pid":42,"window_id":7,"foreground_fallback":true,"steps":[{"click":{"x":1,"y":1}}]}"#, 1, r#"{"code":"background_unavailable"}"#)
+        assert front.sent.len() == 1 && front.said("1. click ERROR (action): no To run it, send the batch again from step 1")
+    } }
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac, std.sys.Clock.Test } {
+        let plan = planned(r#"{"click":{"name":"Save"}}"#)
+        let d = Desk.new("/", "/")
+        let sent: Vec<str> = []
+        let r = plan.run(d, "a", { name, args =>
+            sent.push(name.clone())
+            std.sys.Clock.sleep(std.time.millis(60_001))
+            pretend(name, args, "")
+        }) { false }
+        d.close()
+        assert sent == ["get_window_state"] && r.text.contains("1. click ERROR (time_budget): the batch used its 60 s before this step acted")
+    } }
+}
+
+priv fn stale() -> Reply { refuse("stale_element_token", "Nothing is known.", "Read again.") }
+
+/// The window of the pretend app.
+priv fn draft() -> ScriptPlace { ScriptPlace { pid: .Some(42), window: .Some(7) } }
+
+/// Clicks a token of read 1, which the session `owner` made `age` ns ago, in a batch for the window `place`. `no` answers the first
+/// click, and `after` is what the step expects.
+priv fn click_old(owner: str, age: u64, no: Reply, place: ScriptPlace, after: str) -> Batch needs { System, std.sys.Clock } { click_named("Save", owner, age, no, place, after) }
+
+/// The same for a button with another name.
+priv fn click_named(name: str, owner: str, age: u64, no: Reply, place: ScriptPlace, after: str) -> Batch needs { System, std.sys.Clock } {
+    let plan = StepPlan { place: place.clone(), ..planned("{\"click\":{\"element_token\":\"s00000001:1\"}$after}") }
+    let d = Desk.new("/", "/")
+    let born = std.sys.Clock.now() - age
+    let _ = d.with { mut st => st.reads.keep(PastRead { id: 1, session: owner.clone(), window: 7, view: "", rows: [], named: [PastRow { row: 0, role: "AXWindow", name: "Draft" }, PastRow { row: 1, role: "AXButton", name: name.clone() }, PastRow { row: 2, role: "AXButton", name: "Sav" }], born }, 1) }
+    let sent: Vec<str> = []
+    let reply = plan.run(d, "a", { name, args =>
+        sent.push("$name ${args.value.encode()}")
+        if sent.len() == 1 { no.clone() } else { pretend(name, args, "") }
+    }) { false }
+    d.close()
+    Batch { reply, sent }
+}
+
+test "a control with a new token is found again by its role and its whole name" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let b = click_old("a", 0, stale(), draft(), "")
+        assert !b.reply.failed && b.acts()[1] == r#"click {"element_token":"s00000009:2"}"# && b.said("is there again as [2] AXButton \"Save\"")
+    } }
+}
+
+test "a stale control with a quote in its name is not taken for another one" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        // The window has a button Save. A control without a name is not looked for at all.
+        for name in ["Save \"hi\"", "Save\nall", ""] {
+            let b = click_named(name, "a", 0, stale(), draft(), "")
+            assert b.reply.failed && b.acts().len() == 1 && b.said("1. click ERROR (action): Nothing is known.")
+        }
+    } }
+}
+
+test "an action that can have arrived never runs again under a new token" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        for fact in [r#""effect":"unverifiable""#, r#""delivery":{"mode":"background"}"#] {
+            let b = click_old("a", 0, Reply { text: "The control went away after the press.", data: "{\"code\":\"stale_element_token\",$fact}", failed: true }, draft(), "")
+            assert b.reply.failed && b.sent.len() == 1 && b.said("1. click ERROR (action): The control went away")
+        }
+    } }
+}
+
+test "a token leads to a new control only in the session that read it, and only while that read counts" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac, std.sys.Clock.Test } {
+        std.sys.Clock.sleep(std.time.seconds(3600))
+        for one in [("b", 0u64), ("a", READS_LIFE)] {
+            let b = click_old(one.0, one.1, stale(), draft(), "")
+            assert b.reply.failed && b.sent.len() == 1 && b.said("1. click ERROR (action): Nothing is known.")
+        }
+    } }
+}
+
+test "the tokens of the agent live on while a batch reads the window" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac } {
+        let d = Desk.new("/", "/")
+        let known = d.keep(read_by("a", 1), true).id
+        let other = d.keep(read_by("a", 2), true).id
+        d.hold_tokens("a", "#")
+        let _ = d.keep(read_by("a", 1), true)
+        let seen = d.keep(read_by("a", 2), true).id
+        let during = d.with { mut st => [s.id for s in st.snapshots] }
+        assert during.contains(known) && during.contains(other)
+        d.free_tokens("a", "#", 2)
+        // The last read showed window 2, so its new tokens count. Window 1 has those that the agent knows.
+        let left = d.with { mut st => ["${s.session}${s.window}:${s.id}" for s in st.snapshots] }
+        assert left == ["a2:$seen", "a1:$known"]
+        d.close()
+    } }
+}
+
+test "a wait whose end passes while it asks for a stop is over" {
+    provide { std.sys.Clock.Test } {
+        // Each question takes 2 ms, as on a computer that has much to do, and the wait is shorter.
+        let slow = std.time.millis(2)
+        let end = std.sys.Clock.now() + 1_000_000_000
+        let t = ScriptTurn { session: "", until: end }
+        assert t.sleep(Args.parse(r#"{"ms":1}"#)?) { std.sys.Clock.sleep(slow); false } is .Ok(_)
+        step_pause(1, end) { std.sys.Clock.sleep(slow); false }
+        assert std.sys.Clock.now() < end
+    }
+}

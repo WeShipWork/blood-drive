@@ -1,0 +1,226 @@
+namespace drive
+
+// The control with the keyboard of a window on Linux: who it is, what it holds, and how it gets the keyboard while its window stays
+// behind others.
+//
+// AT-SPI has a call that gives a control the keyboard, "GrabFocus". GTK brings the window to the front with it. Chromium does so too,
+// but not when it believes that its window has the keyboard already, and Qt never does. So Chromium and Qt get this call, and a field of
+// any other toolkit gets a click by the agent's own pointer. Where the agent has no pointer, the driver remembers the field.
+
+/// What accessibility says about the control with the keyboard.
+pub struct LinuxField {
+    /// Nothing when the app shows no such control.
+    pub node: Option<A11yNode> = .None
+    /// True when the app shows nothing to accessibility, so nobody knows where its keyboard is.
+    pub blind: bool = false
+    /// The name that the toolkit gives itself.
+    pub kit: str = ""
+    pub value: Option<str> = .None
+    /// The selected part, or the text cursor when both are the same. It counts as the toolkit does, and is -1 when nobody tells.
+    pub from: i64 = -1
+    pub to: i64 = -1
+    /// False for a field that never got the keyboard, so that only accessibility reaches it.
+    pub keyed: bool = true
+    /// Why the app hears no key of the agent, when only accessibility puts text there.
+    pub deaf: str = ""
+}
+
+pub fn LinuxField.has(f: LinuxField, state: str) -> bool { match f.node { .Some(n) => n.states.contains(state), .None => false } }
+pub fn LinuxField.role(f: LinuxField) -> str { match f.node { .Some(n) => n.role.clone(), .None => "" } }
+pub fn LinuxField.is_secret(f: LinuxField) -> bool { f.role() == "password text" }
+pub fn LinuxField.is_multi(f: LinuxField) -> bool { f.has("multi line") }
+/// Whether accessibility can put a text into it as a person would.
+pub fn LinuxField.edits(f: LinuxField) -> bool { match f.node { .Some(n) => n.faces.contains("EditableText") && f.takes_text() && !f.skips_checks(), .None => false } }
+
+/// Whether a write by accessibility goes past the checks of the field. Qt gives such a text to a field of one line as the app itself does
+/// (`QLineEdit::setText`): no validator and no input mask looks at it, and the app hears no edit of a person. Keys go through all three.
+pub fn LinuxField.skips_checks(f: LinuxField) -> bool { f.kit == "Qt" && !f.is_multi() }
+
+/// Whether it shows only the fixed signs of an input mask, such as "//" or "__/__/____". Its places begin at the front, and behind them it
+/// takes nothing.
+pub fn LinuxField.is_blank_mask(f: LinuxField) -> bool {
+    let s = f.value ?? return false
+    if !f.skips_checks() || s.is_empty() { return false }
+    for c in s.chars() { if c > 127 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return false } }
+    true
+}
+
+/// The end of the words for a field of Qt that no key of the agent reaches.
+pub const QT_CHECKS: str = "This field of Qt checks only what a keyboard types, and accessibility would go past that check. Nothing was sent."
+
+/// The refusal for such a field, with the reason why the keys do not reach it.
+pub fn unchecked_field(why: str) -> WireFault { WireFault { code: "background_unavailable", message: "$why $QT_CHECKS" } }
+
+/// Whether typed letters become text there. Elsewhere they select items or run commands.
+pub fn LinuxField.takes_text(f: LinuxField) -> bool {
+    if f.has("read only") { return false }
+    f.has("editable") || f.role() == "terminal" || f.role() == "spin button"
+}
+
+/// Whether it is a control of a page, which gets real keys and shows its text some time after them.
+pub fn LinuxField.is_web(f: LinuxField) -> bool { is_page_kit(f.kit) }
+
+/// The words for the control in a reply.
+pub fn LinuxField.who(f: LinuxField) -> str {
+    let .Some(n) = f.node else { return "the window" }
+    let name = n.name.trim()
+    "${if f.is_secret() { "the password field" } else { n.role }}${if name.is_empty() { "" } else { " \"$name\"" }}"
+}
+
+/// The next step for a field that shows a new text, or nothing. A page decides for itself.
+pub fn LinuxField.draft_hint(f: LinuxField) -> str {
+    if f.is_web() || f.is_secret() || f.role() == "terminal" || !f.takes_text() { return "" }
+    if f.is_multi() { return "An area for long text keeps the text as you left it. Save it in the app when the app does not do that by itself." }
+    if !f.deaf.is_empty() { return "Some apps take a text over only when the work in the field ends, and here only the person's keyboard can do that. When the person agrees, send tab with press_key and delivery_mode \"foreground\"." }
+    "Some apps take a text over only when the work in the field ends. Press tab or return with press_key when you are done, or use set_value."
+}
+
+/// The selected part in the units of `landing`.
+pub fn LinuxField.range(f: LinuxField) -> Option<TextRange> {
+    if f.from < 0 { return .None }
+    let s = f.value ?? return .None
+    if f.kit == "Qt" { return .Some(TextRange { at: f.from, len: f.to - f.from }) }
+    let at: i64 = 0
+    let (from, to) = (0i64, 0i64)
+    for c in s.chars() {
+        let units: i64 = if c > 0xffff { 2 } else { 1 }
+        if at < f.from { from += units }
+        if at < f.to { to += units }
+        at += 1
+    }
+    .Some(TextRange { at: from, len: to - from })
+}
+
+/// Reads what a control holds and where its text cursor is.
+pub fn BusWire.field_at(mut b: BusWire, n: A11yNode) -> LinuxField needs { Wires } fails { WireFault } {
+    let one: Vec<A11yNode> = [n.clone()]
+    // It asks for a name only when the control has none.
+    b.read_facts(mut one, [0])?
+    let f = LinuxField { kit: b.toolkit(n)? }
+    if n.faces.contains("Text") {
+        if a11y_holds_text(n) { f.value = .Some(one[0].value.clone()) }
+        let (from, to) = b.selection_in(n)?
+        f.from = from
+        f.to = to
+    } else if n.faces.contains("Value") { f.value = .Some(one[0].value.clone()) }
+    f.node = .Some(one[0].clone())
+    f
+}
+
+pub fn BusWire.toolkit(mut b: BusWire, n: A11yNode) -> str needs { Wires } fails { WireFault } {
+    if !n.kit.is_empty() { return n.kit.clone() }
+    b.property(BusSpot { name: n.at.name.clone(), path: A11Y_ROOT.clone() }, "$A11Y.Application", "ToolkitName")?.text()
+}
+
+/// The version of that toolkit, such as "4.18.6".
+pub fn BusWire.toolkit_version(mut b: BusWire, n: A11yNode) -> str needs { Wires } fails { WireFault } { b.property(BusSpot { name: n.at.name.clone(), path: A11Y_ROOT.clone() }, "$A11Y.Application", "Version")?.text() }
+
+/// The control of a window with the keyboard, as far as its app says. Of controls inside each other it is the inner one. `session` asks for its
+/// own last choice too.
+pub fn BusWire.keyed_in(mut b: BusWire, w: XWindow, session: str) -> LinuxField needs { Wires } fails { WireFault } {
+    let start = b.window_node(w) catch { WireFault { .. } => return LinuxField { blind: true } }
+    let tree = b.read_window(start, w, A11yWish { most: 5000, until: std.sys.Clock.now() + 2_000_000_000, menus: false }, 0)?
+    let hit: Option<A11yNode> = .None
+    for n in tree.nodes { if n.states.contains("focused") { hit = .Some(n.clone()) } }
+    if hit is .Some(n) { return b.field_at(n)? }
+    // Behind the front an app of Wayland names no such control, so the last choice of the agent counts.
+    if LandPool.aimed(w.id, session) is .Some(last) { if std.sys.Clock.now() < last.until { if b.look_again(last.node)? is .Some(now) {
+        let f = b.field_at(A11yNode { name: last.node.name.clone(), ..now.clone() })?
+        f.keyed = false
+        f.deaf = last.deaf.clone()
+        return f
+    } } }
+    LinuxField { blind: tree.nodes.len() < 2 }
+}
+
+/// Chooses a field of a window that hears no key of the agent, for the text that follows. GTK would bring the window to the front with
+/// "GrabFocus", and COSMIC lets it: there the driver remembers the field and leaves the app alone. The answer says whether it did that.
+pub fn aim_at_field(seat: LinuxSeat, id: u32, n: A11yNode, session: str) -> bool needs { Wires } fails { WireFault } {
+    let x = XWire.open(seat)?
+    defer { x.close() }
+    let w = x.window_at(id)?
+    let deaf = x.deaf_to_agent(w) ?? return false
+    let bus = a11y_open(seat)?
+    let done = try {
+        let f = lifts_with_keys(x.is_cosmic(), bus.toolkit(n)?)
+        if f { let _ = give_keyboard(mut x, mut bus, w, n, false)? }
+        f
+    }
+    bus.close()
+    let quiet = done?
+    LandPool.aim(id, LandAim { session: session.clone(), node: n.clone(), deaf, until: std.sys.Clock.now() + LAND_AIM_NS })
+    quiet
+}
+
+/// Whether the app would come to the front with the call, and the desktop would let it.
+fn lifts_with_keys(cosmic: bool, kit: str) -> bool { cosmic && !is_page_kit(kit) && kit != "Qt" }
+
+/// Puts the text cursor or the selection of a field where it was. A field that never had the keyboard has its cursor at the start, and
+/// there the new text follows the old one, as for a person who clicks behind it.
+priv fn BusWire.put_caret(mut b: BusWire, mut f: LinuxField, n: A11yNode) needs { Wires } fails { WireFault } {
+    if f.value.is_none() { return }
+    if f.from == f.to && f.from <= 0 && !f.is_blank_mask() { let end = b.property(n.at, "$A11Y.Text", "CharacterCount")?.num(); f.from = end; f.to = end }
+    // GTK 4 refuses both. The place for the text goes along with the text there.
+    let n = if f.from == f.to { b.put(n.at, "$A11Y.Text", "SetCaretOffset", [.Whole { n: f.to.to_i32() }]) } else { b.put(n.at, "$A11Y.Text", "AddSelection", [.Whole { n: f.from.to_i32() }, .Whole { n: f.to.to_i32() }]) }
+    let _ = b.reply_or_none(n)?
+}
+
+/// Gives a control the keyboard inside its window. `front` says that the window is in front already. The answer has `keyed` false for a
+/// field without a place that only accessibility reaches.
+pub fn give_keyboard(mut x: XWire, mut b: BusWire, w: XWindow, n: A11yNode, front: bool) -> LinuxField needs { Wires } fails { WireFault } {
+    let f = b.field_at(n)?
+    if !front && is_land(w.id) && f.takes_text() && f.skips_checks() { if x.deaf_to_agent(w) is .Some(why) { fail unchecked_field(why) } }
+    // The app does not hear the keys of the agent, and accessibility still puts text there.
+    if !front && is_land(w.id) && f.edits() { if x.deaf_to_agent(w) is .Some(why) {
+        f.keyed = false
+        f.deaf = why.clone()
+        if !b.has_keys(n)? { b.put_caret(mut f, n)? }
+        return f
+    } }
+    let by_call = front || f.is_web() || f.kit == "Qt"
+    let had = false
+    x.as_focused(w, { mut _x => try {
+        had = b.has_keys(n)?
+        if !had && by_call && (b.give_keys(n) catch { WireFault { .. } => false }) && comes_to(mut b, n, "focused", true, 400)? { had = true; b.put_caret(mut f, n)? }
+    } })?
+    if had { return f }
+    // Without a pointer and a keyboard of the agent, accessibility still puts the text there.
+    if f.kit == "Qt" && !front && is_land(w.id) && f.edits() { f.keyed = false; b.put_caret(mut f, n)?; return f }
+    if f.is_web() || f.kit == "Qt" { fail WireFault { code: "target_focus_unconfirmed", message: "${f.who()} did not take the keyboard. Nothing was sent." } }
+    if !front && !f.takes_text() { fail WireFault { code: "background_unavailable", message: "${f.who()} can get the keyboard only when its window comes to the front. Nothing was sent." } }
+    let place = (b.look_again(n)? ?? n).place
+    if place.len() != 4 || !n.states.contains("showing") {
+        if f.edits() { f.keyed = false; b.put_caret(mut f, n)?; return f }
+        fail WireFault { code: "element_has_no_place", message: "${f.who()} has no place on the screen, so it cannot get the keyboard. Nothing was sent." }
+    }
+    let (px, py) = (place[0] + place[2] / 2, place[1] + place[3] / 2)
+    let did = try { if front { x.click_as_person(w.x + px, w.y + py, 1, 1, [])? } else { x.click(w, px, py, 1, 1, [])? } }
+    if did is .Err(why) { if front || !is_land(w.id) || !f.edits() { fail why.clone() }; f.keyed = false } else { std.sys.Clock.sleep(std.time.millis(30)) }
+    b.put_caret(mut f, n)?
+    f
+}
+
+/// Whether a control has the keyboard of its window now. Its app must believe that the window has it.
+pub fn BusWire.has_keys(mut b: BusWire, n: A11yNode) -> bool needs { Wires } fails { WireFault } { match b.look_again(n)? { .Some(now) => now.states.contains("focused"), .None => false } }
+
+/// What a key changed, as far as the app shows it: the text and the text cursor of the control with the keyboard, its number, or the
+/// place of the keyboard itself.
+pub fn BusWire.change_in(mut b: BusWire, f: LinuxField, ms: u64) -> str needs { Wires } fails { WireFault } {
+    let n = f.node ?? return ""
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = b.look_again(n)? ?? return ""
+        let new = b.field_at(A11yNode { states: now.states.clone(), ..n.clone() })?
+        if new.value != f.value {
+            if f.is_secret() { return "the hidden text changed" }
+            let was = f.value.clone() ?? ""
+            let holds = new.value.clone() ?? ""
+            if f.takes_text() { return "$TEXT_CHANGED${std.text.char_count(holds)} characters now, and had ${std.text.char_count(was)}" }
+            return "the value of ${f.who()} is $holds now, and was $was"
+        }
+        if n.is_switch() && now.states.contains("checked") != n.states.contains("checked") { return if now.states.contains("checked") { "it is on now, and was off" } else { "it is off now, and was on" } }
+        if f.from >= 0 && new.from >= 0 && !f.is_secret() && (new.from != f.from || new.to != f.to) { return if new.to > new.from { "${new.to - new.from} characters are selected now" } else { "the text cursor moved" } }
+        if std.sys.Clock.now() > until { return "" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}

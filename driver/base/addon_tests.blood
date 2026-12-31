@@ -1,0 +1,168 @@
+namespace drive
+
+const CARD_SHA: str = "c1093508e032a993a9e32b2c57d8a9c6046e047b4f563fe2fbcff706df73de13"
+
+priv fn a_card() -> str { "{\"extension\":\"perception\",\"version\":\"0.1.0\",\"target\":\"${addon_target()}\",\"protocol\":1,\"license\":\"MIT\",\"archive\":{\"name\":\"a.zip\",\"size\":10,\"sha256\":\"$CARD_SHA\"},\"files\":[{\"path\":\"blood-drive-vision\",\"size\":5,\"sha256\":\"$CARD_SHA\"},{\"path\":\"icons/model.json\",\"size\":7,\"sha256\":\"$CARD_SHA\"}]}" }
+
+priv fn card_code(json: str) -> str {
+    let _ = AddonCard.read(json) catch { AddonTrouble { code, .. } => return code }
+    ""
+}
+
+test "a card says what is in the archive" {
+    let card = AddonCard.read(a_card()) catch { AddonTrouble { .. } => { assert false; return } }
+    assert card.room == 12
+    assert card.archive == "a.zip" && card.size == 10 && card.sha == CARD_SHA
+}
+
+test "a card that nobody can check is refused" {
+    for change in [("\"size\":10", "\"size\":0"), ("\"size\":10", "\"size\":99999999999"), ("a.zip", "../a.zip"), ("a.zip", "a.sh"), ("icons/model.json", "../../model.json"), ("icons/model.json", "/etc/hosts"), ("icons/model.json", "C:model.json"), ("icons/model.json", "icons/model.json:more"), ("icons/model.json", "icons./model.json"), ("icons/model.json", "icons/model.json "), (CARD_SHA, "abc"), ("\"path\":\"blood-drive-vision\"", "\"path\":\"other\""), ("0.1.0", "new"), ("perception", "other"), ("}", "")] {
+        assert card_code(a_card().replace(change.0, change.1)) == "artifact_invalid"
+    }
+    // The disk has one file for two such names, and one name is for the card itself.
+    for name in ["Blood-Drive-Vision", "card.json", "Card.JSON"] { assert card_code(a_card().replace("icons/model.json", name)) == "artifact_invalid" }
+    assert card_code(a_card().replace("\"size\":7", "\"size\":268435457")) == "artifact_invalid"
+    assert card_code(a_card().replace(addon_target(), "beos-arm64")) == "unsupported_platform"
+    assert card_code(a_card().replace("\"protocol\":1", "\"protocol\":2")) == "incompatible_protocol"
+}
+
+test "a file of a release without a SHA-256 does not count" {
+    let release = Args.parse("{\"assets\":[{\"name\":\"a.zip\",\"browser_download_url\":\"https://one\"},{\"name\":\"a.zip\",\"digest\":\"sha256:$CARD_SHA\",\"browser_download_url\":\"https://two\"},{\"name\":\"b.zip\",\"digest\":\"md5:1\"}]}") ?? Args { value: .Null }
+    assert addon_asset(release, { name => name == "a.zip" }) == Option<(str, str)>.Some(("https://two", CARD_SHA))
+    assert addon_asset(release, { name => name == "b.zip" }).is_none()
+}
+
+test "a folder must hold each file as the card names it" {
+    provide { std.sys.MemFs } {
+        let text = std.bytes.of_str("12345")
+        let sha = addon_sha(text)
+        let card = AddonCard { json: "", version: "", license: "", archive: "", size: 0, sha: "", room: 0, files: [AddonFile { path: "in/a", size: 5, sha: sha.clone() }] }
+        assert addon_fault("/x", card) == "in/a is missing"
+        std.sys.Fs.make_dir_all("/x/in") ?? ()
+        std.sys.Fs.write("/x/in/a", text) ?? ()
+        assert addon_fault("/x", card) == ""
+        std.sys.Fs.write("/x/in/a", std.bytes.of_str("12354")) ?? ()
+        assert addon_fault("/x", card) == "in/a was changed"
+        std.sys.Fs.write("/x/in/a", std.bytes.of_str("123")) ?? ()
+        assert addon_fault("/x", card) == "in/a has another size"
+    }
+}
+
+test "a folder must hold nothing that the card does not list" {
+    provide { std.sys.MemFs } {
+        let card = AddonCard.read(a_card()) catch { AddonTrouble { .. } => { assert false; return } }
+        std.sys.Fs.make_dir_all("/x/icons") ?? ()
+        for name in ["blood-drive-vision", "icons/model.json"] { std.sys.Fs.write("/x/$name", std.bytes.of_str("1")) ?? () }
+        assert addon_extra("/x", card) == ""
+        for name in ["other", "icons/other", ".hidden", "card.json"] {
+            std.sys.Fs.write("/x/$name", std.bytes.of_str("1")) ?? ()
+            assert addon_extra("/x", card) == "$name is not in the card"
+            std.sys.Fs.remove_tree("/x/$name") ?? ()
+        }
+        std.sys.Fs.make_dir_all("/x/icons/empty") ?? ()
+        assert addon_extra("/x", card) == "icons/empty is not in the card"
+        assert addon_extra("/y", card) == "its folder cannot be read"
+    }
+    provide { std.sys.Host } {
+        let card = AddonCard.read(a_card()) catch { AddonTrouble { .. } => { assert false; return } }
+        let dir = std.test.TempDir.with_prefix("blood-drive-addon")?
+        defer { dir.close_quiet() }
+        std.sys.Fs.symlink("/etc", dir.join("icons")?)?
+        assert addon_extra(dir.path(), card) == "icons is a link or no file"
+    }
+}
+
+/// Puts the card `json` into the place from which the add-on comes, and asks for the add-on as `blood-drive vision` does. Returns the
+/// code of the refusal, or nothing.
+priv fn ask_addon(d: Desk, json: str, session: str, confirm: bool) -> str needs { World } {
+    std.sys.Fs.write("/offer.json", std.bytes.of_str(json)) ?? ()
+    d.with { mut st => st.vision = "/offer.json" }
+    (Args.parse(install_one(d, Caller {}, session, confirm).data) ?? no_step_args()).text("code")
+}
+
+test "the new folder takes the place of the old one, and the old one comes back when it cannot" {
+    provide { std.sys.Host } {
+        for exchanges in [true, false] {
+            let dir = std.test.TempDir.with_prefix("blood-drive-addon")?
+            defer { dir.close_quiet() }
+            let (work, place, aside) = (dir.join("work")?, dir.join("place")?, dir.join("old")?)
+            let mark = std.path.join(place, "mark")
+            for text in ["first", "second"] {
+                std.sys.Fs.make_dir_all(work)?
+                std.sys.write_text(std.path.join(work, "mark"), text)?
+                take_place(work, place, aside, exchanges)?
+                assert std.sys.Fs.read_text(mark)? == text
+                std.sys.Fs.remove_tree(aside)?
+                std.sys.Fs.remove_tree(work)?
+            }
+            let failed = false
+            take_place(work, place, aside, exchanges) catch { std.sys.IoError { .. } => failed = true }
+            assert failed && std.sys.Fs.read_text(mark)? == "second"
+            assert !std.sys.Fs.exists(aside)?
+        }
+    }
+}
+
+test "a file that somebody holds gets more tries, and one that is gone gets none" {
+    provide { std.sys.Clock.Test } {
+        let tries: u64 = 0
+        keep_trying(1_000_000_000) { tries += 1; if tries < 4 { .Err(std.sys.IoError { kind: .Denied, path: "a" }) } else { .Ok(()) } } catch { std.sys.IoError { .. } => assert false }
+        assert tries == 4
+        tries = 0
+        let kind = std.sys.IoKind.Exists
+        keep_trying(1_000_000_000) { tries += 1; .Err(std.sys.IoError { kind: .Denied, path: "a" }) } catch { std.sys.IoError { kind: k, .. } => kind = k }
+        assert kind == .Denied && tries > 10
+        for (limit, why) in [(1_000_000_000u64, std.sys.IoKind.NotFound), (0u64, std.sys.IoKind.Denied)] {
+            tries = 0
+            kind = .Exists
+            keep_trying(limit) { tries += 1; .Err(std.sys.IoError { kind: why, path: "a" }) } catch { std.sys.IoError { kind: k, .. } => kind = k }
+            assert tries == 1 && kind == why
+        }
+    }
+}
+
+test "yes counts only for the add-on that the person saw" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc } {
+        let d = Desk.new("/home", "/data")
+        defer { d.close() }
+        let other = a_card().replace("MIT", "All rights reserved")
+        // Nobody saw anything: a yes without a look is allowed. The archive is not there, so it ends at the next step.
+        assert ask_addon(d, a_card(), "a", true) == "artifact_missing"
+        assert ask_addon(d, a_card(), "a", false) == ""
+        assert ask_addon(d, other, "a", true) == "offer_changed"
+        assert ask_addon(d, a_card(), "a", true) == "artifact_missing"
+        // Another session, such as the next call from a terminal, says yes to what was shown last.
+        assert ask_addon(d, other, "b", true) == "offer_changed"
+        assert ask_addon(d, other, "b", false) == ""
+        assert ask_addon(d, other, "b", true) == "artifact_missing"
+        assert ask_addon(d, other, "a", true) == "offer_changed"
+        assert ask_addon(d, other, "c", true) == "artifact_missing"
+    } }
+}
+
+test "the list of releases is not asked for without encryption" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc } {
+        let d = Desk.new("/home", "/data")
+        defer { d.close() }
+        d.with { mut st => st.releases = "http://nobody.invalid/list" }
+        assert (Args.parse(install_one(d, Caller {}, "a", false).data) ?? no_step_args()).text("code") == "address_refused"
+    } }
+}
+
+test "an add-on is the newest one only when its whole card is the one of the offer" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.sys.MemFs, std.os.Libc } {
+        let d = Desk.new("/home", "/data")
+        defer { d.close() }
+        // Both cards name the same archive, and the files of the installed one are as its own card says.
+        let text = std.bytes.of_str("vwxyz")
+        let here = a_card().replace(",{\"path\":\"icons/model.json\",\"size\":7,\"sha256\":\"$CARD_SHA\"}", "").replace("\"size\":5,\"sha256\":\"$CARD_SHA\"", "\"size\":5,\"sha256\":\"${addon_sha(text)}\"")
+        std.sys.Fs.make_dir_all(d.addon_place()) ?? ()
+        std.sys.Fs.write(std.path.join(d.addon_place(), "card.json"), std.bytes.of_str(here)) ?? ()
+        std.sys.Fs.write(d.eye_program(), text) ?? ()
+        std.sys.Fs.write("/offer.json", std.bytes.of_str(here)) ?? ()
+        d.with { mut st => st.vision = "/offer.json" }
+        assert install_one(d, Caller {}, "a", false).text.contains("it is the newest one")
+        std.sys.Fs.write("/offer.json", std.bytes.of_str(a_card())) ?? ()
+        assert install_one(d, Caller {}, "a", false).text.contains("It replaces version 0.1.0")
+    } }
+}

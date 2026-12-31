@@ -1,0 +1,383 @@
+namespace drive
+
+// The pointer and the keyboard under Wayland. The compositor has two protocols of wlroots for them, and each device belongs to a seat:
+// the seat of the person, or one of the agent. Sway makes such a seat on an order. The app gets real clicks and keys from it, and the
+// window of the person keeps the front, the keyboard and the pointer. An app listens only to the seats that were there when it started.
+
+/// The numbers in `XHands.pointer` for the two pairs of Wayland. A device of the X server never has one of them.
+pub const LAND_PERSON: u16 = 0xffff
+pub const LAND_AGENT: u16 = 0xfffe
+
+/// The seat of the agent in Sway.
+pub const LAND_SEAT: str = "blood-drive"
+
+/// A pointer and a keyboard on one seat. `wide` and `high` are the size of the whole desktop, which a place counts in. `keys` are the
+/// signs that its keyboard has now.
+pub struct LandHands { pub pointer: u32 = 0, pub keyboard: u32 = 0, wide: u32 = 0, high: u32 = 0, pub seat: u32 = 0, held: u32 = 0, signs: Vec<u32> = [], first: u8 = 8, each: u64 = 1 }
+
+/// How long an app gets to hear that it has the agent's keyboard.
+const LAND_KEYS_MS: u64 = 1000
+
+/// The devices on one seat. The pointer comes at once, and the keyboard when somebody types.
+pub fn XWire.land_hands(mut x: XWire, agent: bool) -> XHands needs { Wires } fails { WireFault } {
+    if !agent && x.seat.teller == TELLER_KDE { x.kwin_hands()? } else if !agent && x.seat.is_told() { x.shell_hands()? }
+    x.on_land()?
+    let known = if agent { x.agent.pointer } else { x.person.pointer }
+    if known == 0 && !agent && x.land.is_cosmic() { x.cosmic_hands()? } else if known == 0 {
+        let seat = (x.land.seat(if agent { LAND_SEAT } else if x.has_sway() { "seat0" } else { "" })?) ?? { fail WireFault { code: "background_unavailable", message: "The desktop has no pointer for the agent." } }
+        let maker = x.land.bind("zwlr_virtual_pointer_manager_v1", 1)?
+        let whole = Rect.zero()
+        for r in x.screens()? { whole = if whole.width == 0.0 { r } else { whole.joined(r) } }
+        let h = LandHands { pointer: x.land.new_id(), seat, wide: (whole.x + whole.width).to_u32(), high: (whole.y + whole.height).to_u32() }
+        let b = land_word(seat)
+        b.push_u32_le(h.pointer)
+        x.land.put(maker, 0, b)
+        x.sync_land()?
+        if agent { x.agent = h } else { x.person = h }
+    }
+    XHands { pointer: if agent { LAND_AGENT } else { LAND_PERSON }, keyboard: 0, xi: 0, xtest: 0, shape: 0, holes: 0, told: 0 }
+}
+
+/// Gives a pair its keyboard with the signs of the person's layout, or with new ones when some are borrowed.
+pub fn XWire.land_keyboard(mut x: XWire, agent: bool, keys: XKeys) needs { Wires } fails { WireFault } {
+    let _ = x.land_hands(agent)?
+    // KDE takes the numbers of keys, and has the layout of the person itself.
+    if x.seat.is_told() { return }
+    let h = if agent { x.agent.clone() } else { x.person.clone() }
+    if h.keyboard != 0 && h.signs == keys.signs { return }
+    if h.keyboard == 0 {
+        let maker = x.land.bind("zwp_virtual_keyboard_manager_v1", 1)?
+        h.keyboard = x.land.new_id()
+        let b = land_word(h.seat)
+        b.push_u32_le(h.keyboard)
+        x.land.put(maker, 0, b)
+    }
+    h.signs = keys.signs.clone()
+    h.first = x.first_key
+    h.each = keys.each
+    let text = std.bytes.Bytes.new()
+    text.push_str(land_keymap(x.first_key, keys))
+    text.push_byte(0)
+    let fd = land_memory(text.len(), text.view_of())?
+    let b = land_word(1)
+    b.push_u32_le(text.len().to_u32())
+    let sent = try { x.land.put_file(h.keyboard, 0, b, fd)? }
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+    sent?
+    x.sync_land()?
+    if agent { x.agent = h } else { x.person = h }
+}
+
+/// Takes the keyboard of a pair away. An app that had it hears that.
+pub fn XWire.drop_land_keyboard(mut x: XWire, agent: bool) needs { Wires } fails { WireFault } {
+    let id = if agent { x.agent.keyboard } else { x.person.keyboard }
+    if id == 0 { return }
+    x.land.put(id, 3, [])
+    if agent { x.agent.keyboard = 0; x.agent.held = 0; x.agent.signs = [] } else { x.person.keyboard = 0; x.person.held = 0; x.person.signs = [] }
+    x.sync_land()?
+}
+
+/// A layout in the words of XKB, with the signs that the X server gives each key. The first two are those without and with Shift, and
+/// the fifth and the sixth those with the third level.
+pub fn land_keymap(first: u8, keys: XKeys) -> str {
+    let (names, lines, mods) = ("", "", "")
+    for i in 0..keys.signs.len() / keys.each {
+        let code = first.to_u64() + i
+        let one = keys.signs[i * keys.each..(i + 1) * keys.each]
+        let some: Vec<u32> = [one[0]]
+        // A key with one sign has it with and without Shift. A second level with the same sign would take the Shift away from the app.
+        if keys.each > 1 && one[1] != 0 && one[1] != one[0] { some.push(one[1]) }
+        if keys.each > 5 && (one[4] != 0 || one[5] != 0) { if some.len() == 1 { some.push(one[0]) }; some.push(one[4]); some.push(one[5]) }
+        if some.all({ s => s == 0 }) { continue }
+        names = "$names<K$code>=$code;"
+        lines = "${lines}key <K$code> {[${std.text.join([land_sign(s) for s in some], ",")}]};\n"
+        let mod = match some[0] { 0xffe1 | 0xffe2 => "Shift", 0xffe5 => "Lock", 0xffe3 | 0xffe4 => "Control", 0xffe9 | 0xffea | 0xffe7 | 0xffe8 => "Mod1", 0xff7f => "Mod2", 0xffeb | 0xffec => "Mod4", 0xfe03 => "Mod5", _ => "" }
+        if !mod.is_empty() { mods = "${mods}modifier_map $mod { <K$code> };\n" }
+    }
+    "xkb_keymap {\nxkb_keycodes \"b\" { minimum = 8; maximum = 255; $names };\nxkb_types \"b\" { include \"complete\" };\nxkb_compat \"b\" { include \"complete\" };\nxkb_symbols \"b\" {\n$lines$mods};\n};\n"
+}
+
+/// One sign as XKB writes it. A number below ten would be read as a digit, and no key has such a sign.
+priv fn land_sign(s: u32) -> str {
+    if s < 10 { return "NoSymbol" }
+    let out = ""
+    let rest = s
+    while rest > 0 { let d = (rest & 15).to_u8(); out = "${std.text.from_utf8_lossy([if d < 10 { '0' + d } else { 'a' - 10 + d }])}$out"; rest >>= 4 }
+    "0x$out"
+}
+
+/// The number that Linux gives a button of the mouse. X counts them from 1, and the wheel is 4 to 7 there.
+pub fn land_button(button: u8) -> u32 { match button { 1 => 0x110, 2 => 0x112, 3 => 0x111, 8 => 0x113, 9 => 0x114, _ => 0x110 } }
+
+/// The bit of a modifier in the state of a keyboard.
+pub fn land_modifier(sign: u32) -> u32 { match sign { 0xffe1 | 0xffe2 => 1, 0xffe3 | 0xffe4 => 4, 0xffe9 | 0xffea | 0xffe7 | 0xffe8 => 8, 0xffeb | 0xffec => 64, 0xfe03 => 128, _ => 0 } }
+
+/// Queues or sends one event of a pair, in the numbers of XTEST: 2 key down, 3 key up, 4 button down, 5 button up, 6 move.
+pub fn XWire.land_fake(mut x: XWire, h: XHands, kind: u8, detail: u8, px: i64, py: i64) {
+    let agent = h.pointer == LAND_AGENT
+    if x.seat.teller == TELLER_KDE { x.kwin_fake(kind, detail, px, py); return }
+    if x.seat.is_told() { x.shell_fake(kind, detail, px, py); return }
+    if x.land.is_cosmic() && !agent { x.waits.push((kind, detail, px, py)); return }
+    x.land_send(agent, kind, detail, px, py)
+}
+
+/// Queues one event for a pair that the compositor itself offers.
+fn XWire.land_send(mut x: XWire, agent: bool, kind: u8, detail: u8, px: i64, py: i64) {
+    let p = if agent { x.agent.clone() } else { x.person.clone() }
+    let b = land_word(x.land.time)
+    match kind {
+        6 => {
+            for v in [std.num.max(px, 0).to_u32(), std.num.max(py, 0).to_u32(), p.wide, p.high] { b.push_u32_le(v) }
+            x.land.put(p.pointer, 1, b)
+            x.land.put(p.pointer, 4, [])
+        }
+        4 | 5 => {
+            if detail >= 4 && detail <= 7 {
+                if kind == 5 { return }
+                let (side, ahead) = (detail >= 6, detail == 5 || detail == 7)
+                x.land.put(p.pointer, 5, land_word(0))
+                b.push_u32_le(if side { 1 } else { 0 })
+                b.push_u32_le(land_fixed(if ahead { 15.0 } else { -15.0 }))
+                b.push_u32_le(if ahead { 1 } else { 0xffff_ffff })
+                x.land.put(p.pointer, 7, b)
+            } else {
+                b.push_u32_le(land_button(detail))
+                b.push_u32_le(if kind == 4 { 1 } else { 0 })
+                x.land.put(p.pointer, 2, b)
+            }
+            x.land.put(p.pointer, 4, [])
+        }
+        2 | 3 => {
+            if p.keyboard == 0 || detail < 8 { return }
+            b.push_u32_le(detail.to_u32() - 8)
+            b.push_u32_le(if kind == 2 { 1 } else { 0 })
+            x.land.put(p.keyboard, 1, b)
+            // The compositor hands the state of the modifiers on only when we say it.
+            let bit = land_modifier(p.signs.get_cloned((detail - p.first).to_u64() * p.each) ?? 0)
+            if bit == 0 { return }
+            let held = if kind == 2 { p.held | bit } else { p.held & ~bit }
+            if agent { x.agent.held = held } else { x.person.held = held }
+            let m = land_word(held)
+            for _ in 0..3u64 { m.push_u32_le(0) }
+            x.land.put(p.keyboard, 2, m)
+        }
+        _ => ()
+    }
+}
+
+/// Moves a pointer by nothing, so that the compositor looks again what lies under it.
+pub fn XWire.nudge(mut x: XWire, h: XHands) {
+    if x.seat.is_told() || x.land.is_cosmic() { return }
+    let p = if h.pointer == LAND_AGENT { x.agent.clone() } else { x.person.clone() }
+    let b = land_word(x.land.time)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    x.land.put(p.pointer, 0, b)
+    x.land.put(p.pointer, 4, [])
+}
+
+/// Makes the seat of the agent when Sway has none, and keeps a pointer on it as long as this connection lives. Every app that starts from
+/// now on listens to it. Its pointer shows no arrow, because the cursor of the agent shows the place.
+pub fn XWire.keep_agent_seat(mut x: XWire) needs { Wires } fails { WireFault } {
+    if !x.has_sway() || x.agent.pointer != 0 { return }
+    x.on_land()?
+    let mark = "${x.seat.runtime}/blood-drive-seat"
+    if x.land.seat(LAND_SEAT)?.is_none() {
+        sway_order(x.seat.sway, "seat $LAND_SEAT hide_cursor $LAND_HIDE")?
+        // Which apps started before it, the file says also after Blood Drive started again.
+        std.sys.Fs.write(mark, std.bytes.of_str("${linux_ticks()}")) ?? ()
+        x.land.close()
+        x.on_land()?
+    }
+    let _ = x.land_hands(true)?
+}
+
+/// How long the agent's pointer stays in a window after its last move, in milliseconds. The app draws an arrow there all the time, over the
+/// cursor of the agent, so it is short. Sway waits while a button is down. An order about the seat comes before its first device: Sway
+/// puts each device in its place again after one, and that of the agent would come to the seat of the person.
+const LAND_HIDE: u64 = 150
+
+/// Hundredths of a second since the computer started, as Linux counts the start of a process.
+priv fn linux_ticks() -> u64 needs { std.sys.Fs } {
+    let up = std.num.parse_f64((std.sys.Fs.read_text("/proc/uptime") ?? "").split(" ")[0]) ?? 0.0
+    (up * 100.0).to_u64()
+}
+
+pub const LAND_CHROMIUM: str = "Chromium listens to the pointer and the keyboard of the person alone in a Wayland window."
+
+/// Why the seat of the agent cannot act on a window, or nothing. Chromium listens to the first seat alone.
+pub fn XWire.deaf_to_agent(mut x: XWire, w: XWindow) -> Option<str> needs { Wires } {
+    if runs_chromium_on_linux(w.pid.to_i32()) { return .Some(LAND_CHROMIUM) }
+    if !x.has_sway() { return .Some("This Wayland desktop has one pointer and one keyboard, and they belong to the person.") }
+    let since = std.num.parse_u64((std.sys.Fs.read_text("${x.seat.runtime}/blood-drive-seat") ?? "").trim()) ?? return .Some("The agent has no pointer of its own yet.")
+    if linux_stat(w.pid.to_i32()).born < since { return .Some("${w.class} started before Blood Drive gave the agent a pointer and a keyboard of its own, and it does not hear them. After a new start of the app it does.") }
+    .None
+}
+
+/// The hands for a window behind the front, or the reason why there are none.
+pub fn XWire.agent_for(mut x: XWire, w: XWindow) -> XHands needs { Wires } fails { WireFault } {
+    if !w.shown { fail WireFault { code: "window_not_shown", message: "A window that is minimized or on another desktop gets no click by position and no keys." } }
+    if x.deaf_to_agent(w) is .Some(why) { fail WireFault { code: "background_unavailable", message: why } }
+    if sway_is_held(x.seat.sway)? && !x.on_screen()?.any({ o => o.layer() == MENU_LAYER }) { fail WireFault { code: "background_unavailable", message: LAND_HELD } }
+    x.land_hands(true)?
+}
+
+/// Sway gives a prompt the keyboards of all seats, so the keys of the agent would go there too.
+pub const LAND_HELD: str = "A prompt, a launcher or a lock screen has all keyboards of this desktop. It would get this input, so nothing was sent."
+
+/// The point of the screen for a point of a window. Nothing reaches a point that another window covers.
+pub fn XWire.land_aim(mut x: XWire, w: XWindow, px: i64, py: i64) -> (i64, i64) needs { Wires } fails { WireFault } {
+    if !w.placed { fail land_no_place(w.id) }
+    if px < 0 || py < 0 || px >= w.width || py >= w.height { fail WireFault { code: "outside_window", message: "The point $px,$py is outside the window, which is ${w.width} by ${w.height}." } }
+    let at = (w.x + px, w.y + py)
+    x.measure()?
+    if !x.shows(at.0, at.1) { fail WireFault { code: "outside_screen", message: "The point $px,$py of the window is outside the screen." } }
+    if x.covers(w)?.any({ r => r.has(Point { x: at.0.to_f64(), y: at.1.to_f64() }) }) {
+        // Without a pointer for the agent it helps nobody to move the other window.
+        if x.deaf_to_agent(w) is .Some(why) { fail WireFault { code: "background_unavailable", message: why } }
+        fail WireFault { code: "target_occluded", message: "Another window lies over this point, and on Wayland no pointer reaches through it." }
+    }
+    at
+}
+
+/// Clicks in a window of Wayland with the pointer of the agent.
+pub fn XWire.click_on_land(mut x: XWire, w: XWindow, px: i64, py: i64, button: u8, count: u64, held: Vec<u8>) needs { Wires } fails { WireFault } {
+    let at = x.land_aim(w, px, py)?
+    let h = x.agent_for(w)?
+    if !held.is_empty() { let keys = x.key_table()?; x.reach_with_keys(w, keys)? }
+    let done = try { x.press_on_land(h, at, button, count, held)? }
+    // The app reads the last key before its keyboard goes.
+    if !held.is_empty() { let _ = x.answers(w.id, LAND_KEYS_MS) ?? true }
+    x.drop_land_keyboard(true)?
+    done?
+}
+
+priv fn XWire.press_on_land(mut x: XWire, h: XHands, at: (i64, i64), button: u8, count: u64, held: Vec<u8>) needs { Wires } fails { WireFault } {
+    // An app counts a press only after the pointer came in.
+    x.fake(h, 6, 0, at.0, at.1)
+    x.sync_land()?
+    std.sys.Clock.sleep(std.time.millis(20))
+    for k in held { x.fake(h, 2, k, 0, 0) }
+    defer { for k in held { x.fake(h, 3, k, 0, 0) }; x.sync_land() ?? () }
+    for i in 0..count {
+        x.fake(h, 4, button, 0, 0)
+        x.sync_land()?
+        // The press gives the window the focus of the agent's seat. The release still goes to the window that had the press.
+        if i == 0 { x.put_front_back()? }
+        std.sys.Clock.sleep(std.time.millis(30))
+        x.fake(h, 5, button, 0, 0)
+        x.sync_land()?
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+/// An app of GTK that uses X11 takes the first turn after a pointer came in only as the place where its count begins, and scrolls nothing.
+/// So the first turn is one that nobody sees: 1/256 of a point.
+pub fn XWire.wake_wheel(mut x: XWire, h: XHands, button: u8) needs { Wires } fails { WireFault } {
+    x.sync_land()?
+    std.sys.Clock.sleep(std.time.millis(20))
+    if x.seat.teller == TELLER_KDE { x.kwin_wheel(button, 0.00390625); x.sync_land()? }
+    if x.seat.teller == TELLER_GNOME { x.queued.push(if button >= 6 { "[7,0,0.00390625,0]" } else { "[7,0,0,0.00390625]" }); x.sync_land()? }
+    if x.seat.is_told() { return }
+    if x.land.is_cosmic() { x.cosmic_pointer()?; x.land.hand.roll(if button >= 6 { 0.00390625 } else { 0.0 }, if button >= 6 { 0.0 } else { 0.00390625 }); x.land.hand.sync()?; return }
+    let p = if h.pointer == LAND_AGENT { x.agent.pointer } else { x.person.pointer }
+    x.land.put(p, 5, land_word(1))
+    let b = land_word(x.land.time)
+    b.push_u32_le(if button >= 6 { 1 } else { 0 })
+    b.push_u32_le(1)
+    x.land.put(p, 3, b)
+    x.land.put(p, 4, [])
+    x.sync_land()?
+}
+
+/// Turns the wheel over a window of Wayland with the pointer of the agent.
+pub fn XWire.wheel_on_land(mut x: XWire, w: XWindow, px: i64, py: i64, button: u8, count: u64) needs { Wires } fails { WireFault } {
+    let at = x.land_aim(w, px, py)?
+    let h = x.agent_for(w)?
+    x.fake(h, 6, 0, at.0, at.1)
+    x.sync_land()?
+    std.sys.Clock.sleep(std.time.millis(20))
+    for _ in 0..count { x.fake(h, 4, button, 0, 0); x.sync_land()?; std.sys.Clock.sleep(std.time.millis(8)) }
+}
+
+/// Sway raises a floating window when any seat gives it the focus. The person's window goes back over it, and keeps the keyboard all the time.
+pub fn XWire.put_front_back(mut x: XWire) needs { Wires } fails { WireFault } {
+    if !x.has_sway() { return }
+    let desk = sway_desk(x.seat.sway)?
+    let at = desk.windows.find_index({ w => w.focused }) ?? return
+    if desk.windows[at].floats && desk.windows[at + 1..desk.windows.len()].any({ w => w.visible }) { sway_order(x.seat.sway, "[con_id=${desk.windows[at].id}] focus")? }
+}
+
+/// Gives a window the keyboard of the agent. The keyboard comes after the focus, so no other window hears of it.
+pub fn XWire.reach_with_keys(mut x: XWire, w: XWindow, keys: XKeys) needs { Wires } fails { WireFault } {
+    let _ = x.agent_for(w)?
+    let top = x.top_level(w)?
+    x.land.put(top, 4, land_word(x.agent.seat))
+    x.sync_land()?
+    x.put_front_back()?
+    x.land_keyboard(true, keys)?
+    let until = std.sys.Clock.now() + LAND_KEYS_MS * 1_000_000
+    let bus = a11y_open(x.seat) catch { WireFault { .. } => { std.sys.Clock.sleep(std.time.millis(100)); return } }
+    // The app says itself when it has the keyboard.
+    let _ = try {
+        let one = bus.window_node(w)?
+        while std.sys.Clock.now() < until {
+            let said = bus.ask(one, "$A11Y.Accessible", "GetState", [])?
+            if !said.is_empty() && a11y_states(said[0].list()).contains("active") { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    bus.close()
+}
+
+/// The handle of a window in the list of the protocol for toplevels. That list knows the name of an app and the title. Of windows with the
+/// same words the newest comes first there, and Sway counts its numbers up.
+priv fn XWire.top_level(mut x: XWire, w: XWindow) -> u32 needs { Wires } fails { WireFault } {
+    let list = x.land.bind("zwlr_foreign_toplevel_manager_v1", 1)?
+    x.sync_land()?
+    x.sync_land()?
+    let same: Vec<u32> = []
+    for n in x.land.take(list) {
+        if n.op != 0 { continue }
+        let one = land_number_at(n.body, 0)
+        let (title, app) = ("", "")
+        for m in x.land.take(one) { if m.op == 0 { title = land_text(m.body, 0) } else if m.op == 1 { app = land_text(m.body, 0) } }
+        if title == w.title && app == w.class { same.push(one) }
+    }
+    x.land.put(list, 0, [])
+    let mine = [s.id.to_u32() for s in sway_desk(x.seat.sway)?.windows if s.title == w.title && s.app == w.class]
+    mine.sort()
+    let at = mine.find_index({ id => LAND_MARK | id == w.id }) ?? { fail WireFault { code: "window_not_found", message: "The window is closed." } }
+    if mine.len() != same.len() { fail WireFault { code: "ambiguous_window", message: "The compositor does not tell the window \"${w.title}\" apart from another one." } }
+    same[same.len() - 1 - at]
+}
+
+/// Runs `act` while a window of Wayland has the keyboard of the agent, or that of the person when it is the front window.
+pub fn XWire.with_land_keys(mut x: XWire, w: XWindow, act: |mut XWire, XHands| -> Result<(), WireFault>) needs { Wires } fails { WireFault } {
+    let keys = x.key_table()?
+    if x.front()? == w.id {
+        // A lock screen has the keyboard of the person, and the window behind it still counts as the front one.
+        if x.held_on_land()? || locked_on_linux(x.seat) { fail WireFault { code: "background_unavailable", message: LAND_HELD } }
+        x.land_keyboard(false, keys)?
+        let h = x.land_hands(false)?
+        return act(mut x, h)?
+    }
+    x.reach_with_keys(w, keys)?
+    let h = x.land_hands(true)?
+    let done = act(mut x, h)
+    x.sync_land()?
+    let _ = x.answers(w.id, LAND_KEYS_MS) ?? true
+    x.drop_land_keyboard(true)?
+    done?
+}
+
+/// Whether the app of a window of Wayland reads its events. It answers a question about the window only when it does.
+pub fn XWire.answers_on_land(mut x: XWire, id: u32, ms: u64) -> bool needs { Wires } fails { WireFault } {
+    let w = x.window_at(id)?
+    let bus = a11y_open(x.seat) catch { WireFault { .. } => return true }
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    bus.wait = ms
+    let said = try { let one = bus.window_node(w)?; let _ = bus.ask(one, "$A11Y.Accessible", "GetState", [])? }
+    bus.close()
+    match said { .Ok(_) => true, .Err(why) => why.code != "no_answer" || std.sys.Clock.now() < until }
+}

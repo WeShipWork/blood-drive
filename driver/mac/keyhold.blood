@@ -1,0 +1,225 @@
+namespace drive
+
+// An app behind the others that starts a drag and drop session or opens a menu takes the keyboard from the app of the person, until
+// the session or the menu is over. What the person types meanwhile goes to that app and is lost. So while an action can do that, a
+// thread listens to what WindowServer tells the app of the person. It stops the notice of this one loss, takes the keyboard for a
+// moment and gives it back, which costs one to four milliseconds. A key that went the wrong way in this time is sent on to the app
+// of the person.
+//
+// The notice, its numbers and the calls for the keyboard follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-macos/src/key_focus_guard.rs), and so does the listener that hides our own part from an app with an open menu. That one
+// waits up to 150 milliseconds before it gives the keyboard back, and the window of the person does not know that its keys are lost.
+//
+// The listeners belong to this process, so macOS removes them when it ends. The app of the person then only misses the news of the
+// loss, and it hears that the keyboard is back at the end of the session, as always.
+
+shareable extern service KeyHold {
+    fn listen(pid: i32, place: u32, options: u32, events: u64, heard: u64, note: u64) -> u64 = "CGEventTapCreateForPid"
+    fn enable(tap: u64, yes: u8) = "CGEventTapEnable"
+    fn close(tap: u64) = "CFMachPortInvalidate"
+    fn source(alloc: u64, tap: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource"
+    fn here() -> u64 = "CFRunLoopGetCurrent"
+    fn field(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField"
+    fn post(pid: i32, event: u64) = "CGEventPostToPid"
+
+    @c_symbol("drive_keyboard_news") fn news_fn() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+}
+
+/// Calls without a public name. A function that macOS calls may not use them.
+shareable extern service KeyFocus {
+    @indirect fn take(fp: u64, connection: u32, options: u32, mut id: i32) -> i32
+    @indirect fn give(fp: u64, id: i32) -> i32
+    @indirect fn holder(fp: u64, @ptr mut psn: [u8], @ptr mut connection: [u64]) -> i32
+}
+
+/// The events that WindowServer sends to an app about the keyboard. An app that comes to the front brings others, 19 and 20.
+const FOCUS_NEWS: u32 = 21
+const NEWS_EVENTS: u64 = 1 << 21
+const FOCUS_LEFT: i64 = 0x4000
+const FOCUS_BACK: i64 = 0x8000
+/// Key down, key up, and a modifier key.
+const KEY_EVENTS: u64 = (1 << 10) | (1 << 11) | (1 << 12)
+/// AppKit takes the keyboard for a menu with the same options.
+const FOCUS_OPTIONS: u32 = 0xC80
+/// How long the thread sleeps before it looks whether the person went to another app, or the drag is over.
+const HOLD_NAP_S: f64 = 0.02
+/// How long the end waits for the release of a key whose press was sent on.
+const HOLD_KEY_NS: u64 = 300_000_000
+const HOLD_READY_NS: i64 = 500_000_000
+
+/// The memory that the thread shares with the function that macOS calls, and with the drag: one word for each of these.
+@derive(Copy) enum HoldWord { Thief, Home, Me, Menu, Left, LeftAt, BackAt, Down, First, Second, Third, Begun, Over }
+
+priv fn HoldWord.place(w: HoldWord) -> u64 {
+    match w { .Thief => 0, .Home => 8, .Me => 16, .Left => 24, .LeftAt => 32, .BackAt => 40, .Down => 48, .First => 56, .Second => 64, .Third => 72, .Begun => 80, .Over => 88, .Menu => 96 }
+}
+
+@derive(Copy) struct HoldNote { at: u64 }
+
+priv fn HoldNote.get(n: HoldNote, w: HoldWord) -> u64 needs { Mac } { let v: u64 = 0; let _ = Mac.load(mut v, n.at + w.place(), 8); v }
+priv fn HoldNote.set(n: HoldNote, w: HoldWord, v: u64) needs { Mac } { let _ = Mac.store(n.at + w.place(), [v], 8) }
+
+/// One event as WindowServer describes it. `app` is the process that the news is about, `source` the one that sent a key, `routed`
+/// whether WindowServer chose the receiver by the keyboard. A key that a program sends to one app is not routed.
+@derive(Copy) pub struct KeyNews { pub kind: u32, pub what: i64 = 0, pub app: i64 = 0, pub source: i64 = 0, pub routed: bool = false, pub again: bool = false, pub at: u64 = 0 }
+
+/// What the thread knows: the app that can take the keyboard, the app of the person, this program, when the keyboard left and came
+/// back, or 0, and whether a menu took it.
+@derive(Copy) pub struct KeyState { pub thief: i64, pub home: i64, pub me: i64, pub left_at: u64 = 0, pub back_at: u64 = 0, pub menu: bool = false }
+
+@derive(Copy, Eq) pub enum KeyFate { Pass, Stop, Left, Back, Send }
+
+/// What happens to one event. Every loss of the keyboard to another app than `thief` is real, and it passes.
+pub fn KeyState.fate(s: KeyState, e: KeyNews) -> KeyFate {
+    if e.kind == FOCUS_NEWS {
+        // This program takes the keyboard only to give it back. An app that hears of it closes its menu.
+        if e.app == s.me && (e.what == FOCUS_LEFT || s.menu) { return .Stop }
+        if e.what == FOCUS_BACK && e.app == s.home { return .Back }
+        return if e.what == FOCUS_LEFT && e.app == s.thief { .Left } else { .Pass }
+    }
+    if s.left_at == 0 || !e.routed || e.source == s.me { return .Pass }
+    // WindowServer sends the release of a key, and its repeats, to the app that got the press, also when the keyboard is back.
+    let late = s.back_at != 0 && e.at > s.back_at
+    if e.kind == 10 && late && !e.again { .Pass } else { .Send }
+}
+
+@c_fn("drive_keyboard_news")
+fn keyboard_news(_proxy: u64, kind: u32, event: u64, note: u64) -> u64 needs { Mac, KeyHold } {
+    // The linker of Windows wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .MacOs {
+        let n = HoldNote { at: note }
+        // macOS turned a listener off, because this thread was too slow for it. What came meanwhile went its usual way.
+        if kind >= 0xFFFFFFFE {
+            for w in [HoldWord.First, .Second, .Third] { if n.get(w) != 0 { KeyHold.enable(n.get(w), 1) } }
+            return event
+        }
+        if event == 0 { return event }
+        let s = KeyState { thief: n.get(.Thief).to_i64(), home: n.get(.Home).to_i64(), me: n.get(.Me).to_i64(), left_at: n.get(.LeftAt), back_at: n.get(.BackAt), menu: n.get(.Menu) != 0 }
+        let e = KeyNews { kind, what: KeyHold.field(event, 64), app: KeyHold.field(event, 73), source: KeyHold.field(event, 41), routed: KeyHold.field(event, 52) != 0, again: KeyHold.field(event, 8) != 0, at: KeyHold.field(event, 58).to_u64() }
+        match s.fate(e) {
+            .Pass => event
+            .Stop => 0
+            .Left => { n.set(.LeftAt, e.at); n.set(.BackAt, 0); n.set(.Left, n.get(.Left) + 1); 0 }
+            .Back => { n.set(.BackAt, e.at); event }
+            .Send => {
+                if s.home == 0 { return event }
+                if kind != 12 { n.set(.Down, if kind == 10 { 1 } else { 0 }) }
+                // macOS sends its own copy.
+                KeyHold.post(s.home.to_i32(), event)
+                0
+            }
+        }
+    } else { 0 }
+}
+
+/// The process that gets the keys of the person, or 0. It is the app in front, or a panel such as Spotlight over it.
+pub fn keyboard_pid() -> i32 needs { Mac, Front, KeyFocus } {
+    let (holder, pid_of) = (Mac.dlsym(Mac.dlopen(SKYLIGHT, 1), c"SLPSGetKeyFocusProcess"), Mac.dlsym(Mac.dlopen(SERVICES, 1), c"GetProcessPID"))
+    if holder == 0 || pid_of == 0 { return 0 }
+    let psn: Vec<u8> = std.Vec.filled(8, 0u8)
+    let connection: Vec<u64> = std.Vec.filled(2, 0u64)
+    let pid: i32 = 0
+    if KeyFocus.holder(holder, mut psn, mut connection) != 0 || Front.pid_of(pid_of, psn, mut pid) != 0 { 0 } else { pid }
+}
+
+/// Runs `f`, in which the app `thief` works behind the others, and keeps the keyboard with the app of the person. `menu` is true for an
+/// action that can open a menu, and false for a drag. The second value is false when nobody could watch over the keyboard: `f` then
+/// ran as it would without this.
+pub fn with_keyboard_kept<R>(thief: i32, menu: bool, f: () -> R from { f }) -> (R, bool) needs { Ground } {
+    let home = front_pid()
+    // In the app of the person, nothing goes to another app.
+    if home == thief { return (f(), true) }
+    if home == 0 || keyboard_pid() != home { return (f(), false) }
+    let n = HoldNote { at: Mac.cell(13, 8) }
+    n.set(.Thief, thief.to_u64())
+    n.set(.Home, home.to_u64())
+    n.set(.Me, Mac.pid().to_u64())
+    n.set(.Menu, if menu { 1 } else { 0 })
+    let ready = Mac.semaphore(0)
+    let out = scope {
+        let keeper = fork { keep_keyboard(n, ready) }
+        n.set(.Begun, 1)
+        let _ = Mac.wait(ready, Mac.after(0, HOLD_READY_NS))
+        let r = f()
+        n.set(.Over, 1)
+        (r, keeper.join_ok())
+    }
+    Mac.free(n.at)
+    Mac.release(ready)
+    out
+}
+
+/// The same for an event that can open a menu, when `may` is true. The menu must open before `f` ends. The first value says whether
+/// the event went out.
+pub fn keep_from_menu(may: bool, pid: i32, f: () -> bool from { f }) -> (bool, bool) needs { Ground } { if may { with_keyboard_kept(pid, true) { f() } } else { (f(), true) } }
+
+/// What a reply says about a menu that is open now and that nobody could keep from the keyboard. Empty without such a menu.
+pub fn menu_took_keys(kept: bool, pid: i32) -> str needs { Mac } {
+    if kept || open_menus(pid).is_empty() { "" } else { "The driver could not keep the keyboard with the person: the app has it until its menu closes. Choose an item or close the menu now." }
+}
+
+/// Listens to one process, or gives 0 without the permission. The thread that calls this must run its run loop.
+priv fn listen_to(pid: i32, events: u64, note: HoldNote, mode: u64) -> u64 needs { Mac, Bell, KeyHold } {
+    let tap = KeyHold.listen(pid, 0, 0, events, KeyHold.news_fn().raw(), note.at)
+    if tap == 0 { return 0 }
+    let source = KeyHold.source(0, tap, 0)
+    if source == 0 { end_listener(tap); return 0 }
+    Bell.add(KeyHold.here(), source, mode)
+    Mac.release(source)
+    KeyHold.enable(tap, 1)
+    tap
+}
+
+priv fn end_listener(tap: u64) needs { Mac, KeyHold } { if tap != 0 { KeyHold.close(tap); Mac.release(tap) } }
+
+/// The work of the thread. True when it could listen all the time.
+priv fn keep_keyboard(n: HoldNote, ready: u64) -> bool needs { Ground } {
+    let mode = cf("kCFRunLoopDefaultMode")
+    defer { Mac.release(mode) }
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    let (take, give, me) = (Mac.dlsym(sky, c"SLPSStealKeyFocusReturningID"), Mac.dlsym(sky, c"SLPSReleaseKeyFocusWithID"), Mac.dlsym(sky, c"SLSMainConnectionID"))
+    let thief = n.get(.Thief).to_i32()
+    let home = n.get(.Home).to_i32()
+    n.set(.First, listen_to(home, NEWS_EVENTS, n, mode))
+    let menu = n.get(.Menu) != 0
+    n.set(.Second, listen_to(thief, if menu { KEY_EVENTS | NEWS_EVENTS } else { KEY_EVENTS }, n, mode))
+    n.set(.Third, listen_to(Mac.pid(), KEY_EVENTS, n, mode))
+    let kept = n.get(.First) != 0 && n.get(.Second) != 0 && n.get(.Third) != 0
+    let _ = Mac.signal(ready)
+    let began = std.sys.Clock.now()
+    let given: u64 = 0
+    let until: u64 = 0
+    while kept {
+        let _ = Mac.spin(mode, HOLD_NAP_S, 1)
+        if n.get(.Left) != given {
+            given = n.get(.Left)
+            let id: i32 = 0
+            // Without these calls the keyboard comes back at the end of the session, and until then each key is sent on.
+            if take != 0 && give != 0 && me != 0 && front_pid() == home { if KeyFocus.take(take, Sky.connection(me), FOCUS_OPTIONS, mut id) == 0 {
+                let _ = KeyFocus.give(give, id)
+                // Each one that takes the keyboard for a menu gets the next number. A drag and drop session has none.
+                // Another app can have taken a number in between.
+                for back in 1..=4i32 { if menu && keyboard_pid() == thief { let _ = KeyFocus.give(give, id - back) } }
+            } }
+        }
+        let front = front_pid()
+        if front != home && front != 0 {
+            // The person went to another app. The keys belong there now.
+            n.set(.LeftAt, 0)
+            end_listener(n.get(.First))
+            home = front
+            n.set(.Home, if front == thief { 0 } else { front.to_u64() })
+            n.set(.First, if front == thief { 0 } else { listen_to(front, NEWS_EVENTS, n, mode) })
+            if front != thief && n.get(.First) == 0 { kept = false }
+        }
+        let now = std.sys.Clock.now()
+        // A process without a free thread runs this before the drag. It must not wait for the end of a drag that waits for it.
+        if n.get(.Begun) == 0 && now > began + HOLD_READY_NS.to_u64() { kept = false }
+        if n.get(.Over) != 0 {
+            if until == 0 { until = now + HOLD_KEY_NS }
+            if n.get(.Down) == 0 || now > until { break }
+        }
+    }
+    for w in [HoldWord.First, .Second, .Third] { end_listener(n.get(w)) }
+    kept
+}

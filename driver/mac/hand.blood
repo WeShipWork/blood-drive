@@ -1,0 +1,257 @@
+namespace drive
+
+/// The person's own pointer and keyboard, and the app in front. An action uses them only when the agent asks for the
+/// foreground or for the desktop. The private calls and the records that make a window key come from Cua Driver
+/// (MIT, Copyright (c) 2025 Cua AI, Inc.; input/skylight.rs), which credits yabai.
+shareable extern service Hand {
+    fn post(tap: u32, event: u64) = "CGEventPost"
+    fn key(source: u64, code: u16, down: u8) -> u64 = "CGEventCreateKeyboardEvent"
+    fn held(state: i32) -> u64 = "CGEventSourceFlagsState"
+    fn pressed(state: i32, code: u16) -> u8 = "CGEventSourceKeyState"
+    fn blank(source: u64) -> u64 = "CGEventCreate"
+    fn place(event: u64) -> Point = "CGEventGetLocation"
+    fn warp(x: f64, y: f64) -> i32 = "CGWarpMouseCursorPosition"
+    fn field(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField"
+    fn bounds(display: u32) -> Rect = "CGDisplayBounds"
+    @indirect fn set_front(fp: u64, @ptr psn: [u8], window: u32, how: u32) -> i32
+    @indirect fn hit(fp: u64, cid: u32, below: u32, order: i32, zero: u32, @ptr at: [f64], @ptr mut inside: [f64], mut window: u32, mut owner: u32) -> i32
+}
+
+/// Where the person's pointer is, in points from the top left corner of the main display.
+pub fn pointer() -> Point needs { Mac, Hand } {
+    let e = Hand.blank(0)
+    if e == 0 { return Point { x: 0.0, y: 0.0 } }
+    defer { Mac.release(e) }
+    Hand.place(e)
+}
+
+/// The place and the size of the main display in points.
+pub fn main_screen() -> Rect needs { Mac, Hand } { Hand.bounds(Mac.main_display()) }
+
+/// Whether any display shows a point.
+pub fn is_on_screen(p: Point) -> bool needs { Shot } {
+    let id: u32 = 0
+    let found: u32 = 0
+    Shot.display_at(p.x, p.y, 1, mut id, mut found) == 0 && found > 0
+}
+
+@derive(Copy)
+pub struct Fronting { set: u64, hit: u64, connection: u64 }
+
+pub fn Fronting.find() -> Option<Fronting> needs { Mac } {
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    if sky == 0 { return .None }
+    let f = Fronting {
+        set: Mac.dlsym(sky, c"SLPSSetFrontProcessWithOptions")
+        hit: Mac.dlsym(sky, c"SLSFindWindowAndOwner")
+        connection: Mac.dlsym(sky, c"CGSMainConnectionID")
+    }
+    if f.set == 0 || f.hit == 0 || f.connection == 0 { .None } else { .Some(f) }
+}
+
+/// The window that a real click at this point would reach, or 0. It passes through windows that let clicks through.
+pub fn Fronting.window_at(f: Fronting, at: Point) -> u32 needs { Mac, Sky, Hand } {
+    let inside: Vec<f64> = [0.0, 0.0]
+    let id: u32 = 0
+    let owner: u32 = 0
+    if Hand.hit(f.hit, Sky.connection(f.connection), 0, 1, 0, [at.x, at.y], mut inside, mut id, mut owner) != 0 { 0 } else { shown_window(id) }
+}
+
+/// The window that lies at a point right below another one.
+pub fn Fronting.below(f: Fronting, other: u32, at: Point) -> u32 needs { Mac, Sky, Hand } {
+    let inside: Vec<f64> = [0.0, 0.0]
+    let id: u32 = 0
+    let owner: u32 = 0
+    if Hand.hit(f.hit, Sky.connection(f.connection), glass_number(other), -1, 0, [at.x, at.y], mut inside, mut id, mut owner) != 0 { 0 } else { shown_window(id) }
+}
+
+/// What the person has in front: the app, and its window with the keyboard. A sheet with the keyboard counts as the window
+/// here, and `under` is the window that it belongs to.
+@derive(Copy)
+pub struct Before { pub pid: i32, pub window: u32, pub under: u32 = 0 }
+
+/// Whether this window was the front window already, itself or with its sheet.
+pub fn Before.shows(b: Before, w: Window) -> bool { b.pid == w.pid && (b.window == w.id || b.under == w.id) }
+
+/// Whether a window is this one, or its sheet that has the keyboard. Each other window is another one, also when this one has
+/// the keyboard now.
+pub fn Before.is_or_holds(b: Before, w: Window, id: u32) -> bool { id == w.id || (id != 0 && id == b.window && b.shows(w)) }
+
+pub fn what_is_in_front() -> Before needs { Mac, Front } { front_window_of(front_pid()) }
+
+/// The window of an app that comes forward with it.
+pub fn front_window_of(pid: i32) -> Before needs { Mac } {
+    let (window, under) = window_with_keys(pid)
+    Before { pid, window, under }
+}
+
+/// The window or the sheet of an app that has the keyboard, and the window under it. Both are 0 when the app does not tell.
+priv fn window_with_keys(pid: i32) -> (u32, u32) needs { Mac } {
+    if pid <= 0 || Mac.trusted() == 0 { return (0, 0) }
+    let app = Mac.ax_app(pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 0.5)
+    let (window, sheet) = focused_pair(app)
+    (if sheet != 0 { sheet } else { window }, window)
+}
+
+/// Asks once to make a window the front window. True when WindowServer and the app both say so.
+pub fn Fronting.bring(f: Fronting, calls: Calls, w: Window) -> bool needs { Mac, Front, Sky, Hand, std.sys.Clock } {
+    let psn = calls.psn_of(w.id) ?? return false
+    if Hand.set_front(f.set, psn, w.id, 0x200) != 0 { return false }
+    raise(w.pid, w.id)
+    let until = std.sys.Clock.now() + 500_000_000
+    let told = false
+    while std.sys.Clock.now() < until {
+        // Most apps give the window the keyboard by themselves. The others get a push.
+        if !told && std.sys.Clock.now() > until - 300_000_000 { make_key(calls, psn, w.id); told = true }
+        let (key, under) = window_with_keys(w.pid)
+        // The front changes in WindowServer first. The app believes it some milliseconds later, and only then a click lands.
+        if front_pid() == w.pid && (key == 0 || key == w.id || under == w.id) { std.sys.Clock.sleep(std.time.millis(20)); return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Gives the front window back. False when macOS did not put the earlier app in front, or when a third app came there meanwhile.
+pub fn Fronting.give_back(f: Fronting, calls: Calls, b: Before) -> bool needs { Mac, Front, Sky, Hand, std.sys.Clock } {
+    let psn = psn_of(b.pid) ?? return false
+    let from = front_pid()
+    if Hand.set_front(f.set, psn, b.window, 0x200) != 0 { return false }
+    if window(b.window) is .Some(w) { raise(w.pid, w.id) }
+    let until = std.sys.Clock.now() + 500_000_000
+    let told = b.window == 0
+    while std.sys.Clock.now() < until {
+        let now = front_pid()
+        if now != 0 && now != b.pid && now != from { return false }
+        if !told && std.sys.Clock.now() > until - 300_000_000 { make_key(calls, psn, b.window); told = true }
+        if now == b.pid {
+            let key = if b.window == 0 { 0u32 } else { window_with_keys(b.pid).0 }
+            if key == 0 || key == b.window { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Tells an app that one of its windows has the keyboard now: a press and a release outside of the window.
+priv fn make_key(c: Calls, psn: Vec<u8>, id: u32) needs { Sky } { for step in [1u8, 2u8] { c.tell(psn, key_record(id, step)) } }
+
+@derive(Copy)
+priv struct ModifierKey { flag: u64, code: u16 }
+
+/// In the order in which they go down.
+priv fn modifier_keys() -> Vec<ModifierKey> { [ModifierKey { flag: modifier_of_code(code), code } for code in [55u16, 56, 58, 59, 63]] }
+
+/// Holds modifier keys on the real keyboard while `f` runs, and lets them go whatever happens. A key that the person
+/// holds already stays the person's.
+pub fn holding<R>(flags: u64, f: () -> R from { f }) -> R needs { Mac, Sky, Hand, std.sys.Clock } {
+    let mine = [k for k in modifier_keys() if (flags & k.flag) != 0 && (Hand.held(1) & k.flag) == 0]
+    let down: u64 = Hand.held(1) & KEYS_HELD
+    for k in mine { down = down | k.flag; press_modifier(k.code, true, down) }
+    let r = f()
+    // A second look, because a key that stays down would change each later click and key of the person.
+    for _ in 0..3 {
+        let left = [k for k in mine if (Hand.held(1) & k.flag) != 0]
+        if left.is_empty() { break }
+        for k in left { down = down & ~k.flag; press_modifier(k.code, false, down) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    r
+}
+
+/// Lets go of the modifier keys in `flags`.
+pub fn let_go(flags: u64) needs { Mac, Sky, Hand, std.sys.Clock } {
+    let down: u64 = Hand.held(1) & KEYS_HELD
+    for k in modifier_keys() { if (flags & k.flag) != 0 { down = down & ~k.flag; press_modifier(k.code, false, down) } }
+}
+
+/// Lets any key go. `flags` are the modifier keys that stay down.
+pub fn let_key_go(code: u16, flags: u64) needs { Mac, Sky, Hand, std.sys.Clock } { press_modifier(code, false, flags) }
+
+priv fn press_modifier(code: u16, down: bool, flags: u64) needs { Mac, Sky, Hand, std.sys.Clock } {
+    let source = Sky.source(1)
+    let e = Hand.key(source, code, if down { 1u8 } else { 0u8 })
+    if e != 0 {
+        Sky.flags(e, flags)
+        Hand.post(0, e)
+        Mac.release(e)
+    }
+    if source != 0 { Mac.release(source) }
+    std.sys.Clock.sleep(std.time.millis(8))
+}
+
+/// Moves the person's pointer.
+pub fn move_pointer(at: Point) needs { Mac, Sky, Hand, std.sys.Clock } { stroke_pointer(.Move, .Left, at, 0, 0, 15) }
+
+/// How an action moved the pointer: from the place of the person to the place where the action left it.
+@derive(Copy)
+pub struct Led { pub from: Point, pub to: Point }
+
+/// Whether the pointer lies where the action left it. When it does not, the person moved it.
+pub fn Led.stays(l: Led, now: Point) -> bool { (now.x - l.to.x).abs() < 1.5 && (now.y - l.to.y).abs() < 1.5 }
+
+/// Where the pointer goes after the action. Nothing when the person moved it.
+pub fn Led.way_back(l: Led, now: Point) -> Option<Point> { if l.stays(now) { .Some(l.from) } else { .None } }
+
+/// Moves the person's pointer for an action, and keeps in mind where it was.
+pub fn Desk.lead_pointer(d: Desk, at: Point) needs { Ground } {
+    let from = pointer()
+    move_pointer(at)
+    d.with { mut st => st.led = .Some(Led { from, to: from }) }
+    d.leave_pointer(at)
+}
+
+/// Says where an action left the pointer. macOS keeps it on a display, also when a drag ends outside of all of them.
+pub fn Desk.leave_pointer(d: Desk, at: Point) needs { Ground } {
+    let to = if is_on_screen(at) { at } else { pointer() }
+    d.with { mut st => if st.led is .Some(l) { st.led = .Some(Led { from: l.from, to }) } }
+}
+
+/// Whether the pointer still lies where the action left it.
+pub fn Desk.keeps_pointer(d: Desk) -> bool needs { Ground } { match d.with({ mut st => st.led }) { .Some(l) => l.stays(pointer()), .None => true } }
+
+/// Gives the pointer back, unless the person moved it since.
+pub fn Desk.give_pointer_back(d: Desk) needs { Ground } {
+    let l = d.with({ mut st => st.led }) ?? return
+    d.with { mut st => st.led = .None }
+    if l.way_back(pointer()) is .Some(p) { let _ = Hand.warp(p.x, p.y) }
+}
+
+/// Clicks with the person's pointer, while the modifier keys in `flags` are down. A guard lets the button and the keys go when
+/// this app ends in between. The guard needs a moment to start, and a busy Mac gives the person time to go to another app
+/// meanwhile. Then this sends nothing and returns false, because the click could land in that app.
+pub fn Desk.click_pointer(d: Desk, at: Point, button: Button, count: i64, flags: u64) -> bool needs { Ground } {
+    with_hand_guard(flags, [], .Some(button)) {
+        let stays = !d.has_left()
+        if stays {
+            d.lead_pointer(at)
+            press_pointer(at, button, count, flags)
+        }
+        stays
+    }
+}
+
+priv fn press_pointer(at: Point, button: Button, count: i64, flags: u64) needs { Mac, Sky, Hand, std.sys.Clock } {
+    holding(flags) {
+        for n in 1..=count.to_u64() {
+            stroke_pointer(.Down, button, at, n.to_i64(), flags, 30)
+            stroke_pointer(.Up, button, at, n.to_i64(), flags, if n.to_i64() < count { 60 } else { 10 })
+        }
+    }
+}
+
+pub fn stroke_pointer(s: Stroke, button: Button, at: Point, clicks: i64, flags: u64, wait_ms: i64) needs { Mac, Sky, Hand, std.sys.Clock } {
+    let source = Sky.source(1)
+    let number = button.number()
+    let e = Sky.mouse(source, kind_of(s, button), at.x, at.y, number)
+    if e != 0 {
+        Hand.field(e, 1, clicks)
+        Hand.field(e, 3, number.to_i64())
+        Sky.flags(e, flags)
+        Hand.post(0, e)
+        Mac.release(e)
+    }
+    if source != 0 { Mac.release(source) }
+    std.sys.Clock.sleep(std.time.millis(wait_ms))
+}

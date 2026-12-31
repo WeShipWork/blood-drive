@@ -1,0 +1,361 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://assets.weship.work/blood-drive/readme/hero-still-0098a69b.jpg">
+    <img src="https://assets.weship.work/blood-drive/readme/hero-06f022fd.webp" width="100%" alt="A pixel-art workshop on blood donation night. A van with the sign BLOOD DRIVE is parked outside. Blood runs from a bag through a tube into an old computer that sleeps. The computer wakes up. A drop of blood falls onto its screen, turns into a pointer, types HELLO, sets two ticks and presses SEND in a window at the back. The white pointer in the front window never moves.">
+  </picture>
+</p>
+
+<h1 align="center">Blood Drive</h1>
+
+<p align="center">
+  <b>Your agent needs a computer. You are using it.</b><br>
+  Blood Drive lets an AI agent see and use the apps on your computer in the background, while you keep working.
+</p>
+
+<p align="center">
+  <a href="#what-works-today">Today</a> ·
+  <a href="#what-an-agent-does">What an agent does</a> ·
+  <a href="#get-it">Get it</a> ·
+  <a href="#what-it-does-not-do">Safety</a> ·
+  <a href="#beside-cua-driver">Compare</a> ·
+  <a href="docs/spec.md">Specification</a>
+</p>
+
+<p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://assets.weship.work/blood-drive/readme/film-still-f3ba741d.jpg">
+  <img src="https://assets.weship.work/blood-drive/readme/film-8afba26a.webp" width="100%" alt="A recording of a Mac. In the front window, a person types a letter without a pause. Behind it, a red drop of blood presses the buttons of Calculator: 246.8 times 1.2, plus 42.30, divided by 6. Calculator shows 56.41. The letter stays in front, and the pointer of the person does not move.">
+</picture>
+</p>
+
+<p align="center"><sub>A real recording at its real speed. An agent splits a dinner bill in Calculator, and the letter in front keeps the keyboard. A script plays the person: it types through Cua Driver, which also recorded the screen.</sub></p>
+
+You keep three things while the agent works: **your pointer, your front window and your keyboard.** The agent gets its own cursor, and it is a drop of blood.
+
+<img src="art/readme/tube.svg" width="100%" alt="">
+
+## What works today
+
+<!-- working tools: the files in driver/tools. `./drive check` compares them. `./drive progress` counts the ones that pass beside Cua Driver -->
+
+On macOS, an agent can do this in a window that another app covers:
+
+| | |
+| --- | --- |
+| **See** | A picture of the window and its controls with numbers, also while the window is covered |
+| **Act** | Click, type, press keys, scroll, drag, and use the menu bar |
+| **Fill in** | Fields, switches, sliders, lists and dates, and read each new value back |
+| **Wait** | Until the window shows what the agent expects |
+| **Do more at once** | Up to 64 steps in one call, or a small JavaScript program that decides what comes next |
+| **Stay out of the way** | Work on a virtual display that you do not see |
+| **Record** | Its own steps, with pictures and a video. Typed passwords stay out of the files |
+
+An agent sees two combined tools by default, `apps` and `computer`, and they run the single tools below them.
+
+<details>
+<summary><b>All single tools</b></summary>
+
+<br>
+
+These single tools work: `active_context`, `agent_display`, `bring_to_front`, `check_for_update`, `check_permissions`, `click`, `clipboard_read`, `clipboard_write`, `debug_window_info`, `drag`, `end_session`, `get_agent_cursor_state`, `get_config`, `get_desktop_state`, `get_guide`, `get_recording_state`, `get_session`, `get_window_state`, `health_report`, `hover`, `invoke_menu`, `kill_app`, `launch_app`, `list_apps`, `list_sessions`, `list_windows`, `parallel_mouse_drag`, `parse_visual_regions`, `press_key`, `run_script`, `run_steps`, `screen_lock`, `scroll`, `set_agent_cursor`, `set_config`, `set_value`, `set_window_frame`, `start_recording`, `start_session`, `stop_recording`, `type_text` and `verify_state`. An agent sees all of them with `mcp --full`. `parallel_mouse_drag` exists only on Linux, and `debug_window_info` only on Windows.
+
+Scripts run on [Psychoscript](https://github.com/anomalyco/psychoscript).
+
+</details>
+
+**For web pages,** Blood Drive sends agents to [Browse](https://github.com/anomalyco/browse). `computer` works in a browser window too.
+
+**For apps that describe nothing,** such as games and remote desktops, an optional vision add-on finds text and icons in a screenshot. It is our own. There is no download of it yet: `./drive vision` makes it from the source and an icon model that is not in this repository.
+
+On Linux all single tools work under X11, and under Wayland on Sway, labwc, KDE, GNOME and COSMIC as far as the desktop lets a program go. On Windows all single tools work except `agent_display`, because Windows makes a second display only through a signed driver. The [specification](docs/spec.md) says when all of it is finished.
+
+## What an agent does
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="art/readme/demo-small.svg">
+  <img src="art/readme/demo.svg" width="100%" alt="On the left, an agent asks for the controls of a window and gets three rows: a text field, a tick box and a button. It sends three actions in one call, and each one comes back as confirmed. On the right, a drop of blood does this work in a window at the back. In the front window, the person writes on, and their pointer does not move.">
+</picture>
+</p>
+
+<p align="center"><sub>A drawing of one turn. The real replies are longer.</sub></p>
+
+A normal turn has two steps.
+
+**1. Choose an app.** `apps` starts it, selects it, and returns a screenshot, the numbered controls of its window and the number of this view:
+
+```json
+{"launch": "TextEdit"}
+```
+
+**2. Act.** The agent names the view, then sends `computer` the actions that it is sure about:
+
+```json
+{
+  "view": 1,
+  "actions": [
+    {"set": {"row": 4, "value": "Ada"}},
+    {"click": {"name": "Save"}},
+    {"expect": "Saved"}
+  ]
+}
+```
+
+The reply says what became of each action. Then it shows the new view, and when little changed, only the change. An empty call to `computer` looks again.
+
+A view works for one call only, so an agent never acts on an old picture. Before a click at a point, Blood Drive compares that place with the picture that the agent saw, and it sends nothing when the place looks different. When a window opens or an action fails, the rest of the list does not run.
+
+### “Confirmed” means that Blood Drive looked
+
+A click that was sent can still miss. So Blood Drive says `confirmed` only when it read the change back from the app. When it cannot know, it says `unverifiable` and tells the agent what to do next.
+
+<table>
+<tr>
+<td width="90"><img src="art/readme/mono.svg" width="68" alt="Mono, the inspector, in a white coat"></td>
+<td><b>Mono, our inspector, on the night shift:</b> “It says that it clicked. I ask what the button says.”</td>
+</tr>
+</table>
+
+## Get it
+
+<!-- docs/releasing.md holds the text for the day of the first release -->
+
+There is no download yet. The first release will install with one command. You will grant the permissions once, and an update will keep them.
+
+You can build what exists today. You need a Mac with Apple silicon, macOS 15 or newer, the command line tools of Xcode, and [Blood](https://github.com/anomalyco/blood) 0.0.28.
+
+<!-- version from `blood --version`; the command from ./drive help -->
+
+```sh
+git clone https://github.com/WeShipWork/blood-drive
+cd blood-drive
+./drive app
+```
+
+This makes `dist/Blood Drive.app`. Put it into the folder Applications. Then let it ask for its two permissions: **Accessibility**, to read and use controls, and **Screen & System Audio Recording**, to take pictures of windows.
+
+```sh
+"/Applications/Blood Drive.app/Contents/MacOS/blood-drive" permissions
+```
+
+macOS opens a dialog for each one, and you switch Blood Drive on in System Settings. Your own build has no fixed signature, so macOS wants both again after each new build.
+
+See if it works:
+
+```sh
+"/Applications/Blood Drive.app/Contents/MacOS/blood-drive" call list_windows
+```
+
+The command starts the app in the background, so you do not have to. The app has no window and no icon in the Dock. It holds the permissions, and your terminal and your agent do not get them.
+
+<details>
+<summary><b>On Linux</b></summary>
+
+<!-- docs/linux.md says what works where; driver/linux/letting.blood holds the words of "permissions grant" -->
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and git. This makes one file without any library beside it:
+
+```sh
+git clone https://github.com/WeShipWork/blood-drive
+cd blood-drive/driver
+blood pkg fetch
+blood build -o ~/.local/bin/blood-drive
+~/.local/bin/blood-drive call list_windows
+```
+
+X11, Sway and labwc ask you for no permission. **KDE and GNOME under Wayland** give places, pictures and the pointer only to a program that you let in, and **COSMIC** asks only for the pointer. Run this once in a terminal of that desktop:
+
+```sh
+~/.local/bin/blood-drive permissions grant
+```
+
+On COSMIC a question comes up. Choose "Always allow", and it does not come again.
+
+On GNOME this adds a small extension to the shell, which answers only Blood Drive. It works with GNOME 46 to 51. Log out and in again once, because GNOME looks for new extensions at its start. An update of Blood Drive needs no new login. `permissions revoke` takes it back.
+
+An agent can have a display of its own on GNOME when `gjs` and the PipeWire plugin of GStreamer are there (`gstreamer1.0-pipewire` on Debian and Ubuntu). GNOME shows its sign for a shared screen for that time.
+
+How much stays in the background depends on the desktop:
+
+| Desktop | Your pointer and your keyboard |
+| --- | --- |
+| X11, and X11 apps under Wayland | Stay yours. The agent has its own |
+| Wayland apps on Sway | Stay yours. The agent has its own, for the windows that you can see |
+| Wayland apps on KDE, GNOME and COSMIC | Stay yours while the agent uses the controls of an app. A click at a point and keys need yours for a moment, and the agent has to say so |
+| Wayland apps on labwc | Stay yours. The agent uses the controls of an app, and a click at a point is refused |
+
+In the rest of this page, use `~/.local/bin/blood-drive` where the path of the Mac app stands.
+
+</details>
+
+<details>
+<summary><b>On Windows</b></summary>
+
+<!-- docs/windows.md says what works where; `./drive windows build` makes the program -->
+
+You need a program that a Linux computer makes, because Blood links for Windows there. That computer needs an x86-64 processor and Docker, and your own computer needs SSH to it, `mise` and git:
+
+```sh
+git clone https://github.com/WeShipWork/blood-drive
+cd blood-drive
+mise install
+DRIVE_WINDOWS_HOST=COMPUTER ./drive windows build
+```
+
+This makes `dist/windows/blood-drive.exe`. Copy it to Windows 10 version 2004 or newer, and run it in a terminal without rights of an administrator:
+
+```powershell
+.\blood-drive.exe call list_windows
+```
+
+Windows asks you for no permission. How much stays in the background depends on how an app was built:
+
+| App | Your pointer and your keyboard |
+| --- | --- |
+| Classic apps, Windows Forms, Chromium, Edge and Electron | Stay yours |
+| WPF and apps of the Store | Stay yours while the agent uses the controls of an app. A click at a point and keys need yours for a moment, and the agent has to say so |
+| An app that runs as administrator, the lock screen, and each question for a password or for rights | Nothing reaches them |
+
+</details>
+
+### Connect your agent
+
+Blood Drive speaks MCP over standard input and output. Most agents take a block like this one:
+
+```json
+{
+  "mcpServers": {
+    "blood-drive": {
+      "command": "/Applications/Blood Drive.app/Contents/MacOS/blood-drive",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The agent then sees the two combined tools, which cost it little space. With `["mcp", "--full"]` it sees every single tool instead.
+
+<details>
+<summary><b>Every command</b></summary>
+
+<!-- from HELP in driver/main.blood -->
+
+| Command | What it does |
+| --- | --- |
+| `blood-drive mcp` | Connects an agent with the two combined tools |
+| `blood-drive mcp --full` | Connects an agent and lists every single tool instead |
+| `blood-drive mcp --limits FILE` | Connects an agent that may use only the [apps and tools in the file](#limit-an-agent) |
+| `blood-drive call TOOL [JSON]` | Runs one tool and prints its result. Commands that belong together need the same name: `'{"session": "work"}'`. With `-` in the place of JSON, it reads the JSON from standard input, so that a password in it shows neither in the list of processes nor in the history of the shell |
+| `blood-drive guide [TOPIC]` | Prints the guide for agents: the list of its topics, or one topic. It needs no running app |
+| `blood-drive vision` | Shows what the vision add-on is, where it comes from and whether it is installed. It changes nothing |
+| `blood-drive vision install` | Shows the same and asks you. It installs the add-on after the answer `yes` |
+| `blood-drive recording start FOLDER [--video]` | Starts a recording of the steps of all agents in the folder. With `--video` it also films the main display |
+| `blood-drive recording stop` | Ends that recording |
+| `blood-drive recording` | Prints whether a recording runs, and where |
+| `blood-drive permissions` | Opens the dialogs of macOS for the two permissions, waits until you switched them on, and takes a test picture. On Linux, `permissions grant` lets it in on KDE and GNOME, and `permissions revoke` takes that back |
+| `blood-drive serve` | Runs the app in this terminal, with the permissions of the terminal |
+| `blood-drive stop` | Stops the app and the work of all agents. The next command starts it again |
+| `blood-drive version` | Prints the version |
+
+</details>
+
+<img src="art/readme/tube.svg" width="100%" alt="">
+
+## What it does not do
+
+<!-- each rule has its test: tests/vm/harness/prompts.blood, tests/vm/kill_app, tests/vm/harness/limits.blood -->
+
+- **It does not type in your password prompts.** Blood Drive refuses input to the password and privacy prompts of macOS, and to those of polkit, GnuPG, SSH and the key ring on Linux.
+- **It does not close your apps.** It ends an app only when the same session started it.
+- **It does not change its own rules.** You can [limit an agent](#limit-an-agent) to a list of apps and tools, and no tool can write to that list.
+- **It does not track you.** There is no usage tracking, and it checks for updates only when someone asks.
+
+In the normal mode, an agent sees and uses any app without a question to you. If you want less than that, limit the agent.
+
+An agent reads what is on your screen, and a web page or a message can contain text that tries to give it orders. Close what it must not see.
+
+### Limit an agent
+
+Write a file with the apps and the tools that the agent may use:
+
+```json
+{
+  "version": 1,
+  "apps": ["com.apple.TextEdit", "/System/Applications/Notes.app"],
+  "tools": ["list_windows", "get_window_state", "click"],
+  "write": ["/Users/Shared"]
+}
+```
+
+Then start the agent with `"args": ["mcp", "--limits", "/path/to/the/file.json"]`, and with `"--full"` too when it wants the single tools. The limits hold for each action of a combined tool.
+
+- **An app** is a bundle id or a full path. A name is not enough, because two apps can have the same name. A path is the strictest choice, because another app can use the same bundle id.
+- **Leave out `apps` or `tools`** when you want no limit on it. With a list of apps, some tools are closed unless `tools` names them: those that see the whole screen, record it or use the clipboard, and `set_config`, whose settings hold for every agent. An approved app then starts without start arguments, because an argument can make an app run another program. `computer` in `tools` allows all that it does; single tools such as `click` allow it only that.
+- **`write`** names the folders where the agent may save pictures. Without it, the agent saves none. No agent, with a list or without one, can put a picture in the place of a file that is no picture.
+- **For every agent on this computer,** save the file in one of the places below. It holds from the moment when you save it. To allow more later, or to take the list away, change the file and run `blood-drive stop`.
+- **A file with a mistake** allows nothing, also when it names an app or a folder that is not there. With `--limits`, the agent then does not start, and the command says why. A bundle id that no app has gives a warning only.
+
+| System | For your account | For all accounts |
+| --- | --- | --- |
+| macOS | `~/Library/Application Support/Blood Drive/limits.json` | `/Library/Application Support/Blood Drive/limits.json` |
+| Linux | `~/.config/blood-drive/limits.json` | `/etc/blood-drive/limits.json` |
+| Windows | `%LOCALAPPDATA%\Blood Drive\limits.json` | `C:\ProgramData\Blood Drive\limits.json` |
+
+Only an administrator can change the file for all accounts on macOS and Linux. On Windows, it counts when an administrator or you wrote it, and while another account can change it, no agent may do anything.
+
+An agent that can also run commands in your terminal can start another program or change a file of yours. The same is true for an agent that may use an app which edits files, such as TextEdit. These limits hold for what it does through Blood Drive itself.
+
+## How we test it
+
+An agent that says “done” is not proof, and neither is a driver. So the test app writes down each click and key that reaches it, and the test reads that log. Each background test also checks that the front app, the front window and the pointer stayed where they were.
+
+Tests that click or type run in a virtual machine or a container, not on a person's desktop. Each case runs through Blood Drive and through Cua Driver, with fresh apps. The [cases and their results](tests/vm) are in this repository, and `./drive progress` counts a tool only when all of its cases pass.
+
+<img src="art/readme/tube.svg" width="100%" alt="">
+
+## Beside Cua Driver
+
+[Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver) by [Cua AI](https://cua.ai) is another driver for the same work, and it is very good. Blood Drive has its own contract and its own design. For each tool that both drivers have, Blood Drive also accepts the name and the inputs that Cua Driver uses, so an agent that was written for Cua Driver can use Blood Drive.
+
+<!-- Cua Driver 0.90: its README at the commit in contract/cua.txt, and docs/adr/ here. The four rows after Scripts: the tools and inputs that Cua Driver 0.90.0 lists (tools/list of `cua-driver mcp --legacy-mcp`) -->
+
+| | Blood Drive | Cua Driver 0.90 |
+| --- | --- | --- |
+| Install | Build from source | Prebuilt release |
+| Written in | Blood only | Rust |
+| Systems | macOS 15 or newer on Apple silicon, Linux, and Windows 10 version 2004 or newer | macOS 14 or newer, Windows and Linux |
+| Tool names and inputs | Its own, and those of Cua Driver for each tool that both have | Its own |
+| Web pages | [Browse](https://github.com/anomalyco/browse) | Its own `browser` tool |
+| Scripts | Psychoscript | None |
+| A wait for what a window shows | The tool `verify_state`, and `wait_for` and `expect` in `run_steps` | No standalone tool |
+| A check of the target before an action | `fast_path` of `set_config` | No input for it |
+| The look and the motion of the agent cursor | Inputs of `set_agent_cursor`, `start_session` and `set_config` | Visibility and badge only |
+| The guide for agents | The tool `get_guide` and the command `blood-drive guide` | No tool for it |
+| Vision add-on | Our own, built from source, with an icon model from an Apache-licensed base | Optional, with an icon model under AGPL-3.0 |
+| Libraries for your own app | None | Python and TypeScript |
+
+Choose Cua Driver when you need a prebuilt installer, a Python or TypeScript library, or its built-in browser tool.
+
+Thanks to the people at [Cua AI](https://cua.ai). They worked out how to use a Mac in the background without a fight over the pointer, and they published it under the MIT license. We read their source to learn how macOS behaves. Where a sequence of calls comes from them, a comment at that place says so. Through them, we also owe thanks to [yabai](https://github.com/koekeishiya/yabai).
+
+## Why Blood?
+
+Because we wanted to know if it can. No C, Swift or Objective-C hides in the driver: Blood calls macOS directly, also for the private calls that background input needs. We like where that led us the last time, when we wrote one small program in eight languages. The story is called [Written in Blood](https://oops.weship.work/blog/written-in-blood).
+
+<details>
+<summary><b>Work on it</b></summary>
+
+<br>
+
+| Read | For |
+| --- | --- |
+| [docs/spec.md](docs/spec.md) | What the finished product does, and when it is finished |
+| [docs/adr](docs/adr) | Why we chose Blood, our own vision add-on and our own contract |
+| [AGENTS.md](AGENTS.md) | How agents and people work in this repository |
+| [docs/releasing.md](docs/releasing.md) | How the owner makes and publishes a release |
+| [docs/agents](docs/agents) | What macOS and Blood taught us, for the next person or agent |
+| [art](art/README.md) | How to rebuild the scene and the drop |
+
+</details>
+
+<p align="center"><sub>Made at night by <a href="https://oops.weship.work">WeShipWork</a>. MIT License.</sub></p>

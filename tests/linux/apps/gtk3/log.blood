@@ -1,0 +1,494 @@
+namespace gtk3_apps
+
+// Shared JSONL logger, CLI flag parser, modifier ordering, and internationalized test labels.
+// Mirrors tests/linux/apps/log.py 1:1.
+
+/// Modifier names in the order of the log on macOS / Linux.
+pub const MODIFIER_ORDER: [str; 5] = ["command", "shift", "option", "control", "capsLock"]
+
+/// Returns the canonical modifier names active for a GDK modifier bitmask, in MODIFIER_ORDER.
+pub fn modifiers_from_state(state: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    if (state & GDK_MOD4_MASK) != 0 { out.push("command") }
+    if (state & GDK_SHIFT_MASK) != 0 { out.push("shift") }
+    if (state & GDK_MOD1_MASK) != 0 { out.push("option") }
+    if (state & GDK_CONTROL_MASK) != 0 { out.push("control") }
+    if (state & GDK_LOCK_MASK) != 0 { out.push("capsLock") }
+    out
+}
+
+/// Returns the canonical ordering index (0..4) of a modifier name.
+pub fn modifier_rank(name: str) -> u64 {
+    match name {
+        "command" => 0,
+        "shift" => 1,
+        "option" => 2,
+        "control" => 3,
+        "capsLock" => 4,
+        _ => 5,
+    }
+}
+
+/// Sorts and deduplicates modifier names in MODIFIER_ORDER.
+pub fn sort_modifiers(mods: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in MODIFIER_ORDER {
+        if mods.contains(name) { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Value types that can appear in JSONL log entries.
+@derive(std.Eq)
+pub enum LogVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    StrList(Vec<str>),
+    IntList(Vec<i64>),
+    FloatList(Vec<f64>),
+    ControlsMap(Vec<(str, Vec<i64>)>),
+    FrontApp { name: str, pid: i64 },
+    FrontWindow { window_id: u64, pid: i64, title: str, frame: Vec<i64> },
+}
+
+/// Rounds an f64 to 2 decimal places (matching Python's round(x, 2)).
+pub fn round2(v: f64) -> f64 {
+    let scaled = v * 100.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64().to_f64() } else { (scaled - 0.5).to_i64().to_f64() }
+    let out = rounded / 100.0
+    if out == 0.0 { 0.0 } else { out }
+}
+
+/// Formats an f64 cleanly as a JSON number (never NaN/Inf).
+pub fn format_f64(v: f64) -> str {
+    if v != v { return "0.0" }
+    let s = "$v"
+    if s.contains("nan") || s.contains("NaN") || s.contains("inf") || s.contains("Inf") { return "0.0" }
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") { return "$s.0" }
+    s
+}
+
+/// Escapes a Blood UTF-8 string into a JSON string literal (`ensure_ascii=False`).
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            let hex = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn push_json_val(mut out: std.bytes.Bytes, val: LogVal) {
+    match val {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Float(f) => out.push_str(format_f64(f)),
+        .Str(s) => push_json_str(mut out, s),
+        .StrList(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                push_json_str(mut out, items[i])
+            }
+            out.push_byte(93u8)
+        },
+        .IntList(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_i64(items[i])
+            }
+            out.push_byte(93u8)
+        },
+        .FloatList(items) => {
+            out.push_byte(91u8)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_str(format_f64(items[i]))
+            }
+            out.push_byte(93u8)
+        },
+        .ControlsMap(entries) => {
+            out.push_byte(123u8)
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                let (k, rect) = entries[i]
+                push_json_str(mut out, k)
+                out.push_str(": [")
+                for j in 0..rect.len() {
+                    if j > 0 { out.push_str(", ") }
+                    out.push_i64(rect[j])
+                }
+                out.push_byte(93u8)
+            }
+            out.push_byte(125u8)
+        },
+        .FrontApp { name, pid } => {
+            out.push_str("{\"name\": ")
+            push_json_str(mut out, name)
+            out.push_str(", \"pid\": ")
+            out.push_i64(pid)
+            out.push_byte(125u8)
+        },
+        .FrontWindow { window_id, pid, title, frame } => {
+            out.push_str("{\"window_id\": ")
+            out.push_u64(window_id)
+            out.push_str(", \"pid\": ")
+            out.push_i64(pid)
+            out.push_str(", \"title\": ")
+            push_json_str(mut out, title)
+            out.push_str(", \"frame\": [")
+            for i in 0..frame.len() {
+                if i > 0 { out.push_str(", ") }
+                out.push_i64(frame[i])
+            }
+            out.push_str("]}")
+        },
+    }
+}
+
+/// Formats one complete JSONL log line (including trailing `\n`), omitting any `.Null` fields.
+pub fn format_note_json(seq: u64, time_ms: i64, app: str, pid: i64, active: bool, kind: str, event: str, fields: Vec<(str, LogVal)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"seq\": ")
+    out.push_u64(seq)
+    out.push_str(", \"time_ms\": ")
+    out.push_i64(time_ms)
+    out.push_str(", \"app\": ")
+    push_json_str(mut out, app)
+    out.push_str(", \"pid\": ")
+    out.push_i64(pid)
+    out.push_str(", \"active\": ")
+    out.push_str(if active { "true" } else { "false" })
+    out.push_str(", \"kind\": ")
+    push_json_str(mut out, kind)
+    out.push_str(", \"event\": ")
+    push_json_str(mut out, event)
+    // Deduplicate keys (last wins, matching Python dict.update).
+    let seen: Map<str, u64> = Map.new()
+    let ordered: Vec<(str, LogVal)> = []
+    for pair in fields {
+        let (k, v) = pair
+        if v is .Null { continue }
+        if seen.lookup(k) is .Some(idx) {
+            ordered[idx] = (k.clone(), v.clone())
+        } else {
+            seen.insert(k.clone(), ordered.len())
+            ordered.push((k.clone(), v.clone()))
+        }
+    }
+    for pair in ordered {
+        let (k, v) = pair
+        out.push_str(", ")
+        push_json_str(mut out, k)
+        out.push_str(": ")
+        push_json_val(mut out, v)
+    }
+    out.push_str("}\n")
+    out
+}
+
+/// Returns current epoch milliseconds using POSIX `clock_gettime(CLOCK_REALTIME)`.
+pub fn now_epoch_ms() -> i64 needs { Posix } {
+    let ts = CTimeSpec {}
+    let _ = Posix.clock_gettime(CLOCK_REALTIME, mut ts)
+    ts.tv_sec * 1000 + (ts.tv_nsec + 500_000) / 1_000_000
+}
+
+/// Returns POSIX open flags for `O_WRONLY | O_APPEND | O_CREAT` on the active OS.
+pub fn open_append_flags() -> i32 {
+    if std.os.target() is .MacOs {
+        // macOS: O_WRONLY (0x0001) | O_APPEND (0x0008) | O_CREAT (0x0200)
+        0x0209
+    } else {
+        // Linux: O_WRONLY (0x0001) | O_CREAT (0x0040) | O_APPEND (0x0400)
+        0x0441
+    }
+}
+
+/// Writes `msg` to stderr (fd 2).
+pub fn write_stderr(msg: str) needs { Posix } {
+    let data = std.bytes.of_str(msg)
+    let _ = Posix.write(2, data, data.len())
+}
+
+/// Writes `msg` to stdout (fd 1).
+pub fn write_stdout(msg: str) needs { Posix } {
+    let data = std.bytes.of_str(msg)
+    let _ = Posix.write(1, data, data.len())
+}
+
+/// One JSON object on each line. Opens the file for each line so tests may delete it between steps.
+pub struct Log {
+    pub path: str
+    pub app: str
+    pub seq: u64 = 0
+}
+
+pub fn Log.new(path: str, app: str) -> Log {
+    Log { path: path.clone(), app: app.clone(), seq: 0 }
+}
+
+/// Appends one JSONL event line to `log.path`. Exits with code 3 if writing fails.
+pub fn Log.note(mut log: Log, active: bool, kind: str, event: str, fields: Vec<(str, LogVal)>) needs { Posix } {
+    log.seq += 1
+    let line = format_note_json(log.seq, now_epoch_ms(), log.app, Posix.getpid().to_i64(), active, kind, event, fields)
+    let fd = Posix.open(cbytes(log.path), open_append_flags(), 0o644)
+    if fd < 0 {
+        write_stderr("cannot write the log ${log.path}\n")
+        Posix.exit_now(3)
+    }
+    let view = line.view_of()
+    let written = Posix.write(fd, view, view.len())
+    let _ = Posix.close(fd)
+    if written < 0 {
+        write_stderr("cannot write the log ${log.path}\n")
+        Posix.exit_now(3)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI flag parser (mirrors log.py:flags)
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub enum FlagVal {
+    Str(str),
+    Int(i64),
+    Float(f64),
+    Pair(f64, f64),
+    Bool(bool),
+}
+
+pub struct FlagError {
+    pub message: str
+}
+
+pub struct ParsedFlags {
+    pub values: Map<str, FlagVal>
+    pub open: Vec<str>
+}
+
+pub fn ParsedFlags.get_str(p: ParsedFlags, name: str) -> str {
+    if p.values.lookup(name) is .Some(.Str(s)) { return s }
+    ""
+}
+
+pub fn ParsedFlags.get_int(p: ParsedFlags, name: str) -> i64 {
+    if p.values.lookup(name) is .Some(.Int(n)) { return n }
+    0
+}
+
+pub fn ParsedFlags.get_float(p: ParsedFlags, name: str) -> f64 {
+    if p.values.lookup(name) is .Some(.Float(f)) { return f }
+    0.0
+}
+
+pub fn ParsedFlags.get_pair(p: ParsedFlags, name: str) -> (f64, f64) {
+    if p.values.lookup(name) is .Some(.Pair(a, b)) { return (a, b) }
+    (0.0, 0.0)
+}
+
+pub fn ParsedFlags.get_bool(p: ParsedFlags, name: str) -> bool {
+    if p.values.lookup(name) is .Some(.Bool(b)) { return b }
+    false
+}
+
+priv fn flag_kind_example(v: FlagVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Int(n) => "$n",
+        .Float(f) => format_f64(f),
+        .Pair(a, b) => "(${format_f64(a)}, ${format_f64(b)})",
+        .Bool(b) => if b { "True" } else { "False" },
+    }
+}
+
+/// Parses `--name value`, `--name=value`, `--switch`, and optional positional file operands.
+pub fn parse_flags(args: Vec<str>, defaults: Vec<(str, FlagVal)>, switches: Vec<str>, files: bool) -> ParsedFlags fails { FlagError } {
+    let out: Map<str, FlagVal> = Map.new()
+    let kind_map: Map<str, FlagVal> = Map.new()
+    for pair in defaults {
+        let (k, v) = pair
+        out.insert(k.clone(), v.clone())
+        kind_map.insert(k.clone(), v.clone())
+    }
+    let switch_set: Set<str> = Set.new()
+    for s in switches {
+        let _ = switch_set.insert(s.clone())
+        out.insert(s.clone(), .Bool(false))
+    }
+    let open: Vec<str> = []
+    let idx: u64 = 0
+    while idx < args.len() {
+        let word = args[idx].clone()
+        idx += 1
+        if files && !word.starts_with("--") {
+            open.push(word)
+            continue
+        }
+        if !word.starts_with("--") {
+            fail FlagError { message: "unexpected word: $word" }
+        }
+        let rest = word[2..word.len()].clone()
+        let name = rest.clone()
+        let has_eq = false
+        let raw_val = ""
+        let eq_pos = rest.find("=") catch { NotFound => std.u64.MAX }
+        if eq_pos != std.u64.MAX {
+            name = rest[0..eq_pos].clone()
+            raw_val = rest[eq_pos + 1..rest.len()].clone()
+            has_eq = true
+        }
+        if switch_set.contains(name) {
+            out.insert(name, .Bool(true))
+            continue
+        }
+        let .Some(kind) = kind_map.lookup(name) else {
+            fail FlagError { message: "unknown flag: --$name" }
+        }
+        if !has_eq {
+            if idx >= args.len() {
+                fail FlagError { message: "--$name needs a value" }
+            }
+            raw_val = args[idx].clone()
+            idx += 1
+        }
+        let parsed = match kind {
+            .Str(_) => FlagVal.Str(raw_val.clone()),
+            .Int(_) => {
+                let n = std.num.parse_i64(raw_val) catch {
+                    std.Malformed { .. } => fail FlagError { message: "--$name must be like ${flag_kind_example(kind)}, not $raw_val" },
+                    std.Overflow => fail FlagError { message: "--$name must be like ${flag_kind_example(kind)}, not $raw_val" },
+                }
+                FlagVal.Int(n)
+            },
+            .Float(_) => {
+                let f = std.num.parse_f64(raw_val) catch {
+                    std.Malformed { .. } => fail FlagError { message: "--$name must be like ${flag_kind_example(kind)}, not $raw_val" },
+                }
+                FlagVal.Float(f)
+            },
+            .Pair(_, _) => {
+                let parts = raw_val.split(",")
+                if parts.len() != 2 {
+                    fail FlagError { message: "--$name must be two numbers with a comma, not $raw_val" }
+                }
+                let a = std.num.parse_f64(parts[0].trim()) catch {
+                    std.Malformed { .. } => fail FlagError { message: "--$name must be like ${flag_kind_example(kind)}, not $raw_val" },
+                }
+                let b = std.num.parse_f64(parts[1].trim()) catch {
+                    std.Malformed { .. } => fail FlagError { message: "--$name must be like ${flag_kind_example(kind)}, not $raw_val" },
+                }
+                FlagVal.Pair(a, b)
+            },
+            .Bool(_) => FlagVal.Bool(true),
+        }
+        out.insert(name, parsed)
+    }
+    ParsedFlags { values: out, open: open }
+}
+
+/// Default common flags (`--log`, `--title`, `--at`, `--size`) matching `log.py:common`.
+pub fn common_flags(name: str, size_w: f64, size_h: f64, at_x: f64, at_y: f64) -> Vec<(str, FlagVal)> {
+    let low = std.text.ascii_lower_str(name)
+    [
+        ("log", FlagVal.Str("/tmp/blood-drive-$low.log")),
+        ("title", FlagVal.Str(name.clone())),
+        ("at", FlagVal.Pair(at_x, at_y)),
+        ("size", FlagVal.Pair(size_w, size_h)),
+    ]
+}
+
+/// The 12 internationalized/edge-case button labels shared with Donor (`log.py:LABELS`).
+pub fn donor_labels() -> Vec<(str, str)> {
+    let long_s = ""
+    for _ in 0..16 { long_s.push("Very long label ") }
+    long_s.push("end")
+    [
+        ("arabic", "تبرع بالدم"),
+        ("hebrew", "תרומת דם"),
+        ("mixed", "Type O דם 7"),
+        ("japanese", "献血する"),
+        ("emoji", "🩸 Donate 🩸"),
+        ("joined-emoji", "👩🏽‍⚕️ Nurse"),
+        ("flag", "🇧🇷 Brazil"),
+        ("combining", "Cafe\u{0301}"),
+        ("quotes", "Say \"yes\" \\ no"),
+        ("two-lines", "Line one\nLine two"),
+        ("long", long_s),
+        ("spaces", "  Spaces  "),
+    ]
+}
+
+/// Formats a `LogVal` for Donor's status bar (matching Python `kit.after` in `donor.py`).
+pub fn status_value_text(val: LogVal) -> str {
+    let raw = match val {
+        .Null => return "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "$n",
+        .Float(f) => format_f64(f),
+        .Str(s) => s.clone(),
+        .StrList(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_byte(39u8)
+                b.push_str(xs[i])
+                b.push_byte(39u8)
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b))
+        },
+        .IntList(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_i64(xs[i])
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b))
+        },
+        .FloatList(xs) => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(91u8)
+            for i in 0..xs.len() {
+                if i > 0 { b.push_str(", ") }
+                b.push_str(format_f64(xs[i]))
+            }
+            b.push_byte(93u8)
+            std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b))
+        },
+        _ => return "",
+    }
+    let flat = raw.replace("\n", " ")
+    let cut = if flat.len() > 80 { flat[0..flat.floor_char_boundary(80)].clone() } else { flat.clone() }
+    " $cut"
+}

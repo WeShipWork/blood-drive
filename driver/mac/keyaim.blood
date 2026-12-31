@@ -1,0 +1,223 @@
+namespace drive
+
+// Where keys go: into a control, to a point that a click gives the keyboard, into the window as it is, or to the app in
+// front. The rules for a locked screen and for the window that must have the keyboard, and their codes, follow Cua Driver
+// 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/background_input.rs and platform-macos/src/tools/mod.rs).
+
+/// One app whose window holds the keyboard inside that app. The person's app stays in front and keeps the real keyboard.
+/// `app` is a kept element: close the room with `KeyRoom.leave`. `quiet` is true as long as the app does not believe that it is
+/// active: accessibility can write into a native field, and the first key ends that. `woke` is true when this room made the app
+/// believe it.
+@derive(Copy) pub struct KeyRoom { pub app: u64, pub pid: i32, pub window: u32, told: bool = false, pub blind: bool = false, guard: u64 = 0, pub quiet: bool = false, woke: bool = false }
+
+/// The window or the sheet that has the keyboard inside an app is this one.
+pub fn holds_keys(app: u64, window: u32) -> bool needs { Mac } {
+    let (key, sheet) = focused_pair(app)
+    window != 0 && (key == window || sheet == window)
+}
+
+/// Lets a window behind others believe that it has the keyboard, as a click into it does. Only then does its app hand keys on.
+pub fn enter_room(d: Desk, t: Aim) -> KeyRoom needs { Ground } fails { Refused } {
+    // A password or permission prompt must not even learn that someone wants to write into it.
+    if prompt_refusal(t.pid, .None) is .Some(no) { fail Refused { reply: no } }
+    let app = Mac.ax_app(t.pid)
+    let _ = Mac.ax_timeout(app, 1.0)
+    if keyed_window(app) == 0 && deaf_menu(app, t).is_some() {
+        Mac.release(app)
+        fail Refused { reply: refuse("background_unavailable", "This is an open menu, and it takes no keys while its app is behind. Nothing was sent.", "Click an item by its name or its point, or send escape to close the menu.").because("window_not_key") }
+    }
+    let room = KeyRoom { app, pid: t.pid, window: owner_of_menu(app, t) }
+    if t.locked {
+        d.act() { tell_focus(t.pid, t.id, true) }
+        std.sys.Clock.sleep(std.time.millis(200))
+        room.blind = true
+        return room
+    }
+    room.guard = d.guard_keys(t.pid)
+    if room.take(d) { return room }
+    d.with { mut st => st.unguard(room.guard) }
+    let holder = keyed_window(app)
+    Mac.release(app)
+    fail Refused { reply: not_keyed(t, holder) }
+}
+
+/// The level of a window for an open menu (kCGPopUpMenuWindowLevel).
+const MENU_LEVEL: i64 = 101
+
+/// The window that gets the keys for this one. A menu and the list of a combo box of GTK are windows that never have the keyboard:
+/// GTK hands them each key of the window below, as long as they are open.
+priv fn owner_of_menu(app: u64, t: Aim) -> u32 needs { Ground } {
+    if window(t.id) is .Some(w) { if toolkit(t.pid) == .Gtk && (w.layer == MENU_LEVEL || is_gtk_popup(app, t.id)) { let holder = keyed_window(app); if holder != 0 { return holder } } }
+    t.id
+}
+
+/// The window that an open context menu of GTK belongs to. Such a menu lies on the usual level and not on that of menus, so only its kind
+/// tells it. The app often names no window with the keyboard then, and GTK drops each key.
+priv fn deaf_menu(app: u64, t: Aim) -> Option<u32> needs { Ground } {
+    if front_pid() == t.pid || toolkit(t.pid) != .Gtk || !is_gtk_popup(app, t.id) { return .None }
+    let menu = window(t.id)?
+    if menu.layer == MENU_LEVEL { return .None }
+    let below = windows().filter { w => w.pid == t.pid && w.layer == 0 && w.visible && w.id != t.id && w.frame.has(Point { x: menu.frame.x, y: menu.frame.y }) }
+    match below.find({ w => !is_gtk_popup(app, w.id) }) { .Some(w) => .Some(w.id), .None => .None }
+}
+
+/// Whether a window of GTK has no title bar and never takes the keyboard, as a menu.
+priv fn is_gtk_popup(app: u64, id: u32) -> bool needs { Mac } {
+    let el = window_element(app, id)
+    if el == 0 { return false }
+    defer { Mac.release(el) }
+    attribute_text(el, "AXSubrole") == "AXUnknown"
+}
+
+/// Closes such a menu as Escape does: the menu ends when the window below it gets the keyboard. Nothing when the window is no such menu.
+pub fn close_deaf_menu(d: Desk, t: Aim) -> Option<Done> needs { Ground } {
+    let app = Mac.ax_app(t.pid)
+    defer { Mac.release(app) }
+    let below = deaf_menu(app, t)?
+    d.act() { tell_focus(t.pid, below, true) }
+    let gone = comes_true(1_000_000_000, 20) { match window(t.id) { .Some(w) => !w.visible, .None => true } }
+    .Some(Done { effect: if gone { .Confirmed } else { .Unverifiable }, route: .Events, summary: "Pressed escape", evidence: if gone { "the menu closed" } else { "" }, hint: if gone { "" } else { "The menu is still open. Click outside of it to close it." } })
+}
+
+/// The room for a native field that takes its text through accessibility. An app that believes that it is active opens the menu
+/// of AutoFill for a name or a city some milliseconds after the text, and macOS then puts its window over the person's.
+pub fn room_for_text(d: Desk, t: Aim, f: Field) -> KeyRoom needs { Ground } fails { Refused } {
+    let plain = !f.web && !f.secret && f.value.is_some() && takes_text(f.role) && !t.locked && !runs_chromium(t.pid) && front_pid() != t.pid && !f.panel
+    if !plain || prompt_refusal(t.pid, .None).is_some() { return enter_room(d, t)? }
+    let app = Mac.ax_app(t.pid)
+    let _ = Mac.ax_timeout(app, 1.0)
+    let room = KeyRoom { app, pid: t.pid, window: t.id, quiet: true }
+    // Another window or a dialog of the app that has the keyboard comes first.
+    if holds_keys(app, t.id) && room.is_asleep(d, f.el) { return room }
+    Mac.release(app)
+    enter_room(d, t)?
+}
+
+/// Whether the app of this room does not believe that it is active, or stopped to believe it now: a click before leaves the belief.
+/// A dialog or a popover could close when the belief ends, so only a usual window loses it.
+priv fn KeyRoom.is_asleep(r: KeyRoom, d: Desk, el: u64) -> bool needs { Ground } {
+    if attribute_text(r.app, "AXFrontmost") != "true" { return true }
+    if window_id_of(el) != r.window || !is_plain_window(r.app) { return false }
+    r.put_to_sleep(d)
+    attribute_text(r.app, "AXFrontmost") != "true"
+}
+
+/// Ends the belief of an app behind the front that it is active, before a native text field gets the keyboard of its window. With
+/// the belief it would open the menu of AutoFill, and macOS would put its window over the person's. Call it before
+/// `Desk.deliver`: both wait for the same turn.
+pub fn calm_before_text(d: Desk, t: Aim, el: u64) needs { Ground } {
+    if t.locked || front_pid() == t.pid || runs_chromium(t.pid) { return }
+    let app = Mac.ax_app(t.pid)
+    defer { Mac.release(app) }
+    if holds_keys(app, t.id) { let _ = (KeyRoom { app, pid: t.pid, window: t.id }).is_asleep(d, el) }
+}
+
+/// Whether the window with the keyboard is a usual one: no sheet, no dialog and no panel.
+priv fn is_plain_window(app: u64) -> bool needs { Mac } {
+    let el = attribute(app, "AXFocusedWindow")
+    if el == 0 { return false }
+    defer { Mac.release(el) }
+    attribute_text(el, "AXSubrole") == "AXStandardWindow"
+}
+
+/// Watches over the front while an app believes that it is active. Such an app can open a menu or a small window by itself, as
+/// for the saved passwords, and macOS then puts its window over that of the person.
+priv fn Desk.guard_keys(d: Desk, pid: i32) -> u64 needs { Ground } {
+    if front_pid() == pid { 0 } else { d.guard_over(pid, 120_000_000_000) }
+}
+
+/// How long the watch over the front goes on after the last key. The menu for saved passwords comes within half a second.
+const KEY_GUARD_END: u64 = 1_500_000_000
+
+priv fn not_keyed(t: Aim, holder: u32) -> Reply needs { Mac, Front } {
+    let name = match window(holder) { .Some(w) => "window ${w.id}${if w.title.is_empty() { "" } else { " \"${w.title}\"" }}", .None => "no window" }
+    if front_pid() == t.pid { return refuse("background_unavailable", "The person works in another window of this app ($name), and keys go to that one. Nothing was sent.", "Wait until the person is done there, or ask the person and send delivery_mode \"foreground\".").because("window_not_key") }
+    refuse("background_unavailable", "Window ${t.id} did not take the keyboard inside its app: $name holds it. Nothing was sent.", if holder == 0 { "Read list_windows with this pid. A dialog can hold the keyboard: answer it first." } else { "Read window $holder with get_window_state. If it is a dialog, answer it or close it first, and then send this again." }).because("window_not_key")
+}
+
+/// Makes sure that the window has the keyboard inside its app now. False when another window keeps it.
+pub fn KeyRoom.take(mut r: KeyRoom, d: Desk) -> bool needs { Ground } {
+    if r.blind { return true }
+    if front_pid() == r.pid { return holds_keys(r.app, r.window) }
+    // An app that is behind names a window too, so only its own word that it is active counts.
+    if r.told && holds_keys(r.app, r.window) { return true }
+    if attribute_text(r.app, "AXFrontmost") == "true" && holds_keys(r.app, r.window) { r.told = true; r.quiet = false; return true }
+    if r.guard == 0 { r.guard = d.guard_keys(r.pid) }
+    let _ = shut_first_run(d, r.app, r.pid, r.window)
+    for _ in 0..2 {
+        d.act() { tell_focus(r.pid, r.window, true) }
+        let _ = comes_true(800_000_000, 30) { holds_keys(r.app, r.window) }
+        std.sys.Clock.sleep(std.time.millis(60))
+        if holds_keys(r.app, r.window) { r.told = true; r.woke = true; r.quiet = false; return true }
+    }
+    false
+}
+
+/// Ends the work in the room. The window keeps the keyboard inside its app, as after a click, so that a list of suggestions
+/// stays open for the next key. In a password field it must not: the app would keep the keyboard of the whole Mac secret, and
+/// it would show the menu of saved passwords over the person's window.
+pub fn KeyRoom.leave(r: KeyRoom, d: Desk, secret: bool) needs { Ground } {
+    if r.told && (secret || r.is_in_secret()) && front_pid() != r.pid { r.put_to_sleep(d) }
+    if r.guard != 0 { d.with { mut st => st.aim_guard(r.guard, r.pid, std.sys.Clock.now() + KEY_GUARD_END) } }
+    Mac.release(r.app)
+}
+
+/// Ends the work in a room that needs no more keys: the app stops to believe that it is active when this room made it so.
+pub fn KeyRoom.finish(r: KeyRoom, d: Desk) needs { Ground } { r.leave(d, r.woke) }
+
+/// Leaves at once when the keyboard ended in a password field.
+pub fn KeyRoom.quit_secret(mut r: KeyRoom, d: Desk) needs { Ground } {
+    if !r.told || front_pid() == r.pid || !r.is_in_secret() { return }
+    r.put_to_sleep(d)
+    r.told = false
+}
+
+/// Tells the app that it is not active any more, and waits until it knows. Until then it still says that it is active, and the
+/// next work would believe that and type into nothing.
+priv fn KeyRoom.put_to_sleep(r: KeyRoom, d: Desk) needs { Ground } {
+    d.act() { tell_focus(r.pid, r.window, false) }
+    let _ = comes_true(400_000_000, 10) { attribute_text(r.app, "AXFrontmost") != "true" }
+}
+
+/// Whether the keyboard of this window ended in a password field, as after a Tab.
+priv fn KeyRoom.is_in_secret(r: KeyRoom) -> bool needs { Mac } {
+    let el = keyed_control(r.app, r.window)
+    if el == 0 { return false }
+    defer { Mac.release(el) }
+    hides_text(el, attribute_text(el, "AXRole"))
+}
+
+/// The control that has the keyboard in this window, kept for the caller, or 0.
+pub fn keyed_control(app: u64, window: u32) -> u64 needs { Mac } {
+    let el = attribute(app, "AXFocusedUIElement")
+    if el == 0 { return 0 }
+    let own = window_id_of(el)
+    if own == 0 || own == window || window == 0 || holds_keys(app, window) { return el }
+    Mac.release(el)
+    0
+}
+
+/// Gives a control the keyboard. It asks the app, and believes only what it reads back.
+pub fn give_keys(pid: i32, el: u64) -> bool needs { Mac, std.sys.Clock } {
+    if has_focus(pid, el, 0) { return true }
+    // A page of Electron that never had the keyboard forgets the first wish, so it comes up to four times.
+    for _ in 0..4 {
+        let _ = set_flag(el, "AXFocused", true)
+        if has_focus(pid, el, 250_000_000) { return true }
+    }
+    false
+}
+
+/// The refusal for a control without the keyboard. A field that keeps it is named, because an app does not let go of a field
+/// with a value that it does not allow.
+pub fn unfocused_reply(who: str, app: u64, window: u32) -> Reply needs { Mac } {
+    let el = keyed_control(app, window)
+    defer { if el != 0 { Mac.release(el) } }
+    let role = if el == 0 { "" } else { attribute_text(el, "AXRole") }
+    if takes_text(role) {
+        let name = control_name(el)
+        let holder = "$role${if name.is_empty() { "" } else { " \"$name\"" }}"
+        if holder != who { return refuse("target_focus_unconfirmed", "$who did not get the keyboard, because $holder keeps it. No key was sent.", "The app can refuse to leave a field that holds a wrong value. Give $holder a value that the app allows, or press escape with press_key, then try again.") }
+    }
+    refuse("target_focus_unconfirmed", "$who did not take the keyboard, so no key was sent.", "Click it at its position with x and y, then send the keys to the window without element_token.")
+}

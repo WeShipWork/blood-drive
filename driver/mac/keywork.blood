@@ -1,0 +1,179 @@
+namespace drive
+
+// One action with keys from its target to its end: it gives the target the keyboard, sends the keys, and gives back what it
+// took. type_text, press_key and set_value all go through here.
+
+/// Prepares a writer for a target. `room` stays with the caller, and the writer has the newer one after each step.
+pub fn writer_for(k: KeyAim, room: KeyRoom, pid: i32) -> Writer needs { Ground } fails { Refused } {
+    let door = match KeyDoor.open(if k.way == .Behind { pid } else { 0 }) { .Some(door) => door, .None => fail Refused { reply: refuse("route_unavailable", "This macOS has no way for keys to one app.", "Use set_value, or delivery_mode \"foreground\" when the person agreed.") } }
+    let t = k.t.clone()
+    // The first press has its own checks. The rest goes to the control with the keyboard, not to the point.
+    t.capture = ""
+    let w = Writer { t, way: k.way, room, door, pid, single: runs_chromium(pid) && k.way == .Behind, inside: k.way != .Behind, terminal: shows_terminal(pid), relay: relays_keys(program_of(pid)) }
+    w.aim_door()
+    w
+}
+
+/// Lets a covered window take keys, and prepares a writer for it. End it with `Writer.close`.
+pub fn open_writer(d: Desk, t: Aim) -> Writer needs { Ground } fails { Refused } {
+    let room = enter_room(d, t)?
+    writer_for(KeyAim { t: t.clone(), way: .Behind }, room, t.pid) catch { Refused { reply } => { room.finish(d); fail Refused { reply } } }
+}
+
+pub fn Writer.close(w: Writer, d: Desk) needs { Ground } { w.door.close(); w.room.finish(d) }
+
+/// The room of a target in front, which has the keyboard already.
+priv fn open_room(k: KeyAim, pid: i32) -> KeyRoom needs { Mac } {
+    let app = Mac.ax_app(pid)
+    let _ = Mac.ax_timeout(app, 1.0)
+    KeyRoom { app, pid, window: k.t.id }
+}
+
+/// Puts the place of the control with the keyboard into the aim, so that the cursor of the agent shows it.
+priv fn place_at(t: Aim, el: u64) -> Aim needs { Mac } {
+    let out = t.clone()
+    if el == 0 { return out }
+    let f = frame_of(el)
+    if f.width < 1.0 || f.height < 1.0 { return out }
+    out.at = Point { x: f.x + f.width / 2.0, y: f.y + f.height / 2.0 }
+    out.placed = true
+    if t.window is .Some(w) { if !w.frame.has(out.at) { out.placed = false } }
+    out
+}
+
+/// Clicks the point of a covered window so that it takes the keyboard.
+priv fn click_for_keys(d: Desk, t: Aim) needs { Ground } fails { Refused } {
+    let calls = Calls.need("Use an element_token.")?
+    let w = t.here()?
+    no_menu_at(w, t.at, .Left, 0, "at that point")?
+    let menu = may_open_menu(w, t.at, .Left, 0)
+    let sent = d.deliver(t, .Behind, true) { keep_from_menu(menu, w.pid) {
+        let went = click_at(calls, w, t.inside(), .Left, 1, 0, toolkit(t.pid))
+        if went && menu { let _ = comes_true(300_000_000, 20) { !open_menus(w.pid).is_empty() } }
+        went
+    }.0 }?
+    if !sent.answer { fail Refused { reply: refuse("background_unavailable", "macOS did not accept window ${w.id} as a target.", "Read the window again, or use an element_token.") } }
+}
+
+/// The control that takes the keys of a covered window: the one of the token, the one that a click just chose, or the one that
+/// had the keyboard. Kept for the caller, or 0. What it sends can change the tree, so `k` is under way afterwards.
+pub fn keys_go_to(d: Desk, mut k: KeyAim, room: KeyRoom) -> u64 needs { Ground } fails { Refused } {
+    if room.blind { return 0 }
+    if k.t.row.clone() is .Some(row) {
+        let ok = d.deliver(k.t, .Behind, false) { give_keys(k.t.pid, row.el) }?.answer
+        k.t = k.t.under_way()
+        if !ok { fail Refused { reply: unfocused_reply(k.t.who(), room.app, k.t.id) } }
+        return Mac.retain(row.el)
+    }
+    if !k.spot { return keyed_control(room.app, k.t.id) }
+    let before = keyed_control(room.app, k.t.id)
+    defer { if before != 0 { Mac.release(before) } }
+    click_for_keys(d, k.t)?
+    k.clicked = true
+    k.t = k.t.under_way()
+    // The keyboard moves some milliseconds after the click. It can also have been there before.
+    let until = std.sys.Clock.now() + 400_000_000
+    while true {
+        let now = keyed_control(room.app, k.t.id)
+        if now != 0 && (before == 0 || Mac.same(now, before) == 0 || lies_at(k.t, now) || std.sys.Clock.now() >= until) { return now }
+        if now != 0 { Mac.release(now) }
+        if std.sys.Clock.now() >= until { return 0 }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    0
+}
+
+/// Writes a text to a target. The writer tells what came of it.
+pub fn write_into(d: Desk, c: Caller, mut k: KeyAim, pid: i32, text: str, delay: i64) -> Writer needs { Ground } fails { Refused } {
+    let ms = std.f64.min(300.0 + std.text.char_count(text).to_f64() * 8.0, 4000.0)
+    if k.way != .Behind {
+        let w = writer_for(k, open_room(k, pid), pid)?
+        w.delay = delay
+        d.lead(k.t, .Text, ms, 0.0)
+        let sent = d.deliver(k.t, k.way, k.spot) { w.guarded(d, c, k, text) } catch { Refused { reply } => { w.shut(); fail Refused { reply } } }
+        k.clicked = w.clicked
+        w.shut()
+        add_sentence(mut w.out.hint, sent.note())
+        return w
+    }
+    let room = if k.t.row is .Some(row) { room_for_text(d, k.t, Field.of(row.el))? } else { enter_room(d, k.t)? }
+    let secret = false
+    defer { room.leave(d, secret) }
+    let el = keys_go_to(d, mut k, room)?
+    defer { if el != 0 { Mac.release(el) } }
+    if !room.quiet && !room.take(d) { fail Refused { reply: not_keyed(k.t, keyed_window(room.app)) } }
+    if !room.blind && !takes_keys(room.app, pid, k.t.id, el) { fail Refused { reply: no_text_place(el) } }
+    let w = writer_for(k, room, pid)?
+    let door = w.door
+    defer { door.close() }
+    w.delay = delay
+    d.lead(place_at(k.t, el), .Text, ms, 0.0)
+    secret = el != 0 && hides_text(el, attribute_text(el, "AXRole"))
+    w.run(d, c, el, text)
+    room = w.room
+    secret = secret || w.out.secret
+    w
+}
+
+priv fn no_text_place(el: u64) -> Reply needs { Mac } {
+    refuse("background_unavailable", "${if el == 0 { "No control of this window has the keyboard" } else { "The keyboard of this window is in ${attribute_text(el, "AXRole")}, which takes no text" }}, so typed letters would select items or run commands. Nothing was typed.", "Send the element_token of the field, or x and y of its place.").because("no_focused_text_input")
+}
+
+/// Frees what a writer in front holds. A click on the desktop can have changed its app.
+pub fn Writer.shut(w: Writer) needs { Mac } { w.door.close(); Mac.release(w.room.app) }
+
+/// Types in the window that `Desk.deliver` has put in front, while a second program watches over the keys: a Return that stays
+/// down would repeat for the person. Which keys go down depends on the app, and a click on the desktop can change it.
+priv fn Writer.guarded(mut w: Writer, d: Desk, c: Caller, k: KeyAim, text: str) needs { Ground } {
+    if !w.ready(d, k, "the text") { return }
+    // Text goes out with the code 0. Another computer gets each letter as its own key.
+    let codes: Vec<u16> = if w.relay.is_empty() { [0, KEY_RETURN, KEY_TAB] } else { [n.to_u16() for n in 0..LAYER_KEYS] }
+    with_key_guard(if w.relay.is_empty() { 0u64 } else { KEY_SHIFT }, codes) { w.in_front(d, c, k, text) }
+}
+
+priv fn Writer.in_front(mut w: Writer, d: Desk, c: Caller, k: KeyAim, text: str) needs { Ground } {
+    let el = keyed_control(w.room.app, if k.t.desktop { 0 } else { k.t.id })
+    if !takes_keys(w.room.app, w.pid, k.t.id, el) { w.out.fault = .Some(no_text_place(el)) } else { w.run(d, c, el, text) }
+    if el != 0 { Mac.release(el) }
+}
+
+priv fn focused_sheet(app: u64) -> u32 needs { Mac } { focused_pair(app).1 }
+
+/// The refusal for keys that must not go out, because a prompt of macOS or another app has the keyboard now.
+pub fn Writer.passed_over(w: Writer, k: KeyAim, what: str) -> Reply needs { Ground } {
+    let way = if k.t.desktop { "Name the window with window_id to reach it in the background, or ask the person first." } else { "Leave delivery_mode out to reach the window in the background, or ask the person first." }
+    any_prompt() ?? refuse("foreground_unavailable", "Another app came to the front before $what went out. Nothing was sent.", "The person can be at work there. $way")
+}
+
+/// Gives the control or the point of a target in front the keyboard. False when it did not take it, and when another app came
+/// to the front before `what` could go out.
+pub fn Writer.ready(mut w: Writer, d: Desk, k: KeyAim, what: str) -> bool needs { Ground } {
+    if k.spot {
+        if !d.click_pointer(k.t.at, .Left, 1, 0) { w.out.fault = .Some(left_refusal()); return false }
+        w.clicked = true
+        std.sys.Clock.sleep(std.time.millis(120))
+    }
+    let front = front_pid()
+    // Only the click of this call can choose another app for the keys. Every other change of the front is the person's.
+    if k.spot && k.t.desktop && front != 0 && front != w.pid {
+        Mac.release(w.room.app)
+        w.pid = front
+        w.terminal = shows_terminal(front)
+        w.relay = relays_keys(program_of(front))
+        w.room = open_room(k, front)
+    }
+    // The app names a window with the keyboard also while it has none, and then the items for the field stay disabled.
+    if k.way == .InFront {
+        let sheet = focused_sheet(w.room.app)
+        let id = if sheet != 0 { sheet } else { k.t.id }
+        if Calls.find() is .Some(calls) { if calls.psn_of(id) is .Some(psn) { make_key(calls, psn, id) } }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    if k.t.row is .Some(row) { if !give_keys(w.pid, row.el) { w.out.fault = .Some(unfocused_reply(k.t.who(), w.room.app, k.t.id)); return false } }
+    // An app that just came to the front loses the first keys of some fields.
+    std.sys.Clock.sleep(std.time.millis(60))
+    w.aim_door()
+    if w.may_go(0) { return true }
+    w.out.fault = .Some(w.passed_over(k, what))
+    false
+}

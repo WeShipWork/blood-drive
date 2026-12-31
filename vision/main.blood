@@ -1,0 +1,116 @@
+namespace vision
+
+const HELP: str = """
+blood-drive-vision: finds the text and the icons in a screenshot, on this computer only
+
+  blood-drive-vision serve [--model DIR]                  answer requests, one JSON object on each line
+  blood-drive-vision parse FILE.png [OPTIONS] [--model DIR]  read one picture; OPTIONS is JSON
+  blood-drive-vision warm [--model DIR]                   do the slow first run now
+  blood-drive-vision version
+
+--model DIR has the icon model, else it is the folder "icons" beside the program. --text DIR has the text models, else it is the folder
+"text"; on macOS the program then works as it does on Linux and Windows, without the reader and the runner of the system.
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let args = std.os.args()
+    let (icons, text) = ("", "")
+    let plain: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--model" && i + 1 < args.len() { icons = args[i + 1].clone(); i += 1 } else if args[i] == "--text" && i + 1 < args.len() { text = args[i + 1].clone(); i += 1 } else { plain.push(args[i].clone()) }
+        i += 1
+    }
+    let verb = if plain.is_empty() { "" } else { plain[0].clone() }
+    if verb == "version" || verb == "--version" { say("blood-drive-vision $VERSION"); return 0 }
+    let known = (verb == "serve" && plain.len() == 1) || (verb == "warm" && plain.len() == 1) || (verb == "parse" && plain.len() >= 2 && plain.len() <= 3)
+    if !known { std.sys.Stdio.eprintln(HELP); return 2 }
+    try {
+        // The compiler leaves out this branch on the other systems, and with it every call of macOS.
+        if std.os.target() is .MacOs { if text.is_empty() { return provide { Mac } { on_mac(verb, plain, icons)? } } }
+        let (r, nets) = own_models(icons, text)?
+        provide { std.tasks.PoolTasks } { provide { Sight.Alone(nets) } { obey(verb, plain, r)? } }
+    } catch { Problem { code, message, hint } => { say(problem_json(Problem { code, message, hint }, .None)); 1 } }
+}
+
+priv fn on_mac(verb: str, plain: Vec<str>, icons: str) -> u8 needs { Mac, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let folder = if icons.is_empty() { "${own_folder()}/icons" } else { icons }
+    let r = Reader.open(folder)?
+    let model: Option<Model> = match r.card { .Some(c) => .Some(Model.open("$folder/icons.mlmodelc", c.side)?), .None => .None }
+    provide { Sight.OnMac(model) } { obey(verb, plain, r)? }
+}
+
+/// The models that work without macOS, from the folders beside the program or from those that the person named.
+priv fn own_models(icons: str, text: str) -> (Reader, Nets) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let own = std.path.parent_in(std.path.host_flavor(), std.sys.Process.self_path() ?? "") ?? "."
+    let folder = if icons.is_empty() { "$own/icons" } else { icons }
+    let r = Reader.open(folder)?
+    let nets = Nets.open(r, folder, if text.is_empty() { "$own/text" } else { text })?
+    (move r, move nets)
+}
+
+priv fn obey(verb: str, plain: Vec<str>, r: Reader) -> u8 needs { Sight, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let (text, good) = match verb {
+        "serve" => return serve(r)
+        "warm" => warm(r)
+        _ => {
+            let ask = Ask { path: plain[1].clone(), options: Options {} }
+            if plain.len() == 3 {
+                let v = std.json.Value.parse(plain[2]) catch { std.json.Bad { .. } => { std.sys.Stdio.eprintln("OPTIONS is not JSON."); return 2 } }
+                ask.options = Options.of(v)?
+            }
+            reply(r, ask)
+        }
+    }
+    say(text)
+    if good { 0 } else { 1 }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$s\n")) ?? false }
+
+/// One answer, and whether it is a result.
+priv fn reply(r: Reader, ask: Ask) -> (str, bool) needs { Sight, std.sys.Fs, std.sys.Clock } {
+    let text = r.answer(ask) catch { Problem { code, message, hint } => return (problem_json(Problem { code, message, hint }, ask.id), false) }
+    (text, true)
+}
+
+/// Reads a small picture of ours, and says whether that worked. macOS prepares its text reader and our model during the first run, and that can take many seconds.
+priv fn warm(r: Reader) -> (str, bool) needs { Sight, std.sys.Fs, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let wrong: Option<Problem> = try { first_run(r)?; .None } catch { Problem { code, message, hint } => .Some(Problem { code, message, hint }) }
+    (ready_json(wrong, (std.sys.Clock.now() - start) / 1_000_000, r), wrong.is_none())
+}
+
+/// The sample holds one icon and one line of text, and the add-on must find both.
+priv fn first_run(r: Reader) needs { Sight, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let text = r.answer(Ask { png: SAMPLE, options: Options {} })?
+    if !text.contains("Blood Drive 42") { fail Problem { code: "inference_failed", message: "The text reader did not read the text of our sample picture.", hint: "Start the computer again, then run warm again." } }
+    if r.card.is_some() && !text.contains("\"label\":\"icon\"") { fail Problem { code: "inference_failed", message: "The icon model did not find the icon of our sample picture.", hint: "Install the vision add-on again." } }
+}
+
+/// Requests that come in during the first run wait in the pipe, and the first line tells the driver that the wait is over.
+priv fn serve(r: Reader) -> u8 needs { Sight, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (first, _) = warm(r)
+    say(first)
+    let held = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    while true {
+        while seen < held.len() && held.view_of()[seen] != '\n' { seen += 1 }
+        if seen == held.len() {
+            if held.len() > MOST_BYTES * 2 { say(problem_json(Problem { code: "input_too_large", message: "The request is too long.", hint: "Take the screenshot with a smaller max_image_dimension." }, .None)); return 1 }
+            let n = std.sys.Stdio.read_in(mut held) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { return 0 }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(held.view_of()[0..seen])
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(held.view_of()[seen + 1..held.len()])
+        held = move rest
+        seen = 0
+        if line.trim().is_empty() { continue }
+        let ask = Ask.parse(line) catch { Problem { code, message, hint } => { say(problem_json(Problem { code, message, hint }, id_of(line))); continue } }
+        let (text, _) = reply(r, ask)
+        if !(std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$text\n")) ?? false) { return 0 }
+    }
+    0
+}

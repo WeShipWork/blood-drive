@@ -1,0 +1,172 @@
+namespace gtk3_apps
+
+// Plain X11 window controlled over stdin: `board TITLE X,Y WIDTH,HEIGHT #COLOR`.
+// Prints `window <id>`, `down <x> <y>` on ButtonPress, and `ok` after each stdin command.
+// Mirrors tests/linux/apps/board.py 1:1.
+
+priv fn parse_hex_color(s: str) -> u64 {
+    let hex = if s.starts_with("#") { s[1..s.len()].clone() } else { s.clone() }
+    let out: u64 = 0
+    for b in std.bytes.of_str(hex) {
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else {
+            0
+        }
+        out = (out << 4) | d
+    }
+    out
+}
+
+priv fn parse_int_pair(s: str) -> (i32, i32) {
+    let parts = s.split(",")
+    if parts.len() != 2 { return (0, 0) }
+    let a = (std.num.parse_i64(parts[0].trim()) catch { std.Malformed { .. } => 0, std.Overflow => 0 }).to_i32()
+    let b = (std.num.parse_i64(parts[1].trim()) catch { std.Malformed { .. } => 0, std.Overflow => 0 }).to_i32()
+    (a, b)
+}
+
+priv fn board_tell(dpy: u64, root: u64, win: u64, name: str, d0: i64, d1: i64, d2: i64, d3: i64, d4: i64) needs { X11 } {
+    let atom = X11.intern_atom(dpy, cbytes(name), 0)
+    // XClientMessageEvent in 24 u64s (192 bytes):
+    // 0: type (i32=33), 4: win (off 32), 5: message_type (off 40), 6: format (i32=32, off 48), 7..11: data.l[0..5]
+    let ev: Vec<u64> = Vec.filled(24, 0u64)
+    ev[0] = X_CLIENT_MESSAGE.to_u64()
+    ev[4] = win
+    ev[5] = atom
+    ev[6] = 32u64
+    ev[7] = d0.to_u64()
+    ev[8] = d1.to_u64()
+    ev[9] = d2.to_u64()
+    ev[10] = d3.to_u64()
+    ev[11] = d4.to_u64()
+    let _ = X11.send_event(dpy, root, 0, X_SUBSTRUCTURE_REDIRECT_MASK | X_SUBSTRUCTURE_NOTIFY_MASK, ev)
+}
+
+priv fn board_obey(dpy: u64, root: u64, win: u64, line: str) needs { X11 } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return }
+    let parts = trimmed.split(" ")
+    let word = parts[0]
+    if word == "move" && parts.len() >= 2 {
+        let (px, py) = parse_int_pair(parts[1])
+        // Gravity 10 (StaticGravity) | X flag (1<<8) | Y flag (1<<9) | source pager (2<<12).
+        let flags: i64 = 10 | (1 << 8) | (1 << 9) | (2 << 12)
+        board_tell(dpy, root, win, "_NET_MOVERESIZE_WINDOW", flags, px.to_i64(), py.to_i64(), 0, 0)
+    } else if word == "front" {
+        board_tell(dpy, root, win, "_NET_ACTIVE_WINDOW", 2, 0, 0, 0, 0)
+    } else if word == "minimize" {
+        board_tell(dpy, root, win, "WM_CHANGE_STATE", X_ICONIC_STATE, 0, 0, 0, 0)
+    } else if word == "restore" {
+        let _ = X11.map_window(dpy, win)
+        board_tell(dpy, root, win, "_NET_ACTIVE_WINDOW", 2, 0, 0, 0, 0)
+    } else if word == "close" {
+        let _ = X11.destroy_window(dpy, win)
+    }
+}
+
+pub fn run_board(args: Vec<str>) -> u8 needs { Posix, X11, std.Unsafe } {
+    if args.len() < 4 {
+        write_stderr("usage: board TITLE X,Y WIDTH,HEIGHT #COLOR\n")
+        return 2
+    }
+    let title = args[0]
+    let (x, y) = parse_int_pair(args[1])
+    let (wide, high) = parse_int_pair(args[2])
+    let bg = parse_hex_color(args[3])
+    let dpy = X11.open_display(0)
+    if dpy == 0 {
+        write_stderr("cannot open X display\n")
+        return 1
+    }
+    let root = X11.default_root_window(dpy)
+    let win = X11.create_simple_window(dpy, root, x, y, wide.to_u32(), high.to_u32(), 0, 0, bg)
+    let _ = X11.select_input(dpy, win, X_BUTTON_PRESS_MASK | X_STRUCTURE_NOTIFY_MASK)
+    let _ = X11.store_name(dpy, win, cbytes(title))
+    // WM_CLASS: res_name = lower(title), res_class = title
+    let low_title = std.text.ascii_lower_str(title)
+    let c_low = cbytes(low_title)
+    let c_cls = cbytes(title)
+    let class_hint = X11.alloc_class_hint()
+    if class_hint != 0 {
+        let low_p = Posix.calloc(c_low.len(), 1)
+        let cls_p = Posix.calloc(c_cls.len(), 1)
+        let _ = Posix.memcpy_in(low_p, c_low, c_low.len())
+        let _ = Posix.memcpy_in(cls_p, c_cls, c_cls.len())
+        raw_write_u64(class_hint, 0, low_p)
+        raw_write_u64(class_hint, 8, cls_p)
+        let _ = X11.set_class_hint(dpy, win, class_hint)
+        let _ = X11.xfree(class_hint)
+        Posix.free(low_p)
+        Posix.free(cls_p)
+    }
+    // WM_NORMAL_HINTS: USPosition | USSize
+    let hints = X11.alloc_size_hints()
+    if hints != 0 {
+        raw_write_u64(hints, 0, (X_US_POSITION | X_US_SIZE).to_u64())
+        raw_write_i32(hints, 8, x)
+        raw_write_i32(hints, 12, y)
+        raw_write_i32(hints, 16, wide)
+        raw_write_i32(hints, 20, high)
+        X11.set_wm_normal_hints(dpy, win, hints)
+        let _ = X11.xfree(hints)
+    }
+    let _ = X11.map_window(dpy, win)
+    let _ = X11.sync(dpy, 0)
+    write_stdout("window $win\n")
+
+    let x_fd = X11.connection_number(dpy)
+    let ev: Vec<u64> = Vec.filled(24, 0u64)
+    let pending_in = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(256, 0u8)
+    let done = false
+    while !done {
+        while X11.pending(dpy) > 0 {
+            let _ = X11.next_event(dpy, mut ev)
+            let etype = (ev[0] & 0xFFFFFFFFu64).to_i32()
+            if etype == X_BUTTON_PRESS {
+                // XButtonEvent: x at byte 64 (ev[8] low 32), y at byte 68 (ev[8] high 32)
+                let ex = (ev[8] & 0xFFFFFFFFu64).to_i32()
+                let ey = ((ev[8] >> 32) & 0xFFFFFFFFu64).to_i32()
+                write_stdout("down $ex $ey\n")
+            }
+        }
+        let _ = X11.flush(dpy)
+        let fds: Vec<CPollFd> = [
+            CPollFd { fd: x_fd, events: POLLIN_FLAG, revents: 0 },
+            CPollFd { fd: 0, events: POLLIN_FLAG, revents: 0 },
+        ]
+        let ready = Posix.poll(mut fds, 2, 50)
+        if ready > 0 && (fds[1].revents & POLLIN_FLAG) != 0 {
+            let chunk_cap = chunk.len()
+            let n = Posix.read(0, mut chunk, chunk_cap)
+            if n <= 0 {
+                done = true
+            } else {
+                pending_in.push_bytes(chunk[0..n.to_u64()])
+                loop {
+                    let view = pending_in.view_of()
+                    let nl_pos: u64 = std.u64.MAX
+                    for i in 0..view.len() {
+                        if view[i] == 10u8 {
+                            nl_pos = i
+                            break
+                        }
+                    }
+                    if nl_pos == std.u64.MAX { break }
+                    let line = std.text.from_utf8_lossy(view[0..nl_pos])
+                    pending_in.consume(nl_pos + 1)
+                    board_obey(dpy, root, win, line)
+                    let _ = X11.sync(dpy, 0)
+                    write_stdout("ok\n")
+                }
+            }
+        }
+    }
+    let _ = X11.close_display(dpy)
+    0
+}

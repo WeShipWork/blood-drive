@@ -1,0 +1,149 @@
+namespace drive
+
+// Moves and resizes a window without the front. `GetWindowRect` counts an edge of some pixels at three sides that nobody sees, and
+// list_windows does not, so each new frame gets that edge added (`DWMWA_EXTENDED_FRAME_BOUNDS`).
+
+/// How long a window gets for a new frame. An app moves its window itself, in its own time.
+const WIN_FRAME_NS: u64 = 1_500_000_000
+
+/// The parts of the style of a window: an edge that a person can pull, and a title.
+const HAS_SIZES: i64 = 0x4_0000
+const HAS_TITLE: i64 = 0xC0_0000
+
+/// The numbers of WINDOWPLACEMENT: its size, flags, how the window shows, two points, and the frame that it has as a normal window.
+const PLACING: Vec<i32> = [44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+pub fn frame_on_windows(d: Desk, w: Window, want: Rect) -> Framed needs { World } fails { Refused } {
+    let id = w.id.to_u64()
+    if above_us(w) is .Some(no) { fail Refused { reply: no } }
+    let class = pane_class(id)
+    if w.layer != 0 || class == "Shell_SecondaryTrayWnd" { fail Refused { reply: refuse("window_not_movable", "Window ${w.id} of ${w.app} is a menu, a panel or the desktop, and Windows does not move it.", "Choose a normal window of the app.") } }
+    if fills_screen(id) { fail Refused { reply: full_screen_stays(w.id) } }
+    let small = Win.is_small(id) != 0
+    let before = if small { later_frame(id) } else { pane_frame(id) }
+    if !same_size(before, want) && has_fixed_size(id) { fail Refused { reply: size_is_fixed(w, before) } }
+    // The move goes to the app as a message, so nothing waits for it. An app that hangs would take it at some later time.
+    if !pane_answers(id, 1000) { return Framed { before, now: before, silent: true, route: .System } }
+    let got = d.queue("app ${w.pid}") {
+        d.stay_behind(w.pid)
+        if !small { return push_pane(id, want) }
+        let later = put_later_frame(id, want)
+        d.with { mut st => st.win_later.retain({ one => one.0 != id && Win.lives(one.0) != 0 }); st.win_later.push((id, later)) }
+        later
+    }
+    d.with { mut st => st.note_visitor(w.id, before, got) }
+    Framed { before, now: got, silent: !small && !same_frame(got, want) && !pane_answers(id, 500), route: .System }
+}
+
+/// Whether a window lies over a whole display without a title, as a film or a game does. A maximized window keeps its title.
+priv fn fills_screen(w: u64) -> bool needs { Win } {
+    if Win.long(w, -16) & HAS_TITLE == HAS_TITLE || Win.is_small(w) != 0 { return false }
+    let at = pane_frame(w)
+    windows_displays().any({ s => same_frame(s.frame, at) })
+}
+
+/// Whether the app gives its window one size alone. An app that draws its title itself says nothing about that in the style.
+priv fn has_fixed_size(w: u64) -> bool needs { Win } { Win.long(w, -16) & HAS_SIZES == 0 && Win.long(w, -16) & HAS_TITLE == HAS_TITLE }
+
+/// The edge around a window that nobody sees: how much more the frame of Windows has at the left, at the top, in width and in height.
+/// A maximized window has another one than a normal one.
+priv fn hidden_edge(w: u64) -> Rect needs { Win } { edge_between(pane_edges(w), pane_frame(w)) }
+
+pub fn edge_between(all: Rect, seen: Rect) -> Rect { Rect { x: seen.x - all.x, y: seen.y - all.y, width: all.width - seen.width, height: all.height - seen.height } }
+
+/// The frame that Windows has to get, so that a person sees `want`.
+pub fn with_edge(want: Rect, edge: Rect) -> Rect { Rect { x: want.x - edge.x, y: want.y - edge.y, width: want.width + edge.width, height: want.height + edge.height } }
+
+/// Whole pixels. A number that no display has would turn around.
+priv fn pixel(n: f64) -> i32 { std.f64.clamp(n.round(), -200_000.0, 200_000.0).to_i64().to_i32() }
+
+/// Asks until the window has the frame, or keeps another one. A window on a display of another density gets its size a second time, because
+/// Windows changes it when the window arrives there.
+priv fn push_pane(w: u64, want: Rect) -> Rect needs { Win, WinCore, std.sys.Clock } {
+    if Win.is_full(w) != 0 { make_normal(w) }
+    let until = std.sys.Clock.now() + WIN_FRAME_NS
+    let got = pane_frame(w)
+    let same: u64 = 0
+    for round in 0..40u64 {
+        if round % 8 == 0 && round < 24 {
+            let to = with_edge(want, hidden_edge(w))
+            // SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOOWNERZORDER and SWP_ASYNCWINDOWPOS
+            let _ = Win.put_frame(w, 0, pixel(to.x), pixel(to.y), pixel(to.width), pixel(to.height), 0x4214)
+        }
+        std.sys.Clock.sleep(std.time.millis(40))
+        let now = pane_frame(w)
+        if same_frame(now, want) { return now }
+        same = if same_frame(now, got) { same + 1 } else { 0 }
+        got = now
+        if (same >= 12 && round > 16) || std.sys.Clock.now() > until { break }
+    }
+    got
+}
+
+/// Makes a maximized window a normal one without the front, and waits for it.
+priv fn make_normal(w: u64) needs { Win, std.sys.Clock } {
+    let all = PLACING.clone()
+    if Win.placing(w, mut all) == 0 { return }
+    all[0] = 44
+    // WPF_ASYNCWINDOWPLACEMENT, and SW_SHOWNOACTIVATE
+    all[1] = 4
+    all[2] = 4
+    let _ = Win.put_placing(w, all)
+    let _ = comes_true(500_000_000, 20) { Win.is_full(w) == 0 }
+}
+
+/// The frame that a minimized window will have. Windows counts it from the corner of the work area, beside a task bar at the left or the
+/// top.
+pub fn later_frame(w: u64) -> Rect needs { Win } {
+    let all = PLACING.clone()
+    if Win.placing(w, mut all) == 0 { return pane_frame(w) }
+    let off = work_corner()
+    let r = edges_rect(all[7..11])
+    let edge = usual_edge(w)
+    Rect { x: r.x + off.x + edge.x, y: r.y + off.y + edge.y, width: r.width - edge.width, height: r.height - edge.height }
+}
+
+/// Gives a minimized window the frame that it gets when it comes back.
+priv fn put_later_frame(w: u64, want: Rect) -> Rect needs { Win, std.sys.Clock } {
+    let all = PLACING.clone()
+    if Win.placing(w, mut all) == 0 { return later_frame(w) }
+    let off = work_corner()
+    let to = with_edge(want, usual_edge(w))
+    all[0] = 44
+    // WPF_ASYNCWINDOWPLACEMENT, without the wish to come back maximized. SW_SHOWMINNOACTIVE
+    all[1] = 4
+    all[2] = 7
+    for (at, n) in [(7u64, to.x - off.x), (8, to.y - off.y), (9, to.x - off.x + to.width), (10, to.y - off.y + to.height)] { all[at] = pixel(n) }
+    let _ = Win.put_placing(w, all)
+    let _ = comes_true(1_000_000_000, 20) { same_frame(later_frame(w), want) }
+    later_frame(w)
+}
+
+/// The frame that an agent gave a window while it was minimized, once. Nothing when somebody changed it since.
+pub fn Desk.later_from_agent(d: Desk, w: u64) -> Option<Rect> needs { Win } {
+    let got = d.with { mut st => { let had = st.win_later.find({ one => one.0 == w }); st.win_later.retain({ one => one.0 != w }); had } }
+    let (_, frame) = got ?? return .None
+    if same_frame(later_frame(w), frame) { .Some(frame) } else { .None }
+}
+
+/// Windows Forms can put the old frame back when its window opens again. The one of the agent counts.
+pub fn keep_later_frame(w: u64, frame: Rect) needs { Win, WinCore, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(60))
+    if Win.is_small(w) == 0 && Win.is_full(w) == 0 && !same_frame(pane_frame(w), frame) { let _ = push_pane(w, frame) }
+}
+
+/// How far the work area of the main display lies from the corner of the screen.
+priv fn work_corner() -> Point needs { Win } {
+    let all: Vec<i32> = [0, 0, 0, 0]
+    // SPI_GETWORKAREA
+    if Win.wish(0x30, 0, mut all, 0) == 0 { return Point { x: 0.0, y: 0.0 } }
+    Point { x: all[0].to_f64(), y: all[1].to_f64() }
+}
+
+/// The hidden edge that a minimized window will have, which nothing tells while it is small: seven points at the left, the right and the
+/// bottom of a window that a person can pull.
+priv fn usual_edge(w: u64) -> Rect needs { Win } {
+    if Win.long(w, -16) & HAS_SIZES == 0 { return Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } }
+    let n = (7.0 * Win.density_of(w).to_f64() / 96.0).round()
+    Rect { x: n, y: 0.0, width: 2.0 * n, height: n }
+}

@@ -1,0 +1,804 @@
+namespace drive
+
+/// Shows and uses the app that `apps` selected. Every read and every action is a call of a single tool, so the limits of the person
+/// and all checks hold here too. What stops a batch, and that a view counts once, follow Cua Driver 0.85 (MIT, Copyright (c)
+/// 2026 Cua AI, Inc.; cua-driver/src/live). The design is new.
+pub fn computer(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let kept = d.with { mut st => st.settings.clone() }
+    let ask = CombinedAsk.saved(a, kept.word("image.format", "png"), kept.number("image.quality")) catch { Refused { reply } => return reply }
+    let key = c.session_of(a)
+    let now = d.with { mut st => st.combined_of(key) }
+    if ask.stop {
+        d.with { mut st => st.keep_combined(Combined { key: key.clone(), view: now.view }) }
+        return Reply { text: "Stopped. Nothing was sent, and no app is selected.", data: "{\"stopped\":true}", prose: true }
+    }
+    let (lead, code) = ("", "")
+    // Actions that name what they use can follow at once in a window that no view showed yet.
+    let there = ask.window.is_some() && ask.view.is_none() && !ask.steps.is_empty() && combined_blind(ask.steps, true).is_empty()
+    // A list that starts with a window needs no app before it.
+    let start: Option<i64> = if ask.window.is_none() && !ask.steps.is_empty() && ask.steps[0].verb == "window" { Option.Some(std.num.parse_i64(ask.steps[0].text) ?? 0) } else { ask.window }
+    // The list of the apps names each window, so its number alone says which app is meant.
+    if start is .Some(id) {
+        let running = combined_apps(d, c) catch { Refused { reply } => return combined_refusal(reply) }
+        if running.find({ one => one.pid != now.pid && one.windows.any({ w => w.split(" ")[0] == "$id" }) }) is .Some(app) {
+            now = Combined { key: key.clone(), pid: app.pid, born: System.born(app.pid), app: app.name.clone(), view: now.view }
+            d.with { mut st => st.keep_combined(now) }
+            lead = "Selected ${app.name}."
+            // The view of the agent shows another app, so nobody looked at the places of these actions.
+            if !ask.steps.is_empty() && ask.window.is_some() && !there { ask.steps.clear(); code = "another_window"; lead = "Nothing was sent, because no view showed window $id yet. $lead Here it is." }
+        }
+    }
+    if now.pid == 0 { return refuse("no_app_selected", "No app is selected.", if c.client == .Cli { "In a shell each command is an agent of its own, so it forgets a selection when it ends. Connect with blood-drive mcp, or use the single tools." } else { "Call apps with {} for the list, then apps with select or launch." }) }
+    if System.born(now.pid) != now.born { return refuse("app_gone", "${now.app} (pid ${now.pid}) does not run any more.", "Call apps with {} for the apps that run now, or start one with launch.") }
+    if ask.view.is_none() && !there && now.is_meant(ask.window, std.sys.Clock.now()) { ask.view = .Some(now.view) }
+    let t = CombinedTurn { now, ask, said: if lead.is_empty() { [] } else { [lead] }, code, there }
+    t.run(d, c) catch { Refused { reply } => combined_refusal(reply) }
+}
+
+/// Turns the short forms of an action into the forms of the schema, before the check of the arguments.
+pub fn computer_args(a: Args) -> Args { combined_forms(a) }
+
+/// The refusal of a single tool in words for an agent with three tools.
+pub fn combined_refusal(r: Reply) -> Reply {
+    let data = Args.parse(r.data) ?? return r.clone()
+    let no = refuse(data.text("code"), combined_why(data), combined_hint(exact_code(data), data.text("message"), data.text("hint")))
+    if data.has("reason") { no.because(data.text("reason")) } else { no }
+}
+
+/// The most exact word of a refusal: its reason, or its code when it has none. The hint of a refusal with a reason is about that cause.
+priv fn exact_code(data: Args) -> str { if data.has("reason") { data.text("reason") } else { data.text("code") } }
+
+/// Why a single tool refused, without the names that only an agent with all tools knows.
+priv fn combined_why(data: Args) -> str {
+    match data.text("code") {
+        "stale_element_token" => "This control changed or is gone."
+        "unknown_tool" => "This version of Blood Drive cannot do it."
+        _ => {
+            let why = combined_plain(data.text("message"))
+            if why.is_empty() { "The action was refused (${data.text("code")})." } else { why }
+        }
+    }
+}
+
+/// The same with what to do next.
+priv fn combined_trouble(data: Args) -> str { "${combined_why(data)} ${combined_hint(exact_code(data), data.text("message"), data.text("hint"))}".trim() }
+
+/// The place in the reply of a read of the whole window, for as long as no action follows it. The view at the end then says the same with
+/// the numbers of the rows, so the text of the read would come two times.
+struct CombinedWhole { at: u64, window: u32, lead: str }
+
+/// One call. `code` says why it did not reach its end, and `hangs` that the app did not answer.
+struct CombinedTurn { now: Combined, ask: CombinedAsk, said: Vec<str> = [], code: str = "", done: u64 = 0, frames: Vec<CombinedFrame> = [], hangs: bool = false, shown: Vec<Preview> = [], there: bool = false, base: Option<Vec<CombinedWindow>> = .None, room: u64 = COMBINED_READS, fresh: bool = false, read_text: bool = false, whole: Option<CombinedWhole> = .None, before: Option<(u32, Vec<PrintRow>)> = .None }
+
+struct CombinedFrame { at: u64, picture: Picture, cells: Vec<u8> }
+
+@derive(Eq)
+struct CombinedWindow { id: u32, title: str, shown: bool, width: f64, height: f64, order: i64, floats: bool = false }
+
+priv fn CombinedWindow.words(w: CombinedWindow) -> str { if w.title.is_empty() { "${w.id}" } else { "${w.id} \"${one_line(w.title, 80)}\"" } }
+
+/// The windows of an app that an agent can work in, from front to back: normal ones, dialogs and floating panels. Menus and the
+/// helpers that nobody sees stay out. An app that ended has none.
+priv fn combined_windows(pid: i32, d: Desk, c: Caller) -> Vec<CombinedWindow> needs { World } fails { Refused } {
+    if System.born(pid) == 0 { return [] }
+    let r = call("list_windows", Args.parse("{\"pid\":$pid}") ?? return [], d, c)
+    if r.failed { fail Refused { reply: r } }
+    let out: Vec<CombinedWindow> = []
+    for one in r.facts().items("windows") {
+        let frame = one.part("bounds")
+        let layer = combined_layer(one.int("layer") ?? 0)
+        let w = CombinedWindow { id: one.window(), title: one.text("title").trim(), shown: one.flag("is_on_screen", false), width: frame.real("width") ?? 0.0, height: frame.real("height") ?? 0.0, order: one.int("z_index") ?? -1, floats: layer != "window" }
+        if layer.is_empty() || one.has("kind") || w.width < 40.0 || w.height < 40.0 || (!w.shown && w.title.is_empty()) { continue }
+        // Menus lie up there, and so do a few real panels. Only a real one stands in the list of the app itself.
+        if layer == "above" { if !is_named_by_app(w.id) { continue } }
+        out.push(move w)
+    }
+    out.sort_by { a, b => b.order.cmp(a.order) }
+    // A window that a person can see matters more than one that is minimized or in another Space.
+    if out.any({ w => w.shown }) { out.filter({ w => w.shown }) } else { out }
+}
+
+/// Whether a window that lies above the others stands in the list of its own app. Linux lists no others.
+priv fn is_named_by_app(id: u32) -> bool needs { World } {
+    if std.os.target() is .MacOs { match window(id) { .Some(w) => w.named_by_app() == .Some(true), .None => false } } else { true }
+}
+
+priv fn CombinedTurn.stop(mut t: CombinedTurn, code: str, why: str) {
+    if t.code.is_empty() { t.code = code.clone() }
+    t.said.push(why.clone())
+}
+
+priv fn CombinedTurn.run(mut t: CombinedTurn, d: Desk, c: Caller) -> Reply needs { World } fails { Refused } {
+    let all = combined_windows(t.now.pid, d, c)?
+    let known = if t.now.windows.is_empty() { [w.id for w in all] } else { t.now.windows.clone() }
+    let acts = !t.ask.steps.is_empty()
+    // Only an agent that names the current view has it before its eyes, and can use a list of what changed since.
+    let current = t.now.open && t.ask.view == .Some(t.now.view)
+    if t.ask.window is .Some(id) && (!acts || t.there) {
+        match all.find({ w => w.id.to_i64() == id }) {
+            .Some(w) => t.now.go_to(w.id)
+            .None => t.stop("unknown_window", "${t.now.app} shows no window $id.")
+        }
+    }
+    if acts && t.now.window == 0 { t.now.go_to(combined_goal(t.now, known, all)) }
+    if t.ask.replay { t.shoot(d, c) }
+    if acts && t.code.is_empty() {
+        t.note_bubbles(known, all, d, c)
+        known.append_copy(t.now.bubbles)
+        let wrong = t.fault(all, known, d, c)
+        // The agent named the window that it means, so the new view shows that one.
+        if wrong.0 == "another_window" { for w in all { if t.ask.window == .Some(w.id.to_i64()) { t.now.go_to(w.id) } } }
+        t.now.trail = true
+        t.now.idle = wrong.0 == "no_view" || wrong.0 == "stale_view"
+        if !wrong.0.is_empty() { t.stop(wrong.0, "Nothing was sent: ${wrong.1}. This is a new view.") } else { t.act(all, d, c)? }
+    }
+    // The list went to another window, so what opened or closed counts from there.
+    if t.base is .Some(base) { all = base.clone(); known = [w.id for w in base] }
+    let after = if acts || t.ask.wait_ms > 0 { combined_windows(t.now.pid, d, c)? } else { all.clone() }
+    if t.ask.wait_ms > 0 && t.code.is_empty() && !changed_windows(all, after) { t.wait(all, d, c)?; after = combined_windows(t.now.pid, d, c)? }
+    let old = if acts || t.ask.wait_ms > 0 { known.clone() } else { [w.id for w in after] }
+    t.note_bubbles(old, after, d, c)
+    old.append_copy(t.now.bubbles)
+    let goal = combined_goal(t.now, old, after)
+    let same = goal == t.now.window && current && acts && !t.now.part
+    t.now.go_to(goal)
+    if acts && goal != 0 && !old.contains(goal) && !t.hangs { t.let_open(d, c) }
+    t.look(known, after, same, d, c)?
+}
+
+/// Goes to a window and remembers the one before.
+priv fn Combined.go_to(mut now: Combined, id: u32) {
+    if now.window == id { return }
+    if now.window != 0 { let last = now.window; now.behind.retain({ w => w != last && w != id }); now.behind.push(last) }
+    now.window = id
+    now.trail = false
+    now.idle = false
+    now.shut()
+    now.past.clear()
+    now.cells.clear()
+    now.prints.clear()
+}
+
+/// The window to show after a call: one that opened, else the current one, else the one before it, else the front one. A palette
+/// floats over the window that the work is in, so it is the front one only when the app shows nothing else.
+priv fn combined_goal(now: Combined, known: Vec<u32>, after: Vec<CombinedWindow>) -> u32 {
+    for w in after { if !known.contains(w.id) { return w.id } }
+    if after.any({ w => w.id == now.window }) { return now.window }
+    for i in 0..now.behind.len() { let id = now.behind[now.behind.len() - 1 - i]; if after.any({ w => w.id == id }) { return id } }
+    match after.find({ w => !w.floats }) { .Some(w) => w.id, .None => if after.is_empty() { 0 } else { after[0].id } }
+}
+
+/// Remembers the new windows that are bubbles with news. Such a window opens by itself, and the work goes on in the window below it.
+priv fn CombinedTurn.note_bubbles(mut t: CombinedTurn, known: Vec<u32>, all: Vec<CombinedWindow>, d: Desk, c: Caller) needs { World } {
+    for w in all { if !known.contains(w.id) && !t.now.bubbles.contains(w.id) && t.is_bubble(w.id, all, d, c) { t.now.bubbles.push(w.id) } }
+}
+
+/// Whether a window that asks for the attention of the agent opened or closed.
+priv fn CombinedTurn.has_news(mut t: CombinedTurn, before: Vec<CombinedWindow>, after: Vec<CombinedWindow>, d: Desk, c: Caller) -> bool needs { World } {
+    if !changed_windows(before, after) { return false }
+    t.note_bubbles([w.id for w in before], after, d, c)
+    let quiet = t.now.bubbles.clone()
+    changed_windows(before.filter({ w => !quiet.contains(w.id) }), after.filter({ w => !quiet.contains(w.id) }))
+}
+
+/// Whether a new window is a small one without a title and without a control, or the list of suggestions below an address bar, while the
+/// window of the work is still there.
+priv fn CombinedTurn.is_bubble(t: CombinedTurn, id: u32, after: Vec<CombinedWindow>, d: Desk, c: Caller) -> bool needs { World } {
+    let .Some(small) = after.find({ w => w.id == id }) else { return false }
+    let .Some(big) = after.find({ w => w.id == t.now.window }) else { return false }
+    if !small.title.is_empty() { return false }
+    let r = combined_read(t.now.pid, id, "", "", d, c)
+    if r.failed { return false }
+    let lines = combined_lines(r.facts().text("tree_markdown"))
+    combined_is_suggestions(lines) || (small.width * small.height * 4.0 <= big.width * big.height && combined_is_bare(lines))
+}
+
+priv fn changed_windows(before: Vec<CombinedWindow>, after: Vec<CombinedWindow>) -> bool {
+    after.any({ w => !before.any({ b => b.id == w.id }) }) || before.any({ b => !after.any({ w => w.id == b.id }) })
+}
+
+/// Why no action of this call can start, as a code and a text, or two empty texts.
+priv fn CombinedTurn.fault(mut t: CombinedTurn, all: Vec<CombinedWindow>, known: Vec<u32>, d: Desk, c: Caller) -> (str, str) needs { World } {
+    let blind = combined_blind(t.ask.steps, t.there)
+    if !blind.is_empty() { return ("no_view", blind) }
+    if t.there || !combined_needs_view(t.ask.steps) { return ("", "") }
+    let another = t.ask.window is .Some(id) && id != t.now.window.to_i64()
+    let .Some(view) = t.ask.view else { return (if another { "another_window" } else { "no_view" }, "actions need \"view\", the number of the view that you looked at") }
+    let trails = view + 1 == t.now.view && ((t.now.open && t.now.trail && combined_by_name(t.ask.steps)) || t.now.is_same(std.sys.Clock.now()))
+    if !t.now.open || (view != t.now.view && !trails) { return ("stale_view", if view < t.now.view || !t.now.open { "view $view is over, because each view counts for one call" } else { "there was no view $view yet" }) }
+    if t.ask.window is .Some(id) { if id != t.now.window.to_i64() { return ("another_window", "view $view shows window ${t.now.window} and not $id") } }
+    let w = all.find({ w => w.id == t.now.window }) ?? return ("window_closed", "the window of view $view closed")
+    for one in all { if !known.contains(one.id) { return ("window_opened", "window ${one.words()} opened since view $view") } }
+    let points: Vec<(i64, i64)> = []
+    for i in 0..t.ask.steps.len() {
+        let s = t.ask.steps[i].clone()
+        if s.verb == "window" { break }
+        for p in s.points() { points.push(p) }
+        // An action before it can bring a control back that an earlier view showed, such as a list below a sheet that closes.
+        if s.aim is .Row(n) { if ((i == 0 && !t.now.part) || t.now.past_row(n).is_none()) && !t.now.lines.any({ l => combined_row(l) == .Some(n) }) { return ("unknown_row", "view $view shows no row [$n]") } }
+    }
+    if points.is_empty() { return ("", "") }
+    if t.now.wide == 0 { return ("no_picture", match land_dark(t.now.window) { .Some((why, _)) => "$why Use names and rows", .None => "view $view had no picture, so nobody knows its pixels" }) }
+    if w.width != t.now.size.x || w.height != t.now.size.y { return ("window_changed", "the window has another size since view $view") }
+    for (x, y) in points { if x >= t.now.wide || y >= t.now.high { return ("outside_picture", "$x,$y lies outside of the picture, which has ${t.now.wide} by ${t.now.high} pixels") } }
+    ("", "")
+}
+
+/// Compares the places that the actions point at with the picture of the view, right before the first input. Like `fault`.
+priv fn CombinedTurn.moved(t: CombinedTurn, d: Desk, c: Caller) -> (str, str) needs { World } {
+    let points: Vec<(i64, i64)> = []
+    for s in t.ask.steps { for p in s.still_points() { points.push(p) } }
+    if points.is_empty() { return ("", "") }
+    let lost = ("no_picture", "${system_name()} gives no picture now, so nobody knows whether the places of the actions still look the same")
+    let .Some(old) = t.now.seen else { return lost }
+    let .Some(new) = t.picture_only(t.now.shape, d, c) else { return lost }
+    let (a, b) = (System.places(old, points), System.places(new, points))
+    for i in 0..points.len() { if combined_moved(a[i], b[i]) { return ("target_changed", "the place around ${points[i].0},${points[i].1} looks different since view ${t.now.view}") } }
+    ("", "")
+}
+
+/// Whether the app lets a question wait until the limit. Then no input reaches it, and each further question costs two seconds more.
+priv fn CombinedTurn.waits_for_app(t: CombinedTurn) -> bool needs { System } { System.hangs(t.now.pid, t.now.window, 2000) }
+
+const COMBINED_TIME: u64 = 30_000_000_000
+
+/// Runs the actions one after the other, until one does not work or the agent has to look first.
+priv fn CombinedTurn.act(mut t: CombinedTurn, all: Vec<CombinedWindow>, d: Desk, c: Caller) needs { World } fails { Refused } {
+    let until = std.sys.Clock.now() + COMBINED_TIME
+    let before = all.clone()
+    let n = t.ask.steps.len()
+    let untouched = true
+    for i in 0..n {
+        let step = t.ask.steps[i].clone()
+        let rest = if i + 1 < n { t.ask.steps.slice(i + 1, n) } else { [] }
+        if untouched && !step.is_quiet() {
+            untouched = false
+            let wrong = t.moved(d, c)
+            if !wrong.0.is_empty() { t.stop(wrong.0, "Nothing was sent: ${wrong.1}. This is a new view."); break }
+        }
+        if !step.is_quiet() { t.whole = .None }
+        t.hangs = step.verb != "window" && t.waits_for_app()
+        if t.hangs { t.stop("app_unresponsive", "${i + 1}. ${step.words()}: not ${if step.verb == "expect" { "seen" } else { "sent" }}. ${t.now.app} does not answer: it is busy or it hangs. Wait, then look again. When it stays like this, tell the person that ${t.now.app} hangs.") }
+        let good = if t.hangs { false } else if step.verb == "expect" { t.expect(step, before, d, c)? } else if step.verb == "wait_ms" { t.pause(step) } else if step.verb == "window" { t.switch(step, d, c)? } else if step.verb == "read" { t.read_out(step, i > 0 && !t.ask.steps[i - 1].is_quiet(), before, d, c)? } else { t.send(step, i, rest, d, c) }
+        if t.ask.replay { t.shoot(d, c) }
+        if good { t.done += 1 }
+        if step.verb == "window" { if t.base is .Some(base) { before = base.clone() } }
+        if rest.is_empty() { break }
+        let why = ""
+        if good {
+            let after = combined_windows(t.now.pid, d, c)?
+            let looks = rest.all({ s => s.is_quiet() })
+            // Another window that closes changes nothing for the rest, and neither does the own one when the list goes to a window next.
+            let leaves = match rest.find({ s => !s.is_quiet() }) { .Some(next) => next.verb == "window", .None => false }
+            if !looks && (leaves || after.any({ w => w.id == t.now.window })) && !after.any({ w => !before.any({ b => b.id == w.id }) }) { before = after.clone() }
+            if !looks && t.has_news(before, after, d, c) { t.code = "window_change"; why = "a window opened or closed" }
+            else if d.over(c) { t.code = "cancelled"; why = "the call was cancelled" }
+            else if std.sys.Clock.now() > until { t.code = "time_over"; why = "30 seconds are over" }
+            else if after.find({ w => w.id == t.now.window }) is .Some(w) { if (w.width != t.now.size.x || w.height != t.now.size.y) && rest.any({ s => !s.points().is_empty() }) { t.code = "window_changed"; why = "the window has another size, so the points of the view are wrong" } }
+        }
+        if !good || !why.is_empty() {
+            let left = if rest.len() == 1 { "Action $n was not run" } else { "Actions ${i + 2} to $n were not run" }
+            t.said.push(if why.is_empty() { "$left." } else { "$left: $why." })
+            break
+        }
+    }
+}
+
+/// Rests between two actions. A window that opens meanwhile ends the list like any other.
+priv fn CombinedTurn.pause(mut t: CombinedTurn, step: CombinedStep) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(std.num.parse_i64(step.text) ?? 0))
+    t.said.push("${t.done + 1}. ${step.words()}: done")
+    true
+}
+
+/// Goes on in another window, also in one of another app.
+priv fn CombinedTurn.switch(mut t: CombinedTurn, step: CombinedStep, d: Desk, c: Caller) -> bool needs { World } fails { Refused } {
+    let id = std.num.parse_i64(step.text) ?? 0
+    let lead = "${t.done + 1}. ${step.words()}"
+    let all = combined_windows(t.now.pid, d, c)?
+    if !all.any({ w => w.id.to_i64() == id }) {
+        let .Some(app) = combined_apps(d, c)?.find({ one => one.windows.any({ w => w.split(" ")[0] == "$id" }) }) else { t.stop("unknown_window", "$lead: no app shows a window $id. Call apps with {} for the windows that are there."); return false }
+        t.now = Combined { key: t.now.key.clone(), pid: app.pid, born: System.born(app.pid), app: app.name.clone(), view: t.now.view, told_cells: t.now.told_cells, told_paint: t.now.told_paint }
+        all = combined_windows(t.now.pid, d, c)?
+    }
+    let .Some(w) = all.find({ w => w.id.to_i64() == id }) else { t.stop("unknown_window", "$lead: ${t.now.app} does not show window $id now."); return false }
+    t.now.go_to(w.id)
+    t.now.size = Point { x: w.width, y: w.height }
+    t.said.push("$lead: ${t.now.app}${if w.title.is_empty() { "" } else { ", \"${one_line(w.title, 120)}\"" }}")
+    t.base = .Some(all.clone())
+    true
+}
+
+/// How long a read after an action waits at most for the window to come to rest.
+const COMBINED_SETTLE: u64 = 600_000_000
+
+/// Writes what the window says at this moment into the reply, and goes on. A window that opened just before is the one to read.
+priv fn CombinedTurn.read_out(mut t: CombinedTurn, step: CombinedStep, acted: bool, before: Vec<CombinedWindow>, d: Desk, c: Caller) -> bool needs { World } fails { Refused } {
+    let lead = "${t.done + 1}. ${step.words()}"
+    let known = [w.id for w in before]
+    let now = combined_windows(t.now.pid, d, c)?
+    t.note_bubbles(known, now, d, c)
+    known.append_copy(t.now.bubbles)
+    let goal = combined_goal(t.now, known, now)
+    if goal != 0 { t.now.go_to(goal) }
+    let r = t.read(step.text, d, c)
+    let until = std.sys.Clock.now() + COMBINED_SETTLE
+    while acted && !r.failed && std.sys.Clock.now() < until && !d.over(c) {
+        let last = r.facts().text("tree_markdown")
+        std.sys.Clock.sleep(std.time.millis(60))
+        r = t.read(step.text, d, c)
+        if r.facts().text("tree_markdown") == last { break }
+    }
+    let data = r.facts()
+    if r.failed { t.stop(data.text("code"), "$lead: failed. ${combined_trouble(data)}"); return false }
+    if data.has("degraded_reason") { t.said.push("$lead: ${combined_lost(data).why} The picture of a view can show it."); return true }
+    let all = combined_unnumbered(combined_lines(data.text("tree_markdown")))
+    // A query leaves out what does not fit, so only the whole tree tells that the app draws its text.
+    let bare = if step.text.is_empty() { combined_is_painted(all) } else { combined_is_painted(all) && combined_is_painted(combined_lines(t.read("", d, c).facts().text("tree_markdown"))) }
+    if bare {
+        if t.prints(d, c) is .Some(seen) {
+            let parts = std.text.lower(step.text).split("|")
+            // The view at the end of this call shows the window at this size.
+            let less = std.f64.min(1.0, t.side(d).to_f64() / std.f64.max(1.0, std.f64.max(seen.width, seen.height)))
+            let rows = prints_placed(seen, (seen.width * less).to_i64(), (seen.height * less).to_i64())
+            // The agent has the text from an earlier read of this call, so what changed since is enough.
+            if step.text.is_empty() && t.read_text && !t.now.prints.is_empty() { all = prints_change(t.now.prints, rows).lines() } else { all = [l.placed.clone() for l in rows if step.text.is_empty() || parts.any({ p => std.text.lower(l.plain).contains(p.trim()) })] }
+            lead = "$lead (text of the picture, each with its point)"
+            if step.text.is_empty() {
+                if t.before.is_none() { t.before = .Some((t.now.window, t.now.prints.clone())) }
+                t.now.prints = rows
+                t.fresh = true
+                t.read_text = true
+            }
+        }
+    }
+    if all.is_empty() { t.said.push("$lead: no row holds this. A query is plain text and no pattern; a|b means either"); return true }
+    let fit = combined_fit(all, std.num.min(t.room, 8000))
+    let text = std.text.join(fit, "\n")
+    t.room -= std.num.min(t.room, characters_in(text))
+    let short = fit.len() < all.len() || combined_is_cut(text)
+    if step.text.is_empty() { t.whole = .Some(CombinedWhole { at: t.said.len(), window: t.now.window, lead: lead.clone() }) }
+    t.said.push("$lead: window ${t.now.window}\n$text${if short { "\nThere is more than this. Read it with a query, such as {\"read\":{\"query\":\"total|date\"}}." } else { "" }}")
+    true
+}
+
+/// Sends one action. False when the rest must not follow it.
+priv fn CombinedTurn.send(mut t: CombinedTurn, step: CombinedStep, at: u64, rest: Vec<CombinedStep>, d: Desk, c: Caller) -> bool needs { World } {
+    let last = rest.is_empty()
+    t.fresh = false
+    let lead = "${at + 1}. ${step.words()}"
+    let aimed = step.clone()
+    let token = match step.aim {
+        .Row(n) => match t.now.past_row(n) {
+            .Some(row) => match t.named(row.name, step.verb, brief_role(row.role), d, c) {
+                .Ok(token) => token.clone()
+                .Err(no) => { t.stop(no.0, "$lead: not sent. Row [$n] of an earlier view was ${quoted(one_line(row.name, 60))}. ${no.1}"); return false }
+            }
+            .None => "${t.now.snapshot}:$n"
+        }
+        .Name(name) => match t.named_or_far(name, step.verb, d, c) {
+            .Ok(token) => token.clone()
+            .Err(no) => {
+                // The app can draw it without a word to accessibility.
+                let there = if step.verb != "set" && (no.0 == "unknown_name" || !t.now.prints.is_empty()) { t.printed(name, d, c) } else { [] }
+                if there.len() != 1 {
+                    let more = if there.is_empty() { "" } else { " As text it stands ${there.len()} times in the picture, at ${std.text.join(["[${p.0},${p.1}]" for p in there.slice(0, std.num.min(there.len(), 8))], " ")}. Choose one by its point." }
+                    if there.is_empty() && step.verb == "click" { more = t.menu_named(name, d, c) }
+                    if step.verb == "set" && !t.now.prints.is_empty() { more = " This window tells only its picture: click the field by its point, then send {\"shortcut\":\"select_all\"} and {\"insert\":\"TEXT\"}." }
+                    t.stop(no.0, "$lead: not sent. ${no.1}$more")
+                    return false
+                }
+                aimed.aim = .Spot { x: there[0].0, y: there[0].1 }
+                lead = "$lead (text in the picture, at ${there[0].0},${there[0].1})"
+                ""
+            }
+        }
+        _ => ""
+    }
+    let (tool, json) = aimed.single(t.now.pid, t.now.window, token)
+    // A look or a rest between the value and the key takes no keyboard away.
+    let stays = step.verb == "set" && (match rest.find({ s => !s.is_quiet() }) { .Some(next) => next.stays_in_field(), .None => false })
+    let r = call(tool, Args.parse(json) ?? Args { value: .Null }, d, Caller { stays, ..c.clone() })
+    let data = r.facts()
+    if r.failed {
+        let code = data.text("code")
+        t.stop(if code.is_empty() { "action_failed" } else { code }, "$lead: failed. ${combined_trouble(data)}")
+        return false
+    }
+    // A tooltip closes with the next look at the window, so its picture comes from the moment of the hover.
+    if step.verb == "hover" { if r.picture is .Some(p) { t.shown.push(Preview { text: "What showed while the pointer rested there. It is only to look at: no action can use its pixels.", picture: p.clone() }) } }
+    let (said, stops) = combined_verdict(step.verb, data, last, stays)
+    t.said.push("$lead: $said")
+    // Only looks follow: they change nothing, and they show what became of this action. A scroll at the end of a list is the usual one.
+    let on = !stops || rest.all({ s => s.is_quiet() })
+    if !on { t.code = "unconfirmed" }
+    on
+}
+
+/// The words for a name that is a menu of the menu bar, or an empty text. A path that ends at a menu sends nothing and names its items.
+priv fn CombinedTurn.menu_named(t: CombinedTurn, name: str, d: Desk, c: Caller) -> str needs { World } {
+    if !t.now.lines.any({ l => l.trim().starts_with("Menus: ") && l.contains(quoted(name)) }) { return "" }
+    let r = call("invoke_menu", Args.parse("{\"pid\":${t.now.pid},\"window_id\":${t.now.window},\"path\":[${std.json.encode(name)}]}") ?? return "", d, c)
+    if !r.failed { return "" }
+    " It is a menu, so use {\"menu\":[${std.json.encode(name)},\"ITEM\"]}. ${combined_plain(r.facts().text("hint"))}"
+}
+
+/// Where a name stands as text in the picture of the window, in pixels of the view.
+priv fn CombinedTurn.printed(mut t: CombinedTurn, name: str, d: Desk, c: Caller) -> Vec<(i64, i64)> needs { World } {
+    // A point means a place in the picture of a view. In a window without one, a picture of now takes its part.
+    if t.now.seen.is_none() || t.now.wide == 0 {
+        let r = t.view(t.now.window, d, c)
+        let .Some(p) = r.picture else { return [] }
+        t.now.wide = r.facts().int("screenshot_width") ?? 0
+        t.now.high = r.facts().int("screenshot_height") ?? 0
+        t.now.seen = .Some(p.clone())
+    }
+    let all = t.prints(d, c) ?? return []
+    if all.width < 1.0 || all.height < 1.0 { return [] }
+    let (across, down) = (t.now.wide.to_f64() / all.width, t.now.high.to_f64() / all.height)
+    [((( r.x + r.width / 2.0) * across).to_i64(), ((r.y + r.height / 2.0) * down).to_i64()) for r in prints_named(all.lines, name)]
+}
+
+/// The text that the picture of the window shows now, read from all its pixels: small letters get lost in a small picture.
+priv fn CombinedTurn.prints(t: CombinedTurn, d: Desk, c: Caller) -> Option<Prints> needs { World } {
+    System.prints(t.picture_only(CombinedShape { side: 4000 }, d, c) ?? return .None)
+}
+
+/// Like `named`. A cell of LibreOffice that lies outside of the window has no control, so the Name Box goes there first, as a person does.
+/// Without this, a list that fills a row up to its last column moves the sheet, and the first cell of the next row is gone.
+priv fn CombinedTurn.named_or_far(t: CombinedTurn, name: str, verb: str, d: Desk, c: Caller) -> Result<str, (str, str)> needs { World } {
+    let first = t.named(name, verb, "", d, c)
+    let .Err(no) = first else { return first }
+    let .Some(address) = cell_address(name) else { return first }
+    if no.0 != "unknown_name" { return first }
+    let r = t.read("", d, c)
+    let snapshot = r.facts().text("snapshot_id")
+    let rows = d.with { mut st => st.rows_read(snapshot) }
+    let .Some(box) = rows.find_index({ row => is_name_box(row) }) else { return first }
+    if call("set_value", Args.parse("{\"element_token\":\"$snapshot:$box\",\"value\":\"$address\"}") ?? return first, d, c).failed { return first }
+    let until = std.sys.Clock.now() + 1_000_000_000
+    loop {
+        let again = t.named(name, verb, "", d, c)
+        if again.is_ok() || std.sys.Clock.now() > until { return again }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Finds the one control with a name, as the window is now, or gives a code and says why there is none. `role` is the kind in a row, or empty for any.
+priv fn CombinedTurn.named(t: CombinedTurn, name: str, verb: str, role: str, d: Desk, c: Caller) -> Result<str, (str, str)> needs { World } {
+    if role.is_empty() && combined_copied(name) is .Some((kind, inner)) { if t.named(inner, verb, kind, d, c) is .Ok(token) { return .Ok(token.clone()) } }
+    let r = t.read(if name.contains("|") || name.contains("\n") { "" } else { name.trim() }, d, c)
+    let data = r.facts()
+    if r.failed { return .Err((data.text("code"), combined_why(data))) }
+    // Without a tree, nobody knows which controls there are.
+    if data.has("degraded_reason") { let lost = combined_lost(data); return .Err((lost.code, "${lost.why} ${lost.next}")) }
+    let snapshot = data.text("snapshot_id")
+    let rows = d.with { mut st => st.rows_read(snapshot) }
+    let shown: Vec<u64> = []
+    for line in combined_lines(data.text("tree_markdown")) { if combined_row(line) is .Some(n) { if role.is_empty() || (n < rows.len() && names_kind(rows[n].role, role)) { shown.push(n) } } }
+    let found = combined_named(rows, shown, name, verb)
+    if found.len() == 1 { return .Ok("$snapshot:${found[0]}") }
+    if found.len() > 1 { return .Err(("unknown_name", "${found.len()} controls have this name. Choose one by its row.")) }
+    if is_title_button(name) {
+        let whole = t.read("", d, c).facts()
+        if title_button_row(combined_lines(whole.text("tree_markdown")), name) is .Some(n) { return .Ok("${whole.text("snapshot_id")}:$n") }
+    }
+    let near = [one_line(rows[n].name, 60) for n in shown if n < rows.len() && !rows[n].name.is_empty() && !rows[n].role.starts_with("AXMenuBar") && rows[n].role != "AXWindow"]
+    .Err(("unknown_name", if near.is_empty() { "No control has this name." } else { "No control has exactly this name. Near: ${std.text.join([std.json.encode(s) for s in near.slice(0, std.num.min(near.len(), 5))], ", ")}." }))
+}
+
+/// Reads the controls of the current window beside the view, which stays good.
+priv fn CombinedTurn.read(t: CombinedTurn, query: str, d: Desk, c: Caller) -> Reply needs { World } { combined_read(t.now.pid, t.now.window, query, "", d, c) }
+
+/// `seeks` is a text whose presence the reply reports in `text_shown`.
+priv fn combined_read(pid: i32, window: u32, query: str, seeks: str, d: Desk, c: Caller) -> Reply needs { World } {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", pid.to_i64())
+    o.int("window_id", window.to_i64())
+    o.flag("include_screenshot", false)
+    o.int("timeout_ms", 3000)
+    if !query.is_empty() { o.put("query", query) }
+    o.end_object()
+    let r = read_aside(Args.parse(o.done()) ?? Args { value: .Null }, d, Caller { brief: true, seeks: seeks.clone(), ..c.clone() })
+    // The controls of a popover are in the tree of the window that it belongs to.
+    let host = r.facts().int("ax_host_window_id") ?? 0
+    if host > 0 && host.to_u32() != window { combined_read(pid, host.to_u32(), query, seeks, d, c) } else { r }
+}
+
+const COMBINED_EXPECT: u64 = 1_500_000_000
+
+/// Waits until a window of the app shows a text.
+priv fn CombinedTurn.expect(mut t: CombinedTurn, step: CombinedStep, before: Vec<CombinedWindow>, d: Desk, c: Caller) -> bool needs { World } fails { Refused } {
+    let began = std.sys.Clock.now()
+    let lead = "${t.done + 1}. ${step.words()}"
+    let painted: Option<bool> = .None
+    while true {
+        let places: Vec<u32> = [t.now.window]
+        for w in combined_windows(t.now.pid, d, c)? { if !before.any({ b => b.id == w.id }) { places.push(w.id) } }
+        for id in places {
+            // A query looks through more controls than a plain read.
+            let r = combined_read(t.now.pid, id, if step.text.contains("|") || step.text.contains("\n") { "" } else { step.text }, step.text, d, c)
+            if r.facts().flag("text_shown", false) { t.said.push("$lead: seen"); return true }
+        }
+        if painted.is_none() { painted = .Some(combined_is_painted(combined_lines(t.read("", d, c).facts().text("tree_markdown")))) }
+        if painted == .Some(true) {
+            if t.prints(d, c) is .Some(seen) { if std.text.lower(std.text.join(prints_read(seen.lines), "\n")).contains(std.text.lower(step.text)) { t.said.push("$lead: seen in the picture"); return true } }
+        }
+        if t.ask.replay { t.shoot(d, c) }
+        if std.sys.Clock.now() - began >= COMBINED_EXPECT || d.over(c) { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    t.stop("not_seen", "$lead: not seen in 1500 ms")
+    false
+}
+
+/// A picture of the current window that no action can use.
+priv fn CombinedTurn.picture_only(t: CombinedTurn, shape: CombinedShape, d: Desk, c: Caller) -> Option<Picture> needs { World } {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", t.now.pid.to_i64())
+    o.int("window_id", t.now.window.to_i64())
+    o.flag("display_only", true)
+    o.flag("include_accessibility_tree", false)
+    shape.put(mut o)
+    o.end_object()
+    read_aside(Args.parse(o.done()) ?? return .None, d, c).picture
+}
+
+/// Takes a picture that is only to look at. It stays when it differs from the one before.
+priv fn CombinedTurn.shoot(mut t: CombinedTurn, d: Desk, c: Caller) needs { World } {
+    let .Some(p) = t.picture_only(t.shape(d), d, c) else { return }
+    let cells = combined_cells(p, t.side(d))
+    if !t.frames.is_empty() { if !combined_differs(t.frames[t.frames.len() - 1].cells, cells) { return } }
+    if t.frames.len() == 4 { t.frames.drop_front(1) }
+    t.frames.push(CombinedFrame { at: std.sys.Clock.now(), picture: p.clone(), cells: move cells })
+}
+
+priv fn combined_cells(p: Picture, side: i64) -> Vec<u8> needs { System } { let half = side.to_f64(); System.cells(p, Point { x: half, y: half }, half * 2.0, COMBINED_CELLS) }
+
+/// The longest side of a picture. What the person chose with set_config is a limit here too.
+priv fn CombinedTurn.side(t: CombinedTurn, d: Desk) -> i64 {
+    let saved = d.reading(t.now.key).side
+    t.ask.side ?? (if saved > 0 && saved < COMBINED_SIDE { saved } else { COMBINED_SIDE })
+}
+
+priv fn CombinedTurn.shape(t: CombinedTurn, d: Desk) -> CombinedShape { CombinedShape { side: t.side(d), jpeg: t.ask.jpeg, quality: t.ask.quality } }
+
+priv fn CombinedShape.put(s: CombinedShape, mut o: Out) {
+    o.int("max_image_dimension", s.side)
+    if s.jpeg { o.put("screenshot_format", "jpeg"); o.int("screenshot_quality", s.quality) }
+}
+
+/// How long the picture of a control can still change after an action, without any news in it.
+const COMBINED_FADE_NS: u64 = 700_000_000
+
+/// Waits for a change of the window or for a window that opens or closes, as long as the agent said.
+priv fn CombinedTurn.wait(mut t: CombinedTurn, before: Vec<CombinedWindow>, d: Desk, c: Caller) needs { World } fails { Refused } {
+    let began = std.sys.Clock.now()
+    let until = began + t.ask.wait_ms * 1_000_000
+    let old = t.now.clone()
+    let looks: u64 = 0
+    while true {
+        if changed_windows(before, combined_windows(t.now.pid, d, c)?) { t.said.push("A window opened or closed after ${(std.sys.Clock.now() - began) / 1_000_000} ms."); return }
+        if t.ask.wait_for == "change" || t.ask.replay {
+            t.shoot(d, c)
+            let other = !t.frames.is_empty() && combined_differs(old.cells, t.frames[t.frames.len() - 1].cells)
+            // A button that was pressed fades back for a moment after the view, and no agent waits for that.
+            if other && old.acted != 0 && std.sys.Clock.now() < old.acted + COMBINED_FADE_NS && !old.lines.is_empty() && !old.part && t.ask.wait_for == "change" {
+                let r = t.read("", d, c)
+                if !r.failed && combined_cut(combined_lines(r.facts().text("tree_markdown"))) == old.lines { old.cells = t.frames[t.frames.len() - 1].cells.clone(); other = false }
+            }
+            // Not each change can be seen, and an agent can lack the permission for pictures. The tree costs more, so it comes less often.
+            if !other && looks % 4 == 0 && !old.lines.is_empty() && !old.part && t.ask.wait_for == "change" {
+                let r = t.read("", d, c)
+                if !r.failed { other = combined_cut(combined_lines(r.facts().text("tree_markdown"))) != old.lines }
+            }
+            if other && t.ask.wait_for == "change" {
+                t.said.push("The window changed after ${(std.sys.Clock.now() - began) / 1_000_000} ms.")
+                t.rest(until, d, c)
+                return
+            }
+        }
+        looks += 1
+        if std.sys.Clock.now() >= until || d.over(c) { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    t.said.push(if t.ask.wait_for == "change" { "Nothing changed in ${t.ask.wait_ms} ms." } else { "No window opened or closed in ${t.ask.wait_ms} ms." })
+}
+
+/// Lets a change come to its end: until two pictures in a row are the same, but not longer than half a second.
+priv fn CombinedTurn.rest(mut t: CombinedTurn, until: u64, d: Desk, c: Caller) needs { World } {
+    let end = std.num.min(until, std.sys.Clock.now() + 500_000_000)
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let last = if t.frames.is_empty() { 0u64 } else { t.frames[t.frames.len() - 1].at }
+        t.shoot(d, c)
+        if t.frames.is_empty() || t.frames[t.frames.len() - 1].at == last { break }
+    }
+}
+
+/// Lets a window that just opened draw itself to the end: until two pictures in a row are the same, but not longer than half a second. A
+/// dialog of macOS fades in for some 150 ms. A click by the picture of that time would find another picture and be refused.
+priv fn CombinedTurn.let_open(t: CombinedTurn, d: Desk, c: Caller) needs { World } {
+    let end = std.sys.Clock.now() + 500_000_000
+    let last: Vec<u8> = []
+    while std.sys.Clock.now() < end && !d.over(c) {
+        let .Some(p) = t.picture_only(t.shape(d), d, c) else { return }
+        let now = combined_cells(p, t.side(d))
+        if now == last { return }
+        last = move now
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+/// Reads the window and makes the reply. With `current`, the agent knows the view before, so what changed can be enough.
+priv fn CombinedTurn.look(mut t: CombinedTurn, known: Vec<u32>, all: Vec<CombinedWindow>, current: bool, d: Desk, c: Caller) -> Reply needs { World } fails { Refused } {
+    let first = t.now.windows.is_empty() || t.ask.steps.is_empty()
+    t.now.windows = [w.id for w in all]
+    if t.now.window == 0 {
+        // The last window of an app that ends goes a moment before the app.
+        for _ in 0..10 { if t.app_ended() { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        if t.app_ended() { return t.ended(d) }
+        t.keep_shut(d)
+        t.said.push("${t.now.app} has no window now. Look again with {} in a moment, or open one with apps and launch.")
+        return t.reply(.None)
+    }
+    // A read of the controls would only wait once more. A picture shows even an app that hangs.
+    if t.hangs { t.ask.image_only = true; t.ask.query = "" }
+    let old = if current { t.now.lines.clone() } else { [] }
+    if !t.now.part && !t.now.lines.is_empty() { t.now.keep_past(d.with({ mut st => st.rows_read(t.now.snapshot) })) }
+    let r = t.view(t.now.window, d, c)
+    let data = r.facts()
+    let host = data.int("ax_host_window_id") ?? 0
+    if !r.failed && host > 0 && all.any({ w => w.id.to_i64() == host }) {
+        t.said.push("Window ${t.now.window} belongs to window $host, and its controls are here.")
+        t.now.go_to(host.to_u32())
+        r = t.view(t.now.window, d, c)
+        data = r.facts()
+        old = []
+    }
+    let blind = ""
+    if r.failed && !t.ask.image_only {
+        // A picture alone still helps, for example without the Accessibility permission.
+        blind = combined_trouble(data)
+        t.ask.image_only = true
+        r = t.view(t.now.window, d, c)
+        data = r.facts()
+        if r.failed { return t.unseen(r, d)? }
+        if t.code.is_empty() { t.code = "no_controls" }
+    } else if r.failed { return t.unseen(r, d)? }
+    let now = t.now.clone()
+    now.view += 1
+    now.trail = now.trail && t.code.is_empty() && !t.ask.steps.is_empty()
+    now.open = true
+    now.given = std.sys.Clock.now()
+    now.snapshot = data.text("snapshot_id")
+    now.lines = if t.ask.image_only { [] } else { combined_cut(combined_lines(data.text("tree_markdown"))) }
+    now.part = !t.ask.query.is_empty()
+    now.wide = data.int("screenshot_width") ?? 0
+    now.high = data.int("screenshot_height") ?? 0
+    if all.find({ w => w.id == now.window }) is .Some(w) { now.size = Point { x: w.width, y: w.height } }
+    now.acted = if t.ask.steps.is_empty() { 0 } else { std.sys.Clock.now() }
+    now.cells = match r.picture { .Some(p) => combined_cells(p, t.side(d)), .None => [] }
+    now.seen = match r.picture { .Some(p) => .Some(p.clone()), .None => .None }
+    now.shape = t.shape(d)
+    // Such a window tells its controls to nobody, so its text is all that an agent can read, and the way to see what an action did.
+    let paints = !t.ask.image_only && !now.part && now.wide > 0 && combined_is_painted(now.lines)
+    let shown = if current { now.prints.clone() } else { [] }
+    if now.prints.is_empty() { t.fresh = false }
+    if !paints { now.prints = [] } else if !t.fresh {
+        now.prints = match t.prints(d, c) { .Some(seen) => prints_placed(seen, now.wide, now.high), .None => [] }
+    }
+    t.now = now.clone()
+    d.with { mut st => st.keep_combined(now) }
+
+    let picture = if now.wide > 0 { "picture ${now.wide}x${now.high}" } else { "no picture" }
+    let title = data.text("window_title")
+    t.said.push("View ${now.view}: ${now.app}, window ${now.window}${if title.is_empty() { "" } else { " \"${one_line(title, 120)}\"" }}, $picture")
+    if !blind.is_empty() { t.said.push(blind) }
+    if now.wide == 0 { t.said.push(if data.part("screenshot_error").text("code") == "permission_denied" { "There is no picture. ${combined_hint("permission_denied", "no Screen Recording permission", "")}" } else { "${system_name()} gave no picture of the window. The rows still work." }) }
+    if data.has("degraded_reason") && !t.ask.image_only {
+        let lost = combined_lost(data)
+        t.said.push("${lost.why} ${if now.wide == 0 && lost.points { "Look again in a moment." } else { lost.next }}")
+    }
+    if !t.ask.image_only {
+        let change: Option<str> = if !now.part && !old.is_empty() { combined_change(old, now.lines) } else { .None }
+        let text = if now.prints.is_empty() || t.fresh { "" } else { std.text.join(combined_fit(prints_change(shown, now.prints).lines(), 8000), "\n") }
+        if !text.is_empty() && change == .Some(COMBINED_SAME) { change = .Some("") }
+        if t.whole is .Some(w) {
+            if w.window == now.window && !now.part && now.prints.is_empty() && !now.lines.is_empty() {
+                t.said[w.at] = "${w.lead}: window ${w.window}, all of it is in the view below"
+                change = .None
+            }
+        }
+        match change {
+            .Some(said) => if !said.is_empty() { t.said.push(said) }
+            .None => if now.lines.is_empty() { if now.part && !data.has("degraded_reason") { t.said.push("No row holds ${std.json.encode(t.ask.query)}. It is plain text and no pattern. Try a shorter word, or look without query.") } } else { t.said.push(std.text.join(now.lines, "\n")) }
+        }
+        if !text.is_empty() { t.said.push(text) }
+        // The whole text stands in the read above. An action that did nothing is easy to miss there.
+        if t.fresh && t.ask.steps.any({ s => !s.is_quiet() }) {
+            if t.before is .Some(b) { if b.0 == now.window && !b.1.is_empty() && prints_change(b.1, now.prints) == PRINTS_SAME { t.said.push(PRINTS_SAME.clone()) } }
+        }
+        if combined_is_cut(t.said[t.said.len() - 1]) { t.said.push("A text is cut. Read on with a query of some words that stand near its end here, such as {\"query\":\"thank you\"}.") }
+        if !now.told_cells && now.lines.any({ line => line.trim().starts_with("- empty cells: ") || line.trim().starts_with("empty cells: ") }) {
+            t.now.told_cells = true
+            d.with { mut st => st.keep_combined(t.now) }
+            t.said.push("Write a cell by its name: {\"set\":{\"name\":\"B4\",\"value\":\"12\"}}. An empty value clears it, and ' in front keeps a text as you wrote it. Many cells go in one call.")
+        }
+        if !now.told_paint && !now.part && std.os.target() is .MacOs && combined_is_painted(now.lines) {
+            t.now.told_paint = true
+            d.with { mut st => st.keep_combined(t.now) }
+            t.said.push("This window tells only its picture. Click its text by name, {\"click\":{\"name\":\"Save\"}}, or by its point.")
+        }
+        let full = combined_lines(data.text("tree_markdown")).len()
+        if full > now.lines.len() || (data.flag("truncated", false) && !now.lines.is_empty()) { t.said.push("The window has more controls than this. Find one with query, such as {\"query\":\"save|send\"}.") }
+    }
+    let others = all.filter { w => w.id != now.window }
+    let news = others.any({ w => !known.contains(w.id) }) || known.any({ id => !all.any({ w => w.id == id }) })
+    if !others.is_empty() && (first || news) { t.said.push("Other windows: ${std.text.join(["${w.words()}${if known.contains(w.id) { "" } else { " (new)" }}" for w in others], ", ")}") }
+    t.reply(r.picture)
+}
+
+priv fn CombinedTurn.app_ended(t: CombinedTurn) -> bool needs { System } { System.born(t.now.pid) != t.now.born }
+
+/// The reply after an action, or something else, ended the app.
+priv fn CombinedTurn.ended(mut t: CombinedTurn, d: Desk) -> Reply needs { std.sys.Clock } {
+    t.code = "app_gone"
+    t.keep_shut(d)
+    t.said.push("${t.now.app} ended, so it has no window any more. Call apps with {} for the apps that run now, or start it again with launch.")
+    t.reply(.None)
+}
+
+/// The reply when nothing can be seen. What the actions did must not get lost over it.
+priv fn CombinedTurn.unseen(mut t: CombinedTurn, r: Reply, d: Desk) -> Reply needs { World } fails { Refused } {
+    if t.app_ended() { return t.ended(d) }
+    t.keep_shut(d)
+    if t.said.is_empty() { fail Refused { reply: r.clone() } }
+    let data = r.facts()
+    if t.code.is_empty() { t.code = data.text("code") }
+    t.said.push("There is no new view: ${combined_trouble(data)}")
+    t.reply(.None)
+}
+
+/// Why a read found no controls and what an agent does then. `points` is true when points of the picture can still work.
+struct CombinedLost { code: str, why: str, next: str, points: bool = false }
+
+priv fn combined_lost(data: Args) -> CombinedLost {
+    let all = data.text("degraded_reason")
+    let at = all.find(": ") ?? all.len()
+    let code = all[0..at].clone()
+    let why = combined_plain(all[std.num.min(at + 2, all.len())..all.len()].clone())
+    let points = !is_shut(code)
+    let next = if points { "Act with points of the picture." } else if code == "ax_app_launching" { "Look again in a moment." } else { combined_plain(data.part("escalation").text("reason")) }
+    CombinedLost { code, why, next, points }
+}
+
+priv fn CombinedTurn.keep_shut(mut t: CombinedTurn, d: Desk) { t.now.shut(); d.with { mut st => st.keep_combined(t.now) } }
+
+/// The read that makes a view.
+priv fn CombinedTurn.view(t: CombinedTurn, window: u32, d: Desk, c: Caller) -> Reply needs { World } {
+    let o = Out.new()
+    o.object("")
+    o.int("pid", t.now.pid.to_i64())
+    o.int("window_id", window.to_i64())
+    if t.ask.image_only { o.flag("include_accessibility_tree", false) }
+    if !t.ask.query.is_empty() { o.put("query", t.ask.query) }
+    t.shape(d).put(mut o)
+    o.end_object()
+    call("get_window_state", Args.parse(o.done()) ?? Args { value: .Null }, d, Caller { brief: true, ..c.clone() })
+}
+
+priv fn CombinedTurn.reply(t: CombinedTurn, picture: Option<Picture>) -> Reply needs { std.sys.Clock } {
+    let o = Out.new()
+    o.object("")
+    if t.now.open { o.int("view", t.now.view); o.int("window", t.now.window.to_i64()) }
+    if !t.ask.steps.is_empty() { o.int("requested", t.ask.steps.len().to_i64()); o.int("completed", t.done.to_i64()) }
+    if !t.code.is_empty() { o.put("code", t.code) }
+    o.end_object()
+    let now = std.sys.Clock.now()
+    let before: Vec<Preview> = t.shown.clone()
+    if t.ask.replay { for f in t.frames { before.push(Preview { text: "Earlier picture, ${(now - f.at) / 1_000_000} ms old. It is only to look at: no action can use its pixels.", picture: f.picture.clone() }) } }
+    Reply { text: std.text.join(t.said, "\n"), data: o.done(), picture: match picture { .Some(p) => .Some(p.clone()), .None => .None }, failed: !t.code.is_empty(), prose: true, before }
+}

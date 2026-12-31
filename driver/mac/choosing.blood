@@ -1,0 +1,218 @@
+namespace drive
+
+// Chooses the item of a pop-up button. The way with typed letters, which keeps the
+// menu closed and the person's window in front, follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-macos/src/tools/set_value.rs).
+
+/// The items below a control, in their order. A closed native menu tells none.
+priv fn items_below(el: u64, depth: u64) -> Vec<Item> needs { Mac } {
+    let out: Vec<Item> = []
+    for one in children(el, "AXChildren") {
+        let role = attribute_text(one, "AXRole")
+        if (role == "AXMenu" || role == "AXList" || role == "AXListBox") && depth < 3 { for i in items_below(one, depth + 1) { out.push(i.clone()) } }
+        let title = item_title(one)
+        if (role == "AXMenuItem" || role == "AXStaticText" || role == "AXListBoxOption" || role == "AXOption") && !title.is_empty() {
+            out.push(Item { el: one, title, enabled: attribute_text(one, "AXEnabled") != "false" })
+        } else { Mac.release(one) }
+    }
+    out
+}
+
+priv fn item_title(el: u64) -> str needs { Mac } {
+    let v = attribute(el, "AXValue")
+    defer { if v != 0 { Mac.release(v) } }
+    title_among([attribute_text(el, "AXTitle"), attribute_text(el, "AXDescription")], v)
+}
+
+/// The first name that is not empty. An item of Chromium has its title as the value `v`. For others the value is the check mark,
+/// and that one is a number.
+priv fn title_among(names: Vec<str>, v: u64) -> str needs { Mac } {
+    for one in names { let s = one.trim(); if !s.is_empty() { return s } }
+    text_of(v).trim()
+}
+
+/// What a pop-up button shows now.
+priv fn shown_item(el: u64) -> str needs { Mac } {
+    let s = attribute_text(el, "AXValue").trim()
+    if s.is_empty() { attribute_text(el, "AXTitle").trim() } else { s }
+}
+
+/// Chooses an item of a pop-up button.
+pub fn Setting.choose(mut s: Setting, d: Desk) -> Done needs { Ground } fails { Refused } {
+    let old = shown_item(s.el)
+    if same_title(old, s.value) { return s.same("${quoted(old)} is selected") }
+    if s.value.trim().is_empty() { fail Refused { reply: s.wrong("needs the title of an item.", "Send the title, such as \"$old\".") } }
+    // A page can draw a list of its own under a button. Such a button has no value.
+    if is_in_page(s.el) && attribute_text(s.el, "AXValue").is_empty() { fail Refused { reply: refuse("set_value_unavailable", "${s.who} opens a list that the page draws itself, so it has no value. Nothing was sent.", "Click it, read the window, and click the item in the list.").because("value_not_settable") } }
+    // Some apps tell the items also while the menu is closed. Chromium tells only the one that it shows.
+    let known = items_below(s.el, 0)
+    defer { free_items(known) }
+    if known.len() > 1 {
+        let .Some(i) = known.find({ i => same_title(i.title, s.value) }) else { fail Refused { reply: s.no_item([i.title.clone() for i in known], end_of_try("", "")) } }
+        if !i.enabled { fail Refused { reply: s.item_is_off(i.title, end_of_try("", "")) } }
+    }
+    let typed = s.type_choice(d, first_word(s.value))?
+    if same_title(typed, s.value) { return Done { route: .Events, ..chosen_done(s, typed) } }
+    let w = s.t.here()?
+    if w.is_behind(windows()) {
+        if typed != old {
+            // Another item starts with the same word. It must not stay. A page adds a letter that comes within one second to the
+            // letters before it, and then finds no item.
+            std.sys.Clock.sleep(std.time.millis(400))
+            let _ = s.type_choice(d, first_word(old))?
+        }
+        let back = shown_item(s.el)
+        let why = if typed == old { "Typing its first word into the closed button chose nothing." } else { "Typing its first word into the closed button chose $typed, because that comes first." }
+        let no = refuse("background_unavailable", "${s.who} did not get ${quoted(s.value)}. $why To open the menu would bring this window in front of the person's window. It shows $back now.", "Check the title of the item. If the person agrees, call bring_to_front first, then set_value again.")
+        fail Refused { reply: no.with("reason", "\"popup_menu_would_raise_window\"").with("type_select", "\"item_not_chosen\"") }
+    }
+    s.pick_from_menu(d, old)?
+}
+
+/// Types letters into a closed pop-up button, and gives back what it shows then.
+priv fn Setting.type_choice(mut s: Setting, d: Desk, letters: str) -> str needs { Ground } fails { Refused } {
+    let old = shown_item(s.el)
+    if letters.is_empty() { return old }
+    let w = open_writer(d, s.t) catch { Refused { .. } => return old }
+    defer { w.close(d) }
+    let (pid, el) = (s.t.pid, s.el)
+    if !(s.send(d) { give_keys(pid, el) }?) { return old }
+    w.t = w.t.under_way()
+    if !w.push(d, s.el, .Pieces(text_pieces(letters, true))) { return old }
+    // AppKit chooses the item about one second after the last letter.
+    let until = std.sys.Clock.now() + 1_800_000_000
+    while std.sys.Clock.now() < until {
+        if is_in_page(s.el) { wake_point(w.room.app, s.el) }
+        let now = shown_item(s.el)
+        if now != old && (same_title(now, s.value) || std.sys.Clock.now() + 1_000_000_000 > until) { return now }
+        std.sys.Clock.sleep(std.time.millis(40))
+    }
+    shown_item(s.el)
+}
+
+/// The open menu of a pop-up button, kept for the caller, or 0. `before` are the menu windows from before the press.
+priv fn Setting.open_menu(s: Setting, before: Vec<u32>) -> u64 needs { Mac } {
+    let found = menu_near(s.el)
+    if found != 0 { return found }
+    // WebKit hangs the menu below no element. Only a point of its window leads to it.
+    for id in open_menus(s.t.pid) {
+        if before.contains(id) { continue }
+        let w = window(id) ?? continue
+        found = menu_at(s.t.pid, w.frame)
+        if found != 0 { return found }
+    }
+    0
+}
+
+/// The open menu below a control, kept for the caller, or 0. SwiftUI puts it next to the control too.
+priv fn menu_near(el: u64) -> u64 needs { Mac } {
+    let found = menu_in(el)
+    let above = attribute(el, "AXParent")
+    if found == 0 && above != 0 { found = menu_in(above) }
+    if above != 0 { Mac.release(above) }
+    found
+}
+
+/// The menu with items right below an element, kept for the caller, or 0.
+priv fn menu_in(el: u64) -> u64 needs { Mac } {
+    let found: u64 = 0
+    for one in children(el, "AXChildren") {
+        if found == 0 && attribute_text(one, "AXRole") == "AXMenu" {
+            let items = children(one, "AXChildren")
+            for i in items { Mac.release(i) }
+            if !items.is_empty() { found = Mac.retain(one) }
+        }
+        Mac.release(one)
+    }
+    found
+}
+
+/// The menu in the middle of a frame, kept for the caller, or 0.
+priv fn menu_at(pid: i32, f: Rect) -> u64 needs { Mac } {
+    let app = Mac.ax_app(pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 0.5)
+    let hit: u64 = 0
+    if Mac.ax_hit(app, (f.x + f.width / 2.0).to_f32(), (f.y + f.height / 2.0).to_f32(), mut hit) != 0 || hit == 0 { return 0 }
+    defer { Mac.release(hit) }
+    first_around(hit, 10) { at => attribute_text(at, "AXRole") == "AXMenu" }
+}
+
+/// Opens the menu of a window that nothing covers, and presses the item. `old` is what the button showed at the start.
+priv fn Setting.pick_from_menu(mut s: Setting, d: Desk, old: str) -> Done needs { Ground } fails { Refused } {
+    // A press would close a menu that is open already.
+    let menu = menu_near(s.el)
+    let before = if menu != 0 { [] } else { open_menus(s.t.pid) }
+    let _ = Mac.ax_timeout(s.el, 0.5)
+    if menu == 0 { s.press_for_menu(d, before)? }
+    // An open menu holds the person up, so the work goes to its end, also when the agent cancels the call.
+    s.t.call = Caller {}
+    let all: Vec<Item> = []
+    defer { free_items(all); if menu != 0 { Mac.release(menu) } }
+    // A menu can fill while it opens. It is complete when two looks find as many items. Cua Driver waits in the same way.
+    let count: u64 = 0
+    let _ = comes_true(1_500_000_000, 60) {
+        free_items(all)
+        if menu != 0 { Mac.release(menu) }
+        menu = s.open_menu(before)
+        all = if menu != 0 { items_below(menu, 1) } else { [] }
+        let steady = all.len() > 0 && all.len() == count
+        count = all.len()
+        steady
+    }
+    let want = all.find({ i => same_title(i.title, s.value) })
+    if want is .Some(i) { if i.enabled {
+        let _ = Mac.ax_timeout(i.el, 0.5)
+        let _ = s.act(d, i.el, "AXPress")?
+        let now = ""
+        let done = if (comes_true(1_500_000_000, 30) { now = shown_item(s.el); same_title(now, s.value) }) { chosen_done(s, now) } else {
+            Done { effect: .SuspectedNoop, route: .Accessibility, summary: "Pressed ${i.title} in the menu of ${s.who}", evidence: "it shows $now", hint: "Read the window: the menu can hold commands and no value." }
+        }
+        if !s.close_menu(d, 0, before)? { done.hint = "The menu is still open, and it can hide the page from get_window_state. Close it: press_key with escape." }
+        return done
+    } }
+    if shown_item(s.el) != old {
+        // The letters before chose another item. It must not stay.
+        if all.find({ i => i.enabled && same_title(i.title, old) }) is .Some(i) {
+            let _ = Mac.ax_timeout(i.el, 0.5)
+            let _ = s.act(d, i.el, "AXPress")?
+            let _ = comes_true(1_500_000_000, 30) { shown_item(s.el) == old }
+            let _ = s.close_menu(d, 0, before)?
+        }
+    }
+    let closed = s.close_menu(d, menu, before)?
+    let end = "${end_of_try(old, shown_item(s.el))}${if closed { "" } else { " Its menu is still open." }}"
+    if want is .Some(i) { fail Refused { reply: s.item_is_off(i.title, end) } }
+    fail Refused { reply: s.no_item([i.title.clone() for i in all], end) }
+}
+
+/// Presses the button until its menu opens. For some two seconds after the first letter that chose an item, a page of Chromium
+/// answers "done" to a press and opens nothing. Only a page gets a second press, because that could close a menu that comes late.
+priv fn Setting.press_for_menu(mut s: Setting, d: Desk, before: Vec<u32>) needs { Ground } fails { Refused } {
+    let (pid, el) = (s.t.pid, s.el)
+    let (tries, wait) = if is_in_page(el) { (6u64, 600_000_000u64) } else { (1u64, 2_500_000_000u64) }
+    let press = cf("AXPress")
+    defer { Mac.release(press) }
+    for _ in 0..tries {
+        s.send<()>(d) { if !has_new_menu(pid, before) { let _ = Mac.ax_act(el, press) } }?
+        if (comes_true(wait, 30) { shows_menu(el) || has_new_menu(pid, before) }) { return }
+    }
+}
+
+/// Waits until the menus are closed that came since `before`, and closes them when they stay. `menu` is one to cancel at once,
+/// or 0. False when one is open still.
+/// Chromium keeps its menu open after a press on an item and ignores AXCancel, and the page is out of the tree in that time.
+/// Escape closes it, and the choice stays. That Chromium needs Escape comes from Cua Driver 0.85 (MIT, Copyright (c) 2026
+/// Cua AI, Inc.; platform-macos/src/tools/set_value.rs).
+priv fn Setting.close_menu(mut s: Setting, d: Desk, menu: u64, before: Vec<u32>) -> bool needs { Ground } fails { Refused } {
+    let pid = s.t.pid
+    if menu != 0 && has_new_menu(pid, before) { let _ = s.act(d, menu, "AXCancel")? }
+    if (comes_true(400_000_000, 20) { !has_new_menu(pid, before) }) { return true }
+    let door = KeyDoor.open(pid) ?? return false
+    defer { door.close() }
+    // Without a menu, the key would go to the page.
+    s.send<()>(d) { if has_new_menu(pid, before) { door.stroke(KeyStroke { code: 53 }) } }?
+    comes_true(1_500_000_000, 20) { !has_new_menu(pid, before) }
+}
+
+priv fn has_new_menu(pid: i32, before: Vec<u32>) -> bool needs { Mac } { open_menus(pid).any({ id => !before.contains(id) }) }

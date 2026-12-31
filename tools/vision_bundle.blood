@@ -1,0 +1,590 @@
+/// Pure-Blood builder for vision add-on bundles and standalone ZIP archives.
+/// Replaces vision/bundle.py and `python3 -m zipfile -c` in driver/app/pack_windows.sh.
+namespace tools
+
+@derive(std.Json)
+priv struct VbModelCard {
+    id: str
+    version: str
+    source_revision: str
+}
+
+@derive(std.Json)
+priv struct VbFileCard {
+    path: str
+    size: u64
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct VbArchiveCard {
+    name: str
+    size: u64
+    sha256: str
+}
+
+@derive(std.Json)
+priv struct VbBundleCard {
+    extension: str
+    version: str
+    target: str
+    protocol: u64
+    archive: VbArchiveCard
+    license: str
+    license_notices: str
+    source: str
+    models: Vec<VbModelCard>
+    files: Vec<VbFileCard>
+}
+
+priv struct VbModelSpec {
+    name: str
+    folder: str
+    what: str
+    parts: Vec<str>
+}
+
+priv struct VbFileEntry {
+    rel: str
+    abs: str
+}
+
+priv fn vb_repo_root() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("vision/answer.blood") ?? false) && (std.sys.Fs.exists("LICENSE") ?? false) {
+        return std.sys.Fs.resolve(".") ?? "."
+    }
+    if (std.sys.Fs.exists("../vision/answer.blood") ?? false) && (std.sys.Fs.exists("../LICENSE") ?? false) {
+        return std.sys.Fs.resolve("..") ?? ".."
+    }
+    std.sys.Fs.resolve(".") ?? "."
+}
+
+priv fn vb_sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn vb_sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    vb_sha256_hex(data.view_of())
+}
+
+priv fn vb_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8u16)
+}
+
+priv fn vb_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8u32)
+        | (b[at + 2].to_u32() << 16u32)
+        | (b[at + 3].to_u32() << 24u32)
+}
+
+priv fn vb_detect_target(program: str, head: [u8]) -> Result<str, str> {
+    if head.len() >= 20 && head[0] == 0x7fu8 && head[1] == 'E' && head[2] == 'L' && head[3] == 'F' {
+        match head[18] {
+            0x3eu8 => return .Ok("linux-x86_64"),
+            0xb7u8 => return .Ok("linux-arm64"),
+            _ => return .Err("unknown ELF machine in $program"),
+        }
+    }
+    if head.len() >= 2 && head[0] == 'M' && head[1] == 'Z' {
+        if head.len() < 0x40 {
+            return .Err("$program is no whole program for Windows")
+        }
+        let at = vb_u32_le(head, 0x3c).to_u64()
+        if at + 6 > head.len() || head[at] != 'P' || head[at + 1] != 'E' || head[at + 2] != 0u8 || head[at + 3] != 0u8 {
+            return .Err("$program is no whole program for Windows")
+        }
+        match vb_u16_le(head, at + 4) {
+            0x8664u16 => return .Ok("windows-x86_64"),
+            0xaa64u16 => return .Ok("windows-arm64"),
+            _ => return .Err("unknown Windows machine in $program"),
+        }
+    }
+    if head.len() >= 8 {
+        if vb_u32_le(head, 4) == 0x0100_000cu32 {
+            return .Ok("macos-arm64")
+        }
+    }
+    .Err("unknown program target for $program")
+}
+
+priv fn vb_extract_answer_version(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(root, "vision/answer.blood")) catch {
+        std.sys.IoError { .. } => return .Err("could not read vision/answer.blood"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in vision/answer.blood"),
+    }
+    let marker = "VERSION: str = \""
+    let at = text.find(marker) catch { NotFound => return .Err("VERSION not found in vision/answer.blood") }
+    let start = at + marker.len()
+    let end = text.find_from("\"", start) catch { NotFound => return .Err("unterminated VERSION in vision/answer.blood") }
+    .Ok(text[start..end].clone())
+}
+
+priv fn vb_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+priv fn vb_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+priv fn vb_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries = std.sys.Fs.list(src)?
+    for e in entries {
+        if e.name == ".DS_Store" { continue }
+        let s = std.path.join(src, e.name)
+        let d = std.path.join(dst, e.name)
+        if e.kind == .Dir {
+            vb_copy_tree(s, d)?
+        } else {
+            let _ = std.sys.Fs.copy_file(s, d)?
+        }
+    }
+}
+
+priv fn vb_glob_matches(name: str, pattern: str) -> bool {
+    if pattern.starts_with("*") {
+        let suffix = pattern[1..pattern.len()].clone()
+        return name.ends_with(suffix)
+    }
+    name == pattern
+}
+
+priv fn vb_collect_files(dir: str, prefix: str, mut out: Vec<VbFileEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let abs = std.path.join(dir, e.name)
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind == .Dir {
+            vb_collect_files(abs, rel, mut out)?
+        } else if e.kind == .File {
+            out.push(VbFileEntry { rel, abs })
+        }
+    }
+}
+
+priv fn vb_pack_dir(root: str, archive_path: str, exe_name: str) needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let entries: Vec<VbFileEntry> = []
+    vb_collect_files(root, "", mut entries)?
+    entries.sort_by({ a, b => a.rel.cmp(b.rel) })
+    let archive = zip.Archive.new()
+    for item in entries {
+        let data = std.sys.Fs.read(item.abs)?
+        let compressed = std.compress.deflate.deflate_level(data.view_of(), 9u8)
+        let crc = std.hash.crc32(data.view_of())
+        let mode: u32 = if item.rel == exe_name { 0o100755u32 } else { 0o100644u32 }
+        let entry = zip.Entry {
+            path: item.rel.clone(),
+            method: .Deflated,
+            crc32: crc,
+            uncompressed_size: data.len(),
+            raw_compressed: compressed,
+            version_made_by: 0x0314u16,
+            external_attrs: mode << 16u32,
+        }
+        archive.put_entry(move entry)?
+    }
+    std.sys.Fs.write(archive_path, archive.to_bytes())?
+}
+
+priv fn vb_normalize_zip_rel(raw: str) -> str {
+    let s = raw.replace("\\", "/")
+    loop (cur: str = s) {
+        if cur.starts_with("./") {
+            continue(cur[2..cur.len()].clone())
+        }
+        if cur.starts_with("/") {
+            continue(cur[1..cur.len()].clone())
+        }
+        break cur
+    }
+}
+
+/// Creates a ZIP archive at `args[0]` containing the files/directories in `args[1..]`.
+/// Replaces `python3 -m zipfile -c OUT_ZIP FILE1 FILE2 ...`.
+pub fn run_zip_pack(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match vb_zip_pack_inner(args) {
+        .Ok(_) => 0,
+        .Err((code, why)) => {
+            std.sys.Stdio.eprintln(why)
+            code
+        }
+    }
+}
+
+priv fn vb_zip_pack_inner(args: [str]) -> Result<(), (u8, str)> needs { std.sys.Fs } {
+    if args.is_empty() {
+        return .Err((2u8, "usage: zip-pack OUT_ZIP FILE1 [FILE2 ...]"))
+    }
+    let out_zip = args[0].clone()
+    let archive = zip.Archive.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let input_path = args[i].clone()
+        let rel_base = vb_normalize_zip_rel(input_path)
+        let st = std.sys.Fs.stat(input_path) catch {
+            std.sys.IoError { .. } => return .Err((1u8, "zip-pack: cannot read $input_path")),
+        }
+        if st.kind == .Dir {
+            let files: Vec<VbFileEntry> = []
+            vb_collect_files(input_path, rel_base, mut files) catch {
+                std.sys.IoError { .. } => return .Err((1u8, "zip-pack: cannot walk directory $input_path")),
+            }
+            files.sort_by({ a, b => a.rel.cmp(b.rel) })
+            for item in files {
+                let data = std.sys.Fs.read(item.abs) catch {
+                    std.sys.IoError { .. } => return .Err((1u8, "zip-pack: cannot read ${item.abs}")),
+                }
+                archive.put(item.rel, data.view_of(), .Deflated) catch {
+                    e => return .Err((1u8, "zip-pack: failed adding ${item.rel}: $e")),
+                }
+            }
+        } else {
+            let data = std.sys.Fs.read(input_path) catch {
+                std.sys.IoError { .. } => return .Err((1u8, "zip-pack: cannot read $input_path")),
+            }
+            archive.put(rel_base, data.view_of(), .Deflated) catch {
+                e => return .Err((1u8, "zip-pack: failed adding $rel_base: $e")),
+            }
+        }
+        i += 1
+    }
+    std.sys.Fs.write(out_zip, archive.to_bytes()) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "zip-pack: cannot write $out_zip")),
+    }
+    .Ok(())
+}
+
+priv fn vb_parse_model_card(path: str) -> Result<VbModelCard, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .Err("cannot read $path"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in $path"),
+    }
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON in $path"),
+    }
+    let id = match val.get_view("id") {
+        .Some(v) => v.as_str() ?? return .Err("missing id in $path"),
+        .None => return .Err("missing id in $path"),
+    }
+    let version = match val.get_view("version") {
+        .Some(v) => v.as_str() ?? return .Err("missing version in $path"),
+        .None => return .Err("missing version in $path"),
+    }
+    let source_revision = match val.get_view("source_revision") {
+        .Some(v) => v.as_str() ?? return .Err("missing source_revision in $path"),
+        .None => return .Err("missing source_revision in $path"),
+    }
+    .Ok(VbModelCard { id, version, source_revision })
+}
+
+priv fn vb_run_version(program: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let resolved = std.sys.Fs.resolve(program) catch {
+        std.sys.IoError { .. } => program.clone(),
+    }
+    let cmd = std.sys.command(resolved)
+    cmd.args.push("version")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed running $program version"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("$program version failed: ${out.stderr}")
+    }
+    let words = out.stdout.trim().split(" ")
+    if words.len() < 2 {
+        return .Err("unexpected version output: ${out.stdout}")
+    }
+    .Ok(words[1].clone())
+}
+
+priv fn vb_run_warm(exe_path: str) -> Result<u64, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe_path)
+    cmd.args.push("warm")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed running $exe_path warm"),
+    }
+    let val = std.json.Value.parse(out.stdout) catch {
+        std.json.Bad { .. } => return .Err("The add-on does not work: ${out.stdout}"),
+    }
+    let is_ready = match val.get_view("ready") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let model_ver = match val.get_view("model_version") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if !is_ready || model_ver.is_empty() {
+        return .Err("The add-on does not work: ${out.stdout.trim()}")
+    }
+    let warm_ms = match val.get_view("warm_ms") {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    .Ok(warm_ms)
+}
+
+/// Builds the vision add-on ZIP archive and its JSON card.
+/// Replaces `python3 vision/bundle.py [--not-run] PROGRAM OUT_FOLDER [ICON_MODEL [TEXT_MODELS]]`.
+pub fn run_vision_bundle(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    match vb_run_bundle_inner(args) {
+        .Ok(msg) => {
+            println_out(msg)
+            0
+        }
+        .Err((code, why)) => {
+            std.sys.Stdio.eprintln(why)
+            code
+        }
+    }
+}
+
+priv struct VbStageArgs {
+    repo_root: str
+    program: str
+    exe_name: str
+    out_dir: str
+    root: str
+    version: str
+    target: str
+    alone: bool
+    proven: bool
+}
+
+priv fn vb_run_bundle_inner(args: [str]) -> Result<str, (u8, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let proven = !(args.len() > 0 && args[0] == "--not-run")
+    let start_idx: u64 = if proven { 0 } else { 1 }
+    if args.len() < start_idx + 2 {
+        return .Err((2u8, "usage: vision-bundle [--not-run] PROGRAM OUT_FOLDER [ICON_MODEL [TEXT_MODELS]]"))
+    }
+    let program = args[start_idx].clone()
+    let out_dir = args[start_idx + 1].clone()
+
+    let head_buf = std.sys.Fs.read_regular_bounded(program, 4096) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot read program $program")),
+    }
+    let target = match vb_detect_target(program, head_buf.view_of()) {
+        .Ok(t) => t,
+        .Err(why) => return .Err((1u8, why)),
+    }
+    let windows = target.starts_with("windows")
+    let alone = !target.starts_with("macos")
+    if windows && proven {
+        return .Err((1u8, "a program for Windows does not run here: say --not-run, and let ./drive windows vision try it"))
+    }
+
+    let exe_name = if windows { "blood-drive-vision.exe" } else { "blood-drive-vision" }
+    let repo_root = vb_repo_root()
+    let version = if windows {
+        match vb_extract_answer_version(repo_root) {
+            .Ok(v) => v,
+            .Err(why) => return .Err((1u8, why)),
+        }
+    } else {
+        match vb_run_version(program) {
+            .Ok(v) => v,
+            .Err(why) => return .Err((1u8, why)),
+        }
+    }
+
+    let home = std.sys.home_dir() ?? (std.sys.Env.var("HOME") ?? "/tmp")
+    let kept = std.path.join(home, ".cache/blood-drive-vision")
+    let icons_dir = if args.len() > start_idx + 2 {
+        args[start_idx + 2].clone()
+    } else {
+        std.path.join(kept, "model-$version")
+    }
+    let text_dir = if args.len() > start_idx + 3 {
+        args[start_idx + 3].clone()
+    } else {
+        std.path.join(kept, "text-$version")
+    }
+
+    let models: Vec<VbModelSpec> = []
+    let icon_parts: Vec<str> = if alone { ["icons.net"] } else { ["icons.mlmodelc"] }
+    models.push(VbModelSpec { name: "icons", folder: icons_dir, what: "the icon model", parts: icon_parts })
+    if alone {
+        let text_parts: Vec<str> = ["*.net"]
+        models.push(VbModelSpec { name: "text", folder: text_dir, what: "the text models", parts: text_parts })
+    }
+
+    let about: Vec<VbModelCard> = []
+    for spec in models {
+        let mj = std.path.join(spec.folder, "model.json")
+        if !vb_is_regular_file(mj) {
+            return .Err((1u8, "${spec.folder} does not hold ${spec.what}. docs/vision.md says how to make it, and the first lines of vision/bundle.py how to name another folder."))
+        }
+        let parsed = match vb_parse_model_card(mj) {
+            .Ok(c) => c,
+            .Err(why) => return .Err((1u8, why)),
+        }
+        about.push(parsed)
+    }
+
+    let work = std.r#test.TempDir.with_prefix("vb-") catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot create temp directory")),
+    }
+    let work_path = work.path()
+    let root = std.path.join(work_path, "add-on")
+    let stage = VbStageArgs {
+        repo_root,
+        program,
+        exe_name,
+        out_dir,
+        root,
+        version,
+        target,
+        alone,
+        proven,
+    }
+    let res = vb_stage_and_pack(stage, models, move about)
+    work.close_quiet()
+    res
+}
+
+priv fn vb_stage_and_pack(
+    stage: VbStageArgs,
+    models: Vec<VbModelSpec>,
+    move about: Vec<VbModelCard>,
+) -> Result<str, (u8, str)> needs { std.sys.Fs, std.sys.Process } {
+    for spec in models {
+        let dst_dir = std.path.join(stage.root, spec.name)
+        std.sys.Fs.make_dir_all(dst_dir) catch {
+            std.sys.IoError { .. } => return .Err((1u8, "cannot create $dst_dir")),
+        }
+        let dir_entries = std.sys.Fs.list(spec.folder) catch {
+            std.sys.IoError { .. } => return .Err((1u8, "cannot list ${spec.folder}")),
+        }
+        let patterns: Vec<str> = []
+        for p in spec.parts { patterns.push(p.clone()) }
+        patterns.push("model.json")
+        patterns.push("LICENSES.txt")
+
+        for pat in patterns {
+            for e in dir_entries {
+                if !vb_glob_matches(e.name, pat) { continue }
+                let src_item = std.path.join(spec.folder, e.name)
+                let dst_item = std.path.join(dst_dir, e.name)
+                if e.kind == .Dir || vb_is_dir(src_item) {
+                    vb_copy_tree(src_item, dst_item) catch {
+                        std.sys.IoError { .. } => return .Err((1u8, "cannot copy directory $src_item")),
+                    }
+                } else {
+                    let _ = std.sys.Fs.copy_file(src_item, dst_item) catch {
+                        std.sys.IoError { .. } => return .Err((1u8, "cannot copy file $src_item")),
+                    }
+                }
+            }
+        }
+    }
+
+    let staged_exe = std.path.join(stage.root, stage.exe_name)
+    let _ = std.sys.Fs.copy_file(stage.program, staged_exe) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot copy program ${stage.program}")),
+    }
+    let _ = std.sys.Fs.copy_file(std.path.join(stage.repo_root, "LICENSE"), std.path.join(stage.root, "LICENSE")) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot copy LICENSE")),
+    }
+
+    let warm_ms: u64 = 0
+    if stage.proven {
+        if !(std.os.target() is .Windows) {
+            let ch = std.sys.command("chmod")
+            ch.args.push("755")
+            ch.args.push(staged_exe.clone())
+            let _ = std.sys.Process.run_status(ch) ?? std.sys.Output {
+                status: .Unknown,
+                stdout: "",
+                stderr: "",
+                timed_out: false,
+                elapsed_ms: 0,
+            }
+        }
+        warm_ms = match vb_run_warm(staged_exe) {
+            .Ok(ms) => ms,
+            .Err(why) => return .Err((1u8, why)),
+        }
+    }
+
+    let staged_files: Vec<VbFileEntry> = []
+    vb_collect_files(stage.root, "", mut staged_files) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot scan staged files")),
+    }
+    staged_files.sort_by({ a, b => a.rel.cmp(b.rel) })
+
+    let file_cards: Vec<VbFileCard> = []
+    for item in staged_files {
+        let st = std.sys.Fs.stat(item.abs) catch {
+            std.sys.IoError { .. } => return .Err((1u8, "cannot stat ${item.abs}")),
+        }
+        let hash = vb_sha256_file(item.abs) catch {
+            std.sys.IoError { .. } => return .Err((1u8, "cannot hash ${item.abs}")),
+        }
+        file_cards.push(VbFileCard { path: item.rel.clone(), size: st.len, sha256: hash })
+    }
+
+    std.sys.Fs.make_dir_all(stage.out_dir) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot create output dir ${stage.out_dir}")),
+    }
+    let name = "blood-drive-vision-${stage.version}-${stage.target}"
+    let archive_name = "$name.zip"
+    let archive_path = std.path.join(stage.out_dir, archive_name)
+    vb_pack_dir(stage.root, archive_path, stage.exe_name) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot write archive $archive_path")),
+        e => return .Err((1u8, "zip error creating $archive_path: $e")),
+    }
+
+    let archive_stat = std.sys.Fs.stat(archive_path) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot stat archive $archive_path")),
+    }
+    let archive_sha = vb_sha256_file(archive_path) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot hash archive $archive_path")),
+    }
+
+    let license_str = if stage.alone {
+        "MIT; the icon model is made from YOLOX-tiny (Apache-2.0); the text models are PP-OCRv5 mobile (Apache-2.0)"
+    } else {
+        "MIT; the icon model is made from YOLOX-tiny (Apache-2.0)"
+    }
+    let notices_str = if stage.alone {
+        "icons/LICENSES.txt and text/LICENSES.txt"
+    } else {
+        "icons/LICENSES.txt"
+    }
+
+    let card = VbBundleCard {
+        extension: "perception",
+        version: stage.version.clone(),
+        target: stage.target.clone(),
+        protocol: 1u64,
+        archive: VbArchiveCard {
+            name: archive_name.clone(),
+            size: archive_stat.len,
+            sha256: archive_sha,
+        },
+        license: license_str,
+        license_notices: notices_str,
+        source: "https://github.com/WeShipWork/blood-drive/tree/main/vision",
+        models: about,
+        files: file_cards,
+    }
+    let encoded = std.json.encode(card)
+    let pretty = std.json.format_pretty_with(encoded, std.json.PrettyOptions { indent: 1, max_output: 0, escape_non_ascii: false }) catch {
+        std.json.Bad { .. } => encoded,
+    }
+    let card_path = std.path.join(stage.out_dir, "$name.json")
+    std.sys.Fs.write(card_path, std.bytes.of_str("$pretty\n")) catch {
+        std.sys.IoError { .. } => return .Err((1u8, "cannot write card $card_path")),
+    }
+
+    let tail_msg = if stage.proven {
+        "warm in $warm_ms ms"
+    } else {
+        "which never ran: run `blood-drive-vision warm` on such a computer"
+    }
+    .Ok("made $archive_path (${archive_stat.len} bytes) and its card $name.json, $tail_msg")
+}

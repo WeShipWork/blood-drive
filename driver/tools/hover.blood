@@ -1,0 +1,112 @@
+namespace drive
+
+/// Moves the cursor of the session, or the person's pointer when the target is the desktop. With a window and `delivery_mode`
+/// foreground it lets the person's pointer rest there for a moment, returns a picture of what the app shows for it, such as a
+/// tooltip, and names the controls that show only then. `stay` leaves the pointer there, so that the agent can use them.
+pub fn hover(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let session = c.session_of(a)
+    if !a.has("target") && !a.has("pid") && !a.has("window_id") && a.text("scope") != "desktop" {
+        // Without a target, x and y are points of the screen, and only the agent's cursor moves.
+        if a.flag("stay", false) { return refuse("invalid_arguments", "stay leaves the person's pointer in a window, and without a target only the agent's cursor moves.", "Name the window as the target and add delivery_mode \"foreground\", or leave stay out.") }
+        if a.has("coordinate_space") { return refuse("invalid_arguments", "coordinate_space belongs to a picture, and x and y without a target are points of the screen.", "Add a target, or leave coordinate_space out.") }
+        let at = Point { x: a.real("x") ?? -1.0, y: a.real("y") ?? -1.0 }
+        if !shows_point(at) { return refuse("point_outside_screen", "No display shows (${a.json("x")}, ${a.json("y")}).", "Call get_desktop_state with metadata_only \"display\" for the size of the main display.") }
+        let _ = d.cursor_go(session, Flight { window: 0, to: at })
+        return Done { effect: .Confirmed, route: .Events, nobody: true, evidence: "the cursor is on its way to (${number(at.x)}, ${number(at.y)})", summary: "Moved the agent's cursor to (${number(at.x)}, ${number(at.y)}) on the screen", hint: "The person's pointer did not move, and no app sees this. To hover over a control, name its window as the target." }.reply()
+    }
+    let t = aim(a, d, c) catch { Refused { reply } => return reply }
+    defer { t.close() }
+    let way = way_of(a, t)
+    if t.desktop {
+        t.stays = true
+        let seat = System.seat()
+        let _ = (match std.os.target() { .MacOs => d.deliver(t, way, true) { move_pointer(t.at); true }?, .Windows => d.point_on_windows(t, way)?, _ => d.act_on(seat, t, way, true) { mut x => try { x.move_person(t.at.x.to_i64(), t.at.y.to_i64())?; true } }? }) catch { Refused { reply } => return reply }
+        let now = System.pointer() catch { Refused { reply } => return reply }
+        let there = (now.x - t.at.x).abs() < 1.5 && (now.y - t.at.y).abs() < 1.5
+        return Done { effect: if there { .Confirmed } else { .Unverifiable }, route: .Global, evidence: if there { "the pointer is at (${number(now.x)}, ${number(now.y)})" } else { "" }, summary: "Moved the person's pointer to (${number(t.at.x)}, ${number(t.at.y)})", hint: if there { "The pointer stays there. A tooltip needs more: name its window as the target with delivery_mode \"foreground\", and this tool returns a picture of the tooltip." } else { "The pointer is at (${number(now.x)}, ${number(now.y)}) now. The person can have moved it." } }.reply()
+    }
+    let w = t.here() catch { Refused { reply } => return reply }
+    if a.flag("stay", false) && way != .InFront { return refuse("invalid_arguments", "stay leaves the person's pointer in a window, and the background never moves it.", "Add delivery_mode \"foreground\" if the person agrees that the pointer moves, or leave stay out.") }
+    if way == .InFront { return hover_in_front(a, d, c, mut t, w) }
+    let done = Done { effect: .Unverifiable, route: .Events, summary: "Moved the agent's cursor over ${t.who()}", hint: "The person's pointer did not move. Read the window to see whether the app shows something for the hover. Many apps answer only the person's own pointer, and a tooltip shows only in front. For those, repeat this with delivery_mode \"foreground\": it returns a picture, names the controls that show only then, and gives the front back after about 3 seconds.", pid: t.pid, window: t.id, session: a.text("session") }
+    (match std.os.target() { .MacOs => hover_on_mac(d, t, w, mut done)?, .Windows => hover_on_windows(d, t, w, mut done)?, _ => hover_on_linux(d, t, mut done)? }) catch { Refused { reply } => return reply }
+    done.reply()
+}
+
+/// Tells a window behind others that a pointer is there.
+priv fn hover_on_mac(d: Desk, t: Aim, w: Window, mut done: Done) needs { World } fails { Refused } {
+    // An element that offers this action says itself how to show what a pointer over it would show.
+    let el = element_at(w, t.at)
+    defer { if el != 0 { Mac.release(el) } }
+    let asks = el != 0 && action_names(el).contains("AXShowAlternateUI")
+    let calls = Calls.need("Leave out the target: then only the agent's cursor moves.")?
+    let key = cf("AXShowAlternateUI")
+    defer { Mac.release(key) }
+    d.lead(t, .Idle, 0.0, 0.0)
+    // One turn for both ways, because a capture_id works once.
+    let sent = d.deliver(t, .Behind, true) {
+        let shown = asks && Mac.ax_act(el, key) == 0
+        if !shown { hover_at(calls, w, t.inside()) }
+        shown
+    }?
+    if sent.answer { done.route = .Accessibility }
+    add_sentence(mut done.hint, sent.note())
+}
+
+priv fn hover_on_linux(d: Desk, t: Aim, mut done: Done) needs { World } fails { Refused } {
+    let at = t.inside()
+    d.lead(t, .Idle, 0.0, 0.0)
+    let sent = d.act_on(System.seat(), t, .Behind, true) { mut x => try { let w = x.window_at(t.id)?; x.hover(w, at.x.to_i64(), at.y.to_i64())?; true } }?
+    add_sentence(mut done.hint, sent.note())
+}
+
+/// Brings the window forward, lets the pointer rest at the point, and returns a picture of what the app shows for it.
+priv fn hover_in_front(a: Args, d: Desk, c: Caller, mut t: Aim, w: Window) -> Reply needs { World } {
+    let o = d.onlooker(a, c, w.id)
+    t.stays = o.stay
+    let done = Done { effect: .Unverifiable, route: .Global, foreground: true, summary: "Rested the pointer on ${t.who()}" }
+    done.aimed(t, a)
+    let sent = (match std.os.target() { .MacOs => d.deliver(t, .InFront, true) { d.rest_pointer(t, w, o) }?, .Windows => d.rest_on_windows(t, w, .InFront, o)?, _ => d.rest_on_linux(System.seat(), t, .InFront, o)? }) catch { Refused { reply } => return reply }
+    let (seen, tip, new) = (sent.answer.picture.is_some(), sent.answer.tip, sent.answer.came.clone())
+    let proof: Vec<str> = []
+    if tip is .Some(r) {
+        proof.push("a window of ${number(r.width)} by ${number(r.height)} points opened at (${number(r.x)}, ${number(r.y)}) for the pointer")
+        done.summary.push(", and the app showed a tooltip")
+    }
+    if !new.is_empty() {
+        proof.push("the window has controls that it had not before: ${new.named(false)}")
+        done.summary.push(". Only while the pointer rested there, the window showed ${new.named(false)}")
+    }
+    if !proof.is_empty() { done.effect = .Confirmed; done.evidence = std.text.join(proof, ", and ") }
+    let what = if tip.is_some() { "the tooltip" } else { "the window while the pointer rested there" }
+    done.hint = if seen { "The picture shows $what." } else { "Blood Drive may take no picture, so call check_permissions to see $what." }
+    if tip.is_none() && new.is_empty() { done.hint.push(" No tooltip and no new control came.") }
+    if o.stay {
+        // The window is behind the person's again, and an app can take that for the end of the hover.
+        if !new.is_empty() { std.sys.Clock.sleep(std.time.millis(ONLOOK_COVER_MS)) }
+        let now = if new.is_empty() { Came {} } else { d.look_around(o) }
+        done.hint.push(" The pointer stays there.")
+        if !now.is_empty() { done.hint.push(" The new controls are still there. Use them by element_token: ${now.named(true)}.") } else if !new.is_empty() { done.hint.push(" The new controls went away when the window went back behind. Call bring_to_front first if the person agrees, then send this call again.") }
+    } else {
+        done.hint.push(" The pointer went back${if tip.is_none() { "" } else if sent.answer.tip_stays { ", and the tooltip is still open" } else { ", and the tooltip closed" }}.")
+        if !new.is_empty() {
+            // An app can keep what it showed for the pointer, so a new read decides what the reply says.
+            std.sys.Clock.sleep(std.time.millis(ONLOOK_COVER_MS))
+            match d.kept_after_rest(o) {
+                .Some(now) => if now.is_empty() { done.hint.push(" The new controls went away with it. To use one, send this call again with stay true: the pointer stays there, and the reply has a token for each new control.") } else { done.hint.push(" The app still shows the new controls. Use them by element_token: ${now.named(true)}.") },
+                .None => done.hint.push(" The window gave no full read after that, so read it to see whether the new controls are still there.")
+            }
+        }
+    }
+    add_sentence(mut done.hint, sent.note())
+    let r = done.reply()
+    r.picture = match sent.answer.picture { .Some(p) => .Some(p.clone()), .None => .None }
+    r
+}
+
+/// The controls that came for the pointer and that the window still shows. Nothing when the window gives no full read now.
+priv fn Desk.kept_after_rest(d: Desk, o: Onlooker) -> Option<Came> needs { World } {
+    let (snapshot, now) = d.whole_tree(o.window, o.caller, o.session, 2500) ?? return .None
+    if now.cut { return .None }
+    .Some(came(o.old, now.text, snapshot))
+}

@@ -1,0 +1,132 @@
+namespace drive
+
+// A sheet of LibreOffice tells each cell in view, and most of them are empty. They would use up the limit of a read before the
+// filled ones below them and the tabs of the other sheets come.
+
+/// Whether a control is an empty cell of a sheet.
+pub fn is_blank_cell(n: Node) -> bool { n.usable && n.value.is_empty() && cell_place(n).is_some() }
+
+/// The column and the row of a cell, both from 1, or nothing for any other control.
+priv fn cell_place(n: Node) -> Option<(u64, u64)> {
+    match n.role { "AXTextField" | "AXCell" | "table cell" | "DataItem" => (), _ => return .None }
+    let name = cell_address(if n.title.is_empty() { n.label } else { n.title }) ?? return .None
+    let column: u64 = 0
+    let at: u64 = 0
+    while at < name.len() && name.byte(at) >= 'A' { column = column * 26 + (name.byte(at) - 'A').to_u64() + 1; at += 1 }
+    .Some((column, std.num.parse_u64(name[at..name.len()]) ?? return .None))
+}
+
+/// Whether a query asks for this very cell: `c7` does, and `textfield` asks for all of them.
+priv fn is_asked(n: Node, asked: Vec<str>) -> bool { asked.contains(std.text.lower(n.name())) }
+
+/// The filled part of one sheet, and the cells beyond it: how many, the last one, and the first ones as text.
+struct SheetPart { line: u64, column: u64 = 0, row: u64 = 0, last: str = "", beyond: u64 = 0, told: Vec<str> = [] }
+
+/// Whether an empty cell lies further away than the first free row and the first free column.
+priv fn SheetPart.is_beyond(p: SheetPart, column: u64, row: u64) -> bool { column > p.column + 1 || row > p.row + 1 }
+
+/// Fewer empty cells than this keep a line of their own.
+const FEW_BLANKS: u64 = 10
+/// More of them than this stay out of the short line. A query shows them.
+const MOST_BLANKS: u64 = 200
+
+/// The lines, with one short line for all empty cells that lie beyond the filled part of their sheet: `- empty cells: D1 [6], E1 [7]`.
+/// With `short`, all empty cells go into that line without their names, for an agent that writes a cell by its name. An empty cell
+/// whose name is one of the texts in `asked` keeps its line.
+pub fn without_blanks(lines: Vec<Line>, nodes: Vec<Node>, short: bool, asked: Vec<str>) -> Vec<Line> {
+    let parts: Vec<SheetPart> = []
+    // For each line, the place of its sheet in `parts` plus 1, or 0 when it is no cell.
+    let owner: Vec<u64> = []
+    for i in 0..lines.len() {
+        let n = nodes[lines[i].node].clone()
+        let inside = parts.len() > 0 && lines[i].depth == lines[parts[parts.len() - 1].line].depth + 1
+        if inside { if cell_place(n) is .Some(_) { owner.push(parts.len()); continue } }
+        owner.push(0)
+        if std.text.lower(n.role).contains("table") && n.role != "table cell" || n.role == "DataGrid" { parts.push(SheetPart { line: i }) }
+    }
+    if parts.is_empty() { return lines.clone() }
+    for i in 0..lines.len() {
+        if owner[i] == 0 { continue }
+        let n = nodes[lines[i].node].clone()
+        if is_blank_cell(n) { continue }
+        if cell_place(n) is .Some(p) {
+            parts[owner[i] - 1].column = std.num.max(parts[owner[i] - 1].column, p.0)
+            parts[owner[i] - 1].row = std.num.max(parts[owner[i] - 1].row, p.1)
+        }
+    }
+    for i in 0..lines.len() {
+        if owner[i] == 0 { continue }
+        let n = nodes[lines[i].node].clone()
+        let p = cell_place(n) ?? continue
+        if is_blank_cell(n) && !is_asked(n, asked) && (short || parts[owner[i] - 1].is_beyond(p.0, p.1)) {
+            parts[owner[i] - 1].beyond += 1
+            parts[owner[i] - 1].last = n.name()
+            if parts[owner[i] - 1].beyond <= MOST_BLANKS { parts[owner[i] - 1].told.push("${n.name()} [${n.row}]") }
+        }
+    }
+    let out: Vec<Line> = []
+    // The short line comes behind the last cell of its sheet.
+    let open: u64 = 0
+    for i in 0..lines.len() + 1 {
+        if open > 0 && (i == lines.len() || owner[i] != open) {
+            out.push(parts[open - 1].short_line(lines[parts[open - 1].line].clone(), short))
+            open = 0
+        }
+        if i == lines.len() { break }
+        if owner[i] > 0 && parts[owner[i] - 1].beyond >= FEW_BLANKS {
+            open = owner[i]
+            let n = nodes[lines[i].node].clone()
+            if is_blank_cell(n) && !is_asked(n, asked) { if cell_place(n) is .Some(p) { if (short || parts[owner[i] - 1].is_beyond(p.0, p.1)) { continue } } }
+        }
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+priv fn SheetPart.short_line(p: SheetPart, sheet: Line, short: bool) -> Line {
+    if short { return Line { depth: sheet.depth + 1, node: sheet.node, text: "- empty cells: all others up to ${p.last}" } }
+    let more = if p.beyond > MOST_BLANKS { ", and ${p.beyond - MOST_BLANKS} more up to ${p.last}: query shows them" } else { "" }
+    Line { depth: sheet.depth + 1, node: sheet.node, text: "- empty cells: ${std.text.join(p.told, ", ")}$more" }
+}
+
+/// The lines, with the names of the other sheets behind the table that shows the open one: `(other sheets: "Controls")`. Their tabs
+/// come after all cells, and an agent that reads only the beginning of a long list does not learn that they exist.
+pub fn with_sheets(lines: Vec<Line>, nodes: Vec<Node>) -> Vec<Line> {
+    let out = lines.clone()
+    let groups: Vec<Vec<str>> = []
+    let deep: i64 = -1
+    for l in lines {
+        let n = nodes[l.node].clone()
+        if n.role == "AXRadioButton" || n.role == "page tab" || n.role == "TabItem" {
+            if deep != l.depth.to_i64() { groups.push([]) }
+            groups[groups.len() - 1].push(n.name())
+            deep = l.depth.to_i64()
+        } else { deep = -1 }
+    }
+    for i in 0..lines.len() {
+        // A cell stands right below the table of a sheet.
+        if i + 1 >= lines.len() || lines[i + 1].depth != lines[i].depth + 1 || cell_place(nodes[lines[i + 1].node]).is_none() { continue }
+        for names in groups {
+            let open = open_sheet_in(names, nodes[lines[i].node].name()) ?? continue
+            let others = [quoted(names[k]) for k in 0..names.len() if k != open]
+            if !others.is_empty() { out[i].text.push(" (other sheets: ${std.text.join(others, ", ")})") }
+            break
+        }
+    }
+    out
+}
+
+/// The place in `names` of the sheet that a table shows. LibreOffice calls the table "Sheet Budget" for the sheet Budget, and the first
+/// word has the language of the app.
+pub fn open_sheet_in(names: Vec<str>, table: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for at_end in [true, false] {
+        for i in 0..names.len() {
+            let n = names[i]
+            if n.len() > most && (if at_end { table.ends_with(n) } else { table.starts_with(n) }) { best = .Some(i); most = n.len() }
+        }
+        if best.is_some() { return best }
+    }
+    .None
+}

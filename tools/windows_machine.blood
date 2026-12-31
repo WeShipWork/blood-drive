@@ -1,0 +1,1591 @@
+/// Host-side Windows VM orchestrator and recording verifier.
+/// Replaces tests/windows/machine.py and tests/windows/look.py.
+namespace tools
+
+pub const WIN_NAME: str = "blood-drive-windows"
+pub const WIN_IMAGE: str = "dockurr/windows:6.06"
+pub const WIN_BUILDER: str = "blood-drive-windows-build"
+pub const WIN_TRIAL: str = "C:\\tmp\\winvision"
+pub const WIN_SYSTEM: str = "https://software-static.download.prss.microsoft.com/dbazure/888969d5-f34g-4e03-ac9d-1f9786c66749/26200.6584.250915-1905.25h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso"
+pub const WIN_LOOK_SECRET: str = "Hammer-Lemon-2486"
+
+pub const WIN_READY: str = r#"if ((Get-Item C:\OEM\ready.txt).LastWriteTime -lt (Get-CimInstance Win32_OperatingSystem).LastBootUpTime -and (Get-Process explorer)) { exit 0 } else { exit 1 }"#
+pub const WIN_QUIET: str = r#"$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications'; if ((Get-ItemProperty $key -ErrorAction SilentlyContinue).ToastEnabled -ne 0) { if (-not (Test-Path $key)) { New-Item $key | Out-Null }; Set-ItemProperty $key ToastEnabled 0 -Type DWord; Get-Service 'WpnUserService*' | Restart-Service -Force }"#
+
+pub const WIN_TASKS: str = """
+$$who = New-ScheduledTaskPrincipal -UserId $$env:USERNAME -LogonType Interactive -RunLevel Highest
+$$all = @{ 'blood-drive-high' = @('C:\\drive\\apps\\donor.exe', '--log C:\\drive\\out\\high.log --title High --at 100,150 --size 560,480 --page text'); 'blood-drive-asks' = @('C:\\drive\\guest\\asks_high.cmd', ' '); 'blood-drive-no' = @('C:\\Windows\\System32\\taskkill.exe', '/F /IM consent.exe') }
+Remove-Item C:\\drive\\out\\high.log, C:\\drive\\out\\asks_high.txt, C:\\drive\\out\\unlock -ErrorAction SilentlyContinue
+foreach ($$name in $$all.Keys) { Register-ScheduledTask -Force -TaskName $$name -Principal $$who -Action (New-ScheduledTaskAction -Execute $$all[$$name][0] -Argument $$all[$$name][1]) | Out-Null }
+"""
+
+pub const WIN_STRAYS: str = """
+$$who = New-ScheduledTaskPrincipal -UserId $$env:USERNAME -LogonType Interactive -RunLevel Highest
+$$end = "-NoProfile -WindowStyle Hidden -Command `"Get-Content C:\\drive\\out\\strays.txt | ForEach-Object { Stop-Process -Force -Id `$$_ }`""
+Register-ScheduledTask -Force -TaskName blood-drive-strays -Principal $$who -Action (New-ScheduledTaskAction -Execute powershell.exe -Argument $$end) | Out-Null
+"""
+
+pub const WIN_HELP: str = """
+./drive windows start            the machine; the first start sets Windows up, which takes long
+./drive windows run 'COMMAND'    a command of PowerShell in the machine, in a session without a screen
+./drive windows desk SCRIPT      copies the program and the test files into C:\\drive, and runs a local script of PowerShell on the
+                                 desktop that the screen shows
+./drive windows cases [--show] [--ours] [TOOL..]
+                                 the cases of tests/vm through Cua Driver and Blood Drive on Windows
+./drive windows recording [PART..]
+                                 makes recordings there, and looks at their pictures and videos here
+./drive windows cursor [PART..]  what the person sees of the agents' cursors, with pictures in dist/windows/cursor
+./drive windows prompts [PART..] nothing reaches a prompt of Windows, an app of an administrator or the lock screen
+./drive windows addon [PART..]   how the vision add-on lives, ends and is exchanged there; ./drive windows vision comes first
+./drive windows dense [PART..]   the same work on a display at 150 percent, also in an app that knows nothing of it
+./drive windows kits [PART..]    the same work in apps of WPF and of the Store, which hear only UI Automation and the person
+./drive windows installer [PART..]
+                                 one command installs the program, updates it and takes it away, from files in the place of GitHub
+./drive windows build            dist/windows/blood-drive.exe, made in a container beside the machine
+./drive windows vision [--not-run] [ICONS [TEXT]]
+                                 the vision add-on for Windows in dist/vision, from the folders of its models. It reads its sample
+                                 picture in the machine as a proof, without the desktop; --not-run leaves that out
+./drive windows tools            runs tests/windows/setup/tools.ps1 in the machine again, after a change to what it installs
+./drive windows list             the machine and its state
+./drive windows log              what the container says, for a setup that hangs
+./drive windows stop             shuts Windows down
+./drive windows remove           deletes the machine and its disk
+
+DRIVE_WINDOWS_HOST names the Linux computer that holds it.
+"""
+
+/// Parsed CLI options for `./drive windows`.
+pub struct WinCli {
+    pub verb: str,
+    pub rest: Vec<str>,
+}
+
+/// Parses CLI arguments for `./drive windows`.
+pub fn win_parse_args(args: [str]) -> WinCli {
+    if args.is_empty() {
+        return WinCli { verb: "help", rest: [] }
+    }
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    WinCli { verb: args[0].clone(), rest: rest }
+}
+
+/// Whether `verb` requires `DRIVE_WINDOWS_HOST` to be set.
+pub fn win_requires_host(verb: str) -> bool {
+    match verb {
+        "start" | "run" | "desk" | "cases" | "recording" | "cursor"
+        | "prompts" | "installer" | "addon" | "dense" | "kits"
+        | "vision" | "build" | "tools" | "list" | "log" | "stop" | "remove" => true,
+        _ => false,
+    }
+}
+
+/// Builds the SSH argument vector for reaching the Windows guest through `host`.
+pub fn win_ssh_args(key: str, host: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "-i", key.clone(),
+        "-J", host.clone(),
+        "-p", "2222",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=10",
+        "Docker@127.0.0.1",
+    ]
+    out
+}
+
+/// Builds the SCP argument vector matching `tests/windows/machine.py`'s `SCP`.
+pub fn win_scp_args(key: str, host: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "-q", "-r",
+        "-i", key.clone(),
+        "-J", host.clone(),
+        "-P", "2222",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=10",
+    ]
+    out
+}
+
+priv struct WinCtx {
+    root: str,
+    here: str,
+    shared: str,
+    key: str,
+    host: str,
+    docker_env: Vec<str>,
+}
+
+priv fn win_ctx(root: str, shared: str, host: str) -> WinCtx needs { std.sys.Env } {
+    let extra: Vec<(str, str)> = [("DOCKER_HOST", "ssh://$host")]
+    WinCtx {
+        root: root.clone(),
+        here: std.path.join(root, "tests/windows"),
+        shared: shared.clone(),
+        key: std.path.join(shared, "windows-key"),
+        host: host.clone(),
+        docker_env: mh_env_with(extra),
+    }
+}
+
+priv fn win_docker_capture(ctx: WinCtx, args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    mh_run_capture("docker", args, "", .Some(ctx.docker_env.clone()))
+}
+
+priv fn win_docker_need(ctx: WinCtx, args: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let code = mh_run_stream("docker", args, "", .Some(ctx.docker_env.clone()), .Null, .Null, .Inherit)?
+    if code != 0 {
+        return .Err("this failed: docker ${std.text.join(args, " ")}")
+    }
+    .Ok(())
+}
+
+priv fn win_facts(ctx: WinCtx) -> Result<Option<std.json.Value>, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["container", "inspect", WIN_NAME]
+    let out = win_docker_capture(ctx, args)?
+    if !(out.status is .Code { code: 0 }) {
+        if !out.stderr.contains("No such container") {
+            return .Err("Docker on ${ctx.host} does not answer: ${out.stderr.trim()}")
+        }
+        return .Ok(.None)
+    }
+    let parsed = std.json.Value.parse(out.stdout) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON from docker container inspect"),
+    }
+    let items = cs_list_items(parsed)
+    if items.is_empty() { return .Ok(.None) }
+    .Ok(.Some(items[0].clone()))
+}
+
+priv fn win_ssh_run(ctx: WinCtx, command: str) -> Result<u8, str> needs { std.sys.Process } {
+    let args = win_ssh_args(ctx.key, ctx.host)
+    args.push(command.clone())
+    mh_run_stream("ssh", args, "", .None, .Null, .Inherit, .Inherit)
+}
+
+priv fn win_ssh_capture(ctx: WinCtx, command: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let args = win_ssh_args(ctx.key, ctx.host)
+    args.push(command.clone())
+    mh_run_capture("ssh", args, "", .None)
+}
+
+priv fn win_scp(ctx: WinCtx, src: str, dst: str) -> Result<(), str> needs { std.sys.Process } {
+    let args = win_scp_args(ctx.key, ctx.host)
+    args.push(src.clone())
+    args.push(dst.clone())
+    let code = mh_run_stream("scp", args, "", .None, .Null, .Inherit, .Inherit)?
+    if code != 0 {
+        return .Err("scp failed: $src -> $dst")
+    }
+    .Ok(())
+}
+
+priv fn win_make(ctx: WinCtx) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    std.sys.Fs.make_dir_all(ctx.shared) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    if !(std.sys.Fs.exists(ctx.key) ?? false) {
+        let kg_args: Vec<str> = ["-q", "-t", "ed25519", "-N", "", "-C", WIN_NAME, "-f", ctx.key.clone()]
+        let out = mh_run_capture("ssh-keygen", kg_args, "", .None)?
+        if !(out.status is .Code { code: 0 }) {
+            return .Err("ssh-keygen failed: ${out.stderr.trim()}")
+        }
+    }
+    let create_args: Vec<str> = [
+        "create", "--name", WIN_NAME,
+        "--device", "/dev/kvm",
+        "--device", "/dev/net/tun",
+        "--cap-add", "NET_ADMIN",
+        "--cpus", "4",
+        "--cpu-shares", "256",
+        "--stop-timeout", "120",
+        "-e", "VERSION=$WIN_SYSTEM",
+        "-e", "RAM_SIZE=6G",
+        "-e", "CPU_CORES=4",
+        "-e", "DISK_SIZE=64G",
+        "-e", "SAMBA=N",
+        "-p", "127.0.0.1:8006:8006",
+        "-p", "127.0.0.1:2222:22",
+        "-v", "$WIN_NAME:/storage",
+        WIN_IMAGE,
+    ]
+    win_docker_need(ctx, create_args)?
+    let cp_setup: Vec<str> = ["cp", "${std.path.join(ctx.here, "setup")}/.", "$WIN_NAME:/oem"]
+    win_docker_need(ctx, cp_setup)?
+    let cp_key: Vec<str> = ["cp", "${ctx.key}.pub", "$WIN_NAME:/oem/key.pub"]
+    win_docker_need(ctx, cp_key)?
+    .Ok(())
+}
+
+priv fn win_answers(ctx: WinCtx) -> bool needs { std.sys.Process } {
+    match win_ssh_capture(ctx, WIN_READY) {
+        .Ok(o) => o.status is .Code { code: 0 },
+        .Err(_) => false,
+    }
+}
+
+priv fn win_is_running(facts: Option<std.json.Value>) -> bool {
+    match facts {
+        .Some(f) => match f.get_view("State") {
+            .Some(sv) => match sv.get_view("Running") {
+                .Some(rv) => rv.as_bool() ?? false,
+                .None => false,
+            }
+            .None => false,
+        }
+        .None => false,
+    }
+}
+
+priv fn win_start(ctx: WinCtx) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now = win_facts(ctx)?
+    let existed = now.is_some()
+    if !existed {
+        win_make(ctx)?
+    }
+    if !win_is_running(now) {
+        let st_args: Vec<str> = ["start", WIN_NAME]
+        win_docker_need(ctx, st_args)?
+    }
+    let wait_sec: u64 = if existed { 180 } else { 5400 }
+    let deadline = std.sys.Clock.now() + wait_sec * 1_000_000_000u64
+    while !win_answers(ctx) {
+        let cur = win_facts(ctx)?
+        if !win_is_running(cur) {
+            return .Err("the container ended: ./drive windows log")
+        }
+        if std.sys.Clock.now() > deadline {
+            return .Err("Windows does not answer: ./drive windows log")
+        }
+        std.sys.Clock.sleep(std.time.seconds(5))
+    }
+    let qcode = win_ssh_run(ctx, WIN_QUIET)?
+    if qcode != 0 {
+        return .Err("could not switch the notifications of Windows off")
+    }
+    .Ok(())
+}
+
+priv fn win_hold(
+    ctx: WinCtx,
+    lock_name: str,
+    cli_args: [str],
+) -> Result<MhLock, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let lock_path = std.path.join(ctx.shared, "$lock_name.lock")
+    let holder_text = mh_holder_line(ctx.root, cli_args)
+    let told = false
+    loop {
+        let acquired = mh_try_acquire_lock(lock_path, holder_text) catch {
+            std.sys.IoError { kind, path } => return .Err("lock $path: ${kind.message()}"),
+        }
+        match move acquired {
+            .Some(lock) => return .Ok(move lock),
+            .None => {}
+        }
+        if !told {
+            let h = mh_lock_holder(lock_path)
+            std.sys.Stdio.eprintln("waiting: $lock_name is used by $h")
+            told = true
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// Build specification for a Windows cross-compiled Blood program (`PROGRAMS`).
+pub struct WinProgram {
+    pub entry: str,
+    pub parts: Vec<str>,
+    pub pkg: str,
+    pub place: str,
+}
+
+/// Resolves a Windows build target (`blood-drive`, `blood-drive-vision`, `blood-drive-win-harness`).
+pub fn win_program_spec(prog_name: str) -> Result<WinProgram, str> {
+    match prog_name {
+        "blood-drive" => .Ok(WinProgram {
+            entry: "drive.main",
+            parts: ["LICENSE", "driver", "contract"],
+            pkg: "driver",
+            place: "drive",
+        }),
+        "blood-drive-vision" => .Ok(WinProgram {
+            entry: "vision.main",
+            parts: ["LICENSE", "vision"],
+            pkg: "vision",
+            place: "drive-vision",
+        }),
+        "blood-drive-win-harness" => .Ok(WinProgram {
+            entry: "win_harness.main",
+            parts: ["LICENSE", "tests/windows/harness"],
+            pkg: "tests/windows/harness",
+            place: "drive-win-harness",
+        }),
+        _ => .Err("unknown Windows build target: $prog_name"),
+    }
+}
+
+priv fn win_build(ctx: WinCtx, prog_name: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let spec = win_program_spec(prog_name)?
+    let entry = spec.entry
+    let parts = spec.parts
+    let pkg = spec.pkg
+    let place = spec.place
+    let folder = std.path.join(ctx.here, "image")
+    let digest = mh_sha256_dir_files(folder)?
+    let img = "$WIN_BUILDER:${digest[0..12]}"
+    let insp_args: Vec<str> = ["container", "inspect", "-f", "{{.Config.Image}} {{.State.Running}}", WIN_BUILDER]
+    let insp_out = win_docker_capture(ctx, insp_args)?
+    let now_words = if insp_out.status is .Code { code: 0 } { mh_split_ws(insp_out.stdout) } else { [] }
+    if now_words.is_empty() || now_words[0] != img {
+        let b_args: Vec<str> = ["build", "-q", "-t", img.clone(), folder]
+        let b_code = mh_run_stream("docker", b_args, "", .Some(ctx.docker_env.clone()), .Null, .Null, .Inherit)?
+        if b_code != 0 {
+            return .Err("the image for the build failed")
+        }
+        let rm_args: Vec<str> = ["rm", "-f", WIN_BUILDER]
+        let _ = win_docker_capture(ctx, rm_args)
+        let run_args: Vec<str> = [
+            "run", "-d", "--init", "--name", WIN_BUILDER,
+            "--cpus", "4", "--cpu-shares", "256", "--memory", "6g", img,
+        ]
+        win_docker_need(ctx, run_args)?
+    } else if now_words.len() < 2 || now_words[1] != "true" {
+        let st_args: Vec<str> = ["start", WIN_BUILDER]
+        win_docker_need(ctx, st_args)?
+    }
+    let entries: Vec<(str, str)> = []
+    for p in parts {
+        entries.push((p.clone(), std.path.join(ctx.root, p)))
+    }
+    let tar_bytes = mh_tar_pack(entries)?
+    let make_cmd = "mkdir -p $place && cd $place && find . -type f -not -path './$pkg/.blood/*' -delete && tar -xf - --no-same-owner && cd $pkg && { blood pkg fetch >/dev/null 2>&1 || true; } && BLOOD_CPU=generic blood build $entry --target windows-x64 -o /home/drive/$place/$prog_name.exe"
+    let exec_args: Vec<str> = ["exec", "-i", WIN_BUILDER, "sh", "-c", make_cmd]
+    let code = mh_run_with_stdin("docker", exec_args, "", .Some(ctx.docker_env.clone()), tar_bytes.view_of())?
+    if code != 0 {
+        return .Err("the build failed")
+    }
+    let out = std.path.join(ctx.root, "dist/windows")
+    std.sys.Fs.make_dir_all(out) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let cp_args: Vec<str> = ["cp", "$WIN_BUILDER:/home/drive/$place/$prog_name.exe", std.path.join(out, "$prog_name.exe")]
+    win_docker_need(ctx, cp_args)?
+    let stop_args: Vec<str> = ["stop", "-t", "1", WIN_BUILDER]
+    win_docker_need(ctx, stop_args)?
+    .Ok(())
+}
+
+priv fn win_harness_needs_build(root: str) -> bool needs { std.sys.Fs } {
+    let exe = std.path.join(root, "dist/windows/blood-drive-win-harness.exe")
+    let exe_st = match try std.sys.Fs.stat(exe) {
+        .Ok(st) if st.kind == .File => st
+        _ => return true
+    }
+    let harness_dir = std.path.join(root, "tests/windows/harness")
+    let entries = std.sys.Fs.list(harness_dir) ?? []
+    for e in entries {
+        if e.kind == .File && (e.name.ends_with(".blood") || e.name == "package.lock") {
+            let p = std.path.join(harness_dir, e.name)
+            if (try std.sys.Fs.stat(p)) is .Ok(st) {
+                if st.modified.ns > exe_st.modified.ns {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn win_ensure_harness(ctx: WinCtx, cli_args: [str]) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !win_harness_needs_build(ctx.root) {
+        return .Ok(())
+    }
+    let lock = win_hold(ctx, WIN_BUILDER, cli_args)?
+    let res = win_build(ctx, "blood-drive-win-harness")
+    lock.release()
+    res
+}
+
+priv fn win_try_addon(ctx: WinCtx, archive: str, card: std.json.Value) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
+    let empty = "if (Test-Path $WIN_TRIAL) { Remove-Item -Recurse -Force $WIN_TRIAL }"
+    let prep = "$empty; New-Item -ItemType Directory -Force $WIN_TRIAL\\it | Out-Null"
+    let trial_slash = WIN_TRIAL.replace("\\", "/")
+    let ready = match win_ssh_run(ctx, prep) {
+        .Ok(c) => c == 0,
+        .Err(_) => false,
+    }
+    if ready {
+        ready = match win_scp(ctx, archive, "Docker@127.0.0.1:$trial_slash/it.zip") {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+    let steps = """
+$$ErrorActionPreference = 'Stop'; tar -xf C:\\tmp\\winvision\\it.zip -C C:\\tmp\\winvision\\it; if ($$LASTEXITCODE) { exit 1 }
+$$it = Start-Process C:\\tmp\\winvision\\it\\blood-drive-vision.exe warm -PassThru -NoNewWindow -RedirectStandardOutput C:\\tmp\\winvision\\said.txt
+$$null = $$it.Handle; $$it.PriorityClass = 'Idle'
+if (-not $$it.WaitForExit(300000)) { $$it.Kill(); 'no answer in 300 seconds'; exit 1 }
+Get-Content -Encoding UTF8 C:\\tmp\\winvision\\said.txt; exit $$it.ExitCode
+"""
+    let done_opt: Option<std.sys.Output> = if ready {
+        match win_ssh_capture(ctx, steps) {
+            .Ok(o) => .Some(o),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let _ = win_ssh_run(ctx, empty)
+    let said = match done_opt {
+        .Some(o) => o.stdout.trim(),
+        .None => "it did not come into the machine",
+    }
+    let stderr_txt = match done_opt {
+        .Some(o) => o.stderr.trim(),
+        .None => "",
+    }
+    let exit_ok = match done_opt {
+        .Some(o) => o.status is .Code { code: 0 },
+        .None => false,
+    }
+    let parsed = std.json.Value.parse(said) catch {
+        std.json.Bad { .. } => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items },
+    }
+    let is_ready = match parsed.get_view("ready") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let ver = match parsed.get_view("version") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let card_ver = match card.get_view("version") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let model_ver = match parsed.get_view("model_version") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if !exit_ok || !is_ready || ver != card_ver || model_ver.is_empty() {
+        return .Err("The add-on does not work on Windows: $said $stderr_txt")
+    }
+    let warm_ms = match parsed.get_view("warm_ms") {
+        .Some(v) => cs_py_json_dumps_utf8(v.to_owned()),
+        .None => "?",
+    }
+    println_out("it read its sample picture on Windows, warm in $warm_ms ms")
+    .Ok(())
+}
+
+priv fn win_vision(ctx: WinCtx, words: Vec<str>, cli_args: [str]) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let prove = true
+    let pos_words: Vec<str> = []
+    for w in words {
+        if w == "--not-run" {
+            prove = false
+        } else {
+            pos_words.push(w.clone())
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let kept = std.path.join(home, ".cache/blood-drive-vision")
+    let icons_dir = if pos_words.len() > 0 { pos_words[0].clone() } else { std.path.join(kept, "model-0.1.0") }
+    let text_dir = if pos_words.len() > 1 { pos_words[1].clone() } else { std.path.join(kept, "text-0.1.0") }
+    let gone: Vec<str> = []
+    for d in [icons_dir.clone(), text_dir.clone()] {
+        let mj = std.path.join(d, "model.json")
+        let ok = match try std.sys.Fs.stat(mj) {
+            .Ok(st) => st.kind == .File,
+            .Err(_) => false,
+        }
+        if !ok { gone.push(d.clone()) }
+    }
+    if !gone.is_empty() {
+        return .Err("no model in ${std.text.join(gone, " and ")}: docs/vision.md says how to make it")
+    }
+    let lock = win_hold(ctx, WIN_BUILDER, cli_args)?
+    let build_res = win_build(ctx, "blood-drive-vision")
+    if build_res is .Err(msg) {
+        lock.release()
+        return .Err(msg)
+    }
+    let made = std.path.join(ctx.root, "dist/windows/vision")
+    std.sys.Fs.remove_tree(made) ?? ()
+    let bundle_args: Vec<str> = [
+        "--not-run",
+        std.path.join(ctx.root, "dist/windows/blood-drive-vision.exe"),
+        made.clone(),
+        icons_dir,
+        text_dir,
+    ]
+    let bcode = run_vision_bundle(bundle_args.view_of())
+    if bcode != 0 {
+        lock.release()
+        return .Err("vision bundle failed")
+    }
+    if prove {
+        if win_start(ctx) is .Err(msg) {
+            lock.release()
+            return .Err(msg)
+        }
+        let entries = std.sys.Fs.list(made) ?? []
+        let card_path = ""
+        for e in entries {
+            if e.name.ends_with(".json") {
+                card_path = std.path.join(made, e.name)
+                break
+            }
+        }
+        let card_txt = std.sys.Fs.read_text(card_path) catch {
+            std.sys.IoError { kind, .. } => { lock.release(); return .Err("read card: ${kind.message()}") }
+            std.Malformed { .. } => { lock.release(); return .Err("invalid UTF-8 in card") }
+        }
+        let card = std.json.Value.parse(card_txt) catch {
+            std.json.Bad { .. } => { lock.release(); return .Err("invalid JSON in card") }
+        }
+        let arc_name = match card.get_view("archive") {
+            .Some(av) => match av.get_view("name") { .Some(nv) => nv.as_str() ?? "", .None => "" }
+            .None => "",
+        }
+        if win_try_addon(ctx, std.path.join(made, arc_name), card) is .Err(msg) {
+            lock.release()
+            return .Err(msg)
+        }
+    }
+    let dst = std.path.join(ctx.root, "dist/vision")
+    std.sys.Fs.make_dir_all(dst) ?? ()
+    for e in (std.sys.Fs.list(made) ?? []) {
+        let _ = std.sys.Fs.copy_file(std.path.join(made, e.name), std.path.join(dst, e.name)) catch {
+            std.sys.IoError { kind, path } => {
+                lock.release()
+                return .Err("copy $path failed: ${kind.message()}")
+            }
+        }
+    }
+    lock.release()
+    .Ok(())
+}
+
+priv fn win_collect_zip_files(
+    dir: str,
+    prefix: str,
+    mut out: Vec<(str, str)>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return .Ok(())
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => return .Err("list $path: ${kind.message()}"),
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name != ".blood" && e.name != "__pycache__" && e.name != ".DS_Store" {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let full = std.path.join(dir, name)
+        let arc = "$prefix/$name"
+        let st = std.sys.Fs.stat(full) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        if st.kind == .Dir {
+            win_collect_zip_files(full, arc, mut out)?
+        } else if st.kind == .File {
+            out.push((full, arc))
+        }
+    }
+    .Ok(())
+}
+
+priv fn win_send(
+    ctx: WinCtx,
+    script: Option<str>,
+    eye: bool,
+    site: Option<str>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let packed = std.path.join(ctx.root, "dist/windows/drive.zip")
+    std.sys.Fs.make_dir_all(std.path.join(ctx.root, "dist/windows")) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}"),
+    }
+    let files: Vec<(str, str)> = []
+    let exe = std.path.join(ctx.root, "dist/windows/blood-drive.exe")
+    if (std.sys.Fs.exists(exe) ?? false) {
+        files.push((exe, "blood-drive.exe"))
+    }
+    let harness_exe = std.path.join(ctx.root, "dist/windows/blood-drive-win-harness.exe")
+    if (std.sys.Fs.exists(harness_exe) ?? false) {
+        files.push((harness_exe, "blood-drive-win-harness.exe"))
+    }
+    if script is .Some(sp) {
+        if (std.sys.Fs.exists(sp) ?? false) {
+            files.push((sp.clone(), mh_path_name(sp)))
+        }
+    }
+    if site is .Some(sd) {
+        for e in (std.sys.Fs.list(sd) ?? []) {
+            if e.kind == .File {
+                files.push((std.path.join(sd, e.name), "site/${e.name}"))
+            }
+        }
+    }
+    if eye {
+        let vis_dir = std.path.join(ctx.root, "dist/vision")
+        for e in (std.sys.Fs.list(vis_dir) ?? []) {
+            if e.name.contains("-windows-x86_64.") {
+                files.push((std.path.join(vis_dir, e.name), "eye/${e.name}"))
+            }
+        }
+    }
+    let folders: Vec<(str, str)> = [
+        (std.path.join(ctx.here, "guest"), "guest"),
+        (std.path.join(ctx.here, "apps"), "sources"),
+        (std.path.join(ctx.here, "cases"), "tests/windows/cases"),
+        (std.path.join(ctx.root, "contract"), "contract"),
+        (std.path.join(ctx.root, "tests/vm"), "tests/vm"),
+        (std.path.join(ctx.root, "tests/apps/web"), "tests/apps/web"),
+        (std.path.join(ctx.root, "tests/apps/electron"), "tests/apps/electron"),
+    ]
+    for pair in folders {
+        win_collect_zip_files(pair.0, pair.1, mut files)?
+    }
+    let arc = zip.Archive.new()
+    for pair in files {
+        let (host_p, arc_p) = pair
+        let bytes = std.sys.Fs.read(host_p) catch {
+            std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}"),
+        }
+        arc.put(arc_p, bytes.view_of(), .Deflated) catch {
+            _ => return .Err("zip add failed for $host_p"),
+        }
+    }
+    let zip_bytes = arc.to_bytes()
+    std.sys.Fs.write(packed, zip_bytes) catch {
+        std.sys.IoError { kind, path } => return .Err("write $path: ${kind.message()}"),
+    }
+    win_scp(ctx, packed, "Docker@127.0.0.1:C:/drive.zip")?
+    let empty = r#"Get-Process blood-drive, blood-drive-vision, blood-drive-win-harness, donor, donor-old, cover, cua-driver, electron, msedge -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 200; if (Test-Path C:\drive) { Get-ChildItem C:\drive -Exclude apps | Remove-Item -Recurse -Force }; New-Item -ItemType Directory -Force C:\drive | Out-Null; tar -xf C:\drive.zip -C C:\drive; exit $LASTEXITCODE"#
+    if win_ssh_run(ctx, empty)? != 0 {
+        return .Err("could not copy the files into the machine")
+    }
+    let sources = std.path.join(ctx.here, "apps")
+    if (std.sys.Fs.exists(sources) ?? false) {
+        let digest = mh_sha256_dir_files(sources)?
+        let mark = digest[0..16].clone()
+        let make = "if ((Get-Content C:\\drive\\apps\\mark.txt -ErrorAction SilentlyContinue) -ne '$mark') { powershell -NoProfile -ExecutionPolicy Bypass -File C:\\drive\\sources\\build.ps1 C:\\drive\\apps; if ($$LASTEXITCODE) { exit 1 }; Set-Content C:\\drive\\apps\\mark.txt '$mark' }"
+        if win_ssh_run(ctx, make)? != 0 {
+            return .Err("the test apps do not compile")
+        }
+    }
+    .Ok(())
+}
+
+pub fn win_desk_cmd(script: str, words: [str], seconds: u64) -> str {
+    let joined = std.text.join(words.to_vec(), " ")
+    "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\drive\\guest\\desk.ps1 C:\\drive\\$script $seconds '=$joined'"
+}
+
+priv fn win_desk(ctx: WinCtx, script: str, words: [str], seconds: u64) -> Result<u8, str> needs { std.sys.Process } {
+    win_ssh_run(ctx, win_desk_cmd(script, words, seconds))
+}
+
+priv fn win_check_unlock(ctx: WinCtx) needs { std.sys.Clock, std.sys.Process } {
+    let chk = "if (Test-Path C:\\drive\\out\\unlock) { Remove-Item C:\\drive\\out\\unlock; exit 0 } else { exit 1 }"
+    let res = match win_ssh_capture(ctx, chk) {
+        .Ok(o) => o,
+        .Err(_) => return,
+    }
+    if !(res.status is .Code { code: 0 }) {
+        return
+    }
+    let steps: Vec<(str, i64)> = [
+        ("esc", 2000),
+        ("a", 100),
+        ("d", 100),
+        ("m", 100),
+        ("i", 100),
+        ("n", 100),
+        ("ret", 0),
+    ]
+    for step in steps {
+        let exec_args: Vec<str> = ["exec", WIN_NAME, "sh", "-c", "echo sendkey ${step.0} | nc -U -q1 /run/shm/monitor.sock"]
+        let _ = win_docker_capture(ctx, exec_args)
+        if step.1 > 0 {
+            std.sys.Clock.sleep(std.time.millis(step.1))
+        }
+    }
+}
+
+priv fn win_desk_with_unlock(
+    ctx: WinCtx,
+    script: str,
+    words: [str],
+    seconds: u64,
+) -> Result<u8, str> needs { std.sys.Clock, std.sys.Process } {
+    let cmd = std.sys.command("ssh")
+    let args = win_ssh_args(ctx.key, ctx.host)
+    args.push(win_desk_cmd(script, words, seconds))
+    cmd.args = args.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("failed starting ssh ($path): ${kind.message()}"),
+    }
+    loop {
+        let maybe_exit = child.wait_within(2_000_000_000u64) catch {
+            std.sys.IoError { kind, .. } => {
+                child.abort()
+                return .Err("failed waiting on desk: ${kind.message()}")
+            }
+        }
+        if maybe_exit is .Some(exit) {
+            let _ = child.wait() catch { std.sys.IoError { .. } => exit }
+            return .Ok(mh_exit_code(exit))
+        }
+        win_check_unlock(ctx)
+    }
+}
+
+// ============================================================================
+// Windows recording verifier (replaces tests/windows/look.py)
+// ============================================================================
+
+priv struct WinLookFacts {
+    seconds: f64,
+    width: u64,
+    height: u64,
+    codec: str,
+    packets: u64,
+    sound: u64,
+}
+
+priv struct WinPicture {
+    raw: Vec<u8>,
+    width: u64,
+    height: u64,
+}
+
+priv fn WinPicture.at(p: WinPicture, x: u64, y: u64) -> (u8, u8, u8) {
+    let idx = (y * p.width + x) * 3
+    if idx + 2 >= p.raw.len() {
+        return (0u8, 0u8, 0u8)
+    }
+    (p.raw[idx], p.raw[idx + 1], p.raw[idx + 2])
+}
+
+/// Checks whether two RGB pixels are within 13 units per channel.
+pub fn win_look_near(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    let dr = if a.0 >= b.0 { a.0 - b.0 } else { b.0 - a.0 }
+    let dg = if a.1 >= b.1 { a.1 - b.1 } else { b.1 - a.1 }
+    let db = if a.2 >= b.2 { a.2 - b.2 } else { b.2 - a.2 }
+    dr < 14 && dg < 14 && db < 14
+}
+
+/// Keeps only ASCII alphanumeric characters, lowercased.
+pub fn win_look_letters(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether OCR text reveals any piece of `WIN_LOOK_SECRET`.
+pub fn win_look_tells(text: str) -> bool {
+    let l = win_look_letters(text)
+    l.contains("hammer") || l.contains("emon") || l.contains("2486")
+}
+
+priv fn win_look_run_bytes(program: str, args: Vec<str>) -> Result<Vec<u8>, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let out = std.sys.run_bytes(cmd, 512 * 1024 * 1024) catch {
+        std.sys.IoError { kind, path } => return .Err("$program ($path): ${kind.message()}"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        let err = std.text.from_utf8_lossy(out.stderr.view_of())
+        return .Err("$program failed: ${err.trim()}")
+    }
+    .Ok(out.stdout)
+}
+
+priv fn win_look_facts(video: str) -> Result<WinLookFacts, str> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-v", "error", "-count_packets", "-show_format", "-show_streams", "-of", "json", video.clone(),
+    ]
+    let raw = win_look_run_bytes("ffprobe", args)?
+    let txt = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => return .Err("ffprobe returned non-UTF-8"),
+    }
+    let said = std.json.Value.parse(txt) catch {
+        std.json.Bad { .. } => return .Err("ffprobe returned invalid JSON"),
+    }
+    let streams = match said.get_view("streams") {
+        .Some(sv) => cs_list_items(sv.to_owned()),
+        .None => return .Err("ffprobe output lacks streams"),
+    }
+    let video_stream: Option<std.json.Value> = .None
+    for s in streams {
+        let ct = match s.get_view("codec_type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if ct == "video" {
+            video_stream = .Some(s.clone())
+            break
+        }
+    }
+    let .Some(one) = video_stream else {
+        return .Err("no video stream found")
+    }
+    let dur_str = match said.get_view("format") {
+        .Some(fv) => match fv.get_view("duration") { .Some(dv) => dv.as_str() ?? "0", .None => "0" }
+        .None => "0",
+    }
+    let seconds = std.num.parse_f64(dur_str) catch { std.Malformed => 0.0 }
+    let width = match one.get_view("width") {
+        .Some(v) => if v is .Number { value } { std.num.parse_u64(value.text) ?? 0 } else { 0 }
+        .None => 0,
+    }
+    let height = match one.get_view("height") {
+        .Some(v) => if v is .Number { value } { std.num.parse_u64(value.text) ?? 0 } else { 0 }
+        .None => 0,
+    }
+    let codec = match one.get_view("codec_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let pkt_str = match one.get_view("nb_read_packets") { .Some(v) => v.as_str() ?? "0", .None => "0" }
+    let packets = std.num.parse_u64(pkt_str) catch { std.Malformed => 0, std.Overflow => 0 }
+    let sound = if streams.len() > 0 { streams.len() - 1 } else { 0 }
+    .Ok(WinLookFacts { seconds: seconds, width: width, height: height, codec: codec, packets: packets, sound: sound })
+}
+
+priv fn win_look_frames(video: str, each: u64) -> Result<Vec<(f64, WinPicture)>, str> needs { std.sys.Process } {
+    let one = win_look_facts(video)?
+    let size = one.width * one.height * 3
+    if size == 0 {
+        return .Err("zero-sized video frames")
+    }
+    let args: Vec<str> = [
+        "-v", "error", "-i", video.clone(), "-vf", "fps=$each:start_time=0",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+    ]
+    let raw = win_look_run_bytes("ffmpeg", args)?
+    let count = raw.len() / size
+    let out: Vec<(f64, WinPicture)> = []
+    for i in 0..count {
+        let start = i * size
+        let slice = raw.slice(start, start + size)
+        out.push((i.to_f64() / each.to_f64(), WinPicture { raw: slice, width: one.width, height: one.height }))
+    }
+    .Ok(out)
+}
+
+priv fn win_look_text_in(
+    picture: str,
+    more: Vec<str>,
+    first: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let tmp = std.r#test.TempDir.with_prefix("win-look-") catch {
+        std.sys.IoError { kind, .. } => return .Err("tempdir: ${kind.message()}"),
+    }
+    defer { tmp.close_quiet() }
+    let large = std.path.join(tmp.path(), "frame.png")
+    let ff_args: Vec<str> = ["-v", "error", "-y"]
+    for m in more { ff_args.push(m.clone()) }
+    ff_args.push("-i")
+    ff_args.push(picture.clone())
+    ff_args.push("-frames:v")
+    ff_args.push("1")
+    ff_args.push("-vf")
+    ff_args.push("$first,scale=iw*3:ih*3:flags=lanczos,format=gray")
+    ff_args.push(large.clone())
+    let _ = win_look_run_bytes("ffmpeg", ff_args)?
+    let t_args: Vec<str> = [large, "-", "--psm", "11"]
+    let raw = win_look_run_bytes("tesseract", t_args)?
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => return .Err("tesseract returned non-UTF-8"),
+    }
+    .Ok(text)
+}
+
+priv fn win_look_f64(v: std.json.Value, key: str) -> f64 {
+    match v.get_view(key) {
+        .Some(fv) => if fv is .Number { value } {
+            std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }
+        } else { 0.0 }
+        .None => 0.0,
+    }
+}
+
+priv fn win_look_u64(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(fv) => if fv is .Number { value } {
+            std.num.parse_u64(value.text) catch { std.Malformed => 0, std.Overflow => 0 }
+        } else { 0 }
+        .None => 0,
+    }
+}
+
+priv fn win_look_moving(tape: str, look: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let sess_txt = std.sys.Fs.read_text(std.path.join(tape, "session.json")) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in session.json"),
+    }
+    let sess = std.json.Value.parse(sess_txt) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON in session.json"),
+    }
+    let said = match sess.get_view("video") {
+        .Some(v) => v.to_owned(),
+        .None => return .Err("session.json lacks video"),
+    }
+    let mp4 = std.path.join(tape, "recording.mp4")
+    let one = win_look_facts(mp4)?
+    let all = win_look_frames(mp4, 5)?
+    if all.is_empty() {
+        return .Err("no frames decoded from $mp4")
+    }
+    let first = all[0].1.clone()
+    let last = all[all.len() - 1].1.clone()
+    let left: Vec<f64> = []
+    let right: Vec<f64> = []
+    for pair in all {
+        if !win_look_near(pair.1.at(80, 400), last.at(80, 400)) {
+            left.push(pair.0)
+        }
+        if !win_look_near(pair.1.at(1200, 300), first.at(1200, 300)) {
+            right.push(pair.0)
+        }
+    }
+    let began = win_look_f64(look, "began")
+    let moved = win_look_f64(look, "moved")
+    let max_left = if left.is_empty() { -1.0 } else { left[left.len() - 1] }
+    let min_right = if right.is_empty() { -1.0 } else { right[0] }
+    let dur_ms = win_look_f64(said, "duration_ms")
+    let fin = match said.get_view("finalized") { .Some(v) => cs_py_json_dumps_utf8(v.to_owned()), .None => "null" }
+    println_out("      ${one.seconds} s of ${one.codec} with ${one.packets} pictures, session.json says $dur_ms ms, finalized $fin, moved between $began and $moved s, seen between $max_left and $min_right s")
+    let said_w = win_look_u64(said, "width")
+    let said_h = win_look_u64(said, "height")
+    if one.width != 1280 || one.height != 800 || said_w != 1280 || said_h != 800 || one.sound != 0 {
+        return .Err("unexpected dimensions or audio stream: ${one.width}x${one.height} vs ${said_w}x${said_h}, sound=${one.sound}")
+    }
+    if std.f64.abs(one.seconds - dur_ms / 1000.0) >= 1.2 {
+        return .Err("the length in session.json is wrong")
+    }
+    if left.is_empty() || right.is_empty() || !(max_left < min_right && max_left >= began - 0.3 && min_right <= moved + 0.3 && one.seconds > moved + 0.6) {
+        return .Err("window move timing mismatch: max_left=$max_left min_right=$min_right moved=$moved")
+    }
+    if one.packets.to_f64() / one.seconds <= 10.0 {
+        return .Err("too few pictures")
+    }
+    .Ok(())
+}
+
+priv fn win_look_length(tape: str, look: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let mp4 = std.path.join(tape, "recording.mp4")
+    let one = win_look_facts(mp4)?
+    let st = std.sys.Fs.stat(mp4) catch {
+        std.sys.IoError { kind, path } => return .Err("stat $path: ${kind.message()}"),
+    }
+    let kb = st.len / 1000
+    let fps = if one.seconds > 0.0 { one.packets.to_f64() / one.seconds } else { 0.0 }
+    println_out("      ${one.seconds} s in $kb KB, $fps pictures a second")
+    let least = win_look_f64(look, "least")
+    let most = win_look_f64(look, "most")
+    if !(least < one.seconds && one.seconds < most) {
+        return .Err("length ${one.seconds}s not in ($least, $most)")
+    }
+    .Ok(())
+}
+
+priv fn win_look_secret_on_screen(tape: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let parent = std.path.parent(tape) catch { NotFound => "." }
+    let screen = std.path.join(parent, "${mh_path_name(tape)}-screen.png")
+    let empty: Vec<str> = []
+    let read = win_look_text_in(screen, empty, "null")?
+    if !win_look_tells(read) {
+        return .Err("nobody can read the secret on the screen: ${mh_truncate_str(read, 600)}")
+    }
+    .Ok(())
+}
+
+priv fn win_look_collect_all_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let p = std.path.join(dir, name)
+        let st = std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => continue }
+        if st.kind == .Dir {
+            win_look_collect_all_files(p, mut out)
+        } else if st.kind == .File {
+            out.push(p)
+        }
+    }
+}
+
+priv fn win_bytes_contains_ci(haystack: [u8], needle_lower: [u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false
+    }
+    let limit = haystack.len() - needle_lower.len()
+    for i in 0..=limit {
+        let ok = for j in 0..needle_lower.len() {
+            let b = haystack[i + j]
+            let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if lb != needle_lower[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn win_look_no_secret(tape: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let all_files: Vec<str> = []
+    win_look_collect_all_files(tape, mut all_files)
+    let p1 = WIN_LOOK_SECRET[0..9].clone()
+    let p2 = WIN_LOOK_SECRET[7..WIN_LOOK_SECRET.len()].clone()
+    let parts: Vec<str> = [
+        std.text.ascii_lower_str(WIN_LOOK_SECRET),
+        std.text.ascii_lower_str(p1),
+        std.text.ascii_lower_str(p2),
+    ]
+    let bad_files: Vec<str> = []
+    let pngs: Vec<str> = []
+    for p in all_files {
+        let bytes = std.sys.Fs.read(p) ?? []
+        let leaked = for part in parts {
+            if win_bytes_contains_ci(bytes.view_of(), std.bytes.of_str(part).view_of()) {
+                break true
+            }
+        } else {
+            false
+        }
+        if leaked {
+            bad_files.push(mh_path_name(p))
+        }
+        if p.ends_with(".png") {
+            pngs.push(p.clone())
+        }
+    }
+    let light = "format=gray,lut=y='if(lt(val,3),235,val)'"
+    let all_ocr: Vec<str> = []
+    for p in pngs {
+        let empty1: Vec<str> = []
+        let empty2: Vec<str> = []
+        let t1 = win_look_text_in(p, empty1, "null")?
+        let t2 = win_look_text_in(p, empty2, light)?
+        let combined = "$t1$t2"
+        if win_look_tells(combined) {
+            bad_files.push(p.clone())
+        }
+        all_ocr.push(combined)
+    }
+    if !bad_files.is_empty() {
+        return .Err("secret leaked in: ${std.text.join(bad_files, ", ")}")
+    }
+    if !win_look_letters(std.text.join(all_ocr, " ")).contains("cannotchange") {
+        let sample = if all_ocr.is_empty() { "" } else { all_ocr[0].clone() }
+        return .Err("the pictures show nothing: $sample")
+    }
+    .Ok(())
+}
+
+priv fn win_look_video_without_secret(tape: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let video = std.path.join(tape, "recording.mp4")
+    let seconds = win_look_facts(video)?.seconds
+    if seconds <= 1.0 {
+        return .Err("video too short: $seconds")
+    }
+    let at = 0.0
+    while at < seconds - 0.1 {
+        let more: Vec<str> = ["-ss", "$at"]
+        let read = win_look_letters(win_look_text_in(video, more, "null")?)
+        if !read.contains("cannot") || win_look_tells(read) {
+            return .Err("at $at the video shows $read")
+        }
+        at += 0.5
+    }
+    .Ok(())
+}
+
+priv fn win_look_changed_count(p: WinPicture, q: WinPicture, x: u64, y: u64, r: u64) -> u64 {
+    let count: u64 = 0
+    let x0 = if x >= r { x - r } else { 0 }
+    let y0 = if y >= r { y - r } else { 0 }
+    for a in x0..(x + r) {
+        for b in y0..(y + r) {
+            if !win_look_near(p.at(a, b), q.at(a, b)) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn win_look_point(v: std.json.Value, key: str) -> (u64, u64) {
+    let items = match v.get_view(key) {
+        .Some(lv) => cs_list_items(lv.to_owned()),
+        .None => return (0, 0),
+    }
+    if items.len() < 2 { return (0, 0) }
+    let x = if items[0] is .Number { value } { std.num.parse_u64(value.text) ?? 0 } else { 0 }
+    let y = if items[1] is .Number { value } { std.num.parse_u64(value.text) ?? 0 } else { 0 }
+    (x, y)
+}
+
+priv fn win_look_pointer(tape: str, look: std.json.Value) -> Result<(), str> needs { std.sys.Process, std.sys.Stdio } {
+    let all = win_look_frames(std.path.join(tape, "recording.mp4"), 5)?
+    if all.is_empty() {
+        return .Err("no frames decoded")
+    }
+    let first = all[0].1.clone()
+    let last = all[all.len() - 1].1.clone()
+    let parent = std.path.parent(tape) catch { NotFound => "." }
+    let screen_path = std.path.join(parent, "${mh_path_name(tape)}-screen.png")
+    let ff_args: Vec<str> = ["-v", "error", "-i", screen_path, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    let raw = win_look_run_bytes("ffmpeg", ff_args)?
+    let screen = WinPicture { raw: raw, width: last.width, height: last.height }
+    let (px, py) = win_look_point(look, "person")
+    let (ax, ay) = win_look_point(look, "agent")
+    let seen0 = win_look_changed_count(last, screen, px + 6, py + 8, 14)
+    let seen1 = win_look_changed_count(last, first, ax, ay, 24)
+    let diff_agent = win_look_changed_count(last, screen, ax, ay, 24)
+    println_out("      pixels of the pointer: $seen0, of the cursor of the agent: $seen1, and that one differs from the screen in $diff_agent")
+    if !(seen0 > 40 && seen1 > 100) {
+        return .Err("pointer/agent pixels too few: ($seen0, $seen1)")
+    }
+    .Ok(())
+}
+
+/// Verifies all `*/looks.json` recording checks under `folder` (replaces `tests/windows/look.py`).
+pub fn win_look_main(folder: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let good = true
+    let entries = std.sys.Fs.list(folder) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == .Dir { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for dir_name in names {
+        let part = std.path.join(std.path.join(folder, dir_name), "looks.json")
+        if !(std.sys.Fs.exists(part) ?? false) { continue }
+        let raw = std.sys.Fs.read_text(part) catch {
+            std.sys.IoError { kind, .. } => {
+                good = false
+                println_out("FAIL  read $part: ${kind.message()}")
+                continue
+            }
+            std.Malformed { .. } => {
+                good = false
+                println_out("FAIL  invalid UTF-8 in $part")
+                continue
+            }
+        }
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => {
+                good = false
+                println_out("FAIL  invalid JSON in $part")
+                continue
+            }
+        }
+        for look in cs_list_items(parsed) {
+            let kind = match look.get_view("look") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let tape_rel = match look.get_view("tape") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let tape = std.path.join(folder, tape_rel)
+            let res: Result<(), str> = match kind {
+                "moving" => win_look_moving(tape, look),
+                "length" => win_look_length(tape, look),
+                "secret_on_screen" => win_look_secret_on_screen(tape),
+                "no_secret" => win_look_no_secret(tape),
+                "video_without_secret" => win_look_video_without_secret(tape),
+                "pointer" => win_look_pointer(tape, look),
+                _ => .Err("unknown look: $kind"),
+            }
+            match res {
+                .Ok(_) => println_out("pass  $kind $tape_rel"),
+                .Err(msg) => {
+                    good = false
+                    println_out("FAIL  $kind $tape_rel: ${mh_truncate_str(msg, 900)}")
+                }
+            }
+        }
+    }
+    if good { 0 } else { 1 }
+}
+
+// ============================================================================
+// Entry point for `./drive windows ...`
+// ============================================================================
+
+/// Entry point for `./drive windows ...`.
+pub fn run_windows(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let cli = win_parse_args(args.view_of())
+    if cli.verb == "help" {
+        println_out(WIN_HELP)
+        return 0
+    }
+    let host = std.sys.Env.var("DRIVE_WINDOWS_HOST") ?? ""
+    if win_requires_host(cli.verb) && host.is_empty() {
+        std.sys.Stdio.eprintln("DRIVE_WINDOWS_HOST is empty: name the Linux computer that holds the Windows machine")
+        return 1
+    }
+    let root = mh_repo_root()
+    let shared = match mh_shared_dir(root) {
+        .Ok(s) => s,
+        .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+    }
+    let ctx = win_ctx(root, shared, host)
+
+    match cli.verb {
+        "start" => match win_start(ctx) {
+            .Ok(_) => 0,
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        }
+        "run" => {
+            if cli.rest.is_empty() {
+                println_out(WIN_HELP)
+                return 2
+            }
+            if win_start(ctx) is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            match win_ssh_run(ctx, std.text.join(cli.rest, " ")) {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "desk" => {
+            if cli.rest.is_empty() {
+                println_out(WIN_HELP)
+                return 2
+            }
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let script = std.sys.Fs.resolve(cli.rest[0]) ?? cli.rest[0].clone()
+            if win_send(ctx, .Some(script.clone()), false, .None) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let tail = cli.rest.slice(1, cli.rest.len())
+            let res = win_desk(ctx, mh_path_name(script), tail.view_of(), 600)
+            lock.release()
+            match res {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "cases" => {
+            if win_ensure_harness(ctx, args.view_of()) is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if win_send(ctx, .None, true, .None) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let paths = cs_paths_from_root(root)
+            let (before_commit, before_marks) = match mh_cases_before_run(paths, "windows") {
+                .Ok(p) => p,
+                .Err(msg) => { lock.release(); std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let strays_ok = match win_ssh_run(ctx, WIN_STRAYS) {
+                .Ok(c) => c == 0,
+                .Err(_) => false,
+            }
+            if !strays_ok {
+                lock.release()
+                std.sys.Stdio.eprintln("could not make the task that ends what a case leaves behind")
+                return 1
+            }
+            let dwords: Vec<str> = ["run-cases"]
+            for w in cli.rest { dwords.push(w.clone()) }
+            let code = match win_desk(ctx, "blood-drive-win-harness.exe", dwords.view_of(), 7200) {
+                .Ok(c) => c,
+                .Err(msg) => { lock.release(); std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if code == 0 {
+                let dst_dir = std.path.join(root, "dist/windows")
+                std.sys.Fs.make_dir_all(dst_dir) ?? ()
+                if win_scp(ctx, "Docker@127.0.0.1:C:/drive/out/cases.json", "$dst_dir/") is .Err(msg) {
+                    lock.release()
+                    std.sys.Stdio.eprintln(msg)
+                    return 1
+                }
+                let raw = std.sys.Fs.read_text(std.path.join(dst_dir, "cases.json")) catch {
+                    std.sys.IoError { kind, .. } => { lock.release(); std.sys.Stdio.eprintln("read cases.json: ${kind.message()}"); return 1 }
+                    std.Malformed { .. } => { lock.release(); std.sys.Stdio.eprintln("invalid UTF-8 in cases.json"); return 1 }
+                }
+                let done = std.json.Value.parse(raw) catch {
+                    std.json.Bad { .. } => { lock.release(); std.sys.Stdio.eprintln("invalid JSON in cases.json"); return 1 }
+                }
+                if mh_cases_keep(paths, "windows", done, before_commit, before_marks, mh_today_iso()) is .Err(msg) {
+                    lock.release()
+                    std.sys.Stdio.eprintln(msg)
+                    return 1
+                }
+            }
+            lock.release()
+            code
+        }
+        "prompts" => {
+            if win_ensure_harness(ctx, args.view_of()) is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if win_send(ctx, .None, false, .None) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let tasks_ok = match win_ssh_run(ctx, WIN_TASKS) {
+                .Ok(c) => c == 0,
+                .Err(_) => false,
+            }
+            if !tasks_ok {
+                lock.release()
+                std.sys.Stdio.eprintln("could not make the tasks for the prompts")
+                return 1
+            }
+            let dwords: Vec<str> = ["prompts"]
+            for w in cli.rest { dwords.push(w.clone()) }
+            let res = win_desk_with_unlock(ctx, "blood-drive-win-harness.exe", dwords.view_of(), 900)
+            let _ = win_ssh_run(ctx, r#"'blood-drive-high', 'blood-drive-asks', 'blood-drive-no' | ForEach-Object { Unregister-ScheduledTask -TaskName $_ -Confirm:$false }; Get-Process donor -ErrorAction SilentlyContinue | Stop-Process -Force"#)
+            lock.release()
+            match res {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "addon" | "dense" | "kits" => {
+            if win_ensure_harness(ctx, args.view_of()) is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if win_send(ctx, .None, cli.verb == "addon", .None) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let dwords: Vec<str> = [cli.verb.clone()]
+            for w in cli.rest { dwords.push(w.clone()) }
+            let res = win_desk(ctx, "blood-drive-win-harness.exe", dwords.view_of(), 900)
+            lock.release()
+            match res {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "installer" => {
+            if win_ensure_harness(ctx, args.view_of()) is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let site = std.path.join(root, "dist/windows/site")
+            std.sys.Fs.remove_tree(site) ?? ()
+            let pack_args: Vec<str> = [
+                std.path.join(root, "driver/app/pack_windows.sh"),
+                std.path.join(root, "dist/windows/blood-drive.exe"),
+                site.clone(),
+            ]
+            let pcode = match mh_run_stream("sh", pack_args, "", .None, .Null, .Inherit, .Inherit) {
+                .Ok(c) => c,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if pcode != 0 { return pcode }
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if win_send(ctx, .None, false, .Some(site)) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let dwords: Vec<str> = ["installer"]
+            for w in cli.rest { dwords.push(w.clone()) }
+            let res = win_desk(ctx, "blood-drive-win-harness.exe", dwords.view_of(), 900)
+            lock.release()
+            match res {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "recording" | "cursor" => {
+            if win_ensure_harness(ctx, args.view_of()) is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if win_send(ctx, .None, false, .None) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let dwords: Vec<str> = [cli.verb.clone()]
+            for w in cli.rest { dwords.push(w.clone()) }
+            let code = match win_desk(ctx, "blood-drive-win-harness.exe", dwords.view_of(), 1200) {
+                .Ok(c) => c,
+                .Err(msg) => { lock.release(); std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let back = std.path.join(std.path.join(root, "dist/windows"), cli.verb)
+            std.sys.Fs.remove_tree(back) ?? ()
+            if win_scp(ctx, "Docker@127.0.0.1:C:/drive/out/${cli.verb}", back) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            lock.release()
+            let look_code = if cli.verb == "recording" { win_look_main(back) } else { 0u8 }
+            if look_code != 0 { look_code } else { code }
+        }
+        "build" => {
+            let target = if cli.rest.is_empty() { "blood-drive" } else { cli.rest[0].clone() }
+            let lock = match win_hold(ctx, WIN_BUILDER, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let res = win_build(ctx, target)
+            lock.release()
+            match res {
+                .Ok(_) => 0,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "vision" => match win_vision(ctx, cli.rest, args.view_of()) {
+            .Ok(_) => 0,
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+        }
+        "tools" => {
+            let lock = match win_hold(ctx, WIN_NAME, args.view_of()) {
+                .Ok(l) => move l,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            if win_start(ctx) is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if win_scp(ctx, std.path.join(ctx.here, "setup/tools.ps1"), "Docker@127.0.0.1:C:/OEM/tools.ps1") is .Err(msg) {
+                lock.release()
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            let res = win_ssh_run(ctx, r#"powershell -NoProfile -ExecutionPolicy Bypass -File C:\OEM\tools.ps1; exit $LASTEXITCODE"#)
+            lock.release()
+            match res {
+                .Ok(code) => code,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "list" => {
+            let now = match win_facts(ctx) {
+                .Ok(v) => v,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+            }
+            let status = match now {
+                .Some(f) => match f.get_view("State") {
+                    .Some(sv) => match sv.get_view("Status") { .Some(v) => v.as_str() ?? "unknown", .None => "unknown" }
+                    .None => "unknown",
+                }
+                .None => "not made",
+            }
+            println_out("$WIN_NAME  $status  $WIN_IMAGE")
+            0
+        }
+        "log" => {
+            let log_args: Vec<str> = ["logs", "--tail", "60", WIN_NAME]
+            match mh_run_stream("docker", log_args, "", .Some(ctx.docker_env), .Null, .Inherit, .Inherit) {
+                .Ok(c) => c,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "stop" => {
+            let stop_args: Vec<str> = ["stop", WIN_NAME]
+            match win_docker_need(ctx, stop_args) {
+                .Ok(_) => 0,
+                .Err(msg) => { std.sys.Stdio.eprintln(msg); 1 }
+            }
+        }
+        "remove" => {
+            let f_res = win_facts(ctx)
+            if f_res is .Err(msg) {
+                std.sys.Stdio.eprintln(msg)
+                return 1
+            }
+            if f_res is .Ok(.Some(_)) {
+                let rm_args: Vec<str> = ["rm", "-f", WIN_NAME]
+                if win_docker_need(ctx, rm_args) is .Err(msg) {
+                    std.sys.Stdio.eprintln(msg)
+                    return 1
+                }
+            }
+            let vol_args: Vec<str> = ["volume", "rm", WIN_NAME]
+            let _ = win_docker_capture(ctx, vol_args)
+            0
+        }
+        _ => {
+            println_out(WIN_HELP)
+            2
+        }
+    }
+}

@@ -1,0 +1,657 @@
+namespace drive
+
+const X_ANY_MODIFIER: u32 = 0x8000_0000
+
+/// The window and the place for one action: `at_x` and `at_y` count inside the window, `screen_x` and `screen_y` on the screen.
+struct XAim { path: Vec<u32>, top: u32, screen_x: i64, screen_y: i64 }
+
+/// Clicks at a point of a window that other windows may cover. The person's pointer, the front window and its keyboard focus stay.
+///
+/// The server holds all other programs for the time of one step, so nobody sees the steps in between:
+/// 1. Each window above the target gets a hole of one pixel for input, so the point belongs to the target.
+/// 2. The agent's pointer goes there and presses. A window manager listens for the first click on a window and would bring it to the
+///    front. We put our own listener on the same windows, for our pointer only. The server asks ours first, and "replay" then
+///    skips every other listener on that window, so the app gets the click and the window manager does not.
+/// 3. The holes close.
+/// The release works the same way, and takes the pointer out of the window before the holes close.
+///
+/// `held` are the keys that stay down meanwhile. They go to the window under the agent's pointer, so they need the same way.
+pub fn XWire.click(mut x: XWire, w: XWindow, px: i64, py: i64, button: u8, count: u64, held: Vec<u8>) needs { Wires } fails { WireFault } {
+    if is_land(w.id) { x.click_on_land(w, px, py, button, count, held)?; return }
+    x.measure()?
+    let aim = x.aim_inside(w, px, py)?
+    let rest = x.resting_place()?
+    let seeks = x.seeks_front(w)?
+    // A press can open a new tab, and Chromium gives that the keyboard some milliseconds later. Without the belief it comes to the front for it.
+    let lingers = runs_chromium_on_linux(w.pid.to_i32())
+    x.with_hands({ mut x, h => try {
+        if seeks { x.pretend_focus(h.told, w.id)? }
+        for i in 0..count {
+            // The way stays open until the button is up. Else the app hears that the pointer left, and a link of GTK 3 forgets the press.
+            let holes = XHoles {}
+            x.pass(h, aim, mut holes, true, { mut x => {
+                x.fake(h, 6, 0, aim.screen_x, aim.screen_y)
+                for k in held { x.fake(h, 2, k, 0, 0) }
+                x.press_guarded(h, aim, button)
+            } })?
+            std.sys.Clock.sleep(std.time.millis(30))
+            x.pass(h, aim, mut holes, false, { mut x => { x.fake(h, 5, button, 0, 0); for k in held { x.fake(h, 3, k, 0, 0) }; x.fake(h, 6, 0, rest.0, rest.1); if seeks && !lingers && i + 1 == count { x.tell_focus(h.told, w.id, false) } } })?
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        if lingers {
+            x.linger(w.id)?
+            x.tell_focus(h.told, w.id, false)
+            x.settle()?
+        }
+    } })?
+}
+
+/// Turns the wheel over a point of a window that others may cover. The buttons 4 to 7 are up, down, left and right.
+pub fn XWire.wheel(mut x: XWire, w: XWindow, px: i64, py: i64, button: u8, count: u64) needs { Wires } fails { WireFault } {
+    if is_land(w.id) { x.wheel_on_land(w, px, py, button, count)?; return }
+    x.measure()?
+    let aim = x.aim_inside(w, px, py)?
+    let rest = x.resting_place()?
+    x.with_hands({ mut x, h => try {
+        let left = count
+        while left > 0 {
+            let some = std.num.min(left, X_TURNS_AT_ONCE)
+            x.through(h, aim, { mut x => { for _ in 0..some { x.press_guarded(h, aim, button); x.fake(h, 5, button, 0, 0) }; x.fake(h, 6, 0, rest.0, rest.1) } })?
+            left -= some
+            if left > 0 { std.sys.Clock.sleep(std.time.millis(30)) }
+        }
+    } })?
+}
+
+/// Waits until Chromium worked through a click or a shortcut, and until everything that it starts with that is over. A new tab makes it take
+/// the front, and the guard gives that back. An app with GTK then asks for the place of each pointer in its next picture, and it dies when
+/// ours is gone by then.
+fn XWire.linger(mut x: XWire, window: u32) needs { Wires } fails { WireFault } {
+    let _ = x.answers(window, 1000)?
+    std.sys.Clock.sleep(std.time.millis(LINGER_MS))
+}
+
+/// How long Chromium still believes that it has the keyboard after it worked through a click.
+const LINGER_MS: i64 = 100
+
+/// How many turns of the wheel go out while other programs wait.
+const X_TURNS_AT_ONCE: u64 = 10
+
+/// Whether the app of a window asks for the front when a press or a key finds it without the keyboard. Qt does, and so does Electron.
+/// Only Qt marks each window as one that can live inside another app.
+fn XWire.seeks_front(mut x: XWire, w: XWindow) -> bool needs { Wires } fails { WireFault } {
+    if runs_chromium_on_linux(w.pid.to_i32()) { return true }
+    let mark = x.atom("_XEMBED_INFO")?
+    let n = x.ask_property(w.id, mark)
+    !x_property(x.reply(n)?).is_empty()
+}
+
+/// Tells an app that it has the keyboard, and waits until it took that in. An answer to a ping says that the app read the message, also
+/// on a busy computer. Qt reads all waiting events before it acts on the first one, so it gets a moment more: a click right behind the
+/// message would still find the old state.
+fn XWire.pretend_focus(mut x: XWire, note: u32, window: u32) needs { Wires } fails { WireFault } {
+    x.tell_focus(note, window, true)
+    x.settle()?
+    let _ = x.answers(window, 2000)?
+    std.sys.Clock.sleep(std.time.millis(30))
+}
+
+/// Queues the message "you have the keyboard" or "you lost it" for one app. An app with Qt asks the window manager to come to the
+/// front when a click finds it without the keyboard. An event that is sent with an empty mask reaches only the app that made the
+/// window, so the window manager and the person's app hear nothing. `note` is the property that remembers it for `mend`.
+fn XWire.tell_focus(mut x: XWire, note: u32, window: u32, on: bool) {
+    let root = x.root
+    // 2 adds to the list: several drags can tell several windows.
+    if on { x.put_property(root, note, 2, [window]) }
+    let b = x_word(window)
+    b.push_u32_le(0)
+    b.push_bytes([if on { 9 } else { 10 }, 3, 0, 0])
+    b.push_u32_le(window)
+    for _ in 0..6u64 { b.push_u32_le(0) }
+    let sent = x.put(25, 0, b)
+    if !on {
+        // The key or the click before it can have closed the window, and then nobody needs the message.
+        x.farewells.push(sent)
+        x.drop_property(root, note)
+    }
+}
+
+fn XWire.aim_inside(mut x: XWire, w: XWindow, px: i64, py: i64) -> XAim needs { Wires } fails { WireFault } {
+    if !w.shown { fail WireFault { code: "window_not_shown", message: "A window that is minimized or on another desktop gets no click by position." } }
+    if px < 0 || py < 0 || px >= w.width || py >= w.height { fail WireFault { code: "outside_window", message: "The point $px,$py is outside the window, which is ${w.width} by ${w.height}." } }
+    x.aim(w, px, py)?
+}
+
+priv fn XWire.aim(mut x: XWire, w: XWindow, px: i64, py: i64) -> XAim needs { Wires } fails { WireFault } {
+    let root = x.root
+    let n = x.ask_place(w.id, root, px + w.inset_x, py + w.inset_y)
+    let r = x.reply(n)?
+    let aim = XAim { path: w.path.clone(), top: w.top, screen_x: x_short(r, 12), screen_y: x_short(r, 14) }
+    if !x.shows(aim.screen_x, aim.screen_y) { fail WireFault { code: "outside_screen", message: "The point $px,$py of the window is outside the screen." } }
+    aim
+}
+
+/// Queues the way to the target and the press, with our listener in front of the listeners of the window manager.
+fn XWire.press_guarded(mut x: XWire, h: XHands, aim: XAim, button: u8) {
+    x.fake(h, 6, 0, aim.screen_x, aim.screen_y)
+    for one in aim.path { x.listen_first(h, one, button, true) }
+    x.fake(h, 4, button, 0, 0)
+    // One "replay" for each listener: the press goes on to the next window of the path, and at last to the app.
+    for _ in aim.path {
+        let go = x_word(0)
+        go.push_u16_le(h.pointer)
+        go.push_bytes([2, 0])
+        let _ = x.put(h.xi, 53, go)
+    }
+    for one in aim.path { x.listen_first(h, one, button, false) }
+}
+
+priv fn XWire.listen_first(mut x: XWire, h: XHands, window: u32, button: u8, on: bool) {
+    let b = std.bytes.Bytes.new()
+    if on { b.push_u32_le(0) }
+    b.push_u32_le(window)
+    if on { b.push_u32_le(0) }
+    b.push_u32_le(button.to_u32())
+    b.push_u16_le(h.pointer)
+    b.push_u16_le(1)
+    if on { b.push_u16_le(1); b.push_bytes([0, 0, 1, 0, 0, 0]); b.push_u32_le(1 << 4) } else { b.push_bytes([0, 0, 0, 0]) }
+    b.push_u32_le(X_ANY_MODIFIER)
+    let n = x.put(h.xi, if on { 54 } else { 55 }, b)
+    // Only "listen" answers, and nobody needs the answer: the click shows whether it worked.
+    let _ = n
+}
+
+/// Queues one event of the agent's pointer or keyboard: 2 key down, 3 key up, 4 button down, 5 button up, 6 move.
+fn XWire.fake(mut x: XWire, h: XHands, kind: u8, detail: u8, px: i64, py: i64) {
+    if h.is_on_land() { x.land_fake(h, kind, detail, px, py); return }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([kind, detail, 0, 0])
+    for _ in 0..4u64 { b.push_u32_le(0) }
+    b.push_u16_le(px.to_u16())
+    b.push_u16_le(py.to_u16())
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    let _ = x.put(h.xtest, 2, b)
+}
+
+/// Runs `act` while the target is on top at the point for input, and no other program sees a state in between.
+fn XWire.through(mut x: XWire, h: XHands, aim: XAim, act: |mut XWire| -> ()) needs { Wires } fails { WireFault } {
+    let holes = XHoles {}
+    x.pass(h, aim, mut holes, false, act)?
+}
+
+/// The same in two halves: `stays` keeps the holes open after the first one, and the second one gets them and closes them.
+fn XWire.pass(mut x: XWire, h: XHands, aim: XAim, mut holes: XHoles, stays: bool, act: |mut XWire| -> ()) needs { Wires } fails { WireFault } {
+    let second = !holes.shapes.is_empty()
+    let _ = x.put(36, 0, [])
+    // The server is ours until the end of this function, so each way out has to give it back.
+    let found = try { second || x.dig(h, aim, mut holes)? }
+    if found is .Ok(true) { act(mut x) }
+    let filled: Vec<u64> = []
+    if !stays || !(found is .Ok(true)) {
+        for (window, before) in holes.shapes { filled.push(x.fill(h.shape, window, before)) }
+        let root = x.root
+        if !holes.shapes.is_empty() { x.drop_property(root, h.holes) }
+    }
+    let _ = x.put(37, 0, [])
+    // Under Xwayland other programs go on meanwhile, and a menu above the target can be gone before it gets its shape back.
+    let _ = x.ask(43, 0, [])?
+    for n in filled { let _ = x.faults.remove(n) }
+    if !found? { fail WireFault { code: "target_occluded", message: "A window that takes all input is above the point." } }
+    x.settle()?
+}
+
+/// Makes a hole of one pixel into each window above the target. The answer is false when a window stays in the way.
+fn XWire.dig(mut x: XWire, h: XHands, aim: XAim, mut holes: XHoles) -> bool needs { Wires } fails { WireFault } {
+    let root = x.root
+    let cuts: Vec<u32> = []
+    for _ in 0..64u64 {
+        let n = x.ask_place(root, root, aim.screen_x, aim.screen_y)
+        let above = std.bytes.load_u32_le(x.reply(n)?, 8)
+        if above == aim.top { return true }
+        if above == 0 || cuts.contains(above) { holes.wall = above; return false }
+        let place = x.ask_place(root, above, aim.screen_x, aim.screen_y)
+        let input = x.put(h.shape, 8, x_shape(above, 2))
+        let whole = x.put(h.shape, 8, x_shape(above, 0))
+        // A window that closes under our eyes is out of the way.
+        let asked = try { (x.reply(place)?, x.reply(input)?, x.reply(whole)?) }
+        let .Ok((at, now, full)) = asked else { if asked is .Err(why) { if why.code != "x_error" { fail why.clone() } }; x.settle() ?? (); continue }
+        // A window whose input shape is its whole shape gets "no shape of its own" back, so that it follows a new size.
+        let before: Vec<u8> = if now[32..] == full[32..] { [] } else { now.slice(32, 32 + std.bytes.load_u32_le(now, 8).to_u64() * 8) }
+        // A drag cuts the same window again at its next point.
+        if !holes.shapes.any({ s => s.0 == above }) { x.put_property(root, h.holes, 2, x_hole(above, before)); holes.shapes.push((above, move before)) }
+        cuts.push(above)
+        let cut = XCut { window: above, x: x_short(at, 12), y: x_short(at, 14) }
+        holes.cuts.push(cut)
+        let _ = x.pixel(h.shape, cut, false)
+    }
+    false
+}
+
+/// One pixel of a window that takes no input for a moment.
+@derive(Copy, Eq)
+struct XCut { window: u32, x: i64, y: i64 }
+
+/// The holes that are open now, and the input shape that each of these windows had before. `wall` is the window that let nothing through,
+/// or 0 when no window at all was at the point.
+struct XHoles { shapes: Vec<(u32, Vec<u8>)> = [], cuts: Vec<XCut> = [], wall: u32 = 0 }
+
+/// Queues a hole of one pixel, or closes it again.
+fn XWire.pixel(mut x: XWire, shape: u8, c: XCut, back: bool) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([if back { 1 } else { 3 }, 2, 0, 0])
+    b.push_u32_le(c.window)
+    b.push_u32_le(0)
+    b.push_u16_le(c.x.to_u16())
+    b.push_u16_le(c.y.to_u16())
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    x.put(shape, 1, b)
+}
+
+/// One hole as the numbers of the property that remembers it: the window, how many numbers follow, and the input shape before.
+priv fn x_hole(window: u32, before: [u8]) -> Vec<u32> {
+    let shape = x_numbers(before)
+    let out: Vec<u32> = [window, shape.len().to_u32()]
+    for v in shape { out.push(v) }
+    out
+}
+
+/// The holes that such a property names. Every program can write it, so its numbers can be wrong.
+pub fn x_holes(all: Vec<u32>) -> Vec<(u32, Vec<u8>)> {
+    let out: Vec<(u32, Vec<u8>)> = []
+    let at: u64 = 0
+    while at + 2 <= all.len() {
+        let n = all[at + 1].to_u64()
+        if n % 2 != 0 || n > all.len() - at - 2 { break }
+        let shape = std.bytes.Bytes.new()
+        for i in 0..n { shape.push_u32_le(all[at + 2 + i]) }
+        out.push((all[at], shape.into_vec()))
+        at += 2 + n
+    }
+    out
+}
+
+priv fn x_shape(window: u32, kind: u8) -> std.bytes.Bytes { let b = x_word(window); b.push_bytes([kind, 0, 0, 0]); b }
+
+/// Gives a window its input shape back.
+fn XWire.fill(mut x: XWire, shape: u8, window: u32, before: [u8]) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0, 2, 0, 0])
+    b.push_u32_le(window)
+    b.push_u32_le(0)
+    if before.is_empty() { b.push_u32_le(0) } else { b.push_bytes(before) }
+    x.put(shape, if before.is_empty() { 2 } else { 1 }, b)
+}
+
+/// Where the agent's pointer waits between two actions, so that no app shows something for it: a place without a window, or the
+/// last pixel of the screen with a window of ours that shows nothing.
+fn XWire.resting_place(mut x: XWire) -> (i64, i64) needs { Wires } fails { WireFault } {
+    let root = x.root
+    if x.frames.is_empty() { x.measure()? }
+    // Only a corner of a display, because the server holds a pointer inside of them.
+    for r in x.frames.clone() {
+        let (left, high) = (r.x.to_i64(), r.y.to_i64())
+        let (right, low) = (left + r.width.to_i64() - 1, high + r.height.to_i64() - 1)
+        for (px, py) in [(right, low), (left, low), (right, high), (left, high)] {
+            let n = x.ask_place(root, root, px, py)
+            if std.bytes.load_u32_le(x.reply(n)?, 8) == 0 { return (px, py) }
+        }
+    }
+    let first = x.frames[0]
+    let (right, low) = ((first.x + first.width).to_i64() - 1, (first.y + first.height).to_i64() - 1)
+    let id = x.new_id()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id)
+    b.push_u32_le(root)
+    b.push_u16_le(right.to_u16())
+    b.push_u16_le(low.to_u16())
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    b.push_u16_le(2)
+    b.push_u32_le(0)
+    // The window manager leaves a window with "override redirect" alone.
+    b.push_u32_le(0x200)
+    b.push_u32_le(1)
+    let _ = x.put(1, 0, b)
+    let _ = x.put(8, 0, x_word(id))
+    (right, low)
+}
+
+/// The signs that each key gives, as the server knows them.
+pub struct XKeys { each: u64, signs: Vec<u32> }
+
+pub fn XWire.key_table(mut x: XWire) -> XKeys needs { Wires } fails { WireFault } {
+    let r = x.ask(101, 0, [x.first_key, x.last_key - x.first_key + 1, 0, 0])?
+    XKeys { each: r[1].to_u64(), signs: x_numbers(r[32..]) }
+}
+
+/// A new pair starts with the default layout of the server. Apps read the layout of the person, so the pair gets the same one.
+pub fn XWire.copy_keys(mut x: XWire, keys: XKeys) needs { Wires } fails { WireFault } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([x.first_key, keys.each.to_u8(), 0, 0])
+    for s in keys.signs { b.push_u32_le(s) }
+    let _ = x.put(100, x.last_key - x.first_key + 1, b)
+    x.settle()?
+}
+
+/// The key and whether Shift is down for one sign, or nothing when no key of the layout gives it.
+pub fn x_key(first: u8, each: u64, signs: Vec<u32>, wanted: u32) -> Option<(u8, bool)> {
+    for level in 0..std.num.min(each, 2) {
+        for i in 0..signs.len() / each { if signs[i * each + level] == wanted { return .Some((first + i.to_u8(), level == 1)) } }
+    }
+    .None
+}
+
+/// The number that X gives a sign: Latin-1 is itself, and everything else is Unicode with a mark.
+pub fn x_sign(c: u32) -> u32 {
+    if c == 10 { return 0xff0d }
+    if c == 9 { return 0xff09 }
+    if c < 0x100 { c } else { 0x0100_0000 | c }
+}
+
+/// How many signs go out while other programs wait. A step of this size takes less than a millisecond.
+const X_KEYS_AT_ONCE: u64 = 64
+
+/// Types a text into a window behind others, with the agent's keyboard and `gap` milliseconds between two signs.
+pub fn XWire.type_text(mut x: XWire, w: XWindow, signs: Vec<u32>, gap: u64) needs { Wires } fails { WireFault } {
+    x.with_signs(w.id, signs, true) { mut x, way => try { x.send_keys(w, way, gap)? } }?
+}
+
+/// The same with the person's own keyboard, into the window that has it.
+pub fn XWire.type_as_person(mut x: XWire, window: u32, signs: Vec<u32>, gap: u64) needs { Wires } fails { WireFault } {
+    let held = x.take_free([], [], false)?
+    let did = try { x.with_signs(window, signs, false) { mut x, way => try { x.keys_as_person(way, gap)? } }? }
+    x.give_back(held)?
+    did?
+}
+
+/// Presses keys with the person's own keyboard.
+pub fn XWire.keys_as_person(mut x: XWire, way: Vec<Vec<(u8, bool)>>, gap: u64) needs { Wires } fails { WireFault } {
+    let h = x.person_hands()?
+    if h.is_on_land() { let keys = x.key_table()?; x.land_keyboard(false, keys)? }
+    x.strokes(h, way, gap)?
+}
+
+/// Sends presses with a pair, a gap between two of them.
+priv fn XWire.strokes(mut x: XWire, h: XHands, way: Vec<Vec<(u8, bool)>>, gap: u64) needs { Wires } fails { WireFault } {
+    for i in 0..way.len() {
+        for (key, down) in way[i] { x.fake(h, if down { 2 } else { 3 }, key, 0, 0) }
+        // A long text in one piece could be cut in the middle of a key when the program is killed.
+        if gap > 0 || i % X_KEYS_AT_ONCE == X_KEYS_AT_ONCE - 1 { x.settle()? }
+        if gap > 0 { std.sys.Clock.sleep(std.time.millis(gap.to_i64())) }
+    }
+    x.settle()?
+}
+
+/// Turns signs into presses and hands them to `send`. A sign that no key of the layout gives, such as an emoji, borrows a key without a
+/// sign for that time, on the keyboard of the person, because every app reads the layout there. The idea of the borrowed keys comes from
+/// Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-linux/src/input/mod.rs). An app looks a key up when it reads the press, so the keys go back only after that.
+/// More different signs than free keys go out in several rounds.
+pub fn XWire.with_signs(mut x: XWire, window: u32, signs: Vec<u32>, behind: bool, send: |mut XWire, Vec<Vec<(u8, bool)>>| -> Result<(), WireFault>) needs { Wires } fails { WireFault } {
+    let keys = x.key_table()?
+    let shift = (x_key(x.first_key, keys.each, keys.signs, 0xffe1) ?? (50, false)).0
+    // KDE has the layout for windows of Wayland itself, and lets no program lend it a sign.
+    let free: Vec<u8> = if is_land(window) && x.seat.is_told() { [] } else { x_free_keys(x.first_key, keys.each, keys.signs) }
+    let at: u64 = 0
+    while at < signs.len() {
+        let lent: Vec<u32> = []
+        let way: Vec<Vec<(u8, bool)>> = []
+        while at < signs.len() {
+            let s = signs[at]
+            if x_key(x.first_key, keys.each, keys.signs, s) is .Some((key, high)) { way.push(x_stroke(if high { [shift] } else { [] }, key)); at += 1; continue }
+            let k = lent.find_index({ one => one == s }) ?? {
+                if lent.len() == free.len() { break }
+                lent.push(s)
+                lent.len() - 1
+            }
+            way.push(x_stroke([], free[k]))
+            at += 1
+        }
+        if way.is_empty() { fail WireFault { code: "no_key", message: "No key of this layout gives the sign with the number ${signs[at]}, and no key is free to borrow. Nothing more was typed." } }
+        if lent.is_empty() { send(mut x, way)?; continue }
+        for i in 0..lent.len() { x.give_sign(free[i], keys.each, lent[i]) }
+        x.settle()?
+        // The agent's own keyboard got its signs when it was made, or gets them now.
+        let sent = if behind { try { x.with_hands({ mut x, _h => try { for i in 0..lent.len() { x.give_sign(free[i], keys.each, lent[i]) }; x.settle()? } })?; send(mut x, way)? } } else { send(mut x, way) }
+        // Not every app answers a ping, and those get some time.
+        let _ = x.answers(window, X_SIGNS_READ) ?? true
+        std.sys.Clock.sleep(std.time.millis(60))
+        if behind { x.with_hands({ mut x, _h => try { for i in 0..lent.len() { x.give_sign(free[i], keys.each, 0) }; x.settle()? } }) ?? () }
+        let _ = x.person_hands() ?? XHands { pointer: 0, keyboard: 0, xi: 0, xtest: 0, shape: 0, holes: 0, told: 0 }
+        for i in 0..lent.len() { x.give_sign(free[i], keys.each, 0) }
+        x.settle()?
+        sent?
+    }
+}
+
+/// How long an app may take to read keys with borrowed signs.
+const X_SIGNS_READ: u64 = 3000
+
+/// The keys of a layout that give no sign at all.
+pub fn x_free_keys(first: u8, each: u64, signs: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..signs.len() / each {
+        let empty = true
+        for k in 0..each { if signs[i * each + k] != 0 { empty = false } }
+        if empty { out.push(first + i.to_u8()) }
+    }
+    out
+}
+
+/// Queues one sign for all levels of a key, on the keyboard that our connection follows. 0 takes the sign away.
+priv fn XWire.give_sign(mut x: XWire, key: u8, each: u64, sign: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([key, each.to_u8(), 0, 0])
+    for _ in 0..each { b.push_u32_le(sign) }
+    let _ = x.put(100, 1, b)
+}
+
+/// Presses the key of one sign with other keys held around it. It goes out in one piece, so nothing stays down.
+pub fn XWire.press_sign(mut x: XWire, window: u32, sign: u32, held: Vec<u8>, behind: bool) needs { Wires } fails { WireFault } {
+    // Caps Lock itself has to change what stays on.
+    let mine = if behind { XHeld {} } else { x.take_free([], [], sign == 0xffe5)? }
+    let did = try { x.with_signs(window, [sign], behind) { mut x, way => try {
+        let one: Vec<(u8, bool)> = []
+        for k in held { one.push((k, true)) }
+        for step in way[0] { if !held.contains(step.0) { one.push(step) } }
+        for i in 0..held.len() { one.push((held[held.len() - 1 - i], false)) }
+        if behind { let w = x.window_at(window)?; x.send_keys(w, [one], 0)?; if !held.is_empty() && runs_chromium_on_linux(w.pid.to_i32()) { x.linger(window)? } } else { x.keys_as_person([one], 0)? }
+    } }? }
+    x.give_back(mine)?
+    did?
+}
+
+/// Presses one key, such as "a", "Return" or "control+shift+Left".
+pub fn XWire.press_keys(mut x: XWire, w: XWindow, name: str) needs { Wires } fails { WireFault } {
+    let keys = x.key_table()?
+    let words = name.split("+")
+    let codes: Vec<u8> = []
+    for i in 0..words.len() {
+        let sign = x_key_name(words[i], i + 1 < words.len()) ?? { fail WireFault { code: "unknown_key", message: "\"${words[i]}\" in \"$name\" is no key. Write one like control+shift+Left." } }
+        let (key, high) = x_key(x.first_key, keys.each, keys.signs, sign) ?? { fail WireFault { code: "no_key", message: "This layout has no key \"${words[i]}\"." } }
+        if high { codes.push((x_key(x.first_key, keys.each, keys.signs, 0xffe1) ?? (50, false)).0) }
+        codes.push(key)
+    }
+    let key = codes.pop() ?? 0
+    x.send_keys(w, [x_stroke(codes, key)], 0)?
+}
+
+/// One sign or one key with its modifiers: true is down and false is up. It goes out in one piece, so nothing stays down.
+pub fn x_stroke(held: Vec<u8>, key: u8) -> Vec<(u8, bool)> {
+    let out: Vec<(u8, bool)> = []
+    for k in held { out.push((k, true)) }
+    out.push((key, true))
+    out.push((key, false))
+    for i in 0..held.len() { out.push((held[held.len() - 1 - i], false)) }
+    out
+}
+
+/// The number that X gives a key with this name. A single sign is its own name, except as a modifier.
+pub fn x_key_name(name: str, modifier: bool) -> Option<u32> {
+    let known = std.text.lower(name)
+    if modifier { return match known { "control" | "ctrl" => .Some(0xffe3), "shift" => .Some(0xffe1), "alt" | "option" => .Some(0xffe9), "super" | "meta" => .Some(0xffeb), _ => .None } }
+    let long: Option<u32> = match known {
+        "return" | "enter" => .Some(0xff0d), "tab" => .Some(0xff09), "escape" => .Some(0xff1b), "space" => .Some(32), "backspace" => .Some(0xff08), "delete" => .Some(0xffff)
+        "left" => .Some(0xff51), "up" => .Some(0xff52), "right" => .Some(0xff53), "down" => .Some(0xff54), "home" => .Some(0xff50), "end" => .Some(0xff57), "pageup" => .Some(0xff55), "pagedown" => .Some(0xff56)
+        _ => .None
+    }
+    if long.is_some() { return long }
+    let first: Option<u32> = .None
+    let count: u64 = 0
+    for c in name.chars() { first = .Some(x_sign(c)); count += 1 }
+    if count == 1 { first } else { .None }
+}
+
+/// Sends keys to a window with the agent's keyboard. The person's keyboard keeps its window.
+///
+/// The obvious way is to give the agent's keyboard the window as its focus. Then the window manager also hears "focus in" and
+/// says that the front window is another one: Openbox and Xfwm draw the title bars so. X has a second way. A keyboard whose focus
+/// is "the window under the pointer" sends its keys there and tells nobody about a focus. So the agent's pointer goes into the
+/// window for the time of the keys, on the same way as for a click.
+/// `gap` is the time between two presses in milliseconds.
+pub fn XWire.send_keys(mut x: XWire, w: XWindow, way: Vec<Vec<(u8, bool)>>, gap: u64) needs { Wires } fails { WireFault } {
+    if !w.shown { fail WireFault { code: "window_not_shown", message: "A window that is minimized or on another desktop gets no keys." } }
+    if is_land(w.id) { x.with_land_keys(w, { mut x, h => try { x.strokes(h, way, gap)? } })?; return }
+    x.measure()?
+    let rest = x.resting_place()?
+    let seeks = x.seeks_front(w)?
+    x.with_hands({ mut x, h => try {
+        x.keys_at_pointer(h)
+        // An agent can have pressed Caps Lock there before.
+        x.clear_mods()?
+        let (px, py) = x.first_pixel(h, w)?
+        let aim = x.aim(w, px, py)?
+        if seeks { x.pretend_focus(h.told, w.id)? }
+        let from: u64 = 0
+        while from < way.len() {
+            let to = if gap > 0 { from + 1 } else { std.num.min(from + X_KEYS_AT_ONCE, way.len()) }
+            x.through(h, aim, { mut x =>
+                x.fake(h, 6, 0, aim.screen_x, aim.screen_y)
+                for i in from..to { for (key, down) in way[i] { x.fake(h, if down { 2 } else { 3 }, key, 0, 0) } }
+                x.fake(h, 6, 0, rest.0, rest.1)
+                if seeks && to == way.len() { x.tell_focus(h.told, w.id, false) }
+            })?
+            from = to
+            if gap > 0 { std.sys.Clock.sleep(std.time.millis(gap.to_i64())) }
+        }
+    } })?
+}
+
+/// The agent's keyboard writes into the window under the agent's pointer from now on.
+fn XWire.keys_at_pointer(mut x: XWire, h: XHands) {
+    let focus = x_word(1)
+    focus.push_u32_le(0)
+    focus.push_u16_le(h.keyboard)
+    focus.push_u16_le(0)
+    let _ = x.put(h.xi, 49, focus)
+}
+
+/// The first pixel of a window that takes input and lies on the screen. Hardly an app has something there that looks different under
+/// a pointer.
+priv fn XWire.first_pixel(mut x: XWire, h: XHands, w: XWindow) -> (i64, i64) needs { Wires } fails { WireFault } {
+    let r = x.ask(h.shape, 8, x_shape(w.id, 2))?
+    let taking: Vec<Vec<i64>> = []
+    for i in 0..std.bytes.load_u32_le(r, 8).to_u64() {
+        let at = 32 + i * 8
+        taking.push([x_short(r, at) - w.inset_x, x_short(r, at + 2) - w.inset_y, std.bytes.load_u16_le(r, at + 4).to_i64(), std.bytes.load_u16_le(r, at + 6).to_i64()])
+    }
+    if x_first(taking, w, 0, 0, w.width, w.height).is_none() { fail WireFault { code: "window_takes_no_input", message: "The window \"${w.title}\" lets all clicks and keys through." } }
+    for r in x.frames {
+        let (left, high) = (r.x.to_i64() - w.x, r.y.to_i64() - w.y)
+        if x_first(taking, w, left, high, left + r.width.to_i64(), high + r.height.to_i64()) is .Some(at) { return at }
+    }
+    fail WireFault { code: "outside_screen", message: "The window \"${w.title}\" is outside the screen. Move it onto the screen first." }
+}
+
+/// The first point in one of the areas that lies in the window and between these edges. All of it counts from the corner of the window.
+pub fn x_first(areas: Vec<Vec<i64>>, w: XWindow, left: i64, high: i64, right: i64, low: i64) -> Option<(i64, i64)> {
+    for a in areas {
+        let px = std.num.max(std.num.max(a[0], left), 0)
+        let py = std.num.max(std.num.max(a[1], high), 0)
+        if px < std.num.min(std.num.min(a[0] + a[2], right), w.width) && py < std.num.min(std.num.min(a[1] + a[3], low), w.height) { return .Some((px, py)) }
+    }
+    .None
+}
+
+/// Makes the way to the middle of a window free and closes it again, without a click. It shows how long other programs wait.
+pub fn XWire.try_way(mut x: XWire, h: XHands, w: XWindow) needs { Wires } fails { WireFault } {
+    let aim = x.aim(w, w.width / 2, w.height / 2)?
+    x.through(h, aim, { mut _x => () })?
+}
+
+/// The keys of the modifiers in `flags`, which count as on macOS. Command is the key with the sign of the system, "Super".
+pub fn XWire.modifier_keys(mut x: XWire, flags: u64) -> Vec<u8> needs { Wires } fails { WireFault } {
+    if flags == 0 { return [] }
+    let keys = x.key_table()?
+    let out: Vec<u8> = []
+    for (flag, sign) in [(KEY_CTRL, 0xffe3u32), (KEY_OPTION, 0xffe9u32), (KEY_SHIFT, 0xffe1u32), (KEY_CMD, 0xffebu32)] {
+        if (flags & flag) == 0 { continue }
+        out.push((x_key(x.first_key, keys.each, keys.signs, sign) ?? { fail WireFault { code: "no_key", message: "This keyboard has no key for one of the modifiers." } }).0)
+    }
+    out
+}
+
+/// Brings the person's pointer to a point. An app of X11 under Wayland loses each button and each turn of the wheel until the pointer has
+/// moved inside of its window, and coming in does not count as a move. So the pointer comes in one point beside.
+pub fn XWire.arrive(mut x: XWire, h: XHands, px: i64, py: i64) {
+    if h.is_on_land() { x.fake(h, 6, 0, if px > 0 { px - 1 } else { px + 1 }, py) }
+    x.fake(h, 6, 0, px, py)
+}
+
+/// Clicks with the person's own pointer at a point of the screen, and leaves it there. The caller has the consent of the person.
+pub fn XWire.click_as_person(mut x: XWire, px: i64, py: i64, button: u8, count: u64, held: Vec<u8>) needs { Wires } fails { WireFault } {
+    let mine = x.take_free(held, [button], false)?
+    let h = x.person_hands()?
+    x.arrive(h, px, py)
+    for k in held { x.fake(h, 2, k, 0, 0) }
+    // Also after an error, nothing of ours may stay down.
+    defer { for k in held { x.fake(h, 3, k, 0, 0) }; x.settle() ?? (); x.give_back(mine) ?? () }
+    for _ in 0..count {
+        x.settle()?
+        std.sys.Clock.sleep(std.time.millis(30))
+        x.fake(h, 4, button, 0, 0)
+        x.settle()?
+        std.sys.Clock.sleep(std.time.millis(30))
+        x.fake(h, 5, button, 0, 0)
+        x.thawed()?
+    }
+    if x.seat.teller == TELLER_GNOME { x.settle()?; std.sys.Clock.sleep(std.time.millis(GNOME_REST_MS)) }
+}
+
+/// How long the pointer rests after a click in GNOME. Mutter closes a menu that the click opened when the pointer leaves in the first 20 ms
+/// after the release. With 30 ms all 36 menus stayed.
+const GNOME_REST_MS: i64 = 60
+
+/// Waits until the server has worked through the release of a button. A window manager that raises a window on a click holds the pointer
+/// after the press, until it has done that. A move that comes meanwhile takes the release with it to the other place.
+priv fn XWire.thawed(mut x: XWire) needs { Wires } fails { WireFault } {
+    let until = std.sys.Clock.now() + X_LAST_MS * 1_000_000
+    while x.person_holds()? && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+/// Turns the wheel with the person's own pointer at a point of the screen. The caller has the consent of the person.
+pub fn XWire.wheel_as_person(mut x: XWire, px: i64, py: i64, button: u8, count: u64) needs { Wires } fails { WireFault } {
+    let mine = x.take_free([], [button], false)?
+    defer { x.give_back(mine) ?? () }
+    let h = x.person_hands()?
+    x.arrive(h, px, py)
+    if !x.seat.land.is_empty() { x.wake_wheel(h, button)? }
+    for _ in 0..count { x.fake(h, 4, button, 0, 0); x.fake(h, 5, button, 0, 0); x.settle()?; std.sys.Clock.sleep(std.time.millis(8)) }
+}
+
+/// Moves the person's pointer.
+pub fn XWire.move_person(mut x: XWire, px: i64, py: i64) needs { Wires } fails { WireFault } {
+    let h = x.person_hands()?
+    x.arrive(h, px, py)
+    x.settle()?
+}
+
+/// Whether the person holds a button of the mouse down now.
+pub fn XWire.person_holds(mut x: XWire) -> bool needs { Wires } fails { WireFault } {
+    // No compositor for Wayland tells that. Its seat takes the events of all devices one after the other.
+    if !x.seat.land.is_empty() { return false }
+    let root = x.root
+    std.bytes.load_u16_le(x.ask(38, 0, x_word(root))?, 24) & 0x1f00 != 0
+}

@@ -1,0 +1,275 @@
+namespace drive
+
+shareable extern service Shot {
+    fn width(image: u64) -> u64 = "CGImageGetWidth"
+    fn height(image: u64) -> u64 = "CGImageGetHeight"
+    fn file(data: u64, kind: u64, n: u64, options: u64) -> u64 = "CGImageDestinationCreateWithData"
+    fn add(d: u64, image: u64, options: u64) = "CGImageDestinationAddImage"
+    fn finish(d: u64) -> u8 = "CGImageDestinationFinalize"
+    fn display_mode(id: u32) -> u64 = "CGDisplayCopyDisplayMode"
+    fn display_at(x: f64, y: f64, max: u32, mut id: u32, mut found: u32) -> i32 = "CGGetDisplaysWithPoint"
+    fn mode_pixels(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn mode_points(mode: u64) -> u64 = "CGDisplayModeGetWidth"
+    @indirect fn private_mode(fp: u64, id: u32, mut index: i32) -> i32
+    @indirect fn private_facts(fp: u64, id: u32, index: i32, mut out: ModeFacts, size: i32) -> i32
+    @indirect fn connection(fp: u64) -> i32
+    @indirect fn joined(fp: u64, cid: i32, window: u32) -> u64
+    fn real_number(alloc: u64, kind: i64, @ptr value: [f64]) -> u64 = "CFNumberCreate"
+    fn options(alloc: u64, @ptr keys: [u64], @ptr values: [u64], n: i64, key_rules: u64, value_rules: u64) -> u64 = "CFDictionaryCreate"
+    fn crop(image: u64, x: f64, y: f64, width: f64, height: f64) -> u64 = "CGImageCreateWithImageInRect"
+    fn colors() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    fn page(data: u64, width: u64, height: u64, bits: u64, row: u64, colors: u64, info: u32) -> u64 = "CGBitmapContextCreate"
+    fn draw(page: u64, x: f64, y: f64, width: f64, height: f64, image: u64) = "CGContextDrawImage"
+    fn ink(page: u64, red: f64, green: f64, blue: f64, alpha: f64) = "CGContextSetRGBFillColor"
+    fn fill(page: u64, x: f64, y: f64, width: f64, height: f64) = "CGContextFillRect"
+    fn image_of(page: u64) -> u64 = "CGBitmapContextCreateImage"
+}
+
+/// Pixels per point of the display that holds the middle of `r`, or of the main display when none does.
+pub fn screen_scale(r: Rect) -> f64 needs { Mac, Shot } {
+    let id: u32 = 0
+    let found: u32 = 0
+    if Shot.display_at(r.x + r.width / 2.0, r.y + r.height / 2.0, 1, mut id, mut found) != 0 || found == 0 { id = Mac.main_display() }
+    let mode = Shot.display_mode(id)
+    if mode == 0 { return hidden_scale(id) }
+    defer { Mac.release(mode) }
+    Shot.mode_pixels(mode).to_f64() / std.num.max(Shot.mode_points(mode), 1).to_f64()
+}
+
+/// What SkyLight tells about a mode: 208 bytes that nobody needs here, then the pixels for each point.
+@repr(C)
+pub struct ModeFacts { pub skipped: [u64; 26], pub density: f32 }
+
+/// Pixels per point of a display without a public mode. Virtual displays are so.
+priv fn hidden_scale(id: u32) -> f64 needs { Mac, Shot } {
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    if sky == 0 { return 1.0 }
+    let (mode, facts) = (Mac.dlsym(sky, c"SLSGetCurrentDisplayMode"), Mac.dlsym(sky, c"SLSGetDisplayModeDescriptionOfLength"))
+    let index: i32 = 0
+    let out = ModeFacts { skipped: [0; 26], density: 0.0 }
+    if mode == 0 || facts == 0 || Shot.private_mode(mode, id, mut index) != 0 || Shot.private_facts(facts, id, index, mut out, 212) != 0 { return 1.0 }
+    if out.density >= 1.0 && out.density <= 4.0 { out.density.to_f64() } else { 1.0 }
+}
+
+/// Takes a picture of one window, also when others cover it.
+pub fn photograph(w: Window, s: Shape) -> Option<Photo> needs { Mac, Shot } {
+    let full = screen_scale(w.frame)
+    let wanted = s.part_in_points(full)
+    let scale = fitted(full, match wanted { .Some(part) => std.num.max(part.width, part.height), .None => std.num.max(w.frame.width, w.frame.height) }, s.limit)
+    let image = window_image_until(w, scale, picture_limit(s.wait_ms))
+    if image == 0 { return .None }
+    if wanted is .Some(part) {
+        let cut = Shot.crop(image, (part.x * scale).round(), (part.y * scale).round(), whole_pixels(part.width * scale).to_f64(), whole_pixels(part.height * scale).to_f64())
+        Mac.release(image)
+        if cut == 0 { return .None }
+        image = cut
+    }
+    if s.mark is .Some(at) { image = marked(image, at.x * scale, at.y * scale) }
+    let photo = developed(image, scale, full, s.quality) ?? return .None
+    if wanted is .Some(part) { photo.corner = Point { x: part.x, y: part.y } }
+    .Some(photo)
+}
+
+/// The image of one window, also when others cover it. Its sheets and other child windows stand in it where the person sees them.
+/// The caller releases it; 0 means that macOS gave none.
+pub fn window_image(w: Window, scale: f64) -> u64 needs { Mac, Shot } { window_image_until(w, scale, picture_limit(0)) }
+
+/// The moment of `dispatch_time` at which a picture must be there: `ms` from now, or 20 seconds from now for 0.
+pub fn picture_limit(ms: u64) -> u64 needs { Mac } { Mac.after(0, (if ms == 0 { 20_000 } else { ms }).to_i64() * 1_000_000) }
+
+/// The same image, which must be there at the moment `until`. All its waits share that one limit.
+priv fn window_image_until(w: Window, scale: f64, until: u64) -> u64 needs { Mac, Shot } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let content = shareable_until(until)
+    if content == 0 { return 0 }
+    defer { Mac.release(content) }
+    let all = items(Mac.send(content, Mac.sel(c"windows")))
+    let larger = scale > screen_scale(w.frame)
+    let image = image_alone(all, w, scale, larger, until)
+    if image == 0 { return 0 }
+    let young = child_windows(w)
+    if young.is_empty() { return image }
+    // macOS can draw the children itself, but it shrinks the picture when one of them hangs over the edge. Then no place in the
+    // picture is the place in the window.
+    let page = canvas_with(image)
+    if page == 0 { return image }
+    defer { Mac.release(page) }
+    let high = Shot.height(image).to_f64()
+    Mac.release(image)
+    for i in 0..young.len() {
+        let c = young[young.len() - 1 - i].clone()
+        let one = image_alone(all, c, scale, larger, until)
+        if one == 0 { continue }
+        let (wide, tall) = (Shot.width(one).to_f64(), Shot.height(one).to_f64())
+        // A page counts from the bottom.
+        Shot.draw(page, ((c.frame.x - w.frame.x) * scale).round(), high - ((c.frame.y - w.frame.y) * scale).round() - tall, wide, tall, one)
+        Mac.release(one)
+    }
+    Shot.image_of(page)
+}
+
+/// The image of one window without its children.
+priv fn image_alone(all: Vec<u64>, w: Window, scale: f64, larger: bool, until: u64) -> u64 needs { Mac, Shot } {
+    let target: u64 = 0
+    for one in all { if Mac.send_i32(one, Mac.sel(c"windowID")).to_u32() == w.on_glass() { target = one } }
+    if target == 0 { return 0 }
+    let filter = Mac.send1(Mac.send(Mac.class(c"SCContentFilter"), Mac.sel(c"alloc")), Mac.sel(c"initWithDesktopIndependentWindow:"), target)
+    defer { Mac.release(filter) }
+    if w.shown_by == 0 { return snap(filter, whole_pixels(w.frame.width * scale), whole_pixels(w.frame.height * scale), larger, true, until) }
+    let outer = match window_alone(w.shown_by) { .Some(o) => o.frame, .None => return 0 }
+    let image = snap(filter, whole_pixels(outer.width * scale), whole_pixels(outer.height * scale), larger, true, until)
+    if image == 0 { return 0 }
+    defer { Mac.release(image) }
+    Shot.crop(image, ((w.frame.x - outer.x) * scale).round(), ((w.frame.y - outer.y) * scale).round(), whole_pixels(w.frame.width * scale).to_f64(), whole_pixels(w.frame.height * scale).to_f64())
+}
+
+/// The windows that belong to `w` and lie over it, from front to back.
+priv fn child_windows(w: Window) -> Vec<Window> needs { Mac, Shot } {
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    if sky == 0 { return [] }
+    let (own, joined) = (Mac.dlsym(sky, c"CGSMainConnectionID"), Mac.dlsym(sky, c"SLSCopyAssociatedWindows"))
+    if own == 0 || joined == 0 { return [] }
+    let list = Shot.joined(joined, Shot.connection(own), w.on_glass())
+    if list == 0 { return [] }
+    let ids = [number_of(one).to_u32() for one in items(list)]
+    Mac.release(list)
+    if ids.len() < 2 { return [] }
+    windows_above(w.id).filter({ o => ids.contains(o.id) && o.id != w.on_glass() && o.alpha > 0.0 && o.frame.meets(w.frame) })
+}
+
+/// Takes a picture of the main display or of the display that the shape names, or of the part of it that the shape names.
+pub fn photograph_screen(s: Shape) -> Option<ScreenPhoto> needs { Mac, Shot, Hand } {
+    let shown = if s.display == 0 { Mac.main_display() } else { s.display }
+    let r = Hand.bounds(shown)
+    if r.width <= 0.0 || r.height <= 0.0 { return .None }
+    let full = screen_scale(r)
+    let wanted = s.part_in_points(full)
+    let scale = fitted(full, match wanted { .Some(part) => std.num.max(part.width, part.height), .None => std.num.max(r.width, r.height) }, s.limit)
+    let (image, hidden) = display_image(shown, r, scale)
+    if image == 0 { return .None }
+    // What a filter hides goes before the cut, so that no pixel of it is in any part.
+    if s.keep is .Some(parts) { image = hidden_parts(image, scale, r, parts, true) }
+    if image != 0 && !s.black.is_empty() { image = hidden_parts(image, scale, r, s.black, false) }
+    if image == 0 { return .None }
+    if wanted is .Some(part) {
+        let cut = Shot.crop(image, (part.x * scale).round(), (part.y * scale).round(), whole_pixels(part.width * scale).to_f64(), whole_pixels(part.height * scale).to_f64())
+        Mac.release(image)
+        if cut == 0 { return .None }
+        image = cut
+    }
+    let photo = developed(image, scale, full, s.quality) ?? return .None
+    if wanted is .Some(part) { photo.corner = Point { x: part.x, y: part.y } }
+    .Some(ScreenPhoto { photo, frame: r, hidden, method: "screencapturekit_excluding_windows" })
+}
+
+/// An image of a screen with only some parts of it, or with some parts in black, in the place of the image, which it releases. The
+/// parts are in points of the desktop. 0 means that macOS made none.
+priv fn hidden_parts(image: u64, scale: f64, screen: Rect, parts: Vec<Rect>, keep: bool) -> u64 needs { Mac, Shot } {
+    let out = blackened(image, scale, [Rect { x: p.x - screen.x, y: p.y - screen.y, ..p } for p in parts], keep)
+    Mac.release(image)
+    out
+}
+
+/// The image of the main display, which the caller releases, and the number of our own windows that it leaves out.
+pub fn screen_image(r: Rect, scale: f64) -> (u64, u64) needs { Mac } { display_image(Mac.main_display(), r, scale) }
+
+/// The same for the display with the number `id`, whose frame is `r`.
+priv fn display_image(id: u32, r: Rect, scale: f64) -> (u64, u64) needs { Mac } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let content = shareable_content()
+    if content == 0 { return (0, 0) }
+    defer { Mac.release(content) }
+    let target: u64 = 0
+    for one in items(Mac.send(content, Mac.sel(c"displays"))) { if Mac.send_i32(one, Mac.sel(c"displayID")).to_u32() == id { target = one } }
+    if target == 0 { return (0, 0) }
+    let own = [w.id for w in own_windows()]
+    let mine = [one for one in items(Mac.send(content, Mac.sel(c"windows"))) if own.contains(Mac.send_i32(one, Mac.sel(c"windowID")).to_u32())]
+    let list = cf_list(mine)
+    defer { Mac.release(list) }
+    let filter = Mac.send2(Mac.send(Mac.class(c"SCContentFilter"), Mac.sel(c"alloc")), Mac.sel(c"initWithDisplay:excludingWindows:"), target, list)
+    defer { Mac.release(filter) }
+    (snap(filter, whole_pixels(r.width * scale), whole_pixels(r.height * scale), false, false, picture_limit(0)), mine.len())
+}
+
+/// Everything that macOS lets a program photograph. The caller releases it; 0 without the permission.
+pub fn shareable_content() -> u64 needs { Mac } { shareable_until(picture_limit(0)) }
+
+/// The same, which must be there at the moment `until`.
+priv fn shareable_until(until: u64) -> u64 needs { Mac } {
+    let _ = Mac.main_display()
+    let listing = Answer.new()
+    let _ = Mac.send1(Mac.class(c"SCShareableContent"), Mac.sel(c"getShareableContentWithCompletionHandler:"), listing.block)
+    listing.take_until(until)
+}
+
+pub fn items(list: u64) -> Vec<u64> needs { Mac } { if list == 0 { [] } else { [Mac.at(list, i.to_i64()) for i in 0..Mac.count(list).to_u64()] } }
+
+/// One image of what a filter shows. The caller releases it; 0 means that macOS gave none. macOS makes a picture smaller by itself,
+/// but one with more pixels than the display it fills only when `larger` asks for that. `alone` leaves the child windows out.
+priv fn snap(filter: u64, width: u64, height: u64, larger: bool, alone: bool, until: u64) -> u64 needs { Mac } {
+    let config = Mac.send(Mac.class(c"SCStreamConfiguration"), Mac.sel(c"new"))
+    defer { Mac.release(config) }
+    let _ = Mac.send1(config, Mac.sel(c"setWidth:"), width)
+    let _ = Mac.send1(config, Mac.sel(c"setHeight:"), height)
+    let _ = Mac.send1(config, Mac.sel(c"setShowsCursor:"), 0)
+    // macOS 14.0 and 14.1 do not know this.
+    let children = Mac.sel(c"setIncludeChildWindows:")
+    if alone && Mac.send1(config, Mac.sel(c"respondsToSelector:"), children) & 0xFF != 0 { let _ = Mac.send1(config, children, 0) }
+    if larger { let _ = Mac.send1(config, Mac.sel(c"setScalesToFit:"), 1) }
+    let taking = Answer.new()
+    let _ = Mac.send3(Mac.class(c"SCScreenshotManager"), Mac.sel(c"captureImageWithFilter:configuration:completionHandler:"), filter, config, taking.block)
+    taking.take_until(until)
+}
+
+/// Encodes an image and lets it go.
+priv fn developed(image: u64, scale: f64, full: f64, quality: i64) -> Option<Photo> needs { Mac, Shot } {
+    defer { Mac.release(image) }
+    match encode(image, quality) { .Some(picture) => .Some(Photo { picture, width: Shot.width(image), height: Shot.height(image), scale, full }), .None => .None }
+}
+
+/// A page to draw on, with the image on it. The caller releases it; 0 means that macOS gave none.
+priv fn canvas_with(image: u64) -> u64 needs { Mac, Shot } {
+    let (w, h) = (Shot.width(image), Shot.height(image))
+    let colors = Shot.colors()
+    // 8194: the byte order of the screen, with alpha first.
+    let page = Shot.page(0, w, h, 8, 0, colors, 8194)
+    Mac.release(colors)
+    if page != 0 { Shot.draw(page, 0.0, 0.0, w.to_f64(), h.to_f64(), image) }
+    page
+}
+
+/// The image with a red cross at a pixel, measured from the top left corner. Takes `image` over.
+pub fn marked(image: u64, x: f64, y: f64) -> u64 needs { Mac, Shot } {
+    let page = canvas_with(image)
+    if page == 0 { return image }
+    defer { Mac.release(page) }
+    let h = Shot.height(image)
+    Mac.release(image)
+    Shot.ink(page, 1.0, 0.0, 0.0, 1.0)
+    // A page counts from the bottom. The gap leaves the pixel itself free.
+    let up = h.to_f64() - y
+    for side in [-1.0f64, 1.0] {
+        Shot.fill(page, if side < 0.0 { x - 18.0 } else { x + 3.0 }, up - 1.0, 15.0, 2.0)
+        Shot.fill(page, x - 1.0, if side < 0.0 { up - 18.0 } else { up + 3.0 }, 2.0, 15.0)
+    }
+    Shot.image_of(page)
+}
+
+pub fn encode(image: u64, quality: i64) -> Option<Picture> needs { Mac, Shot } {
+    let data = Mac.data_new(0, 0)
+    let kind = cf(if quality == 0 { "public.png" } else { "public.jpeg" })
+    let file = Shot.file(data, kind, 1, 0)
+    defer { Mac.release(data) }
+    defer { Mac.release(kind) }
+    if file == 0 { return .None }
+    // The name of the option is the value of kCGImageDestinationLossyCompressionQuality.
+    let key = cf("kCGImageDestinationLossyCompressionQuality")
+    let value = Shot.real_number(0, 13, [quality.to_f64() / 100.0])
+    let options = Shot.options(0, [key], [value], 1, Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"kCFTypeDictionaryKeyCallBacks"), Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"kCFTypeDictionaryValueCallBacks"))
+    Shot.add(file, image, if quality == 0 { 0u64 } else { options })
+    let ok = Shot.finish(file) != 0
+    for used in [file, options, value, key] { Mac.release(used) }
+    if ok { .Some(Picture { bytes: bytes_of(data), mime: if quality == 0 { "image/png" } else { "image/jpeg" } }) } else { .None }
+}

@@ -1,0 +1,150 @@
+namespace drive
+
+// How Linux uses an item of a menu bar. The items of a closed menu are in the tree of the app, and their action works while the menu stays
+// closed, so nothing opens on the screen.
+
+/// How long an app that is busy may take before its menus count as frozen.
+const MENU_BUSY_NS: u64 = 20_000_000_000
+
+/// A way through the menus, with the item at its end, its shortcut and the toolkit of its app.
+struct LinuxItem { way: MenuWay, node: Option<A11yNode> = .None, kit: str = "", keys: str = "" }
+
+/// Uses the item that `path` names, for one window.
+pub fn menu_on_linux(a: Args, d: Desk, c: Caller, w: Window, path: Vec<str>) -> Reply needs { World } {
+    let front = a.text("delivery_mode") == "foreground"
+    let before = d.watch(a, c, w.pid)
+    let done = pick_on_linux(d, c, w, path, front, a.text("session")) catch { Refused { reply } => return reply }
+    if opens_dialog(path[path.len() - 1]) { done.patience = PANEL_WAIT }
+    d.report(before, done)
+}
+
+priv fn pick_on_linux(d: Desk, c: Caller, w: Window, path: Vec<str>, front: bool, session: str) -> Done needs { World } fails { Refused } {
+    let seat = System.seat()
+    let name = std.text.join(path, " > ")
+    let found = seat.item(w, path)
+    let until = std.sys.Clock.now() + MENU_BUSY_NS
+    while found.way.frozen && !d.over(c) && std.sys.Clock.now() < until { found = seat.item(w, path) }
+    if found.way.refusal() is .Some(no) { fail Refused { reply: no } }
+    let n = found.node ?? fail Refused { reply: refuse("menu_path_unavailable", "Nothing was sent: $name is gone.", "Read the window, and try again.") }
+    if !found.way.enabled { fail Refused { reply: refuse(if front { "menu_path_unavailable" } else { "background_unavailable" }, "Nothing was sent: $name is disabled${if front { ", also with the window in front" } else { "" }}.", "Do first what the app needs to enable it.") } }
+    let verb = linux_click(n) ?? fail Refused { reply: refuse("menu_path_unavailable", "Nothing was sent: $name offers no press.", "Use its shortcut with press_key, or open the menu with click.") }
+    let marked = n.states.contains("checked")
+    let shown = w.visible
+    let quits = is_quit(found.keys)
+    let t = Aim { pid: w.pid, id: w.id, window: .Some(w.clone()), menus: true, placed: false, caller: c.session.clone(), call: c.clone(), session: session.clone() }
+    let way: Way = if front { .InFront } else { .Behind }
+    // Qt answers only when the work of the item is done, and a dialog keeps that open.
+    let late = false
+    let sent = d.act_on(seat, t, way, false) { mut x => try {
+        let took = false
+        let ran = try {
+            // An app of Qt asks which of its windows has the keyboard, and does nothing without one.
+            if found.kit == "Qt" && way == .Behind { let pane = x.window_at(w.id)?; x.as_focused(pane, { mut _x => try { took = ask_control(seat) { mut b => try { b.act(n, verb)? } }? } })? } else { took = ask_control(seat) { mut b => try { b.act(n, verb)? } }? }
+        }
+        if ran is .Err(why) { if why.code == "no_answer" { late = true; took = true } else { fail why.clone() } }
+        took
+    } }?
+    if !sent.answer { fail Refused { reply: refuse("menu_path_unavailable", "$name refused the press.", "Read the window, and use the shortcut of the item with press_key.") } }
+    let summary = "Used $name of the menu bar${if front { ", with window ${w.id} in front" } else { "" }}"
+    let done = Done { effect: .Unverifiable, route: .Accessibility, foreground: front, summary: summary.clone(), hint: "Read the window to see what changed.", pid: w.pid, window: w.id, session: session.clone() }
+    if late { done.hint = "The app did not answer in time. It can show a dialog now. Read list_windows before you try again." }
+    let end = std.sys.Clock.now() + if quits { 2_000_000_000 } else { ANSWER_WAIT }
+    let held = HeldControl { node: n.clone(), window: w.id }
+    loop {
+        std.sys.Clock.sleep(std.time.millis(50))
+        // Only an item that quits the app proves something with the end of the app. After any other one, it is a crash or a surprise.
+        if System.program(w.pid).is_empty() { if quits { done.evidence = "the app ended" } else { done.crashed() }; break }
+        let here = match System.window(w.id) { .Some(now) => now.visible, .None => false }
+        if shown && !here && !quits { done.evidence = "window ${w.id} is not on the screen any more"; break }
+        if n.is_switch() {
+            if (control_now(seat, held) ?? .None) is .Some(now) { if now.states.contains("checked") != marked { done.evidence = if marked { "its check mark is gone" } else { "it has a check mark now" }; break } }
+        }
+        if std.sys.Clock.now() >= end { break }
+    }
+    // The end of an app also takes its windows away, a moment before the process is gone.
+    if done.evidence.starts_with("window") { std.sys.Clock.sleep(std.time.millis(50)); if System.program(w.pid).is_empty() { done.crashed() } }
+    if !done.evidence.is_empty() { done.effect = .Confirmed; done.hint = "" }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// An app that ended after an item that does not quit it.
+priv fn Done.crashed(mut done: Done) {
+    done.evidence = ""
+    done.summary.push(", and then the app ended. It can have crashed")
+    done.hint = "Check whether the work was saved. Start the app again with launch_app."
+    done.pid = 0
+    done.window = 0
+}
+
+/// Whether the shortcut of an item ends its app. Each language has its own word for that, and all have Control and Q.
+pub fn is_quit(keys: str) -> bool {
+    for one in std.text.lower(keys).split(";") { if one.trim() == "<control>q" || one.trim() == "<primary>q" || one.trim() == "ctrl+q" { return true } }
+    false
+}
+
+/// Goes from the menu bar of a window to the item that a path names.
+priv fn LinuxSeat.item(seat: LinuxSeat, w: Window, path: Vec<str>) -> LinuxItem needs { Wires } {
+    let out = LinuxItem { way: MenuWay {} }
+    let x = XWire.open(seat) catch { why => return LinuxItem { way: MenuWay { fault: why.message.clone(), hint: "Call list_windows." } } }
+    defer { x.close() }
+    let pane = x.window_at(w.id) catch { why => return LinuxItem { way: MenuWay { fault: why.message.clone(), hint: "Call list_windows." } } }
+    let _ = ask_control(seat) { mut b => try { out = b.item(pane, path)?; true } } catch { why => return LinuxItem { way: if why.code == "no_answer" { busy_menus() } else { MenuWay { fault: why.message.clone(), hint: "Read the window, and try again." } } } }
+    out
+}
+
+priv fn BusWire.item(mut b: BusWire, w: XWindow, path: Vec<str>) -> LinuxItem needs { Wires } fails { WireFault } {
+    let start = b.window_node(w)?
+    let wish = A11yWish { most: 12_000, until: std.sys.Clock.now() + 5_000_000_000, menus: false }
+    let nodes = b.read_window(start, w, wish, 500)?.nodes
+    let bar = nodes.find_index({ n => n.role == "menu bar" }) ?? return LinuxItem { way: MenuWay { fault: "The window shows no menu bar.", hint: "Open its menu with click on the menu button, or use a keyboard shortcut with press_key." } }
+    let kit = b.toolkit(nodes[bar])?
+    let at = nodes[bar].clone()
+    for step in 0..path.len() {
+        let items = b.items_of_menu(at)?
+        if items.is_empty() && step > 0 { items = b.filled(at)? }
+        let titles = [i.name.clone() for i in items]
+        let fit = places_of(titles, path[step])
+        if fit.len() != 1 { return LinuxItem { way: dead_end(path, step, titles, fit.len()) } }
+        at = items[fit[0]].clone()
+        let enabled = at.states.contains("enabled") || at.states.contains("sensitive")
+        if step + 1 < path.len() { if !enabled { return LinuxItem { way: shut_menu(path[step]) } }; continue }
+        let inside = b.items_of_menu(at)?
+        if !inside.is_empty() || at.role == "menu" { return LinuxItem { way: only_menu(path, [i.name.clone() for i in inside]) } }
+        let one = [at.clone()].to_vec()
+        b.name_actions(mut one)?
+        let keys = b.put(at.at, "$A11Y.Action", "GetKeyBinding", [.Whole { n: 0 }])
+        return LinuxItem { way: MenuWay { enabled }, node: .Some(one[0].clone()), kit, keys: a11y_said(b.reply_or_none(keys)?) }
+    }
+    LinuxItem { way: dead_end(path, 0, [], 0) }
+}
+
+/// The items right below a menu. Qt puts them into a list of its own, which counts as the menu.
+priv fn BusWire.items_of_menu(mut b: BusWire, menu: A11yNode) -> Vec<A11yNode> needs { Wires } fails { WireFault } {
+    let all = b.read_tree(menu.at, A11yWish { most: 3000, grain: menu.grain, until: std.sys.Clock.now() + 3_000_000_000 })?.nodes
+    let out: Vec<A11yNode> = []
+    let lists: Vec<u64> = [0]
+    let depth: Vec<u64> = [0]
+    for i in 1..all.len() {
+        while depth.len() > all[i].depth { depth.truncate(depth.len() - 1); }
+        let above = depth[depth.len() - 1]
+        depth.push(i)
+        if !lists.contains(above) { continue }
+        if all[i].role == "popup menu" || all[i].role == "window" { lists.push(i) } else { out.push(all[i].clone()) }
+    }
+    out
+}
+
+/// The items of a menu that its app fills only when somebody goes to it. The choice of its line in the menu above is enough, and is taken back
+/// before anything opens.
+priv fn BusWire.filled(mut b: BusWire, menu: A11yNode) -> Vec<A11yNode> needs { Wires } fails { WireFault } {
+    let above = a11y_address(b.property(menu.at, "$A11Y.Accessible", "Parent")?) ?? return []
+    let place = b.ask(menu.at, "$A11Y.Accessible", "GetIndexInParent", [])?
+    if place.is_empty() { return [] }
+    let chosen = b.put(above, "$A11Y.Selection", "SelectChild", [.Whole { n: place[0].num().to_i32() }])
+    if b.reply_or_none(chosen)?.is_empty() { return [] }
+    let items = b.items_of_menu(menu)?
+    let back = b.put(above, "$A11Y.Selection", "ClearSelection", [])
+    let _ = b.reply_or_none(back)?
+    items
+}

@@ -1,0 +1,848 @@
+/// Wayland wire protocol client and person-side witness operations (port of `tests/linux/guest/land.py`).
+namespace linux_harness
+
+/// One Wayland global advertised by `wl_registry`.
+pub struct LandGlobal {
+    pub name: u32
+    pub iface: str
+    pub version: u32
+}
+
+/// One Wayland event message delivered by the compositor.
+pub struct LandEvent {
+    pub obj: u32
+    pub op: u16
+    pub body: Vec<u8>
+}
+
+/// Wayland wire argument kinds for pure encoding helpers.
+pub enum WlArg {
+    U32 { v: u32 }
+    I32 { v: i32 }
+    Fixed { v: f64 }
+    Str { s: str }
+}
+
+/// Encodes a single Wayland wire message (`obj: u32`, `op: u16`, `size: u16`, padded payload).
+pub fn wl_encode_msg(obj: u32, op: u16, args: Vec<WlArg>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    for a in args {
+        match a {
+            .U32 { v } => payload.push_u32_le(v)
+            .I32 { v } => payload.push_u32_le(v.to_u32())
+            .Fixed { v } => payload.push_u32_le(wl_fixed_from_f64(v))
+            .Str { s } => {
+                let n = s.len().to_u32() + 1u32
+                payload.push_u32_le(n)
+                payload.push_str(s)
+                payload.push_byte(0u8)
+                while payload.len() % 4u64 != 0u64 {
+                    payload.push_byte(0u8)
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    out.push_u32_le(obj)
+    out.push_u16_le(op)
+    out.push_u16_le((8u64 + payload.len()).to_u16())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a Wayland 8-byte message header into `(obj, op, size)`.
+pub fn wl_decode_header(bytes: [u8], at: u64) -> Option<(u32, u16, u16)> {
+    if at + 8u64 > bytes.len() { return .None }
+    let obj = std.bytes.load_u32_le(bytes, at)
+    let op = std.bytes.load_u16_le(bytes, at + 4u64)
+    let size = std.bytes.load_u16_le(bytes, at + 6u64)
+    .Some((obj, op, size))
+}
+
+pub fn wl_body_u32(b: [u8], at: u64) -> u32 {
+    if at + 4u64 > b.len() { 0u32 } else { std.bytes.load_u32_le(b, at) }
+}
+
+pub fn wl_body_i32(b: [u8], at: u64) -> i32 {
+    if at + 4u64 > b.len() { return 0i32 }
+    let u = std.bytes.load_u32_le(b, at).to_i64()
+    if u >= 2_147_483_648 { (u - 4_294_967_296).to_i32() } else { u.to_i32() }
+}
+
+pub fn wl_body_str(b: [u8], at: u64) -> str {
+    if at + 4u64 > b.len() { return "" }
+    let n = std.bytes.load_u32_le(b, at).to_u64()
+    if n == 0u64 || at + 4u64 + n > b.len() {
+        ""
+    } else {
+        std.text.from_utf8_lossy(b[at + 4u64..at + 3u64 + n])
+    }
+}
+
+pub fn wl_body_u32_after_str(b: [u8], at: u64) -> u32 {
+    let n = wl_body_u32(b, at).to_u64()
+    let padded = (n + 3u64) / 4u64 * 4u64
+    wl_body_u32(b, at + 4u64 + padded)
+}
+
+pub fn wl_fixed_from_f64(v: f64) -> u32 {
+    ((v * 256.0).to_i64() & 0xffff_ffff).to_u32()
+}
+
+pub fn wl_fixed_to_round_i64(raw: i32) -> i64 {
+    std.f64.round_ties_even(raw.to_f64() / 256.0).to_i64()
+}
+
+pub fn wl_now_ms() -> u32 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() / 1_000_000u64) & 0xffff_ffffu64).to_u32()
+}
+
+/// Raw Wayland socket connection.
+pub struct LandWire {
+    pub fd: i32 = -1i32
+    pub next_id: u32 = 2u32
+    pub registry: u32 = 2u32
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub globals: Vec<LandGlobal> = []
+    pub events: Vec<LandEvent> = []
+    pub fds: Vec<i32> = []
+    pub runtime_dir: str = ""
+}
+
+const WL_DISPLAY: u32 = 1u32
+
+pub fn LandWire.open(env: Map<str, str>) -> LandWire needs { WireSys } fails { HarnessFault } {
+    let dir = lh_env_get(env, "XDG_RUNTIME_DIR")
+    let disp = lh_env_get(env, "WAYLAND_DISPLAY")
+    let path = if disp.starts_with("/") { disp } else { std.path.join(dir, disp) }
+    let fd = lh_unix_connect(path, "Wayland compositor")?
+    let w = LandWire {
+        fd: std.os.into_raw(move fd),
+        next_id: 2u32,
+        registry: 2u32,
+        runtime_dir: dir,
+    }
+    w.registry = w.new_id()
+    w.send(WL_DISPLAY, 1u16, [.U32 { v: w.registry }], [])?
+    w.sync() catch {
+        why => {
+            w.close()
+            fail why
+        }
+    }
+    w.drain_registry()
+    w
+}
+
+pub fn LandWire.close(mut w: LandWire) needs { LinuxPosix } {
+    if w.fd >= 0i32 {
+        lh_close_raw(w.fd)
+        w.fd = -1i32
+    }
+    for f in w.fds {
+        lh_close_raw(f)
+    }
+    w.fds.clear()
+}
+
+pub fn LandWire.new_id(mut w: LandWire) -> u32 {
+    let id = w.next_id
+    w.next_id += 1u32
+    id
+}
+
+pub fn LandWire.send(w: LandWire, obj: u32, op: u16, args: Vec<WlArg>, fds: [i32]) needs { LinuxPosix } fails { HarnessFault } {
+    let msg = wl_encode_msg(obj, op, args)
+    let fd_opt = if fds.len() > 0u64 { Option<i32>.Some(fds[0]) } else { Option<i32>.None }
+    if !lh_send_with_fd(w.fd, msg.view_of(), fd_opt) {
+        fail HarnessFault { code: "connection_lost", message: "Wayland socket closed during send" }
+    }
+}
+
+pub fn LandWire.drain_registry(mut w: LandWire) {
+    let reg = w.registry
+    for ev in w.take_events(reg) {
+        if ev.op == 0u16 {
+            let name = wl_body_u32(ev.body.view_of(), 0u64)
+            let iface = wl_body_str(ev.body.view_of(), 4u64)
+            let ver = wl_body_u32_after_str(ev.body.view_of(), 4u64)
+            w.globals.push(LandGlobal { name, iface, version: ver })
+        } else if ev.op == 1u16 {
+            let gone = wl_body_u32(ev.body.view_of(), 0u64)
+            w.globals.retain({ g => g.name != gone })
+        }
+    }
+}
+
+pub fn LandWire.bind_which(mut w: LandWire, iface: str, version: u32, which: u64) -> u32 needs { LinuxPosix } fails { HarnessFault } {
+    let matches: Vec<LandGlobal> = []
+    for g in w.globals {
+        if g.iface == iface {
+            matches.push(g.clone())
+        }
+    }
+    if which >= matches.len() {
+        fail HarnessFault { code: "not_offered", message: "Compositor does not offer $iface #$which" }
+    }
+    let g = matches[which].clone()
+    let id = w.new_id()
+    let ver = std.num.min(version, g.version)
+    w.send(w.registry, 0u16, [.U32 { v: g.name }, .Str { s: iface.clone() }, .U32 { v: ver }, .U32 { v: id }], [])?
+    id
+}
+
+pub fn LandWire.bind(mut w: LandWire, iface: str, version: u32) -> u32 needs { LinuxPosix } fails { HarnessFault } {
+    w.bind_which(iface, version, 0u64)?
+}
+
+pub fn LandWire.pump_once(mut w: LandWire, until_ns: u64) -> bool needs { WireSys } fails { HarnessFault } {
+    if !lh_poll_until(w.fd, until_ns) { return false }
+    let data = lh_recv_with_fds(w.fd, mut w.fds) ?? {
+        fail HarnessFault { code: "eof", message: "Wayland compositor closed connection" }
+    }
+    w.held.push_bytes(data.view_of())
+    let at: u64 = 0u64
+    let b = w.held.view_of()
+    let err_msg: Option<str> = .None
+    while at + 8u64 <= b.len() {
+        let .Some((obj, op, size_u16)) = wl_decode_header(b, at) else { break }
+        let size = size_u16.to_u64()
+        if size < 8u64 || at + size > b.len() { break }
+        let body: Vec<u8> = []
+        body.push_bytes(b[at + 8u64..at + size])
+        at += size
+        if obj == WL_DISPLAY && op == 0u16 {
+            let err_obj = wl_body_u32(body.view_of(), 0u64)
+            let err_code = wl_body_u32(body.view_of(), 4u64)
+            let err_text = wl_body_str(body.view_of(), 8u64)
+            err_msg = .Some("wayland error obj=$err_obj code=$err_code: $err_text")
+            break
+        }
+        w.events.push(LandEvent { obj, op, body })
+    }
+    w.held.consume(at)
+    if err_msg is .Some(msg) {
+        fail HarnessFault { code: "wayland_error", message: msg }
+    }
+    true
+}
+
+pub fn LandWire.pump_ms(mut w: LandWire, ms: u64) needs { WireSys } fails { HarnessFault } {
+    let until = std.sys.Clock.now() + ms * 1_000_000u64
+    while std.sys.Clock.now() < until {
+        if !w.pump_once(until)? { return }
+    }
+}
+
+pub fn LandWire.sync(mut w: LandWire) needs { WireSys } fails { HarnessFault } {
+    let cb = w.new_id()
+    w.send(WL_DISPLAY, 0u16, [.U32 { v: cb }], [])?
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    loop {
+        if w.events.any({ e => e.obj == cb }) {
+            let _ = w.take_events(cb)
+            return
+        }
+        if !w.pump_once(until)? {
+            fail HarnessFault { code: "no_answer", message: "Wayland sync timed out" }
+        }
+    }
+}
+
+pub fn LandWire.take_events(mut w: LandWire, obj: u32) -> Vec<LandEvent> {
+    let mine: Vec<LandEvent> = []
+    let rest: Vec<LandEvent> = []
+    for e in w.events {
+        if e.obj == obj { mine.push(e.clone()) } else { rest.push(e.clone()) }
+    }
+    w.events = rest
+    mine
+}
+
+pub fn LandWire.pop_fd(mut w: LandWire) -> Option<i32> {
+    if w.fds.is_empty() { return .None }
+    let first = w.fds[0]
+    let rest: Vec<i32> = []
+    for i in 1..w.fds.len() { rest.push(w.fds[i]) }
+    w.fds = rest
+    .Some(first)
+}
+
+pub fn LandWire.seat(mut w: LandWire, want_name: str) -> u32 needs { WireSys } fails { HarnessFault } {
+    let count: u64 = 0u64
+    for g in w.globals {
+        if g.iface == "wl_seat" { count += 1u64 }
+    }
+    if count == 0u64 {
+        fail HarnessFault { code: "not_offered", message: "No wl_seat offered by compositor" }
+    }
+    let ids: Vec<u32> = []
+    for i in 0..count {
+        ids.push(w.bind_which("wl_seat", 5u32, i)?)
+    }
+    w.sync()?
+    for id in ids {
+        for ev in w.take_events(id) {
+            if ev.op == 1u16 && wl_body_str(ev.body.view_of(), 0u64) == want_name {
+                return id
+            }
+        }
+    }
+    ids[0]
+}
+
+pub fn LandWire.pointer_of_person(mut w: LandWire) -> u32 needs { WireSys } fails { HarnessFault } {
+    let maker = w.bind("zwlr_virtual_pointer_manager_v1", 1u32)?
+    let mine = w.seat("seat0")?
+    let id = w.new_id()
+    w.send(maker, 0u16, [.U32 { v: mine }, .U32 { v: id }], [])?
+    id
+}
+
+pub const LAND_KEYMAP: str = "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" }; xkb_compat { include \"complete\" }; xkb_symbols { include \"pc+us+inet(evdev)\" }; };"
+
+pub fn LandWire.keyboard_of_person(mut w: LandWire) -> u32 needs { WireSys } fails { HarnessFault } {
+    let maker = w.bind("zwp_virtual_keyboard_manager_v1", 1u32)?
+    let mine = w.seat("seat0")?
+    let keys = w.new_id()
+    let km = std.bytes.Bytes.new()
+    km.push_str(LAND_KEYMAP)
+    km.push_byte(0u8)
+    let fd = lh_memfd(km.len(), km.view_of())?
+    w.send(maker, 0u16, [.U32 { v: mine }, .U32 { v: keys }], [])?
+    w.send(keys, 0u16, [.U32 { v: 1u32 }, .U32 { v: km.len().to_u32() }], [fd])?
+    lh_close_raw(fd)
+    w.sync()?
+    keys
+}
+
+pub fn land_on_gnome(env: Map<str, str>) -> bool {
+    lh_env_get(env, "XDG_CURRENT_DESKTOP") == "GNOME"
+}
+
+pub fn land_desktop_kind(env: Map<str, str>) -> str {
+    lh_env_get(env, "XDG_CURRENT_DESKTOP")
+}
+
+/// Optional sub-area for KWin partial screen capture: `(left, top, width, height, full_w, full_h)`.
+@derive(Copy)
+pub struct CapturePart {
+    pub left: i64
+    pub top: i64
+    pub width: i64
+    pub height: i64
+    pub all_width: i64
+    pub all_height: i64
+}
+
+/// Moves the person's pointer to `(x, y)` on Wayland (delegating to COSMIC/KDE/GNOME teller where present).
+pub fn land_park(env: Map<str, str>, x: i64, y: i64, wide: i64, high: i64) needs { WireSys } fails { HarnessFault } {
+    match land_desktop_kind(env) {
+        "COSMIC" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            comp.move_ptr(x.to_f64(), y.to_f64())?
+            return
+        }
+        "KDE" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            kw.move_ptr(x.to_f64(), y.to_f64())?
+            return
+        }
+        "GNOME" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            sh.move_ptr(x, y)?
+            return
+        }
+        _ => {}
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let p = w.pointer_of_person()?
+    w.send(p, 1u16, [.U32 { v: wl_now_ms() }, .U32 { v: x.to_u32() }, .U32 { v: y.to_u32() }, .U32 { v: wide.to_u32() }, .U32 { v: high.to_u32() }], [])?
+    w.send(p, 4u16, [], [])?
+    w.sync()?
+}
+
+/// Returns the person's pointer coordinates on Wayland.
+pub fn land_pointer(env: Map<str, str>) -> Option<(i64, i64)> needs { WireSys } fails { HarnessFault } {
+    match land_desktop_kind(env) {
+        "COSMIC" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            return .Some(comp.pointer()?)
+        }
+        "KDE" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            return .Some(kw.pointer()?)
+        }
+        "GNOME" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            return .Some(sh.pointer()?)
+        }
+        _ => {}
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let paper = w.bind("wl_compositor", 4u32)?
+    let memory = w.bind("wl_shm", 1u32)?
+    let shell = w.bind("zwlr_layer_shell_v1", 4u32)?
+    let mine = w.seat("seat0")?
+    let nudge = w.pointer_of_person()?
+    let ptr_obj = w.new_id()
+    w.send(mine, 0u16, [.U32 { v: ptr_obj }], [])?
+    let surface = w.new_id()
+    let layer = w.new_id()
+    w.send(paper, 0u16, [.U32 { v: surface }], [])?
+    w.send(shell, 0u16, [.U32 { v: layer }, .U32 { v: surface }, .U32 { v: 0u32 }, .U32 { v: 3u32 }, .Str { s: "witness" }], [])?
+    w.send(layer, 1u16, [.U32 { v: 15u32 }], [])?
+    w.send(layer, 2u16, [.I32 { v: -1i32 }], [])?
+    w.send(surface, 6u16, [], [])?
+    w.sync()?
+    let serial: u32 = 0u32
+    let wide: u32 = 1440u32
+    let high: u32 = 900u32
+    for ev in w.take_events(layer) {
+        if ev.op == 0u16 {
+            serial = wl_body_u32(ev.body.view_of(), 0u64)
+            wide = wl_body_u32(ev.body.view_of(), 4u64)
+            high = wl_body_u32(ev.body.view_of(), 8u64)
+            break
+        }
+    }
+    let pool = w.new_id()
+    let picture = w.new_id()
+    let byte_size = (wide.to_u64() * high.to_u64() * 4u64)
+    let fd = lh_memfd(byte_size, [])?
+    w.send(memory, 0u16, [.U32 { v: pool }, .I32 { v: byte_size.to_i32() }], [fd])?
+    lh_close_raw(fd)
+    w.send(pool, 0u16, [.U32 { v: picture }, .I32 { v: 0i32 }, .I32 { v: wide.to_i32() }, .I32 { v: high.to_i32() }, .I32 { v: (wide * 4u32).to_i32() }, .U32 { v: 0u32 }], [])?
+    w.send(layer, 6u16, [.U32 { v: serial }], [])?
+    w.send(surface, 1u16, [.U32 { v: picture }, .I32 { v: 0i32 }, .I32 { v: 0i32 }], [])?
+    w.send(surface, 6u16, [], [])?
+    w.sync()?
+    w.send(nudge, 0u16, [.U32 { v: wl_now_ms() }, .Fixed { v: 0.0 }, .Fixed { v: 0.0 }], [])?
+    w.send(nudge, 4u16, [], [])?
+    let until = std.sys.Clock.now() + 1_000_000_000u64
+    while std.sys.Clock.now() < until {
+        for ev in w.take_events(ptr_obj) {
+            if ev.op == 0u16 {
+                let x = wl_fixed_to_round_i64(wl_body_i32(ev.body.view_of(), 8u64))
+                let y = wl_fixed_to_round_i64(wl_body_i32(ev.body.view_of(), 12u64))
+                return .Some((x, y))
+            }
+        }
+        if !w.pump_once(until)? { break }
+    }
+    .None
+}
+
+/// Captures the screen as `(bgrx_bytes, width, height)`.
+pub fn land_picture(env: Map<str, str>, part: Option<CapturePart>) -> (Vec<u8>, i64, i64) needs { WireSys } fails { HarnessFault } {
+    match land_desktop_kind(env) {
+        "COSMIC" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            return comp.picture()?
+        }
+        "KDE" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            return kw.picture(part)?
+        }
+        "GNOME" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            return sh.picture()?
+        }
+        _ => {}
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let memory = w.bind("wl_shm", 1u32)?
+    let output = w.bind("wl_output", 2u32)?
+    let camera = w.bind("zwlr_screencopy_manager_v1", 1u32)?
+    let frame = w.new_id()
+    w.send(camera, 0u16, [.U32 { v: frame }, .I32 { v: 0i32 }, .U32 { v: output }], [])?
+    w.sync()?
+    let form: u32 = 0u32
+    let wide: u32 = 0u32
+    let high: u32 = 0u32
+    let stride: u32 = 0u32
+    for ev in w.take_events(frame) {
+        if ev.op == 0u16 {
+            form = wl_body_u32(ev.body.view_of(), 0u64)
+            wide = wl_body_u32(ev.body.view_of(), 4u64)
+            high = wl_body_u32(ev.body.view_of(), 8u64)
+            stride = wl_body_u32(ev.body.view_of(), 12u64)
+            break
+        }
+    }
+    if wide == 0u32 || high == 0u32 {
+        fail HarnessFault { code: "no_picture", message: "zwlr_screencopy returned empty dimensions" }
+    }
+    let total = stride.to_u64() * high.to_u64()
+    let pool = w.new_id()
+    let copy = w.new_id()
+    let fd = lh_memfd(total, [])?
+    defer { lh_close_raw(fd) }
+    w.send(memory, 0u16, [.U32 { v: pool }, .I32 { v: total.to_i32() }], [fd])?
+    w.send(pool, 0u16, [.U32 { v: copy }, .I32 { v: 0i32 }, .I32 { v: wide.to_i32() }, .I32 { v: high.to_i32() }, .I32 { v: stride.to_i32() }, .U32 { v: form }], [])?
+    w.send(frame, 0u16, [.U32 { v: copy }], [])?
+    let until = std.sys.Clock.now() + 3_000_000_000u64
+    let ready = false
+    while !ready && std.sys.Clock.now() < until {
+        for ev in w.take_events(frame) {
+            if ev.op == 2u16 || ev.op == 3u16 {
+                ready = true
+                break
+            }
+        }
+        if !ready && !w.pump_once(until)? { break }
+    }
+    let raw = lh_pread_exact(fd, total)
+    if form != 0u32 && form != 1u32 {
+        // Swap R and B channels (RGBA/RGBX -> BGRX).
+        let i: u64 = 0u64
+        while i + 3u64 < raw.len() {
+            let tmp = raw[i]
+            raw[i] = raw[i + 2u64]
+            raw[i + 2u64] = tmp
+            i += 4u64
+        }
+    }
+    (raw, wide.to_i64(), high.to_i64())
+}
+
+/// Clicks at `(x, y)` as the person.
+pub fn land_click(env: Map<str, str>, x: i64, y: i64, wide: i64, high: i64) needs { WireSys } fails { HarnessFault } {
+    land_park(env, x, y, wide, high)?
+    match land_desktop_kind(env) {
+        "COSMIC" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            for down in [1u32, 0u32] {
+                comp.button(0x110u32, down)?
+                lh_sleep_ms(30u64)
+            }
+            return
+        }
+        "KDE" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            for down in [1u32, 0u32] {
+                kw.button(0x110u32, down)?
+                lh_sleep_ms(30u64)
+            }
+            return
+        }
+        "GNOME" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            for down in [1u32, 0u32] {
+                sh.button(0x110u32, down)?
+                lh_sleep_ms(30u64)
+            }
+            return
+        }
+        _ => {}
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let p = w.pointer_of_person()?
+    for down in [1u32, 0u32] {
+        w.send(p, 2u16, [.U32 { v: wl_now_ms() }, .U32 { v: 0x110u32 }, .U32 { v: down }], [])?
+        w.send(p, 4u16, [], [])?
+        w.sync()?
+        lh_sleep_ms(30u64)
+    }
+}
+
+/// Presses Ctrl + Linux keycode as the person.
+pub fn land_with_ctrl(env: Map<str, str>, key_code: u32) needs { WireSys } fails { HarnessFault } {
+    let steps: Vec<(u32, u32, u32)> = [(29u32, 1u32, 4u32), (key_code, 1u32, 4u32), (key_code, 0u32, 4u32), (29u32, 0u32, 0u32)]
+    match land_desktop_kind(env) {
+        "COSMIC" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            for s in steps { comp.key(s.0, s.1, s.2)?; lh_sleep_ms(30u64) }
+            return
+        }
+        "KDE" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            for s in steps { kw.key(s.0, s.1)?; lh_sleep_ms(30u64) }
+            return
+        }
+        "GNOME" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            for s in steps { sh.key(s.0, s.1)?; lh_sleep_ms(30u64) }
+            return
+        }
+        _ => {}
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let keys = w.keyboard_of_person()?
+    for s in steps {
+        w.send(keys, 1u16, [.U32 { v: wl_now_ms() }, .U32 { v: s.0 }, .U32 { v: s.1 }], [])?
+        w.send(keys, 2u16, [.U32 { v: s.2 }, .U32 { v: 0u32 }, .U32 { v: 0u32 }, .U32 { v: 0u32 }], [])?
+        w.sync()?
+        lh_sleep_ms(30u64)
+    }
+}
+
+/// Maps lowercase ASCII letters, newline, and ESC to Linux evdev keycodes.
+pub fn land_letter_code(b: u8) -> Option<u32> {
+    match b {
+        'q' => .Some(16u32), 'w' => .Some(17u32), 'e' => .Some(18u32), 'r' => .Some(19u32), 't' => .Some(20u32),
+        'y' => .Some(21u32), 'u' => .Some(22u32), 'i' => .Some(23u32), 'o' => .Some(24u32), 'p' => .Some(25u32),
+        'a' => .Some(30u32), 's' => .Some(31u32), 'd' => .Some(32u32), 'f' => .Some(33u32), 'g' => .Some(34u32),
+        'h' => .Some(35u32), 'j' => .Some(36u32), 'k' => .Some(37u32), 'l' => .Some(38u32),
+        'z' => .Some(44u32), 'x' => .Some(45u32), 'c' => .Some(46u32), 'v' => .Some(47u32), 'b' => .Some(48u32),
+        'n' => .Some(49u32), 'm' => .Some(50u32),
+        '\n' => .Some(28u32),
+        27u8 => .Some(1u32),
+        _ => .None
+    }
+}
+
+/// Types lowercase letters, Return, and Escape as the person.
+pub fn land_write(env: Map<str, str>, text: str) needs { WireSys } fails { HarnessFault } {
+    let bs = std.bytes.of_str(text)
+    match land_desktop_kind(env) {
+        "COSMIC" => {
+            let comp = CosmicComp.open(env)?
+            defer { comp.close() }
+            for b in bs {
+                if land_letter_code(b) is .Some(code) {
+                    comp.key(code, 1u32, 0u32)?
+                    comp.key(code, 0u32, 0u32)?
+                }
+            }
+            return
+        }
+        "KDE" => {
+            let kw = KwinClient.open(env)?
+            defer { kw.close() }
+            for b in bs {
+                if land_letter_code(b) is .Some(code) {
+                    kw.key(code, 1u32)?
+                    kw.key(code, 0u32)?
+                }
+            }
+            return
+        }
+        "GNOME" => {
+            let sh = GnomeShell.open(env)?
+            defer { sh.close() }
+            for b in bs {
+                if land_letter_code(b) is .Some(code) {
+                    sh.key(code, 1u32)?
+                    sh.key(code, 0u32)?
+                }
+            }
+            return
+        }
+        _ => {}
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let keys = w.keyboard_of_person()?
+    for b in bs {
+        if land_letter_code(b) is .Some(code) {
+            for down in [1u32, 0u32] {
+                w.send(keys, 1u16, [.U32 { v: wl_now_ms() }, .U32 { v: code }, .U32 { v: down }], [])?
+                w.sync()?
+                lh_sleep_ms(30u64)
+            }
+        }
+    }
+}
+
+/// Resizes/scales the first display via `zwlr_output_manager_v1`.
+pub fn land_screen(env: Map<str, str>, wide: i64, high: i64, scale: i64) needs { WireSys } fails { HarnessFault } {
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let boss = w.bind("zwlr_output_manager_v1", 1u32)?
+    w.sync()?
+    w.sync()?
+    let heads: Vec<u32> = []
+    let serial: u32 = 0u32
+    for ev in w.take_events(boss) {
+        if ev.op == 0u16 {
+            heads.push(wl_body_u32(ev.body.view_of(), 0u64))
+        } else if ev.op == 1u16 {
+            serial = wl_body_u32(ev.body.view_of(), 0u64)
+        }
+    }
+    if heads.is_empty() {
+        fail HarnessFault { code: "no_output", message: "zwlr_output_manager_v1 reported no heads" }
+    }
+    let plan = w.new_id()
+    let head = w.new_id()
+    w.send(boss, 0u16, [.U32 { v: plan }, .U32 { v: serial }], [])?
+    w.send(plan, 0u16, [.U32 { v: head }, .U32 { v: heads[0] }], [])?
+    if wide > 0 {
+        w.send(head, 1u16, [.I32 { v: wide.to_i32() }, .I32 { v: high.to_i32() }, .I32 { v: 0i32 }], [])?
+    }
+    w.send(head, 4u16, [.I32 { v: (scale * 256).to_i32() }], [])?
+    w.send(plan, 2u16, [], [])?
+    let until = std.sys.Clock.now() + 5_000_000_000u64
+    let ok = false
+    while std.sys.Clock.now() < until {
+        for ev in w.take_events(plan) {
+            if ev.op == 0u16 {
+                ok = true
+                break
+            } else {
+                fail HarnessFault { code: "screen_failed", message: "display config failed with op ${ev.op}" }
+            }
+        }
+        if ok { break }
+        if !w.pump_once(until)? { break }
+    }
+    if !ok {
+        fail HarnessFault { code: "screen_timeout", message: "display config did not succeed" }
+    }
+}
+
+/// Keeps a virtual pointer and keyboard attached to the person's seat, printing "ready" and pumping forever.
+pub fn land_plug_in(env: Map<str, str>) needs { WireSys, std.sys.Stdio } fails { HarnessFault } {
+    let desk = land_desktop_kind(env)
+    if desk == "COSMIC" {
+        let comp = CosmicComp.open(env)?
+        defer { comp.close() }
+        comp.move_ptr(720.0, 450.0)?
+        lh_println("ready")
+        loop {
+            comp.pump_below_long()?
+        }
+    }
+    if desk == "KDE" {
+        let kw = KwinClient.open(env)?
+        defer { kw.close() }
+        kw.hand_motion_rel(0.0, 0.0)?
+        lh_println("ready")
+        loop {
+            kw.pump_wire_long()?
+        }
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let _ = w.pointer_of_person()?
+    let _ = w.keyboard_of_person()?
+    lh_println("ready")
+    loop {
+        w.pump_ms(3_600_000u64)?
+    }
+}
+
+/// Fills the Wayland clipboard via `zwlr_data_control_manager_v1` and serves paste requests until replaced.
+pub fn land_copy(env: Map<str, str>, forms: Map<str, Vec<u8>>) needs { WireSys, std.sys.Stdio } fails { HarnessFault } {
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let maker = w.bind("zwlr_data_control_manager_v1", 1u32)?
+    let mine = w.seat("seat0")?
+    let source = w.new_id()
+    let device = w.new_id()
+    w.send(maker, 0u16, [.U32 { v: source }], [])?
+    w.send(maker, 1u16, [.U32 { v: device }, .U32 { v: mine }], [])?
+    for name in forms.keys_view() {
+        w.send(source, 0u16, [.Str { s: name.clone() }], [])?
+    }
+    w.send(device, 0u16, [.U32 { v: source }], [])?
+    w.sync()?
+    lh_println("ready")
+    loop {
+        let until = std.sys.Clock.now() + 3_600_000_000_000u64
+        let _ = w.pump_once(until)?
+        for ev in w.take_events(source) {
+            if ev.op == 1u16 {
+                return
+            } else if ev.op == 0u16 {
+                let mime = wl_body_str(ev.body.view_of(), 0u64)
+                if w.pop_fd() is .Some(pipe_fd) {
+                    if forms.get_view(mime) is .Some(bytes) {
+                        let _ = lh_write_fd_all(pipe_fd, bytes.to_owned().view_of())
+                    }
+                    lh_close_raw(pipe_fd)
+                }
+            }
+        }
+    }
+}
+
+/// Reads the Wayland clipboard via `zwlr_data_control_manager_v1` (or GNOME teller on GNOME).
+/// Returns `(mime_names, contents_map)` for `UTF8_STRING`, `text/uri-list`, `image/png`.
+pub fn land_paste_all(env: Map<str, str>) -> (Vec<str>, Map<str, Vec<u8>>) needs { WireSys } fails { HarnessFault } {
+    if land_on_gnome(env) {
+        let sh = GnomeShell.open(env)?
+        defer { sh.close() }
+        return sh.paste_all()?
+    }
+    let w = LandWire.open(env)?
+    defer { w.close() }
+    let maker = w.bind("zwlr_data_control_manager_v1", 1u32)?
+    let mine = w.seat("seat0")?
+    let dev = w.new_id()
+    w.send(maker, 1u16, [.U32 { v: dev }, .U32 { v: mine }], [])?
+    w.sync()?
+    let offers = Map.new<u32, Vec<str>>()
+    let current: u32 = 0u32
+    for ev in w.take_events(dev) {
+        if ev.op == 0u16 {
+            let offer_id = wl_body_u32(ev.body.view_of(), 0u64)
+            offers.insert(offer_id, [])
+        } else if ev.op == 1u16 {
+            current = wl_body_u32(ev.body.view_of(), 0u64)
+        }
+    }
+    let offer_ids: Vec<u32> = []
+    for k in offers.keys_view() { offer_ids.push(k) }
+    for oid in offer_ids {
+        let names = offers.lookup(oid) ?? []
+        for ev in w.take_events(oid) {
+            if ev.op == 0u16 {
+                names.push(wl_body_str(ev.body.view_of(), 0u64))
+            }
+        }
+        offers.insert(oid, names)
+    }
+    let names = if current != 0u32 { offers.lookup(current) ?? [] } else { [] }
+    let contents = Map.new<str, Vec<u8>>()
+    if current != 0u32 {
+        for wanted in ["UTF8_STRING", "text/uri-list", "image/png"] {
+            if names.contains(wanted) {
+                let (r_fd, w_fd) = lh_pipe_cloexec()?
+                w.send(current, 0u16, [.Str { s: wanted.clone() }], [w_fd])?
+                lh_close_raw(w_fd)
+                let data = lh_read_fd_all(r_fd)
+                lh_close_raw(r_fd)
+                contents.insert(wanted.clone(), data)
+            }
+        }
+    }
+    (names, contents)
+}
+
+/// CLI entrypoint for `linux-harness land plug-in`.
+pub fn run_land_cmd(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
+    if args.len() == 1u64 && args[0] == "plug-in" {
+        let env = lh_env_map()
+        land_plug_in(env) catch {
+            HarnessFault { message, .. } => {
+                lh_eprintln("land plug-in failed: $message")
+                return 1u8
+            }
+        }
+        return 0u8
+    }
+    lh_eprintln("usage: linux-harness land plug-in")
+    2u8
+}

@@ -1,0 +1,489 @@
+namespace drive
+
+// Starts, keeps and ends recordings. One thread of the app follows the person's pointer for all of them and writes down each
+// second how far they are, so that a recording is whole up to that second when the app ends at once.
+
+/// The way of the pointer is written down 30 times a second, as Cua Driver does (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/cursor_sampler.rs).
+const TAPE_STEP_MS: i64 = 33
+const TAPE_FLUSH_MS: u64 = 1000
+const TAPE_BEAT_MS: u64 = 100
+
+/// The full path of the folder that an agent names, without a separator at its end, or nothing when it is not full. On Windows it begins
+/// with a disk, as `C:\Users`, or with another computer, as `\\server\share`. The kind `\\?\C:\` stays out: Windows takes no `/` in it.
+pub fn tape_path(given: str, home: str, flavor: std.path.PathFlavor) -> Option<str> {
+    if flavor is .Windows {
+        let path = if given.starts_with("~/") || given.starts_with("~\\") { "$home\\${given[2..given.len()]}" } else { given.clone() }
+        let kind = std.path.parse_win_prefix(std.bytes.of_str(path)).kind
+        if kind != .DriveAbs && !(kind == .Unc && is_windows_path(path)) { return .None }
+        return .Some(std.path.trim_dir_in(flavor, std.path.normalize_in(flavor, path)))
+    }
+    if !given.starts_with("/") && !given.starts_with("~/") { return .None }
+    let path = if given.starts_with("~/") { std.path.join(home, given[2..given.len()].clone()) } else { given.clone() }
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    .Some(path)
+}
+
+/// How a full path begins here, and a folder where every user can write, for a hint.
+priv fn tape_path_words() -> str { if std.os.target() is .Windows { "Start the path with a disk, such as C:\\Users\\Public\\run, or with ~\\." } else { "Start the path with / or ~/." } }
+priv fn open_place() -> str { match std.os.target() { .MacOs => "/private/tmp", .Windows => "C:\\Users\\Public", _ => "/tmp" } }
+
+/// The folder that holds a file or a folder. The outer one of all has none.
+pub fn folder_above(path: str) -> Option<str> { .Some(std.path.parent_in(std.path.host_flavor(), path) ?? return .None) }
+
+/// The same, where `/` stands for the disk that this program runs on when nothing lies around it.
+priv fn folder_around(path: str) -> str { folder_above(path) ?? "/" }
+
+/// Checks the folder of a new recording and makes it. Returns its path. It never touches a folder that
+/// holds something, and it opens no dialog.
+pub fn Desk.tape_folder(d: Desk, given: str, secrets: Vec<str>) -> str needs { Ground } fails { Refused } {
+    let home = d.with { mut st => st.home.clone() }
+    let path = tape_path(given, home, std.path.host_flavor()) ?? fail Refused { reply: refuse("invalid_arguments", "output_dir needs a full path. Nothing is recorded.", tape_path_words()) }
+    // The whole path stands in session.json and in each answer, also the part that ~ stands for.
+    if hide_secrets(path, secrets) != path { fail Refused { reply: refuse("invalid_arguments", "output_dir holds one of the secrets of redact_values, perhaps in the name of the home folder. Nothing is recorded.", "Choose a path without a secret, such as one in ${open_place()}.") } }
+    let place = std.sys.Fs.resolve(path) ?? fail Refused { reply: refuse("path_protected", "$path leads through something that is no folder. Nothing is recorded.", "Choose a path in a folder that exists.") }
+    if System.guards(home, "$place/") is .Some(name) {
+        fail Refused { reply: refuse("permission_required", "${system_name()} protects $path, and a file there would open a dialog in front of the person. Nothing is recorded.", "Choose another folder, such as one in ${open_place()}. Or ask the person to open System Settings, Privacy & Security, Files & Folders, and to switch on $name for Blood Drive.") }
+    }
+    let above = place.clone()
+    while !(std.sys.Fs.exists(above) ?? true) { above = folder_around(above) }
+    let free = System.free_space(above)
+    if free >= 0.0 && free < HEALTH_SPACE { fail Refused { reply: refuse("disk_full", "Only ${(free / 1_000_000.0).to_i64()} MB are free on the disk of $path, and a recording needs ${(HEALTH_SPACE / 1_000_000.0).to_i64()} MB. Nothing is recorded.", "Free some space, or choose a folder on another disk.") } }
+    if above == place {
+        if (std.sys.Fs.stat(place) ?? fail tape_unwritable(path)).kind != .Dir { fail Refused { reply: refuse("path_protected", "$path is a file, and a recording needs a folder. Nothing is recorded.", "Choose a new folder.") } }
+        let held = std.sys.Fs.list_lossless(place) ?? fail tape_unwritable(path)
+        // Finder puts this file into each folder that it shows.
+        if !held.invalid.is_empty() || held.entries.any({ e => e.name != ".DS_Store" }) { fail Refused { reply: refuse("path_protected", "$path holds files already, and a recording must not replace them. Nothing is recorded.", "Choose a new folder, such as ${if path.ends_with("/") || path.ends_with("\\") { "${path}recording" } else { "$path-2" }}.") } }
+    } else {
+        std.sys.Fs.make_dir_all(folder_around(place)) catch { std.sys.IoError { .. } => fail tape_unwritable(path) }
+        std.sys.Fs.create_dir_mode(place, 0o700) catch { std.sys.IoError { kind, .. } => fail if kind == .Exists { tape_taken(path) } else { tape_unwritable(path) } }
+    }
+    path
+}
+
+priv fn tape_unwritable(path: str) -> Refused { Refused { reply: refuse("folder_not_writable", "Blood Drive cannot write into $path. Nothing is recorded.", "Choose a folder where the person can write, such as one in ${open_place()}.") } }
+
+priv fn tape_taken(path: str) -> Refused { Refused { reply: refuse("path_protected", "Another recording writes into $path. Nothing new is recorded.", "Choose a new folder.") } }
+
+/// Makes an empty file that was not there. Two recordings that start at the same moment can both find a folder empty, also under two
+/// names, and the system lets only one of them make this file.
+priv fn claim_file(path: str, folder: str) needs { std.sys.Fs } fails { Refused } {
+    let fd = open_own(path) catch { std.sys.IoError { kind, .. } => fail if kind == .Exists { tape_taken(folder) } else { tape_unwritable(folder) } }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Writes the first files of a recording. They show whether the disk takes any content.
+priv fn first_files(t: Tape) needs { std.sys.Fs } fails { Refused } {
+    claim_file("${t.folder}/cursor.jsonl", t.folder)?
+    if !t.write_manifest(t.born) { fail tape_unwritable(t.folder) }
+}
+
+/// Starts a recording, and ends the last one of the same session. Returns its number. A video that fails does not stop it.
+pub fn Desk.start_tape(d: Desk, asked: Tape) -> u64 needs { Ground } fails { Refused } {
+    let t = asked.clone()
+    let key = t.key.clone()
+    claim_file("${t.folder}/session.json", t.folder)?
+    t.made = folder_at(t.folder)
+    // From here on session.json is ours, and it goes away again when nothing gets recorded.
+    first_files(t) catch { Refused { reply } => { std.sys.Fs.remove("${t.folder}/session.json") ?? (); fail Refused { reply } } }
+    let id: u64 = 0
+    while id == 0 {
+        if d.with({ mut st => st.tapes.of_key(key) }) is .Some(old) { d.end_tape(old.id, "", TAPE_WAIT) }
+        let now = std.sys.Clock.now()
+        // Another command of the same session can start one in this moment.
+        id = d.with { mut st => st.add_tape(t, now) }
+    }
+    System.wake(d.with { mut st => st.tapes.clip_bell })
+    // A video shows the work of all agents.
+    if t.veiled { d.end_films("The video ended when an agent named secrets for its recording (redact_values), because a video could show them.") }
+    if t.film.starting { d.start_film(id, t) }
+    System.wake(d.with { mut st => st.tapes.bell })
+    id
+}
+
+/// Ends a recording that nobody asked for any more, and takes its files away. They stay when they hold a call of another agent.
+pub fn Desk.undo_tape(d: Desk, id: u64) needs { Ground } {
+    let t = d.with({ mut st => st.tapes.undo(id) }) ?? return
+    d.end_tape(id, "", 0)
+    if d.with({ mut st => st.tapes.actions_of(id) }) > 0 || !t.has_folder() { return }
+    for name in ["session.json", "cursor.jsonl", "recording.mp4"] { std.sys.Fs.remove("${t.folder}/$name") ?? () }
+}
+
+priv fn no_video(why: str) -> str { "There is no video: $why The steps are recorded without it." }
+
+/// Why a recording can have no video now, or nothing.
+priv fn Desk.video_bar(d: Desk) -> str needs { Ground } {
+    if d.watch_clip() { return no_video("a password is on the clipboard, and a paste could show it.") }
+    if d.with({ mut st => st.tapes.live.any({ one => one.veiled && !one.shut }) }) { return no_video("another recording leaves secrets out (redact_values), and a video could show them.") }
+    if d.quiet_app() is .Some(app) { return "${no_video("$app could have got a password from the clipboard earlier, and it can still show it.")} A video works again after $app was closed." }
+    if d.allowed().screen { "" } else { "${no_video("Blood Drive has no Screen Recording permission.")} Call check_permissions." }
+}
+
+/// Gives a recording its new video. False when the recording ended, or when a secret came up since `alarms`.
+pub fn Desk.adopt_film(d: Desk, id: u64, film: Reeling, alarms: u64) -> bool needs { Ground } {
+    // A thread that looks at the clipboard now does not hold this video, because it does not know it. So this one looks too.
+    if film.reel is .Some(reel) { System.film_hold(reel, true) }
+    if !d.with({ mut st => (film.reel.is_none() || st.tapes.alarms == alarms) && st.set_film(id, film) }) { return false }
+    if film.reel is .Some(reel) { if !d.watch_clip() { System.film_hold(reel, false) } }
+    true
+}
+
+/// Starts the video of a recording, or writes down why there is none.
+priv fn Desk.start_film(d: Desk, id: u64, t: Tape) needs { Ground } {
+    // Before the first look: a password that comes from here on ends the video.
+    let alarms = d.with { mut st => st.tapes.alarms }
+    let film = Reeling { error: d.video_bar() }
+    if film.error.is_empty() {
+        match try System.film(t.video(), t.born) {
+            .Ok(one) => { film.reel = .Some(one); film.size = Point { x: one.width.to_f64(), y: one.height.to_f64() }; film.scale = one.scale }
+            .Err(no) => {
+                // A video without a picture is no file that anybody can use.
+                if t.has_folder() { std.sys.Fs.remove(t.video()) ?? () }
+                film.error = no_video(no.why)
+            }
+        }
+    }
+    if !d.adopt_film(id, film, alarms) {
+        if film.reel is .Some(one) {
+            let _ = System.film_close(one, film_clock(), false)
+            if t.has_folder() { std.sys.Fs.remove(t.video()) ?? () }
+        }
+        let error = if d.with({ mut st => st.tapes.tape(id) is .Some(one) && !one.shut }) { no_video("a password or another secret came up while the video started.") } else { "There is no video: the recording ended while the video started." }
+        // The end of the recording waits for this, so the file is gone when it returns.
+        let _ = d.with { mut st => st.set_film(id, Reeling { error: error.clone() }) }
+    }
+    d.keep_tape(id, true)
+}
+
+/// What the last look at the clipboard found, when nothing changed since then. An app can set the mark of a secret long after the text,
+/// and no system counts that, so `marked` says whether the mark is there now.
+pub fn Tapes.known_clip(mut t: Tapes, count: u64, marked: bool) -> Option<bool> {
+    if t.clip != count { return .None }
+    if marked { t.secret_clip = true }
+    .Some(t.secret_clip)
+}
+
+/// Lets a recording take no new call. False when somebody else ends it already, or when it is gone.
+pub fn State.shut_tape(mut st: State, id: u64) -> bool {
+    let at = st.tapes.at(id) ?? return false
+    if st.tapes.live[at].shut { return false }
+    st.tapes.live[at].shut = true
+    true
+}
+
+/// Puts a new recording into the list and returns its number, or 0 when the session has one.
+pub fn State.add_tape(mut st: State, t: Tape, now: u64) -> u64 {
+    if st.tapes.of_key(t.key).is_some() { return 0 }
+    st.tapes.numbered += 1
+    let one = t.clone()
+    one.id = st.tapes.numbered
+    one.used = now
+    for value in st.tapes.learned { one.secrets = with_forms(one.secrets, value) }
+    st.tapes.live.push(one)
+    // The recording of a shell holds the calls of all agents, also those that come before the first one of this session.
+    if t.key.is_empty() || st.tapes.of_key("").is_some() { st.share_secrets([o.id for o in st.tapes.live if t.key.is_empty() || o.key.is_empty() || o.id == st.tapes.numbered]) }
+    st.tapes.numbered
+}
+
+/// Sets the video of a recording. False when the recording ended or ends: nobody would stop a video that comes then.
+pub fn State.set_film(mut st: State, id: u64, film: Reeling) -> bool {
+    let at = st.tapes.at(id) ?? return false
+    if st.tapes.live[at].shut && film.reel.is_some() { return false }
+    st.tapes.live[at].tell(film.error)
+    st.tapes.live[at].film = film.clone()
+    true
+}
+
+priv fn tape_queue(id: u64) -> str { "recording $id" }
+/// A finished turn comes into its recording here, one at a time, and the end of the recording gives up on the others here.
+pub fn turns_queue(id: u64) -> str { "turns of recording $id" }
+
+/// How long the end of a recording waits for calls that still run, in milliseconds, so that they are in it.
+pub const TAPE_WAIT: u64 = 10_000
+/// The same for all recordings together when the whole app ends.
+const TAPE_WAIT_AT_STOP: u64 = 1000
+/// How long a disk may need for the files of one call after that.
+const TAPE_WRITE_NS: u64 = 10_000_000_000
+
+/// Ends a recording: the files are complete when this returns, and nothing comes after them. `why` is empty when somebody asked for
+/// the end. A call that still runs after `wait` milliseconds is left out. A thread with a turn of its own in this recording gives
+/// that back first (`State.turn_over`).
+pub fn Desk.end_tape(d: Desk, id: u64, why: str, wait: u64) needs { Ground } { d.end_tape_by(id, why, std.sys.Clock.now() + wait * 1_000_000) }
+
+/// The same with the moment at which the wait is over, in nanoseconds of the clock.
+priv fn Desk.end_tape_by(d: Desk, id: u64, why: str, until: u64) needs { Ground } {
+    if !d.with({ mut st => st.shut_tape(id) }) { d.await_tape(id); return }
+    // A password can have come to the clipboard since the last look of `watch_clips`. The video then says why it ended.
+    if d.with({ mut st => st.tapes.tape(id) is .Some(t) && t.film.reel.is_some() }) { let _ = d.watch_clip() }
+    let lost: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { lost += d.queue(turns_queue(id)) { d.give_up(id, now >= until + TAPE_WRITE_NS) } }
+        // A video that starts now would run on without its recording.
+        if !d.with({ mut st => st.tapes.runs(id) || (now < until + TAPE_WRITE_NS && st.tapes.starts_film(id)) }) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    d.queue(tape_queue(id)) { d.close_tape(id, why, lost) }
+}
+
+/// Waits until somebody else has ended a recording.
+pub fn Desk.await_tape(d: Desk, id: u64) needs { std.sys.Clock } { while d.with({ mut st => st.tapes.at(id).is_some() }) { std.sys.Clock.sleep(std.time.millis(10)) } }
+
+/// Leaves out the calls that no file has yet, or all of them. Returns how many.
+pub fn Tapes.give_up(mut t: Tapes, id: u64, all: bool) -> u64 {
+    let n = t.running.len()
+    t.running.retain({ one => one.id != id || (one.writing && !all) })
+    n - t.running.len()
+}
+
+priv fn Desk.give_up(d: Desk, id: u64, all: bool) -> u64 { d.with { mut st => st.tapes.give_up(id, all) } }
+
+priv fn Desk.close_tape(d: Desk, id: u64, why: str, lost: u64) needs { Ground } {
+    let t = d.with({ mut st => st.tapes.tape(id) }) ?? return
+    t.tell(why)
+    if lost > 0 { t.tell("An action still ran when the recording ended, so it is not in it.") }
+    let now = film_clock()
+    wrap_film(mut t, now, "")
+    if t.film.done.is_some() && !(t.has_folder() && (std.sys.Fs.exists(t.video()) ?? false)) {
+        t.film.done = .None
+        t.film.error = "The video is missing: somebody moved or removed it."
+        t.tell(t.film.error)
+    }
+    if !add_lines(t) { t.tell(t.no_file("the last part of cursor.jsonl")) }
+    if !t.write_manifest(now) { t.tell(t.no_file("the end of session.json")) }
+    d.with { mut st => st.tapes.over(t) }
+}
+
+/// Ends the video of a recording that goes on.
+pub fn Desk.end_film(d: Desk, id: u64, why: str) needs { Ground } { d.queue(tape_queue(id)) { d.close_film(id, why) } }
+
+/// Ends all videos that run now, because of a secret.
+pub fn Desk.end_films(d: Desk, why: str) needs { Ground } { for id in d.sound_alarm(why) { d.end_film(id, why) } }
+
+/// Stops the pictures of all videos at once, because the files close one after the other. Returns the recordings of these videos. An
+/// agent can end its recording before its video had its turn, so each one knows the reason from now on.
+pub fn Desk.sound_alarm(d: Desk, why: str) -> Vec<u64> needs { System } {
+    let runs = d.with { mut st =>
+        st.tapes.alarms += 1
+        for t in mut st.tapes.live { if t.film.reel.is_some() && t.film.error.is_empty() { t.film.error = why.clone(); t.tell(why) } }
+        [t.clone() for t in st.tapes.live if t.film.reel.is_some()]
+    }
+    for t in runs { if t.film.reel is .Some(reel) { System.film_seal(reel) } }
+    [t.id for t in runs]
+}
+
+priv fn Desk.close_film(d: Desk, id: u64, why: str) needs { Ground } {
+    let t = d.with({ mut st => st.tapes.tape(id) }) ?? return
+    if t.film.reel.is_none() { return }
+    wrap_film(mut t, film_clock(), why)
+    let film = t.film.clone()
+    let _ = d.with { mut st => st.set_film(id, film) }
+}
+
+/// A video with a picture is larger than this, in bytes.
+const EMPTY_FILM: u64 = 4096
+
+/// Whether the file of a video has its head and no picture. Each part with pictures has a box `moof` or `mdat` in front.
+pub fn is_empty_film(file: Vec<u8>) -> bool { let text = std.text.from_utf8_lossy(file); !text.contains("moof") && !text.contains("mdat") }
+
+priv fn wrap_film(mut t: Tape, now: u64, why: str) needs { System, std.sys.Fs } {
+    let reel = t.film.reel ?? return
+    // A video that ends because of a secret or a full disk must take nothing more.
+    let end = System.film_close(reel, now, why.is_empty() && t.error.is_empty())
+    t.film.reel = .None
+    t.film.done = .Some(end)
+    // A secret that stopped the pictures is the first reason.
+    if t.film.error.is_empty() { t.film.error = if !why.is_empty() { why.clone() } else if !end.whole { "${system_name()} did not finish the video. It plays up to its last second." } else { "" } }
+    if (match try std.sys.Fs.stat(t.video()) { .Ok(s) => s.len, .Err(_) => EMPTY_FILM }) < EMPTY_FILM && is_empty_film(std.sys.Fs.read(t.video()) ?? std.bytes.of_str("mdat")) {
+        std.sys.Fs.remove(t.video()) ?? ()
+        t.film.done = .None
+        t.film.error = "${if t.film.error.is_empty() { "The video ended at once." } else { t.film.error }} It has no picture yet, so there is no file."
+    }
+    t.tell(t.film.error)
+}
+
+/// Adds the way of the pointer to its file.
+priv fn add_lines(t: Tape) -> bool needs { std.sys.Fs } {
+    if t.path.is_empty() { return true }
+    if !t.has_folder() { return false }
+    let fd = std.sys.Fs.open("${t.folder}/cursor.jsonl", .Append) ?? return false
+    let ok = (try std.sys.Fs.write_all(fd, std.bytes.of_str(t.path))).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// Ends the recording of a session that ends.
+pub fn Desk.end_tape_of(d: Desk, key: str) needs { Ground } {
+    if d.with({ mut st => st.tapes.of_key(key) }) is .Some(t) { d.end_tape(t.id, "", TAPE_WAIT) }
+}
+
+/// Ends every recording, because the app is about to stop. All of them end at the same time: a busy Mac needs seconds for the end of
+/// each video, and `blood-drive stop` ends the app by force after ten.
+pub fn Desk.end_tapes(d: Desk) needs { Ground } {
+    let until = std.sys.Clock.now() + TAPE_WAIT_AT_STOP * 1_000_000
+    let (state, locks) = (d.state.share(), d.locks.share())
+    scope {
+        let ends: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for id in d.with({ mut st => [t.id for t in st.tapes.live] }) { ends.push_linear(fork { end_one(state.share(), locks.share(), id, until) }) }
+        for one in move ends { one.join_ok() }
+    }
+    Shared.release_mutex(move state)
+    Shared.release(move locks)
+}
+
+priv fn end_one(move state: Shared<Mutex<State>>, move locks: Shared<Locks>, id: u64, until: u64) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    d.end_tape_by(id, "", until)
+    d.close()
+}
+
+/// Whether nobody has used the recording of a shell for as long as a session may rest. Each other one ends with its session. Cua Driver
+/// ends a recording after the same time (cua-driver-sdk/src/runtime.rs).
+pub fn State.is_forgotten(st: State, id: u64, now: u64) -> bool {
+    let t = st.tapes.tape(id) ?? return false
+    t.key.is_empty() && now > t.used && now - t.used >= SESSION_REST && !st.tapes.runs(id)
+}
+
+/// Notes that a call came. The recordings that cover it stay awake, and with them their sessions. False when nobody records.
+pub fn State.touch_tapes(mut st: State, session: str, connection: str, now: u64) -> bool {
+    for i in 0..st.tapes.live.len() {
+        if !st.tapes.live[i].covers(session, connection) { continue }
+        st.tapes.live[i].used = now
+        if st.session_at(st.tapes.live[i].key) is .Some(at) { st.sessions[at].used = now }
+    }
+    !st.tapes.live.is_empty()
+}
+
+/// Writes down how far a recording is, and ends it when the disk gets full or when nobody uses it any more.
+pub fn Desk.keep_tape(d: Desk, id: u64, write: bool) needs { Ground } {
+    let why = d.queue(tape_queue(id)) { d.look_at_tape(id, write) }
+    if !why.0.is_empty() { d.end_film(id, why.0) }
+    if !why.1.is_empty() { d.end_tape(id, why.1, 0) }
+}
+
+/// Returns why the video must end, and why the whole recording must.
+priv fn Desk.look_at_tape(d: Desk, id: u64, write: bool) -> (str, str) needs { Ground } {
+    let now = film_clock()
+    let t = d.with({ mut st => st.take_path(id, write) }) ?? return ("", "")
+    // First of all, because this copy alone has the way of the pointer now.
+    if write && !add_lines(t) { return ("", "The recording ended: ${t.no_file("a part of cursor.jsonl")}") }
+    if t.film.reel is .Some(reel) {
+        let fault = System.film_beat(reel, now)
+        if !fault.is_empty() { return (fault, "") }
+    }
+    if !write { return ("", "") }
+    let used = std.sys.Clock.now()
+    if d.with({ mut st => st.is_forgotten(id, used) }) { return ("", "The recording ended because no tool was called for five minutes.") }
+    let free = System.free_space(t.folder)
+    if free >= 0.0 && free < HEALTH_SPACE { return ("", "The recording ended because the disk is almost full: ${(free / 1_000_000.0).to_i64()} MB are free.") }
+    if t.write_manifest(now) { ("", "") } else { ("", "The recording ended: ${t.no_file("the next part")}") }
+}
+
+/// A copy of a recording. With `take`, the way of the pointer moves into the copy.
+pub fn State.take_path(mut st: State, id: u64, take: bool) -> Option<Tape> {
+    let at = st.tapes.at(id) ?? return .None
+    let t = st.tapes.live[at].clone()
+    if take { st.tapes.live[at].path = "" }
+    .Some(t)
+}
+
+pub fn State.follow_pointer(mut st: State, now: u64, p: Point) {
+    for i in 0..st.tapes.live.len() {
+        let born = st.tapes.live[i].born
+        if now < born { continue }
+        st.tapes.live[i].path.push(pointer_line(now - born, p))
+        st.tapes.live[i].samples += 1
+    }
+}
+
+/// Follows the pointer for all recordings until the app ends. It sleeps while nobody records.
+pub fn keep_tapes(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    let (wrote, beat, bell) = (0u64, 0u64, System.new_bell())
+    d.with { mut st => st.tapes.bell = bell }
+    while true {
+        let ids = d.with { mut st => [t.id for t in st.tapes.live if !t.shut] }
+        if ids.is_empty() { System.sleep_on(bell, 3_600_000); continue }
+        let now = film_clock()
+        let p = System.pointer() catch { Refused { .. } => Point { x: 0.0, y: 0.0 } }
+        d.with { mut st => st.follow_pointer(now, p) }
+        if now - beat >= TAPE_BEAT_MS {
+            beat = now
+            let write = now - wrote >= TAPE_FLUSH_MS
+            if write { wrote = now }
+            let work = System.begin_work()
+            for id in ids { d.keep_tape(id, write) }
+            System.end_work(work)
+        }
+        std.sys.Clock.sleep(std.time.millis(TAPE_STEP_MS))
+    }
+    d.close()
+}
+
+/// Whether the clipboard holds a secret now. It looks inside only after the clipboard changed, and no video takes a picture until it
+/// knows. While a secret is there, the app in front and the apps of running calls can get it at any moment, so they are quiet from
+/// then on, and videos end.
+pub fn Desk.watch_clip(d: Desk) -> bool needs { Ground } {
+    let secret = d.is_clip_secret()
+    if secret {
+        let front = System.front()
+        d.with { mut st => st.hush_now(front) }
+        // Nobody can take a secret out of a video later.
+        d.end_films("The video ended when a password came to the clipboard, because a paste could show it.")
+    }
+    secret
+}
+
+priv fn Desk.is_clip_secret(d: Desk) -> bool needs { Ground } {
+    let (count, marked) = d.copying({ => System.clip_look() })
+    if d.with({ mut st => st.tapes.known_clip(count, marked) }) is .Some(known) { return known }
+    let held = d.with { mut st => st.reels() }
+    for reel in held { System.film_hold(reel, true) }
+    let secret = d.queue("the recorder reads the clipboard") { d.read_clip(count) }
+    // After a secret they stay held until their end. Another thread lets go only of what it held itself.
+    if !secret { for reel in held { System.film_hold(reel, false) } }
+    secret
+}
+
+priv fn Desk.read_clip(d: Desk, count: u64) -> bool needs { Ground } {
+    // Another thread can have looked in the time that this one waited.
+    if d.with({ mut st => st.tapes.known_clip(count, false) }) is .Some(known) { return known }
+    // The mark can be there at once, and a clipboard manager puts the old content back a moment later. When there is no mark yet,
+    // the short program waits for it. A clipboard that nobody can read counts as one with a secret.
+    let secret = d.copying({ => System.clip_look().1 }) || System.clip_hides()
+    d.with { mut st => { st.tapes.clip = count; st.tapes.secret_clip = secret } }
+    secret
+}
+
+pub fn State.reels(st: State) -> Vec<Reel> {
+    let out: Vec<Reel> = []
+    for t in st.tapes.live { if t.film.reel is .Some(reel) { out.push(reel) } }
+    out
+}
+
+/// An app that runs and could still show a secret from the clipboard. Apps that ended leave the list.
+priv fn Desk.quiet_app(d: Desk) -> Option<str> needs { System } {
+    let first: Option<str> = .None
+    for pid in d.with({ mut st => st.tapes.quiet.clone() }) {
+        let program = System.program(pid)
+        if program.is_empty() { d.with { mut st => st.unhush(pid) }; continue }
+        if first.is_some() { continue }
+        // An app without a window has only the name of its file.
+        let bundle = bundle_of(program)
+        let shown = (System.windows() ?? []).find({ w => w.pid == pid && !w.app.is_empty() })
+        first = .Some(match shown { .Some(w) => w.app.clone(), .None => stem_of(if bundle.is_empty() { program } else { bundle }) })
+    }
+    first
+}
+
+/// Writes nothing down any more of the apps that can get the secret on the clipboard now.
+pub fn State.hush_now(mut st: State, front: i32) {
+    st.hush(front)
+    for pid in st.tapes.aimed.clone() { st.hush(pid) }
+}
+
+/// A call to this app begins, or it is over.
+pub fn State.aim_at(mut st: State, pid: i32) { st.tapes.aimed.push(pid) }
+pub fn State.aim_over(mut st: State, pid: i32) { if st.tapes.aimed.find_index({ one => one == pid }) is .Some(at) { let _ = st.tapes.aimed.remove(at) ?? 0 } }
+
+pub fn State.unhush(mut st: State, pid: i32) { st.tapes.quiet.retain({ one => one != pid }) }
+pub fn State.hush(mut st: State, pid: i32) { if pid != 0 && !st.tapes.quiet.contains(pid) { st.tapes.quiet.push(pid) } }

@@ -1,0 +1,287 @@
+namespace drive
+
+// Several drags at the same moment on the X server, each with a pair of its own. One connection moves them all in turn: XTEST feeds
+// the pointer that the connection follows. The holes in the windows above belong to all pointers together, because a window gets its
+// shape back only once, and one pointer can stand where another one needs a hole.
+
+/// One of the drags. The points count inside the window: the first one gets the press, and each one after it is a step.
+pub struct XGlide { pub window: XWindow, pub points: Vec<(i64, i64)>, pub button: u8 = 1, pub ms: u64 = 500 }
+
+/// What came of them. `lifted`: an app started drag and drop, and `strayed` says that it did so with the person's pointer. `gripped`: an
+/// app wanted its window moved. `by` is the window of that app. After both nothing dropped, and all buttons are up.
+/// `stopped`, `gone` and `silent` are the same as in `XHauled`. `merged`: two of the drags went into one window of an app that knows only
+/// one mouse there, as Qt and Chromium do.
+pub struct XGlided { pub merged: bool = false, pub lifted: bool = false, pub strayed: bool = false, pub gripped: bool = false, pub by: u32 = 0, pub stopped: bool = false, pub gone: bool = false, pub silent: bool = false }
+
+/// A drag on its way. `way` are its points on the screen, and `step` is the one where its pointer stands. `down` holds from the press to
+/// the release.
+struct XGliding { hands: XHands, window: XWindow, start: XAim, way: Vec<(i64, i64)>, button: u8, ms: u64, seeks: bool, step: u64 = 0, down: bool = false }
+
+/// The holes for all pointers, and for each open pixel the point of the screen that it was cut for.
+struct XWays { holes: XHoles = XHoles {}, open: Vec<((i64, i64), XCut)> = [] }
+
+/// How long one wait can be before the drags look whether the agent cancelled the call.
+const X_GLIDE_WAIT: u64 = 20_000_000
+/// How long a window that lets nothing through may stay above the start of a drag.
+const X_WALL_NS: u64 = 300_000_000
+
+/// Where the pointer of a drag stands now.
+priv fn XGliding.at(g: XGliding) -> (i64, i64) { g.way[g.step] }
+
+/// The way to the target at the point where the pointer stands.
+priv fn XGliding.aim(g: XGliding) -> XAim { XAim { path: g.start.path.clone(), top: g.start.top, screen_x: g.at().0, screen_y: g.at().1 } }
+
+/// When its next step is due, in nanoseconds after the first press. The release comes a moment after the last point.
+priv fn XGliding.due(g: XGliding) -> u64 {
+    let last = g.way.len() - 1
+    if g.step == last { return (g.ms + X_REST_MS.to_u64()) * 1_000_000 }
+    g.ms * 1_000_000 * (g.step + 1) / last
+}
+
+/// The points of the screen where pointers with a button down stand.
+priv fn standing_at(team: Vec<XGliding>) -> Vec<(i64, i64)> { [g.at() for g in team if g.down] }
+
+/// Splits the open pixels into those that a pointer still needs and those that can close.
+fn x_shut(open: Vec<((i64, i64), XCut)>, stands: Vec<(i64, i64)>) -> (Vec<((i64, i64), XCut)>, Vec<XCut>) {
+    ([one for one in open if stands.contains(one.0)], [one.1 for one in open if !stands.contains(one.0)])
+}
+
+/// Drags in several places at the same moment, in windows that others may cover. The person's pointer, the front window and its keyboard
+/// stay. All buttons are down before the first one goes up. `over` says whether the agent cancelled the call.
+pub fn XWire.glide_together(mut x: XWire, all: Vec<XGlide>, mut out: XGlided, over: || -> bool) needs { Wires } fails { WireFault } {
+    x.measure()?
+    let starts: Vec<XAim> = []
+    let ways: Vec<Vec<(i64, i64)>> = []
+    let seeks: Vec<bool> = []
+    for g in all {
+        let start = x.aim_inside(g.window, g.points[0].0, g.points[0].1)?
+        let way = [(start.screen_x + p.0 - g.points[0].0, start.screen_y + p.1 - g.points[0].1) for p in g.points]
+        for p in way { if !x.shows(p.0, p.1) { fail WireFault { code: "outside_screen", message: "A point of the way in window ${g.window.id} is outside the screen. Nothing was sent." } } }
+        starts.push(start)
+        ways.push(way)
+        seeks.push(x.seeks_front(g.window)?)
+    }
+    for i in 1..all.len() { for k in 0..i { if seeks[i] && all[i].window.id == all[k].window.id { out.merged = true } } }
+    let rest = x.resting_place()?
+    x.watch_drag(all[0].window.id, [g.window.id for g in all])?
+    let done = try { x.with_all_hands(all.len(), { mut x, hands => try {
+        let team: Vec<XGliding> = []
+        for i in 0..all.len() { team.push(XGliding { hands: hands[i], window: all[i].window.clone(), start: starts[i].clone(), way: ways[i].clone(), button: all[i].button, ms: all[i].ms, seeks: seeks[i] }) }
+        // A window that lets nothing through at one end refuses all of them, while nothing is pressed yet.
+        for g in team { for p in [g.way[0], g.way[g.way.len() - 1]] { x.through(g.hands, XAim { screen_x: p.0, screen_y: p.1, ..g.aim() }, { mut _x => () })? } }
+        let taken = x.is_pointer_taken(hands[0].xi)?
+        let ways = XWays {}
+        let ran = try { x.glide_steps(mut team, mut ways, mut out, taken, rest, over)? }
+        // Each way out leads past the release, and past the end of the holes.
+        x.glide_end(mut team, mut ways, mut out, rest) ?? ()
+        ran?
+    } })? }
+    x.end_watch()
+    x.settle() ?? ()
+    done?
+}
+
+priv fn XWire.glide_steps(mut x: XWire, mut team: Vec<XGliding>, mut ways: XWays, mut out: XGlided, taken: bool, rest: (i64, i64), over: || -> bool) needs { Wires } fails { WireFault } {
+    let told: u32 = 0
+    for i in 0..team.len() {
+        let g = team[i].clone()
+        // An app has the keyboard in one window at a time, so each press comes right after the word for its own window.
+        if g.seeks && told != g.window.id { x.pretend_focus(g.hands.told, g.window.id)?; told = g.window.id }
+        // Two windows can lie so that both drags start at one point of the screen. The hole for the first one leads past the window of the
+        // second, so it closes here. The first button is down, and that alone holds its window until the next move.
+        let stands = standing_at(team)
+        if stands.contains(g.at()) { let _ = x.open_way(g.hands, [], stands.filter({ p => p != g.at() }), mut ways) { mut _x, _free => () }? }
+        team[i].down = true
+        let until = std.sys.Clock.now() + X_WALL_NS
+        // A window can come above the point for a moment, such as a menu that closes. Nothing goes out while one is there.
+        while true {
+            let free = x.open_way(g.hands, [g.start.clone()], standing_at(team), mut ways) { mut x, free => if free { x.follow(g.hands.xi, g.hands.pointer); x.press_guarded(g.hands, g.start, g.button) } }?
+            if free { break }
+            let now = std.sys.Clock.now()
+            if now >= until { team[i].down = false; fail WireFault { code: "target_occluded", message: "${x.wall_words(ways.holes.wall)} above the start of drags[$i]. The driver ended the drags before their first move, and all buttons are up." } }
+            if !x.glide_wait(now + X_GLIDE_WAIT, over)? { team[i].down = false; out.stopped = true; return }
+        }
+        x.settle()?
+    }
+    x.rest_awake(X_REST_MS)?
+    let began = std.sys.Clock.now()
+    while true {
+        let next = std.u64.MAX
+        for g in team { if g.down { next = std.num.min(next, g.due()) } }
+        if next == std.u64.MAX { return }
+        if !x.glide_wait(began + next, over)? { out.stopped = true; return }
+        let now = std.sys.Clock.now() - began
+        let (moved, ended): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in 0..team.len() {
+            if !team[i].down || team[i].due() > now { continue }
+            if team[i].step + 1 == team[i].way.len() { ended.push(i); continue }
+            let before = team[i].at()
+            team[i].step += 1
+            if team[i].at() != before { moved.push(i) }
+        }
+        if !moved.is_empty() {
+            let steps = [(team[i].hands, team[i].aim()) for i in moved]
+            let _ = x.open_way(steps[0].0, [s.1.clone() for s in steps], standing_at(team), mut ways) { mut x, _free => for (h, aim) in steps { x.follow(h.xi, h.pointer); x.fake(h, 6, 0, aim.screen_x, aim.screen_y) } }?
+        }
+        // An app looks for the window under the pointer when it reads the move, so the way stays open until then.
+        if !x.glide_read(team, moved, X_STEP_MS, mut out)? || x.glide_trouble(team, mut out, taken)? { return }
+        for i in ended {
+            // What the app makes of the last move decides whether this is still a plain drag.
+            if !x.glide_read(team, [i], X_LAST_MS, mut out)? || x.glide_trouble(team, mut out, taken)? { return }
+            let h = team[i].hands
+            x.follow(h.xi, h.pointer)
+            x.fake(h, 5, team[i].button, 0, 0)
+            team[i].down = false
+            if !x.glide_read(team, [i], X_LAST_MS, mut out)? { return }
+            let _ = x.open_way(h, [], standing_at(team), mut ways) { mut x, _free => x.follow(h.xi, h.pointer); x.fake(h, 6, 0, rest.0, rest.1) }?
+        }
+    }
+}
+
+/// What stands above a point and lets nothing through, for the agent. It is there after some other window had let the test through.
+priv fn XWire.wall_words(mut x: XWire, wall: u32) -> str needs { Wires } {
+    if wall == 0 { return "No window at all takes input" }
+    let kind = match x.windows_of([wall], [wall]) ?? [] { some => if some.is_empty() { "" } else { some[0].class.clone() } }
+    "Window $wall${if kind.is_empty() { "" } else { " of $kind" }} takes all input"
+}
+
+/// Waits until a time, and does what the events in that time ask for. False when the agent cancelled the call.
+priv fn XWire.glide_wait(mut x: XWire, until: u64, over: || -> bool) -> bool needs { Wires } fails { WireFault } {
+    while true {
+        if over() { return false }
+        let now = std.sys.Clock.now()
+        if now >= until { return true }
+        x.rest_awake(((std.num.min(until - now, X_GLIDE_WAIT) + 999_999) / 1_000_000).to_i64())?
+    }
+    true
+}
+
+/// Waits until the apps of these drags have read what went out, for `ms` at most. False when a window is gone.
+priv fn XWire.glide_read(mut x: XWire, team: Vec<XGliding>, some: Vec<u64>, ms: u64, mut out: XGlided) -> bool needs { Wires } fails { WireFault } {
+    let asked: Vec<u32> = []
+    for i in some {
+        let window = team[i].window.id
+        if asked.contains(window) { continue }
+        asked.push(window)
+        // An app that was silent once does not get the long time again for each other drag.
+        let read = x.answers(window, if out.silent { X_STEP_MS } else { ms }) catch { why => { if why.code == "x_error" { out.gone = true; return false }; fail why } }
+        if !read && ms == X_LAST_MS { out.silent = true }
+    }
+    true
+}
+
+/// Whether an app made something else of a drag. Drag and drop, and the move of a window, belong to one pointer at a time.
+priv fn XWire.glide_trouble(mut x: XWire, team: Vec<XGliding>, mut out: XGlided, taken: bool) -> bool needs { Wires } fails { WireFault } {
+    if !x.watch.lifted && x.watch.grip.is_none() { return false }
+    out.by = x.watch.by
+    let at = team.find_index({ g => g.window.id == out.by }) ?? 0
+    if x.watch.grip.is_some() { out.gripped = true; x.end_move(out.by, team[at].button)? }
+    if x.watch.lifted {
+        out.lifted = true
+        // Qt and Chromium take all pointers for a moment and follow ours, and a menu of the person has theirs already.
+        if !taken && !team[at].seeks { out.strayed = x.end_strayed(team[at].hands, team[at].window)? }
+    }
+    true
+}
+
+/// Lets go of everything and closes the way. Drag and drop ends before that, so nothing drops.
+priv fn XWire.glide_end(mut x: XWire, mut team: Vec<XGliding>, mut ways: XWays, mut out: XGlided, rest: (i64, i64)) needs { Wires } fails { WireFault } {
+    if out.lifted && !out.strayed {
+        for i in x.glide_escape(team, out.by) ?? [] {
+            // A pointer that perhaps dragged lets go over no window at all. So nothing drops, also when the app did not take the Escape key.
+            let h = team[i].hands
+            x.follow(h.xi, h.pointer)
+            x.fake(h, 6, 0, rest.0, rest.1)
+        }
+        x.settle() ?? ()
+        let _ = x.answers(out.by, X_LAST_MS) ?? true
+    }
+    let open = [i for i in 0..team.len() if team[i].down]
+    for i in open { let h = team[i].hands; x.follow(h.xi, h.pointer); x.fake(h, 5, team[i].button, 0, 0); team[i].down = false }
+    x.settle() ?? ()
+    let _ = x.glide_read(team, open, X_LAST_MS, mut out) ?? true
+    let seeking: Vec<u32> = []
+    for g in team { if g.seeks && !seeking.contains(g.window.id) { seeking.push(g.window.id) } }
+    let hands = [g.hands for g in team]
+    let _ = x.open_way(hands[0], [], [], mut ways) { mut x, _free =>
+        for h in hands { x.follow(h.xi, h.pointer); x.fake(h, 6, 0, rest.0, rest.1) }
+        for window in seeking { x.tell_focus(hands[0].told, window, false) }
+    } ?? true
+    // The windows above get back the shape that they had, also one that had none of its own.
+    if !ways.holes.shapes.is_empty() { x.pass(hands[0], team[0].start, mut ways.holes, false, { mut _x => () })? }
+}
+
+/// Ends drag and drop without a drop, as the Escape key of a person does. Returns the drags that can be the one. Nobody says which pointer
+/// the app drags with. GTK 3 listens for Escape on the keyboard of that pair until the drag is over (gdk/x11/gdkdnd-x11.c), so there only
+/// that one gets the key. GTK 4 has no such listener, and lets any pointer end the drag (gdk/x11/gdkdrag-x11.c). There, and in every other
+/// app, one pair sends the key, and all drags in that app count.
+priv fn XWire.glide_escape(mut x: XWire, team: Vec<XGliding>, by: u32) -> Vec<u64> needs { Wires } fails { WireFault } {
+    let keys = x.key_table()?
+    let (key, _) = x_key(x.first_key, keys.each, keys.signs, 0xff1b) ?? return []
+    let mine = [i for i in 0..team.len() if team[i].down && x.same_program(team[i].window.id, by)]
+    let some: Vec<u64> = []
+    for i in mine { if x.is_key_taken(team[i].hands, key)? { some.push(i) } }
+    let sure = !some.is_empty()
+    if !sure && !mine.is_empty() { some.push(mine[0]) }
+    for i in some {
+        let h = team[i].hands
+        x.follow(h.xi, h.pointer)
+        x.keys_at_pointer(h)
+        x.fake(h, 2, key, 0, 0)
+        x.fake(h, 3, key, 0, 0)
+    }
+    x.settle()?
+    x.rest_awake(X_REST_MS)?
+    let _ = x.answers(by, X_LAST_MS)?
+    if sure { some } else { mine }
+}
+
+/// Whether some program listens for this key of one of our keyboards wherever it goes. We ask for the same, and the server refuses it then.
+priv fn XWire.is_key_taken(mut x: XWire, h: XHands, key: u8) -> bool needs { Wires } fails { WireFault } {
+    let b = x_word(0)
+    b.push_u32_le(x.root)
+    b.push_u32_le(0)
+    b.push_u32_le(key.to_u32())
+    b.push_u16_le(h.keyboard)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    // A key, and nothing waits for us.
+    b.push_bytes([1, 1, 1, 0, 0, 0])
+    b.push_u32_le(1 << 2)
+    b.push_u32_le(X_ANY_MODIFIER)
+    if std.bytes.load_u16_le(x.ask(h.xi, 54, b)?, 8) != 0 { return true }
+    let off = x_word(x.root)
+    off.push_u32_le(key.to_u32())
+    off.push_u16_le(h.keyboard)
+    off.push_u16_le(1)
+    off.push_bytes([1, 0, 0, 0])
+    off.push_u32_le(X_ANY_MODIFIER)
+    let _ = x.put(h.xi, 55, off)
+    false
+}
+
+/// Makes the ways to these points free, runs `act`, and closes each hole that no pointer needs any more. `stands` are the points where
+/// pointers stand after that. `act` hears whether all the ways are free. No other program sees a state in between.
+priv fn XWire.open_way(mut x: XWire, h: XHands, goals: Vec<XAim>, stands: Vec<(i64, i64)>, mut ways: XWays, act: |mut XWire, bool| -> ()) -> bool needs { Wires } fails { WireFault } {
+    let _ = x.put(36, 0, [])
+    // The server is ours until the end of this function, so each way out has to give it back.
+    let found = try {
+        let free = true
+        for aim in goals {
+            ways.holes.cuts = []
+            if !x.dig(h, aim, mut ways.holes)? { free = false }
+            for c in ways.holes.cuts { ways.open.push(((aim.screen_x, aim.screen_y), c)) }
+        }
+        free
+    }
+    act(mut x, found is .Ok(true))
+    let (open, shut) = x_shut(ways.open, stands)
+    ways.open = move open
+    let closed: Vec<u64> = []
+    for c in shut { closed.push(x.pixel(h.shape, c, true)) }
+    let _ = x.put(37, 0, [])
+    let _ = x.ask(43, 0, [])?
+    // A window above can close at any moment.
+    for n in closed { let _ = x.faults.remove(n) }
+    found?
+}

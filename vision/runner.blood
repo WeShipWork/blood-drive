@@ -1,0 +1,600 @@
+namespace vision
+
+// Runs a model without a library of the system: Linux and Windows have none that every computer holds. `plan.py` in `blood-drive-vision-train` has the form of the file.
+// A layer lies in blocks of eight channels, so that one step of the processor works on all eight. That is also the
+// width of the numbers that a processor with AVX2 takes at once; one with NEON takes two halves.
+
+/// A layer: block, row, column, channel. A last block that is not full holds zeros.
+pub struct Grid { pub blocks: u64, pub high: u64, pub wide: u64, pub all: Vec<f32> }
+
+@derive(Copy, Eq)
+enum StepKind {
+    /// Each output channel hears all input channels in a small square.
+    Conv
+    /// The same, but each channel hears only itself.
+    Each
+    /// Each place becomes four, and each of them has weights of its own.
+    Up
+    Focus, Most, Twice, Join, Add
+    /// The mean of the whole layer, for each channel.
+    Mean
+    /// The mean of each small field.
+    Shrink
+    /// A layer times one number for each of its channels.
+    Scale
+    /// Each place less its mean over all channels, by its spread.
+    Norm
+    /// Each place of a line looks at all other places, with several heads.
+    Heads
+}
+
+/// What happens to each number at the end of a step.
+@derive(Copy, Eq)
+enum Curve { Plain, Silu, Relu, Sigmoid, Swish, Hard }
+
+struct Step {
+    kind: StepKind
+    from: Vec<u64>
+    out: u64
+    high: u64 = 1
+    wide: u64 = 1
+    down: u64 = 1
+    across: u64 = 1
+    /// How many times larger a layer gets, or how many heads look.
+    times: u64 = 1
+    curve: Curve = .Plain
+    slope: f32 = 0.0
+    gain: f32 = 1.0
+    lift: f32 = 0.0
+    /// The factor of heads, or the least spread.
+    size: f32 = 1.0
+    /// Output block, input block, row, column, input channel, output channel.
+    weights: Vec<f32> = []
+    bias: Vec<f32> = []
+    /// The channels that count. The rest of the last block holds zeros.
+    many: u64 = 0
+    /// The layers that no later step reads.
+    done: Vec<u64> = []
+}
+
+/// `signs` are what a model that reads text can write. Sign 0 stands for "no sign".
+pub struct Net { steps: Vec<Step>, ends: Vec<u64>, made: u64, pub signs: Vec<str> = [] }
+
+pub fn Grid.new(blocks: u64, high: u64, wide: u64) -> Grid { Grid { blocks, high, wide, all: Vec.filled(blocks * high * wide * 8, 0.0f32) } }
+pub fn Grid.at(g: Grid, channel: u64, y: u64, x: u64) -> f32 { g.all[((channel / 8 * g.high + y) * g.wide + x) * 8 + channel % 8] }
+
+priv fn bad_net(why: str) -> Problem { Problem { code: "artifact_invalid", message: "A model is broken: $why.", hint: "Install the vision add-on again." } }
+
+/// More than any model has: the one for Chinese knows 18385 signs.
+const MOST_SIGNS: u64 = 32_768
+
+/// Reads the file that `plan.py` describes.
+pub fn Net.read(file: [u8]) -> Net fails { Problem } {
+    if file.len() < 4 { fail bad_net("it is empty") }
+    let long = file[0].to_u64() | (file[1].to_u64() << 8) | (file[2].to_u64() << 16) | (file[3].to_u64() << 24)
+    if long > file.len() - 4 { fail bad_net("its card is cut") }
+    let card = std.json.Value.parse(std.text.from_utf8_lossy(file[4..4 + long])) catch { std.json.Bad { .. } => fail bad_net("its card is not JSON") }
+    let data = file[4 + long..file.len()]
+    let count = net_number(card, "numbers")?
+    if count != data.len() / 2 || data.len() % 2 != 0 { fail bad_net("some of its numbers are missing") }
+    let steps: Vec<Step> = []
+    let list = card.get_view("steps") ?? { fail bad_net("it has no steps") }
+    for i in 0..list.len() {
+        let one = list.at_view(i) ?? { fail bad_net("a step is missing") }
+        let from = net_numbers(one, "in")?
+        let out = net_number(one, "out")?
+        // Each step makes the next layer, and layer 0 is the picture.
+        if out != i + 1 || from.is_empty() || from.any({ n => n > i }) { fail bad_net("step $i has a wrong order") }
+        let step = Step { kind: kind_of(net_word(one, "op")) ?? { fail bad_net("step $i is of an unknown kind") }, from, out }
+        if step.from.len() != (match step.kind { .Join => step.from.len(), .Add | .Scale => 2, _ => 1 }) { fail bad_net("step $i reads a wrong number of layers") }
+        match step.kind {
+            .Most | .Shrink | .Conv | .Each => { step.high = net_number(one, "high")?; step.wide = net_number(one, "wide")? }
+            .Twice => step.times = net_number(one, "times")?
+            .Heads => { step.times = net_number(one, "heads")?; step.size = net_part(one, "scale", 1.0) }
+            .Norm => step.size = net_part(one, "least", 0.00001)
+            _ => {}
+        }
+        step.curve = curve_of(net_word(one, "act")) ?? { fail bad_net("step $i ends with an unknown curve") }
+        step.slope = net_part(one, "slope", 0.0)
+        step.gain = net_part(one, "gain", 1.0)
+        step.lift = net_part(one, "lift", 0.0)
+        if step.high == 0 || step.wide == 0 || step.high > 15 || step.wide > 15 || step.times == 0 || step.times > 16 { fail bad_net("step $i has no size") }
+        if step.kind == .Conv || step.kind == .Each || step.kind == .Up || step.kind == .Norm {
+            let to = net_number(one, "to")?
+            let of = if step.kind == .Norm { 1 } else { net_number(one, "of")? }
+            if step.kind == .Conv || step.kind == .Each { step.down = net_number(one, "down")?; step.across = net_number(one, "across")? }
+            if step.kind == .Up { step.high = 2; step.wide = 2 }
+            if to == 0 || of == 0 || to > MOST_SIGNS || of > 4096 || step.down == 0 || step.down > 4 || step.across == 0 || step.across > 4 || (step.kind == .Each && of != 1) { fail bad_net("step $i has no size") }
+            let at = net_number(one, "at")?
+            let need = to * of * step.high * step.wide + to
+            if at > count || need > count - at { fail bad_net("step $i has too few numbers") }
+            step.pack(data[at * 2..(at + need) * 2], to, of)
+        }
+        steps.push(move step)
+    }
+    let net = Net { steps, ends: net_numbers(card, "ends")?, made: list.len() + 1 }
+    if net.ends.is_empty() || net.ends.any({ n => n >= net.made }) { fail bad_net("it has no result") }
+    if card.get_view("signs") is .Some(list) { for i in 0..list.len() { net.signs.push(match list.at_view(i) { .Some(one) => one.as_str() ?? "", .None => "" }) } }
+    if !net.signs.is_empty() && (net.ends.len() != 1 || net.ends[0] == 0 || net.steps[net.ends[0] - 1].many != net.signs.len()) { fail bad_net("it has another number of signs than of results") }
+    let seen = net.ends.clone()
+    let i = net.steps.len()
+    while i > 0 {
+        i -= 1
+        for n in net.steps[i].from.clone() { if !seen.contains(n) { seen.push(n); net.steps[i].done.push(n) } }
+    }
+    net
+}
+
+priv fn kind_of(word: str) -> Option<StepKind> {
+    match word {
+        "conv" => .Some(.Conv), "each" => .Some(.Each), "up" => .Some(.Up), "focus" => .Some(.Focus), "most" => .Some(.Most), "twice" => .Some(.Twice)
+        "join" => .Some(.Join), "add" => .Some(.Add), "mean" => .Some(.Mean), "shrink" => .Some(.Shrink), "scale" => .Some(.Scale), "norm" => .Some(.Norm)
+        "heads" => .Some(.Heads), _ => .None
+    }
+}
+
+priv fn curve_of(word: str) -> Option<Curve> {
+    match word { "" | "none" => .Some(.Plain), "silu" => .Some(.Silu), "relu" => .Some(.Relu), "sigmoid" => .Some(.Sigmoid), "swish" => .Some(.Swish), "hard" => .Some(.Hard), _ => .None }
+}
+
+priv fn net_part(v: std.json.Value, name: str, plain: f64) -> f32 { (match v.get_view(name) { .Some(n) => n.as_f64() ?? plain, .None => plain }).to_f32() }
+
+priv fn net_number(v: std.json.Value, name: str) -> u64 fails { Problem } {
+    let n = (v.get_view(name) ?? { fail bad_net("it has no $name") }).as_i64() ?? -1
+    if n < 0 || n > 1_000_000_000 { fail bad_net("$name is no size") }
+    n.to_u64()
+}
+
+priv fn net_word(v: std.json.Value, name: str) -> str { match v.get_view(name) { .Some(w) => w.as_str() ?? "", .None => "" } }
+
+/// A list of numbers. A list inside of it counts as its own numbers.
+priv fn net_numbers(v: std.json.Value, name: str) -> Vec<u64> fails { Problem } {
+    let out: Vec<u64> = []
+    let list = v.get_view(name) ?? { fail bad_net("it has no $name") }
+    for i in 0..list.len() {
+        let one = list.at_view(i) ?? continue
+        if one.len() == 0 { out.push(net_plain(one)?) }
+        for j in 0..one.len() { if one.at_view(j) is .Some(n) { out.push(net_plain(n)?) } }
+    }
+    out
+}
+
+priv fn net_plain(v: std.json.Value) -> u64 fails { Problem } {
+    let n = v.as_i64() ?? -1
+    if n < 0 || n > 100_000 { fail bad_net("a number of a layer is wrong") }
+    n.to_u64()
+}
+
+/// Puts the numbers in the order in which the step reads them.
+priv fn Step.pack(mut s: Step, raw: [u8], to: u64, of: u64) {
+    let (high, wide) = (s.high, s.wide)
+    let (tos, ofs) = ((to + 7) / 8, (of + 7) / 8)
+    let alone = s.kind == .Each || s.kind == .Norm
+    s.weights = Vec.filled(if alone { tos * high * wide * 8 } else { tos * ofs * high * wide * 64 }, 0.0f32)
+    s.bias = Vec.filled(tos * 8, 0.0f32)
+    s.many = to
+    let at: u64 = 0
+    // A step "up" has its inputs in the first place.
+    let turned = s.kind == .Up
+    for one in 0..if turned { of } else { to } { for two in 0..if turned { to } else { of } { for y in 0..high { for x in 0..wide {
+        let (o, i) = if turned { (two, one) } else { (one, two) }
+        let place = if alone { ((o / 8 * high + y) * wide + x) * 8 + o % 8 } else { ((((o / 8 * ofs + i / 8) * high + y) * wide + x) * 8 + i % 8) * 8 + o % 8 }
+        s.weights[place] = net_half(raw, at)
+        at += 1
+    } } } }
+    for o in 0..to { s.bias[o] = net_half(raw, at); at += 1 }
+}
+
+priv fn net_half(raw: [u8], i: u64) -> f32 { std.f16.from_bits(raw[i * 2].to_u16() | (raw[i * 2 + 1].to_u16() << 8)).to_f32() }
+
+/// Runs the model on a picture and returns the layers of its result.
+pub fn Net.run(n: Net, move picture: Grid) -> Vec<Grid> needs { std.tasks.Tasks } {
+    let made: Vec<Grid> = Vec.with_capacity(n.made)
+    made.push(move picture)
+    for s in n.steps {
+        let out = match s.kind {
+            .Conv => conv(made[s.from[0]], s)
+            .Each => each(made[s.from[0]], s)
+            .Up => up(made[s.from[0]], s)
+            .Mean => mean(made[s.from[0]])
+            .Shrink => shrink(made[s.from[0]], s)
+            .Scale => scale(made[s.from[0]], made[s.from[1]])
+            .Norm => norm(made[s.from[0]], s)
+            .Heads => heads(made[s.from[0]], s)
+            .Focus => focus(made[s.from[0]])
+            .Most => most(made[s.from[0]], s.high)
+            .Twice => twice(made[s.from[0]], s.times)
+            .Join => {
+                let sum = made[s.from[0]].clone_grid()
+                for i in 1..s.from.len() { let one = made[s.from[i]]; sum.all.append_copy(one.all); sum.blocks += one.blocks }
+                sum
+            }
+            .Add => {
+                let sum = made[s.from[0]].clone_grid()
+                add_to(mut sum.all, made[s.from[1]].all)
+                sum
+            }
+        }
+        made.push(move out)
+        for one in s.done { made[one] = Grid.new(0, 0, 0) }
+    }
+    let ends: Vec<Grid> = []
+    for e in n.ends { ends.push(std.mem.replace(mut made[e], Grid.new(0, 0, 0))) }
+    ends
+}
+
+pub fn Grid.clone_grid(g: Grid) -> Grid { Grid { blocks: g.blocks, high: g.high, wide: g.wide, all: g.all.clone() } }
+
+/// Whether the processor has one step for a * b + c. An x86 processor before 2013 has none, and the program has to run there too: the call
+/// that then takes its place is ten times slower than two steps. Blood answers this while the program runs. So a loop with many
+/// numbers asks once and stands here twice, one time for each answer.
+priv fn one_step() -> bool { std.os.host_cpu() is .Aarch64 }
+
+@inline(always)
+priv fn plus(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, fused: bool) -> simd<f32, 8> { if fused { std.simd.f32x8.fma(a, b, c) } else { std.simd.f32x8.add(std.simd.f32x8.mul(a, b), c) } }
+
+priv fn add_to(mut sum: [f32], other: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= sum.len() { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(sum, i), std.simd.f32x8.load_slice(other, i)), mut sum, i); i += 8 }
+}
+
+/// Four neighbors of a picture become one place with four times the channels: left top, left bottom, right top, right bottom.
+priv fn focus(g: Grid) -> Grid {
+    let out = Grid.new(2, g.high / 2, g.wide / 2)
+    let half = out.high * out.wide * 8
+    for y in 0..out.high { for x in 0..out.wide {
+        let to = (y * out.wide + x) * 8
+        for part in 0..4u64 {
+            let from = ((y * 2 + part % 2) * g.wide + x * 2 + part / 2) * 8
+            for c in 0..3u64 { let n = part * 3 + c; out.all[to + n % 8 + n / 8 * half] = g.all[from + c] }
+        }
+    } }
+    out
+}
+
+/// The largest number of each channel in a square of `side` around each place.
+priv fn most(g: Grid, side: u64) -> Grid {
+    let across = most_line(g.all, g.blocks * g.high, g.wide, 1, side)
+    let out = Grid.new(g.blocks, g.high, g.wide)
+    let plane = g.high * g.wide * 8
+    for b in 0..g.blocks {
+        let down = most_line(across[b * plane..(b + 1) * plane], 1, g.high, g.wide, side)
+        let _ = std.slice.copy_from(mut out.all[b * plane..(b + 1) * plane], down)
+    }
+    out
+}
+
+/// The same along one direction: `lines` lines, each of `long` places that hold `each` groups of eight numbers.
+priv fn most_line(from: [f32], lines: u64, long: u64, each: u64, side: u64) -> Vec<f32> {
+    let out = Vec.filled(from.len(), 0.0f32)
+    let half = side / 2
+    for line in 0..lines { for i in 0..long { for e in 0..each {
+        let at = (line * long + i) * each + e
+        let best = std.simd.f32x8.load_slice(from, at * 8)
+        let first = if i > half { i - half } else { 0 }
+        for j in first..std.num.min(i + half + 1, long) { best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(from, ((line * long + j) * each + e) * 8)) }
+        std.simd.f32x8.store_slice(best, mut out, at * 8)
+    } } }
+    out
+}
+
+/// Each place becomes a square of equal ones.
+priv fn twice(g: Grid, times: u64) -> Grid {
+    let out = Grid.new(g.blocks, g.high * times, g.wide * times)
+    for b in 0..g.blocks { for y in 0..out.high { for x in 0..out.wide {
+        let v = std.simd.f32x8.load_slice(g.all, ((b * g.high + y / times) * g.wide + x / times) * 8)
+        std.simd.f32x8.store_slice(v, mut out.all, ((b * out.high + y) * out.wide + x) * 8)
+    } } }
+    out
+}
+
+/// The layer with `over` rows of zeros above and below it, and `beside` columns on both sides.
+priv fn padded(g: Grid, over: u64, beside: u64) -> Grid needs { std.tasks.Tasks } {
+    let out = Grid.new(g.blocks, g.high + 2 * over, g.wide + 2 * beside)
+    let (row, wide) = (out.wide * 8, g.wide * 8)
+    let high = g.high
+    std.tasks.par_for_chunks_mut(mut out.all, (g.high + 2 * over) * row) { b, mut part =>
+        for y in 0..high { let from = (b * high + y) * wide; let to = (y + over) * row + beside * 8; let _ = std.slice.copy_from(mut part[to..to + wide], g.all[from..from + wide]) }
+    }
+    out
+}
+
+/// The parts of one output block that run on their own, so that a layer with few channels keeps all processors busy too.
+const BANDS: u64 = 4
+/// How many weights stay in the nearest cache.
+const WEIGHTS_NEAR: u64 = 4096
+
+priv fn conv(from: Grid, s: Step) -> Grid needs { std.tasks.Tasks } { slid(from, s, false) }
+priv fn each(from: Grid, s: Step) -> Grid needs { std.tasks.Tasks } { slid(from, s, true) }
+
+/// Moves the square of a step over the whole layer.
+priv fn slid(from: Grid, s: Step, alone: bool) -> Grid needs { std.tasks.Tasks } {
+    let (over, beside) = (s.high / 2, s.wide / 2)
+    let held = if over + beside > 0 { padded(from, over, beside) } else { Grid.new(0, 0, 0) }
+    let g = if over + beside > 0 { held } else { from }
+    let out = Grid.new(s.bias.len() / 8, (g.high - s.high) / s.down + 1, (g.wide - s.wide) / s.across + 1)
+    let wide = out.wide
+    let bands = if out.high % BANDS == 0 { BANDS } else { 1 }
+    let rows = out.high / bands
+    let per = s.weights.len() / out.blocks
+    std.tasks.par_for_chunks_mut(mut out.all, rows * wide * 8) { n, mut part =>
+        let b = n / bands
+        let (weights, bias) = (s.weights[b * per..(b + 1) * per], s.bias[b * 8..(b + 1) * 8])
+        if alone { alone_band(g, s, weights, bias, b, n % bands * rows, wide, mut part) } else { band(g, s, weights, bias, n % bands * rows, wide, mut part) }
+        curve(mut part, s)
+    }
+    out
+}
+
+/// Some rows of one block whose channels each hear only themselves.
+priv fn alone_band(g: Grid, s: Step, weights: [f32], bias: [f32], b: u64, top: u64, wide: u64, mut out: [f32]) {
+    if one_step() { alone_rows(g, s, weights, bias, b, top, wide, mut out, true) } else { alone_rows(g, s, weights, bias, b, top, wide, mut out, false) }
+}
+
+@inline(always)
+priv fn alone_rows(g: Grid, s: Step, weights: [f32], bias: [f32], b: u64, top: u64, wide: u64, mut out: [f32], fused: bool) {
+    let base = std.simd.f32x8.load_slice(bias, 0)
+    let row = g.wide * 8
+    let step = s.across * 8
+    let rows = out.len() / (wide * 8)
+    for y in 0..rows {
+        let line = (b * g.high + (top + y) * s.down) * row
+        let x: u64 = 0
+        while x + 4 <= wide {
+            let at = line + x * step
+            let (p, q, r, t) = (base, base, base, base)
+            let w: u64 = 0
+            for ky in 0..s.high { for kx in 0..s.wide {
+                let v = std.simd.f32x8.load_slice(weights, w)
+                let from = at + ky * row + kx * 8
+                p = plus(std.simd.f32x8.load_slice(g.all, from), v, p, fused)
+                q = plus(std.simd.f32x8.load_slice(g.all, from + step), v, q, fused)
+                r = plus(std.simd.f32x8.load_slice(g.all, from + 2 * step), v, r, fused)
+                t = plus(std.simd.f32x8.load_slice(g.all, from + 3 * step), v, t, fused)
+                w += 8
+            } }
+            let to = (y * wide + x) * 8
+            std.simd.f32x8.store_slice(p, mut out, to)
+            std.simd.f32x8.store_slice(q, mut out, to + 8)
+            std.simd.f32x8.store_slice(r, mut out, to + 16)
+            std.simd.f32x8.store_slice(t, mut out, to + 24)
+            x += 4
+        }
+        while x < wide {
+            let p = base
+            for ky in 0..s.high { for kx in 0..s.wide { p = plus(std.simd.f32x8.load_slice(g.all, line + x * step + ky * row + kx * 8), std.simd.f32x8.load_slice(weights, (ky * s.wide + kx) * 8), p, fused) } }
+            std.simd.f32x8.store_slice(p, mut out, (y * wide + x) * 8)
+            x += 1
+        }
+    }
+}
+
+/// Four places for each one. Nothing overlaps, so each new place hears one old place.
+priv fn up(g: Grid, s: Step) -> Grid needs { std.tasks.Tasks } {
+    let out = Grid.new(s.bias.len() / 8, g.high * 2, g.wide * 2)
+    let (high, wide) = (out.high, out.wide)
+    let per = s.weights.len() / out.blocks
+    let fused = one_step()
+    std.tasks.par_for_chunks_mut(mut out.all, wide * 8) { n, mut part =>
+        let (b, y) = (n / high, n % high)
+        for x in 0..wide {
+            let sum = std.simd.f32x8.load_slice(s.bias, b * 8)
+            for i in 0..g.blocks {
+                let from = ((i * g.high + y / 2) * g.wide + x / 2) * 8
+                let w = b * per + ((i * 2 + y % 2) * 2 + x % 2) * 64
+                for c in 0..8u64 { sum = plus(std.simd.f32x8.splat(g.all[from + c]), std.simd.f32x8.load_slice(s.weights, w + c * 8), sum, fused) }
+            }
+            std.simd.f32x8.store_slice(sum, mut part, x * 8)
+        }
+        curve(mut part, s)
+    }
+    out
+}
+
+priv fn mean(g: Grid) -> Grid {
+    let out = Grid.new(g.blocks, 1, 1)
+    let plane = g.high * g.wide
+    for b in 0..g.blocks {
+        let sum = std.simd.f32x8.splat(0.0)
+        for i in 0..plane { sum = std.simd.f32x8.add(sum, std.simd.f32x8.load_slice(g.all, (b * plane + i) * 8)) }
+        std.simd.f32x8.store_slice(std.simd.f32x8.div(sum, std.simd.f32x8.splat(plane.to_f32())), mut out.all, b * 8)
+    }
+    out
+}
+
+priv fn shrink(g: Grid, s: Step) -> Grid {
+    let out = Grid.new(g.blocks, g.high / s.high, g.wide / s.wide)
+    let fused = one_step()
+    let part = std.simd.f32x8.splat(1.0 / (s.high * s.wide).to_f32())
+    for b in 0..g.blocks { for y in 0..out.high { for x in 0..out.wide {
+        let sum = std.simd.f32x8.splat(0.0)
+        for ky in 0..s.high { for kx in 0..s.wide { sum = plus(std.simd.f32x8.load_slice(g.all, ((b * g.high + y * s.high + ky) * g.wide + x * s.wide + kx) * 8), part, sum, fused) } }
+        std.simd.f32x8.store_slice(sum, mut out.all, ((b * out.high + y) * out.wide + x) * 8)
+    } } }
+    out
+}
+
+priv fn scale(g: Grid, by: Grid) -> Grid {
+    let out = g.clone_grid()
+    let plane = g.high * g.wide
+    for b in 0..g.blocks {
+        let v = std.simd.f32x8.load_slice(by.all, b * 8)
+        for i in b * plane..(b + 1) * plane { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(g.all, i * 8), v), mut out.all, i * 8) }
+    }
+    out
+}
+
+/// The numbers of one place in the order of their channels.
+priv fn Grid.place(g: Grid, i: u64, many: u64) -> Vec<f32> { let plane = g.high * g.wide; [g.all[(c / 8 * plane + i) * 8 + c % 8] for c in 0..many] }
+priv fn Grid.put(mut g: Grid, i: u64, all: [f32]) { let plane = g.high * g.wide; for c in 0..all.len() { g.all[(c / 8 * plane + i) * 8 + c % 8] = all[c] } }
+
+priv fn norm(g: Grid, s: Step) -> Grid {
+    let out = Grid.new(g.blocks, g.high, g.wide)
+    let many = s.many
+    for i in 0..g.high * g.wide {
+        let all = g.place(i, many)
+        let sum: f32 = 0.0
+        for v in all { sum += v }
+        let middle = sum / many.to_f32()
+        let spread: f32 = 0.0
+        for v in all { spread += (v - middle) * (v - middle) }
+        let by = 1.0 / std.f32.sqrt(spread / many.to_f32() + s.size)
+        for c in 0..many { all[c] = (all[c] - middle) * by * s.weights[c] + s.bias[c] }
+        out.put(i, all)
+    }
+    out
+}
+
+/// The first third of the channels is what each place asks, the second third is what it offers, and the last one is what it tells.
+priv fn heads(g: Grid, s: Step) -> Grid {
+    let many = g.blocks * 8 / 3
+    let each = many / s.times
+    let long = g.high * g.wide
+    let out = Grid.new((many + 7) / 8, g.high, g.wide)
+    let all: Vec<f32> = Vec.with_capacity(long * many * 3)
+    for i in 0..long { all.append_copy(g.place(i, many * 3)) }
+    let sums: Vec<f32> = Vec.filled(long * many, 0.0f32)
+    let near: Vec<f32> = Vec.filled(long, 0.0f32)
+    for h in 0..s.times { for i in 0..long {
+        let ask = i * many * 3 + h * each
+        let best: f32 = -1.0e30
+        for j in 0..long {
+            let offer = j * many * 3 + many + h * each
+            let sum: f32 = 0.0
+            for d in 0..each { sum += all[ask + d] * all[offer + d] }
+            near[j] = sum * s.size
+            best = std.num.max(best, near[j])
+        }
+        let total: f32 = 0.0
+        for j in 0..long { near[j] = std.f32.exp(near[j] - best); total += near[j] }
+        let to = i * many + h * each
+        for j in 0..long {
+            let share = near[j] / total
+            let tell = j * many * 3 + 2 * many + h * each
+            for d in 0..each { sums[to + d] += share * all[tell + d] }
+        }
+    } }
+    for i in 0..long { out.put(i, sums[i * many..(i + 1) * many]) }
+    out
+}
+
+/// Some rows of one output block, from the row `top` on.
+priv fn band(g: Grid, s: Step, weights: [f32], bias: [f32], top: u64, wide: u64, mut out: [f32]) {
+    if one_step() { band_rows(g, s, weights, bias, top, wide, mut out, true) } else { band_rows(g, s, weights, bias, top, wide, mut out, false) }
+}
+
+@inline(always)
+priv fn band_rows(g: Grid, s: Step, weights: [f32], bias: [f32], top: u64, wide: u64, mut out: [f32], fused: bool) {
+    let base = std.simd.f32x8.load_slice(bias, 0)
+    let i: u64 = 0
+    while i < out.len() { std.simd.f32x8.store_slice(base, mut out, i); i += 8 }
+    let row = g.wide * 8
+    let plane = g.high * row
+    let per = s.high * s.wide * 64
+    let step = s.across * 8
+    let near = std.num.max(1, WEIGHTS_NEAR / per)
+    let rows = out.len() / (wide * 8)
+    let b: u64 = 0
+    while b < g.blocks {
+        let n = std.num.min(near, g.blocks - b)
+        let part = weights[b * per..(b + n) * per]
+        for y in 0..rows {
+            let line = b * plane + (top + y) * s.down * row
+            let x: u64 = 0
+            while x + 6 <= wide { six(g.all, line + x * step, plane, row, step, s.high, s.wide, part, mut out, (y * wide + x) * 8, fused); x += 6 }
+            while x < wide { one(g.all, line + x * step, plane, row, s.high, s.wide, part, mut out, (y * wide + x) * 8, fused); x += 1 }
+        }
+        b += n
+    }
+}
+
+/// Adds what some input blocks give to six neighbors in one row. Six sums, one weight and one input fill the sixteen places that a
+/// processor with AVX2 has.
+@inline(always)
+priv fn six(from: [f32], at: u64, plane: u64, row: u64, step: u64, high: u64, across: u64, weights: [f32], mut out: [f32], o: u64, fused: bool) {
+    let a = std.simd.f32x8.load_slice(out, o)
+    let b = std.simd.f32x8.load_slice(out, o + 8)
+    let c = std.simd.f32x8.load_slice(out, o + 16)
+    let d = std.simd.f32x8.load_slice(out, o + 24)
+    let e = std.simd.f32x8.load_slice(out, o + 32)
+    let f = std.simd.f32x8.load_slice(out, o + 40)
+    let w: u64 = 0
+    let first = at
+    while w < weights.len() {
+        for ky in 0..high { for kx in 0..across {
+            let p = first + ky * row + kx * 8
+            for i in 0..8u64 {
+                let v = std.simd.f32x8.load_slice(weights, w)
+                a = plus(std.simd.f32x8.splat(from[p + i]), v, a, fused)
+                b = plus(std.simd.f32x8.splat(from[p + step + i]), v, b, fused)
+                c = plus(std.simd.f32x8.splat(from[p + 2 * step + i]), v, c, fused)
+                d = plus(std.simd.f32x8.splat(from[p + 3 * step + i]), v, d, fused)
+                e = plus(std.simd.f32x8.splat(from[p + 4 * step + i]), v, e, fused)
+                f = plus(std.simd.f32x8.splat(from[p + 5 * step + i]), v, f, fused)
+                w += 8
+            }
+        } }
+        first += plane
+    }
+    std.simd.f32x8.store_slice(a, mut out, o)
+    std.simd.f32x8.store_slice(b, mut out, o + 8)
+    std.simd.f32x8.store_slice(c, mut out, o + 16)
+    std.simd.f32x8.store_slice(d, mut out, o + 24)
+    std.simd.f32x8.store_slice(e, mut out, o + 32)
+    std.simd.f32x8.store_slice(f, mut out, o + 40)
+}
+
+/// The same for one place, at the end of a row.
+@inline(always)
+priv fn one(from: [f32], at: u64, plane: u64, row: u64, high: u64, across: u64, weights: [f32], mut out: [f32], o: u64, fused: bool) {
+    let a = std.simd.f32x8.load_slice(out, o)
+    let w: u64 = 0
+    let first = at
+    while w < weights.len() {
+        for ky in 0..high { for kx in 0..across { for i in 0..8u64 {
+            a = plus(std.simd.f32x8.splat(from[first + ky * row + kx * 8 + i]), std.simd.f32x8.load_slice(weights, w), a, fused)
+            w += 8
+        } } }
+        first += plane
+    }
+    std.simd.f32x8.store_slice(a, mut out, o)
+}
+
+/// Bends each number as the step says.
+priv fn curve(mut all: [f32], s: Step) {
+    if s.curve == .Plain { return }
+    if one_step() { bend(mut all, s, true) } else { bend(mut all, s, false) }
+}
+
+@inline(always)
+priv fn bend(mut all: [f32], s: Step, fused: bool) {
+    let (half, slope, gain, lift, none) = (std.simd.f32x8.splat(0.5), std.simd.f32x8.splat(s.slope), std.simd.f32x8.splat(s.gain), std.simd.f32x8.splat(s.lift), std.simd.f32x8.splat(0.0))
+    let i: u64 = 0
+    while i + 8 <= all.len() {
+        let x = std.simd.f32x8.load_slice(all, i)
+        let y = match s.curve {
+            .Plain => x
+            .Silu => std.simd.f32x8.mul(x, logistic(x, fused))
+            .Sigmoid => logistic(x, fused)
+            .Relu => std.simd.f32x8.max(x, none)
+            .Swish => std.simd.f32x8.mul(x, std.simd.f32x8.clamp(plus(x, slope, half, fused), 0.0, 1.0))
+            .Hard => std.simd.f32x8.clamp(plus(x, slope, half, fused), 0.0, 1.0)
+        }
+        std.simd.f32x8.store_slice(plus(y, gain, lift, fused), mut all, i)
+        i += 8
+    }
+}
+
+/// 1 / (1 + e^-x). It is half of 1 + tanh(x/2), and a fraction of two polynomials comes as near to tanh as 32 bits show. Its numbers are
+/// those that Eigen uses for tanh.
+@inline(always)
+pub fn logistic(x: simd<f32, 8>, fused: bool) -> simd<f32, 8> {
+    let half = std.simd.f32x8.splat(0.5)
+    let t = std.simd.f32x8.clamp(std.simd.f32x8.mul(x, half), -9.0, 9.0)
+    let q = std.simd.f32x8.mul(t, t)
+    let up = std.simd.f32x8.splat(-2.76076847742355e-16)
+    for n in [2.00018790482477e-13f32, -8.60467152213735e-11, 5.12229709037114e-08, 1.48572235717979e-05, 6.37261928875436e-04, 4.89352455891786e-03] { up = plus(up, q, std.simd.f32x8.splat(n), fused) }
+    let low = std.simd.f32x8.splat(1.19825839466702e-06)
+    for n in [1.18534705686654e-04f32, 2.26843463243900e-03, 4.89352518554385e-03] { low = plus(low, q, std.simd.f32x8.splat(n), fused) }
+    plus(std.simd.f32x8.div(std.simd.f32x8.mul(up, t), low), half, half, fused)
+}

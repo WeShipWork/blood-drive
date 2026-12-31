@@ -1,0 +1,125 @@
+namespace vision
+
+/// The facts of the installed model, from its `model.json`.
+pub struct Card { pub id: str, pub version: str, pub revision: str, pub sha: str, pub least: f64, pub side: u64 }
+
+/// Everything that one running add-on keeps.
+pub struct Reader { pub card: Option<Card>, pub notes: Vec<Warning> }
+
+pub fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+priv fn word(v: std.json.Value, key: str) -> str { match v.get_view(key) { .Some(x) => x.as_str() ?? "", .None => "" } }
+
+/// True when the model gives the kinds that this program knows, in the same order.
+pub fn same_kinds(manifest: std.json.Value) -> bool {
+    let list = match manifest.get_view("kinds") { .Some(k) => k, .None => return false }
+    if list.len() != KINDS.len() { return false }
+    for i in 0..KINDS.len() {
+        let name = match list.at_view(i) { .Some(k) => k.as_str() ?? "", .None => "" }
+        if name != KINDS[i].word() { return false }
+    }
+    true
+}
+
+/// The icon model of macOS, as Core ML wants it, and the one of the runner.
+const MAC_FILES: [str; 3] = ["icons.mlmodelc/weights/weight.bin", "icons.mlmodelc/model.mil", "icons.mlmodelc/coremldata.bin"]
+const NET_FILES: [str; 1] = ["icons.net"]
+
+/// Reads the facts of the icon model in `folder` and proves its files. Without a model the add-on still reads text, and each answer says so.
+pub fn Reader.open(folder: str) -> Reader needs { std.sys.Fs } fails { Problem } {
+    let list = "$folder/model.json"
+    if !(std.sys.Fs.exists(list) ?? false) {
+        return Reader { card: .None, notes: [Warning { code: "icon_model_missing", message: "The icon model is not installed, so only text was found, and no text is marked as interactive.", detail: .Some(folder.clone()) }] }
+    }
+    let bad = Problem { code: "artifact_invalid", message: "The files of the icon model in $folder are damaged.", hint: "Install the vision add-on again." }
+    let raw = std.sys.Fs.read(list) catch { std.sys.IoError { .. } => fail bad }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail bad }
+    if !same_kinds(v) {
+        fail Problem { code: "artifact_invalid", message: "The icon model in $folder is for another version of this program.", hint: "Install the vision add-on again." }
+    }
+    for name in if std.os.target() is .MacOs { MAC_FILES[..] } else { NET_FILES[..] } { let _ = proven(v, folder, name)? }
+    let side = match v.get_view("side") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+    if side < 320 || side > 4096 || side % 32 != 0 { fail bad }
+    Reader { card: .Some(card_of(v, raw, side)), notes: [] }
+}
+
+priv fn card_of(v: std.json.Value, raw: [u8], side: u64) -> Card {
+    Card { id: word(v, "id"), version: word(v, "version"), revision: word(v, "source_revision"), sha: hex(std.crypto.sha256(raw)), least: match v.get_view("least") { .Some(n) => n.as_f64() ?? 0.4, .None => 0.4 }, side }
+}
+
+/// The bytes of one file of a model, when they are those that its card names.
+priv fn proven(v: std.json.Value, folder: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { code: "artifact_invalid", message: "The file $name in $folder is damaged or missing.", hint: "Install the vision add-on again." }
+    let want = match v.get_view("files") { .Some(f) => word(f, name), .None => "" }
+    let data = std.sys.Fs.read("$folder/$name") catch { std.sys.IoError { .. } => fail bad }
+    if want.is_empty() || hex(std.crypto.sha256(data)) != want { fail bad }
+    data
+}
+
+/// Loads the models of the runner: the icon model that `r` proved, and the text models beside it.
+pub fn Nets.open(r: Reader, icons: str, text: str) -> Nets needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { code: "artifact_invalid", message: "The files of the text models in $text are damaged or missing.", hint: "Install the vision add-on again." }
+    let raw = std.sys.Fs.read("$text/model.json") catch { std.sys.IoError { .. } => fail bad }
+    let v = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail bad }
+    let read: Vec<Net> = []
+    let list = v.get_view("read") ?? { fail bad }
+    for i in 0..list.len() { read.push(Net.read(proven(v, text, match list.at_view(i) { .Some(one) => one.as_str() ?? "", .None => "" })?)?) }
+    if read.is_empty() || read.any({ n => n.signs.len() < 2 }) { fail bad }
+    let find = Net.read(proven(v, text, word(v, "find"))?)?
+    let side: u64 = match r.card { .Some(c) => c.side, .None => 0 }
+    let model: Option<Net> = if side == 0 { .None } else { .Some(Net.read(std.sys.Fs.read("$icons/icons.net") catch { std.sys.IoError { .. } => fail bad })?) }
+    Nets { icons: model, side, find, read, text: card_of(v, raw, 0) }
+}
+
+priv fn ms(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1_000_000 }
+
+/// Answers one request with one JSON object.
+pub fn Reader.answer(r: Reader, ask: Ask) -> str needs { Sight, std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let png: Vec<u8> = if ask.path.is_empty() {
+        std.enc.base64_decode_vec(std.bytes.of_str(ask.png), .Standard) catch { std.Malformed { .. } => fail Problem { code: "invalid_png", message: "png is not Base64.", hint: "Send the bytes of the PNG as Base64." } }
+    } else {
+        std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded(ask.path, MOST_BYTES) catch { std.sys.IoError { .. } => fail Problem { code: "input_open_failed", message: "Cannot read the file ${ask.path}.", hint: "Check the path." } })
+    }
+    let picture = Sight.open(png)?
+    defer { Sight.close(picture) }
+    let ready = ms(start)
+    // Both readings run for each request, also when the agent wants one kind. Only the icon model knows that a text is on a button,
+    // and only the text reader knows that a doubtful icon is a letter.
+    let marks: Vec<Mark> = []
+    if r.card is .Some(card) {
+        // A caller who asks for less sure regions gets them; the model's own limit is the default.
+        marks = Sight.marks(picture, std.num.max(std.num.min(ask.options.least ?? card.least, card.least), 0.05))?
+    } else if !ask.options.text {
+        fail Problem { code: "not_installed", message: "The icon model is not installed.", hint: "Ask for text, or install the vision add-on again." }
+    }
+    let all = in_order(merge(marks, Sight.lines(picture)?))
+    let shown = chosen(all, ask.options)
+    let notes = r.notes.clone()
+    let fit = wanted(all, ask.options)
+    if fit > shown.len() { notes.push(Warning { code: "regions_limited", message: "max_regions left out the less sure regions.", detail: .Some("$fit regions were found") }) }
+    let maker = Sight.maker()
+    let parser = Parser {
+        extension_id: "blood-drive-vision"
+        extension_version: VERSION
+        model_id: match r.card { .Some(c) => c.id.clone(), .None => maker.text.clone() }
+        model_version: match r.card { .Some(c) => c.version.clone(), .None => maker.text_version.clone() }
+        runtime: maker.runtime.clone()
+        backend: maker.backend.clone()
+        model_source_revision: match r.card { .Some(c) => .Some(c.revision.clone()), .None => .None }
+        model_manifest_sha256: match r.card { .Some(c) => .Some(c.sha.clone()), .None => .None }
+    }
+    let parts: Vec<(str, str)> = [("schema", "\"cua.visual_regions_v1\"")]
+    if capture_json(ask.capture, picture.width, picture.height, hex(std.crypto.sha256(png))) is .Some(c) { parts.push(("capture", c)) }
+    parts.push(("parser", std.json.encode(parser)))
+    parts.push(("regions", std.json.encode(listed(shown, picture.width, picture.height))))
+    parts.push(("warnings", std.json.encode(notes)))
+    let whole = ms(start)
+    parts.push(("timing", std.json.encode(Timing { duration_ms: whole, preprocess_ms: ready, inference_ms: whole - ready })))
+    if ask.id is .Some(id) { parts.push(("request_id", std.json.encode(id))) }
+    joined(parts)
+}

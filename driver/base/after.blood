@@ -1,0 +1,200 @@
+namespace drive
+
+// What an action set off: new windows, menus and dialogs, a window that closed, and another app in front. The words of the
+// input and the report of a late change follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-macos/src/window_change_detector.rs).
+//
+// Two agents can act at the same time, and an action in the foreground moves the front window for a moment. So each action
+// notes its turn, and a change that belongs to the turn of another agent is not reported as an effect of this one.
+
+/// How long after the input an action looks for a change that it set off. In the test machine a window or a menu came after 24
+/// milliseconds in the middle and after 159 at the latest, but for the two kinds below.
+pub const ANSWER_WAIT: u64 = 200_000_000
+/// The same after an effect that the driver read back: the app has worked off the input then.
+const PROVEN_WAIT: u64 = 100_000_000
+/// The same for a step of a script. A window that comes later is in the report of the next step, and `ScriptRun.answer` waits for the
+/// rest before the script looks at the app.
+pub const STEP_WAIT: u64 = 60_000_000
+/// A sheet or a dialog leaves in an animation, and a panel opens a field for a path: 286 and 316 milliseconds.
+pub const DIALOG_WAIT: u64 = 500_000_000
+/// The panel that an item with three dots opens comes from another process, after 570 to 960 milliseconds.
+pub const PANEL_WAIT: u64 = 1_200_000_000
+/// How long before the end of the wait the last look can begin.
+const LOOK_AGE: u64 = 50_000_000
+const LOOKS_KEPT: u64 = 128
+const TURNS_KEPT: u64 = 128
+/// How many windows a report names one by one.
+const NAMED: u64 = 5
+/// The layer of open menus.
+pub const MENU_LAYER: i64 = 101
+
+/// What one caller last saw of an app: the numbers of its windows, and the app that was in front. `pid` is 0 for the desktop.
+pub struct Look { pub caller: str, pub pid: i32, pub windows: Vec<u32>, pub front: i32 = 0, pub at: u64 = 0 }
+
+/// One action between its first check and its end. `fronts` are the apps that Blood Drive itself put in front meanwhile.
+pub struct Turn { pub id: u64, pub caller: str, pub pid: i32, pub fronts: Vec<i32> = [], pub from: u64, pub to: u64 = std.u64.MAX }
+
+/// The state before an action.
+pub struct Watch { caller: str, pid: i32, wait: bool, chained: bool, front: i32, windows: Vec<u32>, late: Vec<str>, from: u64 }
+
+/// Starts to watch one app for an action of this caller, or the windows of all apps when `pid` is 0. Reads `post_action_wait`.
+pub fn Desk.watch(d: Desk, a: Args, c: Caller, pid: i32) -> Watch needs { System, std.sys.Clock, std.sys.Process } {
+    let from = std.sys.Clock.now()
+    let now = app_windows(pid)
+    let front = System.front()
+    let caller = c.session.clone()
+    let (known, last) = d.with { mut st => (st.last_look(caller, pid), st.last_front(caller, from)) }
+    let late: Vec<str> = []
+    if known is .Some(before) { for one in told("Since your last action came", now.filter({ w => !before.contains(w.id) })) { late.push(one.clone()) } }
+    if last is .Some(old) {
+        if front != 0 && front != old.front && front != std.sys.Process.pid().to_i32() && !old.ours.contains(front) { late.push("Since your last action another app came to the front: ${name_of_process(front)} (pid $front)") }
+    }
+    Watch { caller, pid, wait: a.text("post_action_wait") != "none", chained: c.chained, front, windows: [w.id for w in now], late, from }
+}
+
+/// Finishes an action: adds what changed to its result, and remembers what this caller has seen now.
+pub fn Desk.report(d: Desk, w: Watch, move r: Done) -> Reply needs { System, std.sys.Clock, std.sys.Process } {
+    let looked = std.sys.Clock.now()
+    let now = app_windows(w.pid)
+    let front = System.front()
+    // What the tool itself looked for after its input counts too, so nobody waits twice.
+    let patience = patience_after(r, w.chained)
+    let until = d.with({ mut st => st.input_end(w.caller, w.from) }) + patience
+    let last = !w.wait
+    while true {
+        let ours = d.with { mut st => st.fronts_between(w.from, std.u64.MAX) }
+        let moved = front != w.front && !ours.contains(front)
+        let some = moved || now.any({ one => !w.windows.contains(one.id) }) || (w.windows.contains(r.window) && !now.any({ one => one.id == r.window }))
+        let over = std.sys.Clock.now() >= until
+        // A busy app can hold one look for as long as the whole wait, and then what it saw is old.
+        if last || (!some && over && looked + LOOK_AGE >= until) { break }
+        // A new window gets its title and its place some milliseconds after it comes.
+        if some || !over { std.sys.Clock.sleep(std.time.millis(if some { 60 } else { 25 })) }
+        last = some
+        looked = std.sys.Clock.now()
+        now = app_windows(w.pid)
+        front = System.front()
+    }
+    let end = std.sys.Clock.now()
+    r.changes = w.late.clone()
+    for one in d.with({ mut st => st.take_shut(w.pid) }) { r.changes.push(one.clone()) }
+    let (mine, shared) = d.with { mut st =>
+        let mine: Vec<Window> = []
+        let shared: Vec<Window> = []
+        for one in now { if !w.windows.contains(one.id) { if st.others_on(w.caller, one.pid, w.from, end) { shared.push(one.clone()) } else { mine.push(one.clone()) } } }
+        (mine, shared)
+    }
+    for one in told("The action opened", mine) { r.changes.push(one.clone()) }
+    for one in told("While another agent acted on this app too came", shared) { r.changes.push(one.clone()) }
+    let ours = d.with { mut st => st.fronts_between(w.from, end) }
+    if front != w.front && front != 0 && w.front != 0 && !ours.contains(front) { r.changes.push("Another app came to the front: ${name_of_process(front)} (pid $front)") }
+    // The next look belongs to the new window that lies on top, or to nothing when the window closed.
+    let new = mine.find_index({ one => one.layer != MENU_LAYER && (r.pid == one.pid || w.pid == 0) })
+    if new is .Some(at) { r.pid = mine[at].pid; r.window = mine[at].id } else if w.pid > 0 && r.window != 0 && has_closed(r.window) {
+        r.changes.push("Window ${r.window} closed")
+        r.closed = true
+        r.hint = "Call list_windows for the windows that are left."
+    }
+    if !w.wait { r.hint = "${if r.hint.is_empty() { "" } else { "${r.hint} " }}Nothing waited for new windows or menus (post_action_wait \"none\"). One that comes later is in the reply to your next action on this app." }
+    let look = Look { caller: w.caller.clone(), pid: w.pid, windows: [one.id for one in now], front, at: end }
+    d.with { mut st => st.keep_look(look) }
+    r.reply()
+}
+
+/// How long the report of an action looks for late windows. Only the usual wait gets shorter: a dialog and a panel are known to be slow.
+pub fn patience_after(r: Done, chained: bool) -> u64 {
+    if r.patience != ANSWER_WAIT { r.patience } else if chained { STEP_WAIT } else if r.effect == .Confirmed { PROVEN_WAIT } else { ANSWER_WAIT }
+}
+
+/// The windows that a caller saw at its last action on an app.
+pub fn State.last_look(st: State, caller: str, pid: i32) -> Option<Vec<u32>> {
+    match st.looks.find_index({ l => l.pid == pid && l.caller == caller }) { .Some(at) => .Some(st.looks[at].windows.clone()), .None => .None }
+}
+
+/// The app that a caller last saw in front, and the apps that Blood Drive put in front since then.
+pub struct LastFront { pub front: i32, pub ours: Vec<i32> }
+
+pub fn State.last_front(st: State, caller: str, now: u64) -> Option<LastFront> {
+    let last: Option<LastFront> = .None
+    for l in st.looks { if l.caller == caller && l.front != 0 { last = .Some(LastFront { front: l.front, ours: st.fronts_between(l.at, now) }) } }
+    last
+}
+
+pub fn State.keep_look(mut st: State, look: Look) {
+    st.looks = st.looks.filter({ l => l.pid != look.pid || l.caller != look.caller })
+    if st.looks.len() >= LOOKS_KEPT { st.looks.drop_front(1) }
+    st.looks.push(look.clone())
+}
+
+/// Notes that an action has its turn. The result is the number for `put_front` and `end_turn`.
+pub fn Desk.begin_turn(d: Desk, t: Aim) -> u64 needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    d.with { mut st => st.begin_turn(t.caller, t.pid, from) }
+}
+
+pub fn Desk.put_front(d: Desk, turn: u64, pid: i32) { d.with { mut st => for t in mut st.turns { if t.id == turn { t.fronts.push(pid) } } } }
+
+pub fn Desk.end_turn(d: Desk, turn: u64) needs { std.sys.Clock } {
+    let to = std.sys.Clock.now()
+    d.with { mut st => for t in mut st.turns { if t.id == turn { t.to = to } } }
+}
+
+pub fn State.begin_turn(mut st: State, caller: str, pid: i32, from: u64) -> u64 {
+    if st.turns.len() >= TURNS_KEPT { st.turns.drop_front(1) }
+    st.turned += 1
+    st.turns.push(Turn { id: st.turned, caller: caller.clone(), pid, from })
+    st.turned
+}
+
+/// When the last input of a caller left since `from`, or `from` when there was none.
+pub fn State.input_end(st: State, caller: str, from: u64) -> u64 {
+    let last = from
+    for t in st.turns { if t.caller == caller && t.from >= from && t.to != std.u64.MAX && t.to > last { last = t.to } }
+    last
+}
+
+/// Whether the title of an item says that it opens a dialog. Apps write three dots for that in every language.
+pub fn opens_dialog(title: str) -> bool { title.trim().ends_with("…") || title.trim().ends_with("...") }
+
+/// The apps that Blood Drive put in front in a turn that touches this time.
+pub fn State.fronts_between(st: State, from: u64, to: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for t in st.turns { if t.from <= to && t.to >= from { for pid in t.fronts { out.push(pid) } } }
+    out
+}
+
+/// Whether another caller had a turn on this app, or on the desktop, in this time.
+pub fn State.others_on(st: State, caller: str, pid: i32, from: u64, to: u64) -> bool {
+    st.turns.any({ t => t.caller != caller && (t.pid == pid || t.pid == 0) && t.from <= to && t.to >= from })
+}
+
+/// One text for each window, up to a limit, and one for the rest.
+pub fn told(lead: str, all: Vec<Window>) -> Vec<str> {
+    let out = [("$lead ${all[i].in_words()}") for i in 0..std.num.min(all.len(), NAMED)]
+    if all.len() > NAMED { out.push("$lead ${all.len() - NAMED} more windows") }
+    out
+}
+
+/// The windows of an app that a person can see: windows, dialogs and open menus. With 0, those of all apps but this one.
+priv fn app_windows(pid: i32) -> Vec<Window> needs { System, std.sys.Process } {
+    let me = std.sys.Process.pid().to_i32()
+    let all = System.windows() catch { Refused { .. } => return [] }
+    all.filter({ w => (if pid > 0 { w.pid == pid } else { w.pid != me }) && w.visible && w.alpha > 0.0 && (w.is_normal() || w.layer == MENU_LAYER) && w.frame.width > 1.0 && w.frame.height > 30.0 })
+}
+
+/// A window that nobody can ask about counts as open.
+priv fn has_closed(id: u32) -> bool needs { System } {
+    let w = System.window(id) ?? return true
+    !w.visible && System.standing(w, false) is .Closed
+}
+
+priv fn Window.in_words(w: Window) -> str {
+    if w.layer == MENU_LAYER { return "a menu of ${w.app}" }
+    flat_text("window ${w.id} of ${w.app}${if w.title.is_empty() { ", without a title" } else { ": \"${w.title}\"" }}")
+}
+
+priv fn name_of_process(pid: i32) -> str needs { System } {
+    for w in System.windows() catch { Refused { .. } => return "" } { if w.pid == pid && !w.app.is_empty() { return w.app.clone() } }
+    let parts = System.program(pid).split("/")
+    parts[parts.len() - 1].clone()
+}

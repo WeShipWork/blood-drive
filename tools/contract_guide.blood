@@ -1,0 +1,1176 @@
+/// Verifies driver/base/guide_text.blood and contract/tools/*.json descriptions (replaces contract/guide.py).
+namespace tools
+
+priv struct CgFail {
+    msg: str,
+}
+
+priv struct CgContext {
+    root: str,
+    tools: Map<str, std.json.Value>,
+    tool_names: Vec<str>,
+    known: Map<str, Set<str>>,
+    base: Set<str>,
+    topics: Vec<str>,
+    help: str,
+    rpc_text: str,
+    guide_text: str,
+}
+
+priv fn cg_is_step_key(k: str) -> bool {
+    match k {
+        "tool" | "args" | "expect" | "wait_for" | "timeout_ms" => true
+        _ => false
+    }
+}
+
+priv fn cg_is_find_key(k: str) -> bool {
+    match k {
+        "role" | "name" | "nth" => true
+        _ => false
+    }
+}
+
+priv fn cg_is_after_word(w: str) -> bool {
+    match w {
+        "and" | "or" | "of" | "in" | "on" | "is" | "for" | "with" | "waits" | "keeps" | "shows" => true
+        _ => false
+    }
+}
+
+priv fn cg_pcre(pattern: str) -> regex.PcreMatcher fails { CgFail } {
+    regex.compile_pcre(pattern) catch {
+        regex.Refused { .. } => fail CgFail { msg: "invalid regex: $pattern" }
+    }
+}
+
+priv fn cg_regex_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '|' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn cg_replace_once(hay: str, needle: str, repl: str) -> str {
+    let idx = hay.find(needle) catch { NotFound => return hay.clone() }
+    let before = hay[0..idx].clone()
+    let after = hay[idx + needle.len()..hay.len()].clone()
+    "$before$repl$after"
+}
+
+priv fn cg_find_all_group1(re: regex.PcreMatcher, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if re.captures_at(hay, pos) is .Some(caps) {
+            let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+            if caps[1] is .Some(sp1) {
+                out.push(text[sp1.lo..sp1.hi].clone())
+            }
+            pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn cg_find_all_matches(re: regex.PcreMatcher, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if re.find_at(hay, pos) is .Some(sp) {
+            out.push(text[sp.lo..sp.hi].clone())
+            pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn cg_words_of(schema: std.json.Value, mut out: Set<str>) {
+    match schema {
+        .Object { keys, values } => {
+            if cb_obj_get(schema, "properties") is .Some(props) {
+                if props is .Object { keys: pkeys, .. } {
+                    for i in 0..pkeys.len() {
+                        out.insert(pkeys[i].clone())
+                    }
+                }
+            }
+            if cb_obj_get(schema, "enum") is .Some(ev) {
+                if ev is .List { items } {
+                    for i in 0..items.len() {
+                        if items[i] is .Str { value: s } {
+                            out.insert(s.clone())
+                        }
+                    }
+                }
+            }
+            if cb_obj_get(schema, "const") is .Some(cv) {
+                if cv is .Str { value: s } {
+                    out.insert(s.clone())
+                }
+            }
+            for i in 0..values.len() {
+                let _ = keys[i]
+                cg_words_of(values[i], mut out)
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                cg_words_of(items[i], mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn cg_quoted(text: str, re: regex.PcreMatcher) -> Set<str> {
+    let out = Set.new<str>()
+    for w in cg_find_all_group1(re, text) {
+        out.insert(w.clone())
+    }
+    out
+}
+
+priv fn cg_collect_word_set(text: str, word_re: regex.PcreMatcher) -> Set<str> {
+    let out = Set.new<str>()
+    for w in cg_find_all_matches(word_re, text) {
+        out.insert(w.clone())
+    }
+    out
+}
+
+priv fn cg_sets_intersect(a: Set<str>, b: Set<str>) -> bool {
+    for x in a.items_view() {
+        if b.contains(x) { return true }
+    }
+    false
+}
+
+priv struct CgFileInfo {
+    path: str,
+    folder: str,
+    stem: str,
+    code: str,
+    defined_names: Set<str>,
+    words: Set<str>,
+    quoted_words: Set<str>,
+}
+
+priv fn cg_load_folder_files(dir: str, folder: str, named_re: regex.PcreMatcher, word_re: regex.PcreMatcher, quoted_re: regex.PcreMatcher) -> Vec<CgFileInfo> needs { std.sys.Fs } fails { CgFail } {
+    let out: Vec<CgFileInfo> = []
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let fnames = cb_list_sorted_files(dir, ".blood") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    for fname in fnames {
+        let stem = fname[0..fname.len() - 6].clone()
+        if stem.ends_with("_tests") || stem == "registry" { continue }
+        let path = "$dir/$fname"
+        let raw = cb_read_text(path) catch {
+            CbFail { msg } => fail CgFail { msg: msg }
+        }
+        let code = cb_code_of(raw)
+        let def_names = Set.new<str>()
+        let hay = std.bytes.of_str(code)
+        let pos: u64 = 0
+        while pos < hay.len() {
+            if named_re.captures_at(hay, pos) is .Some(caps) {
+                let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+                let has_dot = caps[1] is .Some(_)
+                if caps[2] is .Some(sp2) {
+                    if folder != "tools" || !has_dot {
+                        let nm = code[sp2.lo..sp2.hi].clone()
+                        if nm != stem {
+                            def_names.insert(nm)
+                        }
+                    }
+                }
+                pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+            } else {
+                break
+            }
+        }
+        let words = cg_collect_word_set(code, word_re)
+        let qwords = cg_quoted(code, quoted_re)
+        out.push(CgFileInfo {
+            path: path,
+            folder: folder.clone(),
+            stem: stem,
+            code: code,
+            defined_names: def_names,
+            words: words,
+            quoted_words: qwords,
+        })
+    }
+    out
+}
+
+priv fn cg_load_script_files(root: str, recursive: bool, quoted_re: regex.PcreMatcher) -> Vec<Set<str>> needs { std.sys.Fs } fails { CgFail } {
+    let out: Vec<Set<str>> = []
+    let dir = "$root/driver/script"
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let paths: Vec<str> = []
+    if recursive {
+        cb_walk_blood_files(dir, mut paths) catch {
+            CbFail { msg } => fail CgFail { msg: msg }
+        }
+    } else {
+        let fnames = cb_list_sorted_files(dir, ".blood") catch {
+            CbFail { msg } => fail CgFail { msg: msg }
+        }
+        for fname in fnames { paths.push("$dir/$fname") }
+    }
+    for path in paths {
+        let fname = std.path.file_name(path) ?? ""
+        let stem = if fname.ends_with(".blood") { fname[0..fname.len() - 6].clone() } else { fname }
+        if stem.ends_with("_tests") { continue }
+        let raw = cb_read_text(path) catch {
+            CbFail { msg } => fail CgFail { msg: msg }
+        }
+        out.push(cg_quoted(cb_code_of(raw), quoted_re))
+    }
+    out
+}
+
+priv fn cg_parts_indices(pool: Vec<CgFileInfo>, tool: str) -> Vec<u64> {
+    let found: Vec<bool> = Vec.filled(pool.len(), false)
+    let todo: Vec<u64> = []
+    for i in 0..pool.len() {
+        if pool[i].folder == "base" || (pool[i].folder == "tools" && pool[i].stem == tool) {
+            found[i] = true
+            if pool[i].folder == "tools" && pool[i].stem == tool {
+                todo.push(i)
+            }
+        }
+    }
+    while !todo.is_empty() {
+        let cur = todo.pop() catch { NotFound => break }
+        for j in 0..pool.len() {
+            if !found[j] && cg_sets_intersect(pool[j].defined_names, pool[cur].words) {
+                found[j] = true
+                todo.push(j)
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..pool.len() {
+        if found[i] { out.push(i) }
+    }
+    out
+}
+
+priv fn cg_build_context() -> CgContext needs { std.sys.Fs } fails { CgFail } {
+    let root = cb_repo_root() catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let tools = Map.new<str, std.json.Value>()
+    let tool_names: Vec<str> = []
+    let contract_files = cb_list_sorted_files("$root/contract/tools", ".json") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let more_raw = cb_read_text("$root/contract/more.json") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let ours = cb_parse_json(more_raw, "contract/more.json") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    for cf in contract_files {
+        let stem = cf[0..cf.len() - 5].clone()
+        let raw = cb_read_text("$root/contract/tools/$cf") catch {
+            CbFail { msg } => fail CgFail { msg: msg }
+        }
+        let val = cb_parse_json(raw, "contract/tools/$cf") catch {
+            CbFail { msg } => fail CgFail { msg: msg }
+        }
+        if cb_obj_get(ours, stem) is .Some(more) {
+            let base_in = cb_obj_get(val, "inputSchema") ?? cb_empty_obj()
+            val = cb_obj_set(val, "inputSchema", cb_joined(base_in, more))
+        }
+        tool_names.push(stem.clone())
+        tools.insert(stem, val)
+    }
+    let main_text = cb_read_text("$root/driver/main.blood") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let help_re = cg_pcre(r#"(?s)const HELP: str = """(.*?)""""#)?
+    let help_caps = cg_find_all_group1(help_re, main_text)
+    if help_caps.is_empty() {
+        fail CgFail { msg: "driver/main.blood has no const HELP" }
+    }
+    let help = help_caps[0].clone()
+    let rpc_text = cb_read_text("$root/driver/base/rpc.blood") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let guide_text = cb_read_text("$root/driver/base/guide_text.blood") catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let topic_re = cg_pcre(r#"(?m)^        \("(\w+)", "#)?
+    let topics = cg_find_all_group1(topic_re, guide_text)
+    let named_re = cg_pcre(r"(?m)^(?:pub |priv )?(?:linear |shareable |extern )*(?:fn|struct|enum|const|bundle|service|trait|type) (?:\w+(?=(\.)))?\.?(\w+)")?
+    let word_re = cg_pcre(r"\w+")?
+    let quoted_re = cg_pcre(r#""([a-z][a-z0-9_]*|[A-Z]+(?:_[A-Z]+)+)""#)?
+    let pub_fn_re = cg_pcre(r"(?m)^pub fn (\w+)")?
+    let snake_re = cg_pcre(r"\b[a-z]+(?:_[a-z]+)+\b")?
+    let tick_word_re = cg_pcre(r"`(\w+)`")?
+    let opt_word_re = cg_pcre(r"\b(\w+)\?")?
+
+    let base_files = cg_load_folder_files("$root/driver/base", "base", named_re, word_re, quoted_re)?
+    let mac_files = cg_load_folder_files("$root/driver/mac", "mac", named_re, word_re, quoted_re)?
+    let win_files = cg_load_folder_files("$root/driver/windows", "windows", named_re, word_re, quoted_re)?
+    let linux_files = cg_load_folder_files("$root/driver/linux", "linux", named_re, word_re, quoted_re)?
+    let tool_files = cg_load_folder_files("$root/driver/tools", "tools", named_re, word_re, quoted_re)?
+    let script_all_quoted = cg_load_script_files(root, true, quoted_re)?
+    let script_top_quoted = cg_load_script_files(root, false, quoted_re)?
+
+    let base = Set.new<str>()
+    for bf in base_files {
+        for q in bf.quoted_words.items_view() { base.insert(q.clone()) }
+    }
+
+    let linux_pub_fns: Vec<Set<str>> = []
+    for lf in linux_files {
+        let s = Set.new<str>()
+        for fn_name in cg_find_all_group1(pub_fn_re, lf.code) { s.insert(fn_name.clone()) }
+        linux_pub_fns.push(s)
+    }
+
+    let mac_pool: Vec<CgFileInfo> = []
+    for f in base_files { mac_pool.push(f.clone()) }
+    for f in mac_files { mac_pool.push(f.clone()) }
+    for f in tool_files { mac_pool.push(f.clone()) }
+
+    let win_pool: Vec<CgFileInfo> = []
+    for f in base_files { win_pool.push(f.clone()) }
+    for f in win_files { win_pool.push(f.clone()) }
+    for f in tool_files { win_pool.push(f.clone()) }
+
+    let tool_words_map = Map.new<str, Set<str>>()
+    for tf in tool_files {
+        tool_words_map.insert(tf.stem.clone(), tf.words.clone())
+    }
+
+    let guide_path = "$root/driver/base/guide_text.blood"
+    let known = Map.new<str, Set<str>>()
+    for tname in tool_names {
+        let one = tools.get_view(tname)
+        let .Some(one_v) = one else { continue }
+        let one_val = one_v.to_owned()
+        let out = Set.new<str>()
+        let in_schema = cb_obj_get(one_val, "inputSchema") ?? cb_empty_obj()
+        let out_schema = cb_obj_get(one_val, "outputSchema") ?? cb_empty_obj()
+        cg_words_of(in_schema, mut out)
+        cg_words_of(out_schema, mut out)
+        for m in cg_find_all_matches(snake_re, cb_packed(one_val)) { out.insert(m.clone()) }
+        let desc = if cb_obj_get(one_val, "description") is .Some(dv) {
+            if dv is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        for m in cg_find_all_group1(tick_word_re, desc) { out.insert(m.clone()) }
+        let in_plus_desc = "${cb_packed(in_schema)}$desc"
+        for m in cg_find_all_group1(opt_word_re, in_plus_desc) { out.insert(m.clone()) }
+        if tool_words_map.get_view(tname) is .Some(tw_v) {
+            let tw = tw_v.to_owned()
+            let mac_idxs = cg_parts_indices(mac_pool, tname)
+            let has_run_js = false
+            let has_step_plan = false
+            for idx in mac_idxs {
+                let f = mac_pool[idx].clone()
+                if f.code.contains("run_js(") { has_run_js = true }
+                if f.code.contains("StepPlan") { has_step_plan = true }
+                if f.path != guide_path && (f.folder != "tools" || f.stem == tname) {
+                    for q in f.quoted_words.items_view() { out.insert(q.clone()) }
+                }
+            }
+            if has_run_js {
+                for qs in script_all_quoted {
+                    for q in qs.items_view() { out.insert(q.clone()) }
+                }
+            } else if has_step_plan {
+                for qs in script_top_quoted {
+                    for q in qs.items_view() { out.insert(q.clone()) }
+                }
+            }
+            for li in 0..linux_files.len() {
+                if cg_sets_intersect(tw, linux_pub_fns[li]) {
+                    for q in linux_files[li].quoted_words.items_view() { out.insert(q.clone()) }
+                }
+            }
+            let win_idxs = cg_parts_indices(win_pool, tname)
+            for idx in win_idxs {
+                if win_pool[idx].folder == "windows" {
+                    for q in win_pool[idx].quoted_words.items_view() { out.insert(q.clone()) }
+                }
+            }
+        }
+        for tn in tool_names {
+            let _ = out.remove(tn)
+        }
+        known.insert(tname.clone(), out)
+    }
+
+    CgContext {
+        root: root,
+        tools: tools,
+        tool_names: tool_names,
+        known: known,
+        base: base,
+        topics: topics,
+        help: help,
+        rpc_text: rpc_text,
+        guide_text: guide_text,
+    }
+}
+
+priv fn cg_rule_of(ctx: CgContext, tool: str, name: str) -> Option<std.json.Value> {
+    let .Some(tv) = ctx.tools.get_view(tool) else { return .None }
+    let t = tv.to_owned()
+    let .Some(ins) = cb_obj_get(t, "inputSchema") else { return .None }
+    let .Some(props) = cb_obj_get(ins, "properties") else { return .None }
+    cb_obj_get(props, name)
+}
+
+priv fn cg_has_fixed_values(ctx: CgContext, tool: str, name: str) -> bool {
+    let .Some(rule) = cg_rule_of(ctx, tool, name) else { return false }
+    if cb_obj_has(rule, "enum") { return true }
+    if cb_obj_get(rule, "type") is .Some(tv) {
+        if tv is .Str { value: s } {
+            if s == "boolean" { return true }
+        }
+    }
+    if cb_obj_get(rule, "description") is .Some(dv) {
+        if dv is .Str { value: s } {
+            if s.contains("(default)") { return true }
+        }
+    }
+    false
+}
+
+priv fn cg_wrong_value(ctx: CgContext, tool: str, name: str, text: str) -> str fails { CgFail } {
+    let .Some(rule) = cg_rule_of(ctx, tool, name) else {
+        return "$tool has no input $name"
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => .Str { value: text.clone() }
+    }
+    let is_arr = if cb_obj_get(rule, "type") is .Some(tv) {
+        if tv is .Str { value: s } { s == "array" } else { false }
+    } else { false }
+    let check_val: std.json.Value = if is_arr {
+        let items: Vec<std.json.Value> = [val.clone()]
+        .List { items: items.items }
+    } else {
+        val.clone()
+    }
+    let wrong = cb_schema_faults(check_val, rule, name)
+    if !wrong.is_empty() {
+        return wrong[0].clone()
+    }
+    if val is .Str { value: s } {
+        let is_str_or_arr = if cb_obj_get(rule, "type") is .Some(tv) {
+            if tv is .Str { value: ts } { ts == "array" || ts == "string" } else { false }
+        } else { false }
+        if is_str_or_arr {
+            let desc = if cb_obj_get(rule, "description") is .Some(dv) {
+                if dv is .Str { value: ds } { ds.clone() } else { "" }
+            } else { "" }
+            let enum_str = if cb_obj_get(rule, "enum") is .Some(ev) {
+                cb_packed(ev)
+            } else { "[]" }
+            let hay_str = "$desc$enum_str"
+            let re = cg_pcre("\\b${cg_regex_escape(s)}\\b")?
+            if !re.is_match(std.bytes.of_str(hay_str)) {
+                return "the contract knows no $name $s"
+            }
+        }
+    }
+    ""
+}
+
+priv fn cg_wrong_script(ctx: CgContext, text: str) -> Vec<str> fails { CgFail } {
+    let out: Vec<str> = []
+    let .Some(rs_v) = ctx.tools.get_view("run_script") else { return out }
+    let rs = rs_v.to_owned()
+    let about = if cb_obj_get(rs, "description") is .Some(dv) {
+        if dv is .Str { value: s } { s.clone() } else { "" }
+    } else { "" }
+    let about_bytes = std.bytes.of_str(about)
+    let call_re = cg_pcre(r"\b(app|drive)\.(\w+)")?
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if call_re.captures_at(hay, pos) is .Some(caps) {
+            let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+            if caps[1] is .Some(sp1) {
+                if caps[2] is .Some(sp2) {
+                    let obj = text[sp1.lo..sp1.hi].clone()
+                    let meth = text[sp2.lo..sp2.hi].clone()
+                    let check_re = cg_pcre("\\b$meth\\(")?
+                    if !check_re.is_match(about_bytes) {
+                        out.push("uses $obj.$meth, which scripts do not have")
+                    }
+                }
+            }
+            pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    let mem_re = cg_pcre(r"[{,]\s*(\w+):")?
+    for name in cg_find_all_group1(mem_re, text) {
+        let check_re = cg_pcre("\\b$name\\b")?
+        if !check_re.is_match(about_bytes) {
+            out.push("uses the member $name, which scripts do not have")
+        }
+    }
+    out
+}
+
+priv fn cg_wrong_call(ctx: CgContext, tool: str, args: std.json.Value, whole: bool) -> Vec<str> fails { CgFail } {
+    let out: Vec<str> = []
+    let .Some(tv) = ctx.tools.get_view(tool) else {
+        out.push("calls $tool, which is no tool")
+        return out
+    }
+    let t = tv.to_owned()
+    let base_rules = cb_obj_get(t, "inputSchema") ?? cb_empty_obj()
+    let rules = if whole {
+        base_rules
+    } else {
+        let empty_req: Vec<std.json.Value> = []
+        cb_obj_set(base_rules, "required", .List { items: empty_req.items })
+    }
+    for w in cb_schema_faults(args, rules, "the call") {
+        out.push("shows a wrong call of $tool: $w")
+    }
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let v = values[i].clone()
+            if v is .Str { value: s } {
+                if cg_has_fixed_values(ctx, tool, k) {
+                    let w = cg_wrong_value(ctx, tool, k, s)?
+                    if !w.is_empty() {
+                        out.push("shows a wrong call of $tool: $w")
+                    }
+                }
+            }
+        }
+    }
+    if tool == "run_steps" {
+        if cb_obj_get(args, "steps") is .Some(sv) {
+            if sv is .List { items } {
+                for i in 0..items.len() {
+                    let step = items[i].clone()
+                    if !(step is .Object { .. }) { continue }
+                    let step_tool = ""
+                    if cb_obj_get(step, "tool") is .Some(stv) {
+                        if stv is .Str { value: s } { step_tool = s.clone() }
+                    }
+                    if step_tool.is_empty() {
+                        if step is .Object { keys: skeys, .. } {
+                            for j in 0..skeys.len() {
+                                if ctx.tools.contains(skeys[j]) {
+                                    step_tool = skeys[j].clone()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if step_tool.is_empty() {
+                        let extra = false
+                        if step is .Object { keys: skeys, .. } {
+                            for j in 0..skeys.len() {
+                                if !cg_is_step_key(skeys[j]) { extra = true }
+                            }
+                        }
+                        if extra {
+                            out.push("shows a step without a tool: ${cb_packed(step)}")
+                        }
+                        continue
+                    }
+                    let inputs = cb_empty_obj()
+                    let picked = false
+                    if cb_obj_get(step, "args") is .Some(av) {
+                        if av is .Object { keys: ak, .. } {
+                            if ak.len() > 0 {
+                                inputs = av.clone()
+                                picked = true
+                            }
+                        }
+                    }
+                    if !picked {
+                        if cb_obj_get(step, step_tool) is .Some(tv2) {
+                            if tv2 is .Object { keys: tk, .. } {
+                                if tk.len() > 0 {
+                                    inputs = tv2.clone()
+                                    picked = true
+                                }
+                            }
+                        }
+                    }
+                    if !picked {
+                        if step is .Object { keys: skeys, values: svals } {
+                            for j in 0..skeys.len() {
+                                if !cg_is_step_key(skeys[j]) {
+                                    inputs = cb_obj_set(inputs, skeys[j].clone(), svals[j].clone())
+                                }
+                            }
+                        }
+                    }
+                    let filtered = cb_empty_obj()
+                    if inputs is .Object { keys: ikeys, values: ivals } {
+                        for j in 0..ikeys.len() {
+                            if !cg_is_find_key(ikeys[j]) {
+                                filtered = cb_obj_set(filtered, ikeys[j].clone(), ivals[j].clone())
+                            }
+                        }
+                    }
+                    for w in cg_wrong_call(ctx, step_tool, filtered, false)? {
+                        out.push("in a step, $w")
+                    }
+                }
+            }
+        }
+    }
+    if tool == "run_script" {
+        let script_s = if cb_obj_get(args, "script") is .Some(sv) {
+            if sv is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        for w in cg_wrong_script(ctx, script_s)? {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+priv enum CgCalled {
+    None,
+    Valid { tool: str, args: std.json.Value },
+    BadJson { tool: str, err: str },
+}
+
+priv fn cg_called(text: str) -> CgCalled fails { CgFail } {
+    let re = cg_pcre(r"^(\w+) (\{.*\})\z")?
+    let hay = std.bytes.of_str(text)
+    if re.captures_at(hay, 0) is .Some(caps) {
+        let sp0 = caps[0] ?? regex.Span { lo: 0, hi: 0 }
+        if sp0.lo == 0 && sp0.hi == hay.len() {
+            let sp1 = caps[1] ?? regex.Span { lo: 0, hi: 0 }
+            let sp2 = caps[2] ?? regex.Span { lo: 0, hi: 0 }
+            let tool = text[sp1.lo..sp1.hi].clone()
+            let json_s = text[sp2.lo..sp2.hi].clone()
+            let parsed: Result<std.json.Value, std.json.Bad> = try {
+                std.json.Value.parse(json_s)?
+            }
+            match parsed {
+                .Ok(val) => if val is .Object { .. } {
+                    return .Valid { tool: tool, args: val }
+                } else {
+                    return .BadJson { tool: tool, err: "not an object" }
+                }
+                .Err(e) => return .BadJson { tool: tool, err: e.format() }
+            }
+        }
+    }
+    .None
+}
+
+priv fn cg_fullmatch(re: regex.PcreMatcher, text: str) -> Option<Vec<Option<regex.Span>>> {
+    let hay = std.bytes.of_str(text)
+    if re.captures_at(hay, 0) is .Some(caps) {
+        let sp0 = caps[0] ?? regex.Span { lo: 0, hi: 0 }
+        if sp0.lo == 0 && sp0.hi == hay.len() {
+            return .Some(caps)
+        }
+    }
+    .None
+}
+
+priv fn cg_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn cg_wrong_name(ctx: CgContext, raw_name: str, about: Set<str>) -> Vec<str> fails { CgFail } {
+    let name = raw_name.clone()
+    if ctx.tools.contains(name) || ctx.base.contains(name) {
+        return []
+    }
+    for t in about.items_view() {
+        if ctx.known.get_view(t) is .Some(ks) {
+            if ks.to_owned().contains(name) { return [] }
+        }
+    }
+    let guide_cmd_re = cg_pcre(r"^blood-drive guide (\w+)\z")?
+    let guide_call_re = cg_pcre(r#"^get_guide\(\{topic:"(\w+)"\}\)\z"#)?
+    let topic_opt: Option<str> = if cg_fullmatch(guide_cmd_re, name) is .Some(caps) {
+        if caps[1] is .Some(sp1) { .Some(name[sp1.lo..sp1.hi].clone()) } else { .None }
+    } else if cg_fullmatch(guide_call_re, name) is .Some(caps) {
+        if caps[1] is .Some(sp1) { .Some(name[sp1.lo..sp1.hi].clone()) } else { .None }
+    } else { .None }
+    if topic_opt is .Some(tp) {
+        for known_tp in ctx.topics {
+            if known_tp == tp { return [] }
+        }
+        return ["names the topic $tp, which the guide does not have"]
+    }
+    let call_cmd_re = cg_pcre(r"^blood-drive call (\w+) '(\{.*\})'\z")?
+    if cg_fullmatch(call_cmd_re, name) is .Some(caps) {
+        if caps[1] is .Some(sp1) {
+            if caps[2] is .Some(sp2) {
+                let c1 = name[sp1.lo..sp1.hi].clone()
+                let c2 = name[sp2.lo..sp2.hi].clone()
+                name = "$c1 $c2"
+            }
+        }
+    }
+    let verb_re = cg_pcre(r"^blood-drive ([a-z-]+)(?: ([a-z]+))?\z")?
+    if cg_fullmatch(verb_re, name) is .Some(caps) {
+        let v1 = if caps[1] is .Some(sp1) { name[sp1.lo..sp1.hi].clone() } else { "" }
+        let v2_opt: Option<str> = if caps[2] is .Some(sp2) { .Some(name[sp2.lo..sp2.hi].clone()) } else { .None }
+        let second_ok = match v2_opt {
+            .None => true
+            .Some(v2) => ctx.help.contains("\n  blood-drive $v1 $v2 ") || ctx.help.contains("\n  blood-drive $v1 [$v2]") || ctx.help.contains("\"blood-drive $v1 $v2\"") || ctx.help.contains("With \"$v2\"")
+        }
+        if ctx.help.contains("\n  blood-drive $v1 ") && second_ok {
+            return []
+        }
+        return ["names the command $name, which the help of blood-drive does not have"]
+    }
+    match cg_called(name)? {
+        .Valid { tool, args } => return cg_wrong_call(ctx, tool, args, false)?
+        .BadJson { .. } => return ["shows a call that is not JSON: $name"]
+        .None => ()
+    }
+    let kv_re = cg_pcre(r"^(\w+)[=:](.+)\z")?
+    if cg_fullmatch(kv_re, name) is .Some(caps) {
+        let k = if caps[1] is .Some(sp1) { name[sp1.lo..sp1.hi].clone() } else { "" }
+        let v = if caps[2] is .Some(sp2) { name[sp2.lo..sp2.hi].clone() } else { "" }
+        let tries: Vec<str> = []
+        for t in about.items_view() {
+            let w = cg_wrong_value(ctx, t, k, v)?
+            if w.is_empty() { return [] }
+            tries.push(w)
+        }
+        if tries.is_empty() { tries.push("no tool is named here") }
+        return ["names `$name`: ${std.text.join(tries, "; ")}"]
+    }
+    let scr_re = cg_pcre(r"^((?:app|drive)\.\w+)(?:\(.*\))?\z")?
+    if cg_fullmatch(scr_re, name) is .Some(caps) {
+        let s1 = if caps[1] is .Some(sp1) { name[sp1.lo..sp1.hi].clone() } else { "" }
+        return cg_wrong_script(ctx, s1)?
+    }
+    let flag_re = cg_pcre(r"^--[a-z][a-z-]*=[\w-]+\z")?
+    if cg_fullmatch(flag_re, name) is .Some(_) {
+        return []
+    }
+    let sorted_about: Vec<str> = []
+    for t in about.items_view() { sorted_about.push(t.clone()) }
+    sorted_about.sort()
+    let who = if sorted_about.is_empty() { "any tool named here" } else { std.text.join(sorted_about, ", ") }
+    ["names `$name`, which does not belong to $who"]
+}
+
+priv fn cg_strip_backticks(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let bytes = std.bytes.of_str(line)
+    let in_tick = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '`' {
+            in_tick = !in_tick
+        } else if !in_tick {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cg_wrong_words(ctx: CgContext, line: str, about: Set<str>) -> Vec<str> fails { CgFail } {
+    let out: Vec<str> = []
+    let after_re = cg_pcre(r"`(\w+)`(?: (\w+))?")?
+    let hay = std.bytes.of_str(line)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if after_re.captures_at(hay, pos) is .Some(caps) {
+            let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+            if caps[1] is .Some(sp1) {
+                if caps[2] is .Some(sp2) {
+                    let name = line[sp1.lo..sp1.hi].clone()
+                    let after = line[sp2.lo..sp2.hi].clone()
+                    let bad_after = cg_is_all_digits(after)
+                    if !bad_after && !cg_is_after_word(std.text.ascii_lower_str(after)) {
+                        for t in about.items_view() {
+                            if cg_has_fixed_values(ctx, t, name) {
+                                bad_after = true
+                                break
+                            }
+                        }
+                    }
+                    if bad_after {
+                        out.push("writes `$name` $after: write `$name=value`")
+                    }
+                }
+            }
+            pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    let bare_line = cg_strip_backticks(line)
+    let snake_re = cg_pcre(r"\b[a-z]+(?:_[a-z]+)+\b")?
+    for word in cg_find_all_matches(snake_re, bare_line) {
+        out.push("writes $word without backticks")
+    }
+    out
+}
+
+priv fn cg_check(ctx: CgContext, text: str) -> Vec<str> fails { CgFail } {
+    let out: Vec<str> = []
+    let block_re = cg_pcre(r#"(?ms)^const GUIDE_(\w+): str = """\n(.*?)^""""#)?
+    let tick_re = cg_pcre(r"`([^`]+)`")?
+    let word_re = cg_pcre(r"\w+")?
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if block_re.captures_at(hay, pos) is .Some(caps) {
+            let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+            let topic = if caps[1] is .Some(sp1) { text[sp1.lo..sp1.hi].clone() } else { "" }
+            let body = if caps[2] is .Some(sp2) { text[sp2.lo..sp2.hi].clone() } else { "" }
+            let about = Set.new<str>()
+            let found: Vec<str> = []
+            for line in cb_splitlines(body) {
+                match cg_called(line)? {
+                    .Valid { tool, args } => {
+                        about = Set.new<str>()
+                        if ctx.tools.contains(tool) { about.insert(tool.clone()) }
+                        for w in cg_wrong_call(ctx, tool, args, true)? { found.push(w.clone()) }
+                        continue
+                    }
+                    .BadJson { tool, err } => {
+                        about = Set.new<str>()
+                        if ctx.tools.contains(tool) { about.insert(tool.clone()) }
+                        let lim = if line.len() > 80 { std.text.floor_char_boundary(line, 80) } else { line.len() }
+                        found.push("shows a call that is not JSON: ${line[0..lim]}: $err")
+                        continue
+                    }
+                    .None => ()
+                }
+                let names = cg_find_all_group1(tick_re, line)
+                let next_about = Set.new<str>()
+                for name in names {
+                    let words = cg_find_all_matches(word_re, name)
+                    let lim = if words.len() < 3 { words.len() } else { 3 }
+                    for i in 0..lim {
+                        let w = words[i].clone()
+                        if ctx.tools.contains(w) && (name == w || name.contains(" ")) {
+                            next_about.insert(w)
+                        }
+                    }
+                }
+                if !next_about.is_empty() {
+                    about = next_about
+                }
+                for name in names {
+                    for w in cg_wrong_name(ctx, name, about)? { found.push(w.clone()) }
+                }
+                for w in cg_wrong_words(ctx, line, about)? { found.push(w.clone()) }
+            }
+            let lower_topic = std.text.ascii_lower_str(topic)
+            for one in found {
+                out.push("topic $lower_topic $one")
+            }
+            pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    let topic_re = cg_pcre(r#"(?m)^        \("(\w+)", "#)?
+    let names = cg_find_all_group1(topic_re, text)
+    let joined_names = std.text.join(names, ", ")
+    if ctx.tools.get_view("get_guide") is .Some(gg_v) {
+        let gg = gg_v.to_owned()
+        let ins = cb_obj_get(gg, "inputSchema") ?? cb_empty_obj()
+        let props = cb_obj_get(ins, "properties") ?? cb_empty_obj()
+        let top = cb_obj_get(props, "topic") ?? cb_empty_obj()
+        let said = if cb_obj_get(top, "description") is .Some(dv) {
+            if dv is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        if !said.contains(joined_names) {
+            out.push("the topics are $joined_names, and the contract says: $said")
+        }
+    }
+    let full_re = cg_pcre(r#"(?m)^const GUIDE_FULL: str = "(.*)"$"#)?
+    let full_caps = cg_find_all_group1(full_re, ctx.rpc_text)
+    let rpc_said = if full_caps.is_empty() { "" } else { full_caps[0].clone() }
+    if !rpc_said.contains("the command `blood-drive guide TOPIC` in a shell: $joined_names.") {
+        out.push("the topics are $joined_names, and the greeting in driver/base/rpc.blood names other ones")
+    }
+    let const_re = cg_pcre(r#"(?m)^const (GUIDE_\w+): str = """"#)?
+    let const_names = cg_find_all_group1(const_re, text)
+    let base_count: u64 = 0
+    for cn in const_names {
+        if !cn.ends_with("_LINUX") && !cn.ends_with("_WINDOWS") {
+            base_count += 1
+        }
+    }
+    if names.len() != base_count {
+        out.push("each topic needs one text")
+    }
+    out
+}
+
+priv fn cg_table_of(text: str, name: str) -> (str, Vec<(str, str)>) fails { CgFail } {
+    let re = cg_pcre("(?ms)^const $name: Vec<.*?\\n(.*?)^\\]\\n")?
+    let hay = std.bytes.of_str(text)
+    let .Some(caps) = re.captures_at(hay, 0) else {
+        fail CgFail { msg: "guide_text.blood has no table $name" }
+    }
+    let sp0 = caps[0] ?? regex.Span { lo: 0, hi: 0 }
+    let sp1 = caps[1] ?? regex.Span { lo: 0, hi: 0 }
+    let whole_table = text[sp0.lo..sp0.hi].clone()
+    let body = text[sp1.lo..sp1.hi].clone()
+    let str_re = cg_pcre(r#""(?:[^"\\]|\\.)*""#)?
+    let pairs: Vec<(str, str)> = []
+    for line in cb_splitlines(body) {
+        let raw_strs = cg_find_all_matches(str_re, line)
+        if raw_strs.len() >= 2 {
+            let s0 = std.json.Value.parse(raw_strs[0]) catch {
+                std.json.Bad { .. } => fail CgFail { msg: "bad string in $name" }
+            }
+            let s1 = std.json.Value.parse(raw_strs[1]) catch {
+                std.json.Bad { .. } => fail CgFail { msg: "bad string in $name" }
+            }
+            let a = if s0 is .Str { value: s } { s.clone() } else { "" }
+            let b = if s1 is .Str { value: s } { s.clone() } else { "" }
+            pairs.push((a, b))
+        }
+    }
+    (whole_table, pairs)
+}
+
+priv fn cg_bare(text: str) -> str fails { CgFail } {
+    let out = text.clone()
+    for name in ["GUIDE_ON_LINUX", "GUIDE_ON_WINDOWS", "GUIDE_OFF_MAC"] {
+        let (tbl, _) = cg_table_of(out, name)?
+        out = out.replace(tbl, "")
+    }
+    out
+}
+
+priv fn cg_remove_all(re: regex.PcreMatcher, text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let hay = std.bytes.of_str(text)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if re.find_at(hay, pos) is .Some(sp) {
+            if sp.lo > pos {
+                out.push_str(text[pos..sp.lo])
+            }
+            pos = if sp.hi > pos { sp.hi } else { pos + 1 }
+        } else {
+            out.push_str(text[pos..hay.len()])
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn cg_on(ctx: CgContext, system: str, text: str) -> Vec<str> fails { CgFail } {
+    let spec = cb_system_spec(system) catch {
+        CbFail { msg } => fail CgFail { msg: msg }
+    }
+    let table_name = if system == "linux" { "GUIDE_ON_LINUX" } else { "GUIDE_ON_WINDOWS" }
+    let (_, sys_pairs) = cg_table_of(text, table_name)?
+    let (_, off_pairs) = cg_table_of(text, "GUIDE_OFF_MAC")?
+    let t = cg_bare(text)?
+    let perm_re = cg_pcre(r#"(?ms)^const GUIDE_PERMISSIONS: str = """\n.*?^""""#)?
+    t = cg_remove_all(perm_re, t)
+    let upper_sys = std.text.ascii_upper_str(system)
+    t = t.replace("GUIDE_PERMISSIONS_$upper_sys: str", "GUIDE_PERMISSIONS: str")
+    let other_perm_re = cg_pcre(r#"(?ms)^const GUIDE_PERMISSIONS_\w+: str = """\n.*?^""""#)?
+    t = cg_remove_all(other_perm_re, t)
+    let out: Vec<str> = []
+    for p in sys_pairs {
+        if !t.contains(p.0) {
+            let lim = if p.0.len() > 80 { std.text.floor_char_boundary(p.0, 80) } else { p.0.len() }
+            out.push("$table_name replaces a text that the guide does not hold: ${p.0[0..lim]}")
+        }
+        t = t.replace(p.0, p.1)
+    }
+    for p in off_pairs {
+        if !t.contains(p.0) {
+            let lim = if p.0.len() > 80 { std.text.floor_char_boundary(p.0, 80) } else { p.0.len() }
+            out.push("GUIDE_OFF_MAC replaces a text that the guide does not hold: ${p.0[0..lim]}")
+        }
+        t = t.replace(p.0, p.1)
+    }
+    let block_re = cg_pcre(r#"(?ms)^const GUIDE_(\w+): str = """\n(.*?)^""""#)?
+    let bodies_buf = std.bytes.Bytes.new()
+    let hay = std.bytes.of_str(t)
+    let pos: u64 = 0
+    while pos < hay.len() {
+        if block_re.captures_at(hay, pos) is .Some(caps) {
+            let sp0 = caps[0] ?? regex.Span { lo: pos, hi: pos }
+            if caps[2] is .Some(sp2) {
+                bodies_buf.push_str(t[sp2.lo..sp2.hi])
+            }
+            pos = if sp0.hi > pos { sp0.hi } else { pos + 1 }
+        } else {
+            break
+        }
+    }
+    let bodies = bodies_buf.to_str() ?? ""
+    for f in spec.foreign {
+        let re = cg_pcre(f.pattern)?
+        for m in cg_find_all_matches(re, bodies) {
+            out.push("on ${spec.title} the guide still names a part of ${f.where_name}: $m")
+        }
+    }
+    let mac_extra_re = cg_pcre(r"cmd q|\bbundles?\b")?
+    for m in cg_find_all_matches(mac_extra_re, bodies) {
+        out.push("on ${spec.title} the guide still names a key or an app of macOS: $m")
+    }
+    for one in cg_check(ctx, t)? {
+        out.push("on ${spec.title}, $one")
+    }
+    out
+}
+
+priv fn cg_mistakes() -> Vec<(str, str)> {
+    [
+        ("`list_windows`", "`list_window`"),
+        ("`blood-drive permissions`", "`blood-drive permission`"),
+        ("`stale_element_token`", "`stale_token`"),
+        ("\"window_id\":7}", "\"window\":7}"),
+        ("{\"click\":{\"name\":\"Save\"}", "{\"click\":{\"label\":\"Save\"}"),
+        ("(\"drag\", ", "(\"dragging\", "),
+        ("`duration_ms=1500` and `steps=60`", "`timeout_ms=1500` and `max_calls=60`"),
+        ("`duration_ms=1500` and `steps=60`", "`duration_ms` 1500 and `steps` 60"),
+        ("`x` and `y` in the last picture", "`from_x` and `nth` in the last picture"),
+        ("`delivery_mode=foreground` and `window_id`", "`delivery_mode=frontmost` and `window_id`"),
+        ("`delivery_mode=foreground` and `window_id`", "`delivery_mode` set to frontmost and `window_id`"),
+        ("`action=show_menu`", "`action=open_the_menu`"),
+        ("`action=show_menu`", "`action` open_the_menu"),
+        ("`modifier=option`", "`modifier=hyper`"),
+        ("`invoke_menu` then gives `background_unavailable`", "`invoke_menu` then gives `clipboard_concealed`"),
+        ("`clipboard_read` says `concealed`", "`clipboard_read` says `reopen_needed`"),
+        ("app.click(", "app.press("),
+        ("drive.getApp(", "drive.findApp("),
+        ("role:'button'", "kind:'button'"),
+        ("`app.waitFor`", "`app.waitUntil`"),
+        ("`press_key {\"key\":\"return\"}`", "`press_key {\"keys\":\"return\"}`"),
+    ]
+}
+
+priv fn cg_foreign_mistakes() -> Vec<(str, str, str)> {
+    [
+        ("linux", "X11 has no permissions", "macOS has no permissions"),
+        ("windows", "Windows asks for no permission.", "X11 asks for no permission."),
+        ("windows", "- The lock screen. ", "- The lock screen in System Settings. "),
+        ("windows", "`administrator_app` when", "`no_such_code` when"),
+        ("windows", "(\"- dialogs of macOS that a page opens\", \"- dialogs of Windows", "(\"- dialogs that a page opens\", \"- dialogs of Windows"),
+        ("windows", "`out_of_reach` true", "`out_of_sight` true"),
+    ]
+}
+
+priv fn cg_own_test(ctx: CgContext) fails { CgFail } {
+    let whole = ctx.guide_text.clone()
+    let base = cg_bare(whole)?
+    for pair in cg_mistakes() {
+        let good = pair.0.clone()
+        let bad = pair.1.clone()
+        if !base.contains(good) {
+            fail CgFail { msg: "contract/guide.py plants the mistake $bad in the place of $good, which the guide no longer holds" }
+        }
+        let found = cg_check(ctx, cg_replace_once(base, good, bad))?
+        if found.is_empty() {
+            fail CgFail { msg: "contract/guide.py does not find the mistake $bad" }
+        }
+    }
+    for item in cg_foreign_mistakes() {
+        let sys_name = item.0.clone()
+        let good = item.1.clone()
+        let bad = item.2.clone()
+        if !whole.contains(good) {
+            fail CgFail { msg: "contract/guide.py plants the mistake $bad in the place of $good, which the guide no longer holds" }
+        }
+        let found = cg_on(ctx, sys_name, whole.replace(good, bad))?
+        if found.is_empty() {
+            fail CgFail { msg: "contract/guide.py does not find the mistake $bad in the guide for $sys_name" }
+        }
+    }
+}
+
+priv fn cg_run_all() -> (Vec<str>, u64) needs { std.sys.Fs } fails { CgFail } {
+    let ctx = cg_build_context()?
+    let bad: Vec<str> = []
+    for one in cg_check(ctx, ctx.guide_text)? { bad.push(one.clone()) }
+    for one in cg_on(ctx, "linux", ctx.guide_text)? { bad.push(one.clone()) }
+    for one in cg_on(ctx, "windows", ctx.guide_text)? { bad.push(one.clone()) }
+    let tick_re = cg_pcre(r"`([^`]+)`")?
+    for tname in ctx.tool_names {
+        let .Some(tv) = ctx.tools.get_view(tname) else { continue }
+        let one = tv.to_owned()
+        let desc = if cb_obj_get(one, "description") is .Some(dv) {
+            if dv is .Str { value: s } { s.clone() } else { "" }
+        } else { "" }
+        let about = Set.new<str>()
+        about.insert(tname.clone())
+        for name in cg_find_all_group1(tick_re, desc) {
+            for wrong in cg_wrong_name(ctx, name, about)? {
+                bad.push("contract/tools/$tname.json: its description $wrong")
+            }
+        }
+    }
+    let planted = cg_mistakes().len() + cg_foreign_mistakes().len()
+    if bad.is_empty() {
+        cg_own_test(ctx)?
+    }
+    (bad, planted)
+}
+
+pub fn run_contract_guide() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let res: Result<(Vec<str>, u64), CgFail> = try {
+        cg_run_all()?
+    }
+    match res {
+        .Ok((bad, planted)) => {
+            if bad.is_empty() {
+                println_out("the guide names only what its tools have, and the check finds $planted planted mistakes")
+                0
+            } else {
+                println_out(std.text.join(bad, "\n"))
+                1
+            }
+        }
+        .Err(CgFail { msg }) => {
+            std.sys.Stdio.eprintln(msg)
+            1
+        }
+    }
+}
+
+test "contract_guide verifies guide_text and catches all 27 planted mistakes" {
+    provide { std.sys.Host } {
+        let (bad, planted) = cg_run_all()?
+        assert bad.is_empty()
+        assert planted == 27
+        assert run_contract_guide() == 0
+    }
+}

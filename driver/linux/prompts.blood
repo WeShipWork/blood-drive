@@ -1,0 +1,273 @@
+namespace drive
+
+// What no action may reach on Linux: the windows that ask the person for a password or a permission, and the lock screen.
+// `Desk.act_on` asks here before each action. The list of programs and the calls that tell of a lock follow Cua Driver 0.85 (MIT,
+// Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/security_prompt.rs and platform-linux/src/screen_lock.rs).
+
+/// Programs that show nothing but such prompts: the agents of polkit, key rings, GnuPG, SSH, and the ones that start a program as root.
+const LINUX_PROMPTERS: Vec<str> = [
+    "polkit-gnome-authentication-agent-1", "polkit-kde-authentication-agent-1", "org.kde.polkit-kde-authentication-agent-1", "polkit-mate-authentication-agent-1",
+    "lxpolkit", "lxqt-policykit-agent", "xfce-polkit", "hyprpolkitagent", "pantheon-agent-polkit", "io.elementary.desktop.agent-polkit", "soteria", "ukui-polkit",
+    "polkit-dumb-agent", "budgie-polkit-dialog", "dde-polkit-agent", "gcr-prompter", "gcr4-prompter", "gcr-ssh-askpass", "gcr4-ssh-askpass", "kwalletd5", "kwalletd6", "ksecretd",
+    "pinentry", "pinentry-gtk", "pinentry-gtk-2", "pinentry-gtk3", "pinentry-gtk-3", "pinentry-gnome3", "pinentry-qt", "pinentry-qt4", "pinentry-qt5", "pinentry-qt6",
+    "pinentry-fltk", "pinentry-efl", "ssh-askpass", "x11-ssh-askpass", "gnome-ssh-askpass", "gnome-ssh-askpass2", "gnome-ssh-askpass3", "gnome-ssh-askpass4",
+    "ssh-askpass-gnome", "seahorse-ssh-askpass", "ksshaskpass", "lxqt-openssh-askpass", "kdesu", "gksu", "gksudo", "lxqt-sudo",
+]
+
+/// Programs that show a password field for a script when they get a word for it, such as `--password`.
+const DIALOGS: Vec<str> = ["zenity", "qarma", "matedialog", "yad", "kdialog", "wofi", "fuzzel", "rofi", "tofi", "bemenu", "wmenu"]
+
+/// Programs that lay a window over the whole screen until the person says who they are.
+const LOCKERS: Vec<str> = [
+    "i3lock", "i3lock-color", "slock", "sxlock", "alock", "xlock", "xsecurelock", "xscreensaver", "xscreensaver-gfx", "xscreensaver-auth", "xfce4-screensaver",
+    "xfce4-screensaver-dialog", "mate-screensaver", "mate-screensaver-dialog", "cinnamon-screensaver", "cinnamon-screensaver-main.py", "gnome-screensaver",
+    "gnome-screensaver-dialog", "kscreenlocker_greet", "pyxtrlock",
+]
+
+/// The same under Wayland, where a lock is no window. These programs run only while the screen is locked. That of KDE is not here, because
+/// KWin tells of its lock itself.
+const LAND_LOCKERS: Vec<str> = ["swaylock", "swaylock-effects", "swaylock-plugin", "waylock", "gtklock", "hyprlock", "schlock"]
+
+/// Prompters that run all the time, and show a window only when somebody asks.
+const RESIDENTS: Vec<str> = ["polkit", "policykit", "lxpolkit", "soteria", "kwallet", "ksecretd", "budgie-polkit"]
+
+/// Programs that run a script. The script names them better.
+const RUNNERS: Vec<str> = ["python", "perl", "ruby", "bash", "dash", "sh", "node", "gjs", "cjs", "env"]
+
+/// The names under which a program is known: its file, the word that started it, the script that it runs, and `comm`, the name that
+/// Linux keeps and cuts after 15 bytes.
+pub struct LinuxNames { pub all: Vec<str> = [], pub short: str = "", pub words: Vec<str> = [] }
+
+pub fn LinuxNames.of(work: LinuxWork, comm: str, classes: Vec<str>) -> LinuxNames {
+    let n = LinuxNames { words: work.words.clone() }
+    if comm.len() == 15 { n.short = std.text.lower(comm) } else { n.all.push(std.text.lower(comm)) }
+    let file = last_name(work.program)
+    n.all.push(std.text.lower(file))
+    if !work.words.is_empty() { n.all.push(std.text.lower(last_name(work.words[0]))) }
+    let script = script_behind(file, work.words)
+    if !script.is_empty() { n.all.push(script) }
+    for c in classes { n.all.push(std.text.lower(c)) }
+    n
+}
+
+/// The name of the script that such a program runs, or nothing.
+pub fn script_behind(program: str, words: Vec<str>) -> str {
+    if !RUNNERS.any({ r => program == r || (program.starts_with(r) && program.byte(r.len()) >= '0' && program.byte(r.len()) <= '9') }) { return "" }
+    for i in 1..words.len() { if !words[i].starts_with("-") { return std.text.lower(last_name(words[i])) } }
+    ""
+}
+
+/// Whether one of these programs has one of the names.
+pub fn LinuxNames.has(n: LinuxNames, some: Vec<str>) -> bool { some.any({ s => n.all.contains(s) || (!n.short.is_empty() && s.starts_with(n.short)) }) }
+
+/// Whether the program asks for a password or a permission in every window that it shows.
+pub fn LinuxNames.prompts(n: LinuxNames) -> bool { n.has(LINUX_PROMPTERS) || (n.has(DIALOGS) && n.words.any({ w => w == "--password" || w == "-password" || w == "--hide-input=true" || w.starts_with("--password=") })) }
+
+/// Whether it runs only as long as it shows its prompt.
+pub fn LinuxNames.prompts_now(n: LinuxNames) -> bool { n.prompts() && !RESIDENTS.any({ r => n.all.any({ a => a.contains(r) }) || n.short.contains(r) }) }
+
+/// Whether a program of this desktop runs whose names pass. Under Wayland a prompt or a lock can be no window, so nothing else tells of it.
+priv fn LinuxSeat.runs(seat: LinuxSeat, some: Vec<str>, fits: |LinuxNames| -> bool) -> bool needs { std.sys.Fs } {
+    for one in std.sys.Fs.list("/proc") ?? [] {
+        let pid = (std.num.parse_i64(one.name) ?? continue).to_i32()
+        // The short name costs one small file, and there are hundreds of processes.
+        let comm = comm_of(pid)
+        if comm.is_empty() || !some.any({ s => s == comm || (comm.len() == 15 && s.starts_with(comm)) }) { continue }
+        if !linux_stat(pid).ended && seat.holds(pid) && fits(LinuxNames.of(linux_work(pid), comm, [])) { return true }
+    }
+    false
+}
+
+/// Whether something that is no window has the keyboard of the person under Wayland, as far as this desktop tells it: Sway says so itself.
+/// On others the program is known, or an app without a window says that it is active.
+pub fn XWire.held_on_land(mut x: XWire) -> bool needs { Wires } fails { WireFault } {
+    if x.seat.land.is_empty() { return false }
+    if x.has_sway() { return sway_is_held(x.seat.sway)? }
+    if x.seat.is_told() { return x.told_desk([])?.held }
+    let layers = x.land_layers()?
+    if layers.any({ l => l.takes_keys() }) { return true }
+    // Without any layer the slower looks below find nothing either: COSMIC gives the keys to a window then.
+    if x.is_cosmic() { return layers.any({ l => l.name == COSMIC_OSD }) && password_is_asked() }
+    let names = LINUX_PROMPTERS.clone()
+    for d in DIALOGS { names.push(d.clone()) }
+    if x.seat.runs(names, { n => n.prompts_now() }) { return true }
+    let bus = a11y_open(x.seat) catch { WireFault { .. } => return false }
+    let panes = bus.all_panes() ?? []
+    bus.close()
+    // Two windows that look the same have no process here, only their title.
+    let all = x.windows()?
+    panes.any({ p => p.active && !all.any({ w => w.pid == p.pid || w.title == p.title }) })
+}
+
+/// Whether it shows the questions of apps in a sandbox: also harmless ones, such as which file to open.
+pub fn LinuxNames.is_portal(n: LinuxNames) -> bool { n.all.any({ a => a.starts_with("xdg-desktop-portal") }) || (!n.short.is_empty() && "xdg-desktop-portal".starts_with(n.short)) }
+
+/// Whether these elements are a window to choose a file: it says so itself, or it has a list of files and a field for a name.
+/// Everything else that a portal shows is a question that the person has to answer, such as which screen an app may see.
+pub fn is_file_chooser(all: Vec<A11yNode>) -> bool {
+    if all.any({ n => n.role == "password text" }) { return false }
+    if all.any({ n => n.role == "file chooser" }) { return true }
+    all.any({ n => n.role == "table" || n.role == "tree table" || n.role == "tree" || n.role == "list" }) && all.any({ n => n.faces.contains("EditableText") })
+}
+
+priv fn names_of_window(w: XWindow) -> LinuxNames needs { std.sys.Fs } {
+    let pid = w.pid.to_i32()
+    LinuxNames.of(if pid > 0 { linux_work(pid) } else { LinuxWork {} }, if pid > 0 { comm_of(pid) } else { "" }, [w.class.clone(), w.instance.clone()])
+}
+
+priv fn comm_of(pid: i32) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/comm") ?? []).trim() }
+
+/// Whether a window asks the person something. A window of a portal that nobody can read could be a question, so it counts as one.
+priv fn asks_on_linux(seat: LinuxSeat, w: XWindow) -> bool needs { Wires } {
+    let names = names_of_window(w)
+    if names.prompts() { return true }
+    if !names.is_portal() { return false }
+    let bus = a11y_open(seat) catch { WireFault { .. } => return true }
+    defer { bus.close() }
+    let all = try { let at = bus.window_node(w)?; bus.read_tree(at, A11yWish { most: 400, until: std.sys.Clock.now() + 1_500_000_000 })?.nodes } catch { WireFault { .. } => return true }
+    !is_file_chooser(all)
+}
+
+/// The refusal for an action on a window that asks the person something. `Aim.unreachable` asks this for each target.
+pub fn prompt_in_way(seat: LinuxSeat, t: Aim, w: Window) -> Option<Reply> needs { Wires } {
+    if t.pid > 0 && LinuxNames.of(linux_work(t.pid), comm_of(t.pid), []).prompts() { return .Some(prompt_reply_on_linux(last_name(linux_program(t.pid)))) }
+    let x = XWire.open(seat) catch { WireFault { .. } => return .None }
+    defer { x.close() }
+    // A window that closed is the business of others.
+    let now = x.window_at(w.id) catch { WireFault { .. } => return .None }
+    if asks_on_linux(seat, now) { .Some(prompt_reply_on_linux(now.class)) } else { .None }
+}
+
+/// The refusal for an action with the hands of the person that could answer a prompt: one under the point takes the click, and any
+/// prompt on the screen can take the keys. In the background only the target counts, because the agent's own hands reach nothing else.
+pub fn XWire.prompt_refusal(mut x: XWire, seat: LinuxSeat, way: Way, at: Option<Point>, keys: bool) -> Option<Reply> needs { Wires } fails { WireFault } {
+    if way == .Behind { return .None }
+    let layers = x.land_layers()?
+    let password = layers.any({ l => l.name == COSMIC_OSD }) && password_is_asked()
+    for l in layers {
+        let under = if at is .Some(p) { l.place.has(p) } else { false }
+        if (under || keys) && l.asks(password) { return .Some(prompt_reply_on_linux("COSMIC")) }
+    }
+    for w in x.on_screen()? {
+        let under = if at is .Some(p) { w.seen_place().has(p) } else { false }
+        if (under || keys) && !w.is_glass() && asks_on_linux(seat, w) { return .Some(prompt_reply_on_linux(w.class)) }
+    }
+    .None
+}
+
+/// The refusal for the end of a drag over a prompt.
+pub fn prompt_at_on_linux(seat: LinuxSeat, at: Point) -> Option<Reply> needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return .None }
+    defer { x.close() }
+    x.prompt_refusal(seat, .Pointer, .Some(at), false) ?? .None
+}
+
+priv fn prompt_reply_on_linux(name: str) -> Reply {
+    refuse("security_prompt_protected", "${if name.is_empty() { "A program" } else { name }} shows a password or permission prompt there. Only the person may answer it, so nothing was sent.", "Ask the person to answer the prompt, then read the window again.")
+}
+
+/// The refusal when another program holds the person's keyboard or pointer for itself. All keys and clicks of the person's hands go to
+/// that one, whatever window is in front. The shell of GNOME asks for passwords this way, inside of itself, so no name tells of it.
+pub fn XWire.taken_refusal(mut x: XWire, t: Aim) -> Option<Reply> needs { Wires } fails { WireFault } {
+    let (keyboard, pointer) = x.taken()?
+    if !keyboard && !pointer { return .None }
+    // An app with an open menu holds them as well, and the agent may work there.
+    for w in x.on_screen()? { if w.layer() == MENU_LAYER || (t.pid > 0 && w.pid == t.pid.to_i64() && w.free) { return .None } }
+    .Some(refuse("foreground_unavailable", "Another program holds the ${if keyboard { "keyboard" } else { "pointer" }} of the person for itself, as a password prompt or a lock screen does. It would get this input, so nothing was sent.", "Use delivery_mode \"background\", or ask the person to answer what the screen shows."))
+}
+
+/// Whether another program holds the person's keyboard, and whether it holds the pointer. The server looks at that first and at the
+/// window second. So we ask for both with a window that is not on the screen: we never get them, and no app hears of it.
+pub fn XWire.taken(mut x: XWire) -> (bool, bool) needs { Wires } fails { WireFault } {
+    if x.held_on_land()? { return (true, false) }
+    let (id, root) = (x.new_id(), x.root)
+    let b = x_word(id)
+    b.push_u32_le(root)
+    // Place 0,0, size 1 by 1, no border, class 2 (nothing to see), and the kind of picture of the root.
+    for v in [0u16, 0, 1, 1, 0, 2] { b.push_u16_le(v) }
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    let _ = x.put(1, 0, b)
+    let k = x_word(id)
+    k.push_u32_le(0)
+    k.push_bytes([1, 1, 0, 0])
+    let keyboard = x.put(31, 0, k)
+    let p = x_word(id)
+    p.push_u16_le(0)
+    p.push_bytes([1, 1])
+    for _ in 0..3u64 { p.push_u32_le(0) }
+    let pointer = x.put(26, 0, p)
+    let r = x.replies([keyboard, pointer])?
+    let _ = x.put(4, 0, x_word(id))
+    // 1 is "somebody else has it", and 3 is "your window is not on the screen".
+    (r[0][1] == 1, r[1][1] == 1)
+}
+
+/// The services of the session that tell whether the screen is locked or shows the screen saver, each with its address.
+const SAVERS: Vec<(str, str)> = [
+    ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"), ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"), ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+    ("org.mate.ScreenSaver", "/org/mate/ScreenSaver"), ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
+]
+
+/// Whether the screen is locked or shows the screen saver. Three sides know it, and no desktop asks all of them: the desktop itself, the
+/// system that logs people in, and the window of a small program that only locks. A side that is not there says nothing.
+pub fn locked_on_linux(seat: LinuxSeat) -> bool needs { Wires } { lock_on_linux(seat) == .Locked }
+
+/// The same, and whether any side tells the lock at all. The service of the desktop and the service for logins say yes and no. A program
+/// that only locks says yes while it runs or shows its window, and nothing else: no list holds the name of each such program.
+pub fn lock_on_linux(seat: LinuxSeat) -> Lock needs { Wires } {
+    let saver = saver_says(seat)
+    if saver == .Yes { return .Locked }
+    let login = login_says(seat)
+    if login == .Yes { return .Locked }
+    if (seat.wayland && (cosmic_is_locked(seat) || seat.runs(LAND_LOCKERS, { _n => true }))) || locker_is_up(seat) { return .Locked }
+    lock_of([saver, login])
+}
+
+/// What the services of the desktop say. One that refuses the question says nothing, and one that gives no answer failed.
+priv fn saver_says(seat: LinuxSeat) -> LockSide needs { Wires } {
+    let b = BusWire.open(seat.bus) catch { WireFault { .. } => return .Absent }
+    defer { b.close() }
+    // A question to a name that nobody has could start the program, so we ask for the owners first.
+    let asked = [b.put(BUS_DAEMON, "org.freedesktop.DBus", "GetConnectionUnixProcessID", [.Text { s: name.clone() }]) for (name, _) in SAVERS]
+    let out: LockSide = .Absent
+    for i in 0..SAVERS.len() {
+        let owner = b.reply(asked[i]) catch { WireFault { .. } => continue }
+        // The same bus can serve a second display of the person, and its lock is none of ours.
+        if owner.is_empty() || !seat.holds(owner[0].num().to_i32()) { continue }
+        let (name, path) = SAVERS[i].clone()
+        let said = b.ask(BusSpot { name: name.clone(), path }, name, "GetActive", []) catch { WireFault { code, .. } => { if code != "bus_error" && out == .Absent { out = .Failed }; continue } }
+        if said.is_empty() { continue }
+        if said[0].num() == 1 { return .Yes }
+        out = .No
+    }
+    out
+}
+
+/// What systemd or elogind says about the session of the person at the screen. Blood Drive can run outside of it, so the question
+/// goes over the person. A computer without that service, or a person without a session at a screen, says nothing.
+priv fn login_says(seat: LinuxSeat) -> LockSide needs { Wires } {
+    let b = BusWire.open(seat.system) catch { WireFault { .. } => return .Absent }
+    defer { b.close() }
+    let login = "org.freedesktop.login1"
+    let mine = (b.property(BusSpot { name: login.clone(), path: "/org/freedesktop/login1/user/self" }, "$login.User", "Display") catch { WireFault { .. } => return .Absent }).list()
+    if mine.len() != 2 || mine[1].text().len() < 2 { return .Absent }
+    let session = BusSpot { name: login.clone(), path: mine[1].text() }
+    try {
+        let locked = b.property(session, "$login.Session", "LockedHint")?.num() == 1
+        let display = b.property(session, "$login.Session", "Display")?.text()
+        // The session of another display is none of ours.
+        if !display.is_empty() && display.split(".")[0] != seat.display.split(".")[0] { return .Absent }
+        if locked { LockSide.Yes } else { LockSide.No }
+    } catch { WireFault { code, .. } => if code == "bus_error" { LockSide.Absent } else { LockSide.Failed } }
+}
+
+priv fn locker_is_up(seat: LinuxSeat) -> bool needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return false }
+    defer { x.close() }
+    let shown = x.on_screen() catch { WireFault { .. } => return false }
+    let free = shown.filter({ w => w.free })
+    if free.is_empty() { return false }
+    let screens = x.screens() catch { WireFault { .. } => return false }
+    free.any({ w => screens.any({ s => w.x.to_f64() <= s.x && w.y.to_f64() <= s.y && (w.x + w.width).to_f64() >= s.x + s.width && (w.y + w.height).to_f64() >= s.y + s.height }) && names_of_window(w).has(LOCKERS) })
+}

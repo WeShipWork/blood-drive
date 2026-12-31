@@ -1,0 +1,179 @@
+namespace drive
+
+/// Keys for one app or for the whole Mac. The fields of an event, the pauses between two events, the size of a piece of text
+/// and the seal that Chromium wants on a key follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+/// platform-macos/src/input/keyboard.rs, skylight.rs and input_source.rs).
+shareable extern service Keys {
+    fn carry(event: u64, n: u64, @ptr units: [u16]) = "CGEventKeyboardSetUnicodeString"
+    fn answers(class: u64, sel: u64) -> u8 = "class_respondsToSelector"
+    @indirect fn post(fp: u64, pid: i32, event: u64)
+    @indirect fn seal(fp: u64, event: u64, message: u64)
+    @indirect fn source(fp: u64) -> u64
+    @indirect fn part(fp: u64, source: u64, key: u64) -> u64
+    @indirect fn kind(fp: u64) -> u8
+    @indirect fn letters(fp: u64, layout: u64, code: u16, action: u16, state: u32, kind: u32, options: u32, mut dead: u32, room: u64, mut n: u64, @ptr mut out: [u16]) -> i32
+}
+
+/// Where keys go in: the queue of one app, or the keyboard of the whole Mac when `pid` is 0. Close it with `KeyDoor.close`.
+@derive(Copy)
+pub struct KeyDoor { pub pid: i32, source: u64, post: u64, seal: u64, sealer: u64, sealing: u64 }
+
+pub fn KeyDoor.open(pid: i32) -> Option<KeyDoor> needs { Mac, Sky, Keys } {
+    let source = Sky.source(1)
+    if source == 0 { return .None }
+    Sky.suppress(source, 0.0)
+    let k = KeyDoor { pid, source, post: 0, seal: 0, sealer: 0, sealing: 0 }
+    let sky = Mac.dlopen(SKYLIGHT, 1)
+    k.post = Mac.dlsym(sky, c"SLEventPostToPid")
+    if k.post == 0 && pid != 0 { Mac.release(source); return .None }
+    k.sealer = Mac.class(c"SLSEventAuthenticationMessage")
+    k.sealing = Mac.sel(c"messageWithEventRecord:pid:version:")
+    // macOS 14 has the class without this method.
+    if k.sealer != 0 && Keys.answers(k.sealer, k.sealing) != 0 { k.seal = Mac.dlsym(sky, c"SLEventSetAuthenticationMessage") }
+    .Some(k)
+}
+
+pub fn KeyDoor.close(k: KeyDoor) needs { Mac } { Mac.release(k.source) }
+
+/// Sends one event. `carries` is the text that it types whatever the layout says; empty leaves that to the key.
+priv fn KeyDoor.send(k: KeyDoor, code: u16, down: bool, flags: u64, carries: Vec<u16>) needs { Mac, Sky, Hand, Keys } {
+    let e = Hand.key(k.source, code, if down { 1u8 } else { 0u8 })
+    if e == 0 { return }
+    defer { Mac.release(e) }
+    if !carries.is_empty() { Keys.carry(e, carries.len(), carries) }
+    // A new event has the modifier keys that the person holds at this moment. They are not for this app.
+    Sky.flags(e, flags)
+    if k.pid == 0 { Hand.post(0, e); return }
+    if k.seal != 0 {
+        let pool = Mac.pool()
+        let record: u64 = 0
+        let _ = Mac.load(mut record, e + 24, 8)
+        if record != 0 {
+            let message = Mac.send3(k.sealer, k.sealing, record, k.pid.to_u64(), 0)
+            if message != 0 { Keys.seal(k.seal, e, message) }
+        }
+        Keys.post(k.post, k.pid, e)
+        Mac.drain(pool)
+        return
+    }
+    Keys.post(k.post, k.pid, e)
+}
+
+const KEY_GAP: i64 = 8
+/// The pause after a piece of text. A browser gets a text in single letters, so this decides how long a text takes. The look at the field
+/// between two slices waits for the app, so a busy one is not flooded.
+pub const LETTER_GAP: i64 = 2
+
+/// Presses one key and lets it go. For an app, the modifier keys are only marks on the event, so none is ever down for the
+/// person. On the keyboard of the whole Mac, hold them around this with `holding`.
+pub fn KeyDoor.stroke(k: KeyDoor, s: KeyStroke) needs { Mac, Sky, Hand, Keys, std.sys.Clock } {
+    let flags = s.flags | own_flags(s.code)
+    let carries: Vec<u16> = if s.types != 0 { utf16_units(std.text.from_scalar(s.types)) } else { [] }
+    // The press of a modifier key alone has its own flag.
+    let own = modifier_of_code(s.code)
+    k.send(s.code, true, flags | own, carries)
+    std.sys.Clock.sleep(std.time.millis(KEY_GAP))
+    k.send(s.code, false, if k.pid == 0 { flags & ~own } else { flags & ~own & ~KEY_CMD }, carries)
+    std.sys.Clock.sleep(std.time.millis(KEY_GAP))
+}
+
+pub fn modifier_of_code(code: u16) -> u64 { match code { 55 => KEY_CMD, 56 => KEY_SHIFT, 58 => KEY_OPTION, 59 => KEY_CTRL, 63 => KEY_FN, _ => 0 } }
+
+/// Types one piece of text as one press. The text must fit: see `text_pieces`.
+pub fn KeyDoor.write(k: KeyDoor, piece: str, gap_ms: i64) needs { Mac, Sky, Hand, Keys, std.sys.Clock } {
+    let units = utf16_units(piece)
+    k.send(0, true, 0, units)
+    std.sys.Clock.sleep(std.time.millis(1))
+    k.send(0, false, 0, units)
+    std.sys.Clock.sleep(std.time.millis(gap_ms))
+}
+
+/// The most UTF-16 units that one key event carries.
+pub const PIECE_UNITS: u64 = 16
+
+pub fn utf16_units(s: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in s.chars() {
+        let n: u32 = c + 0
+        if n < 0x10000 { out.push(n.to_u16()) } else {
+            out.push((0xD800 + ((n - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((n - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out
+}
+
+/// Cuts a text into pieces for one key event each. No piece cuts a character in two, also not an emoji that has several
+/// parts. A single character that is too long for one event stays whole up to the last part that fits. With `single`, each
+/// character is a piece of its own.
+pub fn text_pieces(s: str, single: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece = ""
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.text.next_grapheme(s, at)
+        let one = s[at..end].clone()
+        at = end
+        let size = utf16_units(one).len()
+        if !piece.is_empty() && (single || units + size > PIECE_UNITS) { out.push(piece.clone()); piece = ""; units = 0 }
+        if size > PIECE_UNITS {
+            for c in one.chars() {
+                let letter = std.text.from_scalar(c)
+                let more = utf16_units(letter).len()
+                if units + more > PIECE_UNITS { out.push(piece.clone()); piece = ""; units = 0 }
+                piece.push(letter)
+                units += more
+            }
+            continue
+        }
+        piece.push(one)
+        units += size
+    }
+    if !piece.is_empty() { out.push(piece) }
+    out
+}
+
+const CARBON: std.ffi.CStr = c"/System/Library/Frameworks/Carbon.framework/Carbon"
+
+/// Reads the layout that the person uses now. macOS allows these calls on the main thread of an app, or in a program
+/// without windows. So the hidden command `key-layout` runs this.
+pub fn layout_here() -> Option<KeyLayout> needs { Mac, Keys } {
+    let carbon = Mac.dlopen(CARBON, 1)
+    if carbon == 0 { return .None }
+    let source_of = Mac.dlsym(carbon, c"TISCopyCurrentKeyboardLayoutInputSource")
+    let part_of = Mac.dlsym(carbon, c"TISGetInputSourceProperty")
+    let data_key = Mac.dlsym(carbon, c"kTISPropertyUnicodeKeyLayoutData")
+    let kind_of_board = Mac.dlsym(carbon, c"LMGetKbdType")
+    let letters = Mac.dlsym(carbon, c"UCKeyTranslate")
+    if source_of == 0 || part_of == 0 || data_key == 0 || kind_of_board == 0 || letters == 0 { return .None }
+    let source = Keys.source(source_of)
+    if source == 0 { return .None }
+    defer { Mac.release(source) }
+    let key: u64 = 0
+    let _ = Mac.load(mut key, data_key, 8)
+    let data = Keys.part(part_of, source, key)
+    if data == 0 { return .None }
+    let layout = Mac.data_at(data)
+    let board = Keys.kind(kind_of_board).to_u32()
+    let layers: Vec<Vec<u32>> = []
+    for state in layer_states() {
+        let layer: Vec<u32> = []
+        for code in 0..LAYER_KEYS {
+            let units: Vec<u16> = std.Vec.filled(4, 0u16)
+            let n: u64 = 0
+            let dead: u32 = 0
+            // 3 asks for the sign on the key, and 1 leaves out keys that wait for a second one.
+            let bad = Keys.letters(letters, layout, code.to_u16(), 3, state, board, 1, mut dead, 4, mut n, mut units) != 0
+            layer.push(if bad || n != 1 { 0 } else { units[0].to_u32() })
+        }
+        layers.push(layer)
+    }
+    .Some(KeyLayout { plain: layers[0].clone(), shift: layers[1].clone(), option: layers[2].clone(), both: layers[3].clone(), cmd: layers[4].clone(), ctrl: layers[5].clone() })
+}
+
+/// The layout that the person uses now, from a program of its own, or nothing when macOS does not tell.
+pub fn layout_now() -> Option<KeyLayout> needs { Mac, std.sys.Process } {
+    let got = run_self(["key-layout"], 5, 65536) ?? return .None
+    KeyLayout.parse(std.text.from_utf8_lossy(got.stdout))
+}

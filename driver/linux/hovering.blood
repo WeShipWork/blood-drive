@@ -1,0 +1,110 @@
+namespace drive
+
+// A pointer that rests on a control without a press. In the background the agent's own pointer does it: the app hears that a pointer came,
+// moved and left. GTK shows its tooltips for the person's pointer alone, so the foreground lends that one for a moment.
+
+/// How long the agent's pointer rests in a window behind others.
+const LINUX_HOVER_MS: i64 = 120
+/// How long the person's pointer rests at most. GTK shows a tooltip after half a second, and Qt and Chromium after 0.7.
+const LINUX_REST_NS: u64 = 2_500_000_000
+const LINUX_TIP_MS: i64 = 150
+
+/// Lets the agent's pointer come into a window that others may cover, move to the point and leave again.
+pub fn XWire.hover(mut x: XWire, w: XWindow, px: i64, py: i64) needs { Wires } fails { WireFault } {
+    if is_land(w.id) { x.hover_on_land(w, px, py, LINUX_HOVER_MS)?; return }
+    x.measure()?
+    let aim = x.aim_inside(w, px, py)?
+    let rest = x.resting_place()?
+    x.with_hands({ mut x, h => try {
+        let holes = XHoles {}
+        // An app counts a move only after the pointer came in, so there are two of them.
+        x.pass(h, aim, mut holes, true, { mut x => { x.fake(h, 6, 0, aim.screen_x - 1, aim.screen_y); x.fake(h, 6, 0, aim.screen_x, aim.screen_y) } })?
+        std.sys.Clock.sleep(std.time.millis(LINUX_HOVER_MS))
+        x.pass(h, aim, mut holes, false, { mut x => x.fake(h, 6, 0, rest.0, rest.1) })?
+    } })?
+}
+
+/// The windows of an app that no window manager handles: its menus and tooltips.
+priv fn XWire.floats(mut x: XWire, pid: i64) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    let order = x.children(x.root)?
+    let asked = [(id, x.put(3, 0, x_word(id))) for id in order]
+    let ids: Vec<u32> = []
+    for (id, n) in asked {
+        let r = x.reply(n) catch { WireFault { code, message } => { if code != "x_error" { fail WireFault { code, message } }; continue } }
+        if r[26] == 2 && r[27] == 1 { ids.push(id) }
+    }
+    x.windows_of(ids, order)?.filter({ w => w.pid == pid && !w.is_glass() && w.width > 2 && w.height > 2 })
+}
+
+/// The same with their places, whatever system of windows the app uses.
+priv fn XWire.floats_now(mut x: XWire, w: XWindow) -> Vec<(u32, Rect)> needs { Wires } fails { WireFault } {
+    if is_land(w.id) { return x.floats_on_land(w) }
+    [(one.id, one.rect()) for one in x.floats(w.pid)?]
+}
+
+/// Lets the person's pointer come into a window in front, and rest at the point until something opens there. `act_on` gives the pointer
+/// and the front back.
+pub fn Desk.rest_on_linux(d: Desk, seat: LinuxSeat, t: Aim, way: Way, o: Onlooker) -> Sent<Rested> needs { World } fails { Refused } {
+    let found = Rested {}
+    let tip_id = 0u32
+    let sent = d.act_on(seat, t, way, true) { mut x => try {
+        let w = x.window_at(t.id)?
+        let frame = Rect { x: w.x.to_f64(), y: w.y.to_f64(), width: w.width.to_f64(), height: w.height.to_f64() }
+        let old = [one.0 for one in x.floats_now(w)?]
+        x.measure()?
+        let on = x.frames.clone()
+        let from = beside(frame, t.at, { p => on.any({ r => r.has(p) }) })
+        x.move_person(from.x.to_i64(), from.y.to_i64())?
+        std.sys.Clock.sleep(std.time.millis(30))
+        x.move_person(t.at.x.to_i64() - 1, t.at.y.to_i64())?
+        x.move_person(t.at.x.to_i64(), t.at.y.to_i64())?
+        let until = std.sys.Clock.now() + LINUX_REST_NS
+        let look = std.sys.Clock.now() + ONLOOK_NS
+        let (stays, looked) = (true, false)
+        while stays && found.tip.is_none() && std.sys.Clock.now() < until && !d.over(t.call) {
+            std.sys.Clock.sleep(std.time.millis(50))
+            // The person took the pointer back.
+            if x.sees_pointer() {
+                let now = x.person_pointer()?
+                stays = (now.x - t.at.x).abs() < 1.5 && (now.y - t.at.y).abs() < 1.5
+            }
+            for one in x.floats_now(w)? {
+                if old.contains(one.0) { continue }
+                std.sys.Clock.sleep(std.time.millis(LINUX_TIP_MS))
+                // It can have moved while it opened.
+                let place = match x.floats_now(w)?.find({ o => o.0 == one.0 }) { .Some(o) => o.1, .None => one.1 }
+                found.tip = .Some(place)
+                tip_id = one.0
+                found.picture = large_tip(if is_land(w.id) { x.land_picture(place)? } else { let tip = x.window_at(one.0)?; x.picture(tip, 0)? })
+                break
+            }
+            if !looked && found.tip.is_none() && std.sys.Clock.now() >= look { looked = true; found.came = d.look_around(o); if o.stay && !found.came.is_empty() { break } }
+        }
+        // A control can come late.
+        if stays && found.came.is_empty() { found.came = d.look_around(o) }
+        if found.picture.is_none() { found.picture = match x.picture(w, 0)?.developed(Shape { limit: 1366, quality: 90 }, frame) ?? .None { .Some(p) => .Some(p.picture.clone()), .None => .None } }
+        true
+    } }?
+    // The pointer is back by now. An app closes its tooltip when it hears that, so the reply says what is so.
+    if !o.stay && found.tip.is_some() { found.tip_stays = tip_is_open(seat, t.id, tip_id) }
+    Sent { answer: move found, kept_front: sent.kept_front, lost_front: sent.lost_front }
+}
+
+/// Whether the window that an app opened for the pointer is still there, after the app has read that the pointer left.
+priv fn tip_is_open(seat: LinuxSeat, window: u32, tip: u32) -> bool needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return false }
+    defer { x.close() }
+    let w = x.window_at(window) catch { WireFault { .. } => return false }
+    let _ = x.answers(window, 300) ?? true
+    let open = x.floats_now(w) catch { WireFault { .. } => return false }
+    open.any({ one => one.0 == tip })
+}
+
+/// A tooltip is small, so its picture is made larger.
+pub fn large_tip(p: Pixels) -> Option<Picture> {
+    let pixels: Vec<u8> = Vec.with_capacity(p.width * p.height * 4)
+    for i in 0..p.width * p.height { pixels.push_bytes(p.pixels[i * 3..i * 3 + 3]); pixels.push(255) }
+    let by = std.f64.clamp(1000.0 / p.width.to_f64(), 1.0, 4.0)
+    let large = image.resize(image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels }, (p.width.to_f64() * by).to_u32(), (p.height.to_f64() * by).to_u32()) ?? return .None
+    .Some(Picture { bytes: std.bytes.Bytes.from_vec(image.png_encode(large) ?? return .None), mime: "image/png" })
+}

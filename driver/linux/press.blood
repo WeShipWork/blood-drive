@@ -1,0 +1,327 @@
+namespace drive
+
+// The press of a control or of a point on Linux. Which of its actions is the click of a control, and that an unknown one is never run,
+// follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-linux/src/atspi/native.rs).
+
+/// Presses the target and says what changed.
+pub fn Press.on_linux(p: Press, a: Args, d: Desk, c: Caller, t: Aim) -> Reply needs { Ground, Wires } {
+    let (seat, way) = (System.seat(), way_of(a, t))
+    let w = d.watch(a, c, t.pid)
+    // The agent has no pointer for some windows of Wayland, so the control under the point gets the action.
+    let deaf = way == .Behind && is_land(t.id) && has_no_agent(seat, t.id)
+    let plain = p.count == 1 && p.keys == 0 && p.button != .Middle
+    let under: Option<Row> = if deaf && plain && t.row is .None && t.window is .Some(of) { System.control_at(of, t.at) } else { .None }
+    defer { if under is .Some(row) { System.let_go(row.el) } }
+    let row: Option<Row> = if t.row.is_some() { t.row.clone() } else { under.clone() }
+    let done = (match row {
+        .Some(row) => p.on_node(seat, d, t, way, row, deaf)?
+        .None => p.at_point(seat, d, t, way, deaf && plain)?
+    }) catch { Refused { reply } => return reply }
+    done.aimed(t, a)
+    d.report(w, move done)
+}
+
+priv fn Press.on_node(p: Press, seat: LinuxSeat, d: Desk, t: Aim, way: Way, row: Row, deaf: bool) -> Done needs { Ground, Wires } fails { Refused } {
+    let who = Aim { row: .Some(row.clone()), ..t.clone() }.who()
+    let gone = Refused { reply: refuse("stale_element_token", "$who is gone. Nothing was sent.", "Read the window again and use a new token.") }
+    let one = System.control(row.el) ?? { fail gone }
+    let now = (control_now(seat, one) catch { why => fail why.refused() }) ?? { fail gone }
+    // A click by position is what a person does, so a control of Chromium gets its action only where no pointer reaches it. In a window of
+    // Wayland none does.
+    if (!t.placed || (way == .Behind && is_land(t.id))) && now.actions.all({ a => a.is_empty() }) {
+        let one = [now.clone()].to_vec()
+        let _ = ask_control(seat) { mut bus => try { bus.name_actions(mut one)?; true } } ?? false
+        now = one[0].clone()
+    }
+    let act = linux_action(p.action, now)
+    let press = act is .Click || act is .None
+    if act is .Unknown { fail Refused { reply: refuse("invalid_arguments", "$who has no action ${p.action}.", "Use press or show_menu, or a name from custom_actions of its row.").because("unknown_action") } }
+    if !now.states.contains("enabled") && !now.states.contains("sensitive") { fail Refused { reply: refuse("element_disabled", "$who is disabled, so nothing was sent.", "Do first what the app needs to enable it, then read the window again.") } }
+    let menu = act is .Menu || (press && p.button == .Right)
+    let plain = p.keys == 0 && p.button != .Middle && p.count == 1
+    let at: Option<u64> = if !plain { .None } else if menu { linux_verb(now.actions, MENU_VERBS) } else { match act { .Run(i) => .Some(i), _ => if if deaf { opens_list_there(seat, now) } else { opens_list_here(now) } { .None } else { linux_click(now) } } }
+    let writes = press && plain && p.button == .Left && now.states.contains("editable")
+    // GTK brings a window of X11 to the front with this, so a field in view gets a click instead. In Wayland only COSMIC lets it.
+    if writes && (!t.placed || deaf) {
+        d.lead(t, .Click, RING_MS, 0.0)
+        let took = false
+        let chosen = Done { effect: .Unverifiable, route: .Accessibility, summary: "Put the text cursor into $who", hint: "The app tells where its text cursor is only while its window is in front. The text of type_text goes into this field for the next two minutes, or until you choose another one. Then send its element_token too." }
+        if deaf {
+            let quiet = false
+            let sent = d.act_on(seat, t, way, false) { mut _x => try { quiet = aim_at_field(seat, t.id, now, t.session)?; true } }?
+            if quiet { add_sentence(mut chosen.hint, sent.note()); return chosen }
+        }
+        let sent = d.act_on(seat, t, way, false) { mut _x => try { ask_control(seat) { mut bus => try { took = bus.give_keys(now)?; took && comes_to(mut bus, now, "focused", true, 200)? } }? } }?
+        let done = Done { effect: .Confirmed, route: .Accessibility, foreground: way == .InFront, summary: "Put the text cursor into $who", evidence: "the keyboard writes into it now", hint: sent.note() }
+        if sent.answer { return done }
+        if deaf && took { return chosen }
+    } else if !writes && at is .Some(i) {
+        d.lead(t, .Click, RING_MS, 0.0)
+        let state = if now.states.contains("checkable") || now.is_switch() { "checked" } else { "" }
+        let was = now.states.contains(state)
+        let near: Vec<NearText> = if press && state.is_empty() && (now.role == "push button" || now.role == "button") { texts_near(seat, now) } else { [] }
+        // The app names a new window over accessibility when it makes it, and the desktop lists it only with its first picture.
+        let had = windows_named(seat, now, 300)
+        let sent = d.act_on(seat, t, way, false) { mut _x => try { ask_control(seat) { mut bus => try { bus.act(now, i)? } }? } }?
+        if !sent.answer { fail Refused { reply: refuse("press_refused", "$who refused the action ${now.actions[i]}.", "Read its row for the actions that it offers, or click its position with x and y.") } }
+        let done = Done { effect: .Unverifiable, route: .Accessibility, foreground: way == .InFront, summary: if press { "Pressed $who" } else { "Sent ${now.actions[i]} to $who" }, hint: "Read the window to see what changed.", patience: if opens_dialog(row.name) { PANEL_WAIT } else { ANSWER_WAIT } }
+        if !state.is_empty() && (ask_control(seat) { mut bus => try { comes_to(mut bus, now, state, !was, 500)? } } ?? false) {
+            done.effect = .Confirmed
+            done.evidence = was_on(was)
+            done.hint = ""
+        } else if !near.is_empty() {
+            let news = near_change(seat, near, if p.quick { 0 } else { NEAR_WAIT_NS })
+            if !news.is_empty() { done.effect = .Confirmed; done.evidence = news; done.hint = "" }
+        }
+        if done.patience == ANSWER_WAIT { if had is .Some(before) { if (windows_named(seat, now, 200) ?? 0) > before { done.patience = WINDOW_WAIT } } }
+        add_sentence(mut done.hint, sent.note())
+        return done
+    }
+    // A click on the middle of a slider would change its value, and nobody asked for that.
+    if press && plain && now.faces.contains("Value") { fail Refused { reply: refuse("press_refused", "$who offers no press, so nothing was sent.", "Change it with set_value.") } }
+    if !t.placed { fail no_spot(t, who) }
+    let q = if menu { Press { button: .Right, ..p.clone() } } else { p.clone() }
+    let done = q.on_spot(seat, d, if writes { t.under_way() } else { t.clone() }, way, who)?
+    // The click can have reached another window above. So only the state of the control itself proves it.
+    if press && plain && p.button == .Left {
+        let state = if writes { "focused" } else if now.is_switch() { "checked" } else if now.states.contains("selectable") { "selected" } else { "" }
+        let was = now.states.contains(state)
+        if !state.is_empty() && (!was || now.is_switch()) && (ask_control(seat) { mut bus => try { comes_to(mut bus, now, state, !was, 300)? } } ?? false) {
+            done.effect = .Confirmed
+            done.evidence = if writes { "the keyboard writes into it now" } else if state == "selected" { "it is selected" } else { was_on(was) }
+            done.hint = ""
+        }
+    }
+    done
+}
+
+/// How long the report of a press waits for a window that the app has named over accessibility and the desktop does not list yet. A
+/// window of Wayland gets into the list of KWin with its first picture. With KWin drawing in software that was later than the 100 ms
+/// after a press that the driver read back. The report ends as soon as the window is there.
+const WINDOW_WAIT: u64 = 1_200_000_000
+
+/// How many windows the app of a control names over accessibility, when it tells that within `ms`. Nothing from an app that hangs, and
+/// from a process that has no such list, as the one that draws a page of WebKitGTK. The time is short, because a press can make the app
+/// hang, and the report of that press must not wait for it: with the 3 s of each other call, the next call found the app free again.
+priv fn windows_named(seat: LinuxSeat, n: A11yNode, ms: u64) -> Option<u64> needs { Wires } {
+    let bus = a11y_open(seat) catch { WireFault { .. } => return .None }
+    defer { bus.close() }
+    bus.children_within(BusSpot { name: n.at.name.clone(), path: A11Y_ROOT.clone() }, ms) catch { WireFault { .. } => .None }
+}
+
+/// Whether the agent has no pointer and no keyboard that this window hears.
+priv fn has_no_agent(seat: LinuxSeat, id: u32) -> bool needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return false }
+    defer { x.close() }
+    try { x.deaf_to_agent(x.window_at(id)?).is_some() } catch { WireFault { .. } => false }
+}
+
+/// A text near a button, with what it said before the press.
+priv struct NearText { at: BusSpot, said: str }
+
+/// How many containers above a button are looked through for texts. A toolkit of Linux puts a button into boxes inside of boxes, so
+/// the line that shows its effect is seldom in the same box.
+const NEAR_LEVELS: u64 = 4
+/// A container with more parts than this is passed over: a button in a list of hundreds has no text of its own.
+const NEAR_PARTS: u64 = 40
+/// How many texts are read before and after the press.
+const NEAR_KEPT: u64 = 4
+/// How long a text gets to change. GTK runs the press of accessibility a moment after it answers the call.
+const NEAR_WAIT_NS: u64 = 150_000_000
+/// How long after that an app gets to answer what a text says. A healthy app answers in a few milliseconds.
+const NEAR_ANSWER_NS: u64 = 250_000_000
+
+/// The texts near a button, the nearest first, with what they say now. Many buttons show their effect there: a status line, a counter,
+/// a sum. That a press can be read back from the texts beside the button is an idea of Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI,
+/// Inc.; platform-macos/src/os/click/press.rs), as in driver/mac/press.blood. How far the look goes on Linux, the limits and the words
+/// are ours.
+priv fn texts_near(seat: LinuxSeat, n: A11yNode) -> Vec<NearText> needs { Wires } {
+    let out: Vec<NearText> = []
+    let _ = ask_control(seat) { mut b => try {
+        let below = n.at.clone()
+        for _ in 0..NEAR_LEVELS {
+            let up = a11y_address(b.property(below, "$A11Y.Accessible", "Parent")?) ?? break
+            let kids = b.children_of(up)?
+            if kids.len() <= NEAR_PARTS {
+                let asked: Vec<(u64, u32)> = []
+                for i in 0..kids.len() { if kids[i] != below { asked.push((i, b.put(kids[i], "$A11Y.Accessible", "GetRoleName", []))) } }
+                for (i, q) in asked {
+                    let role = a11y_said(b.reply_or_none(q)?)
+                    if out.len() < NEAR_KEPT && (role == "label" || role == "static" || role == "status bar") { out.push(NearText { at: kids[i].clone(), said: b.property(kids[i], "$A11Y.Accessible", "Name")?.text() }) }
+                }
+            }
+            if out.len() >= NEAR_KEPT { break }
+            below = up
+        }
+        true
+    } } ?? false
+    out
+}
+
+/// The evidence for a text near a button that says something else now, or nothing. A text that is empty now proves no change: an
+/// element that the app took away answers with an empty name too.
+pub fn near_words(old: str, new: str) -> str {
+    if new == old || new.is_empty() { return "" }
+    "a text near it says ${quoted(short_text(new))} now, and ${if old.is_empty() { "was empty" } else { "said ${quoted(short_text(old))}" }} before"
+}
+
+/// What changed in the texts near a button, in words, or nothing. They get `wait` nanoseconds, and one look when that is 0. An app
+/// that hangs after the press answers no question: the look ends `NEAR_ANSWER_NS` later, so the reply does not wait for the app.
+priv fn near_change(seat: LinuxSeat, near: Vec<NearText>, wait: u64) -> str needs { Wires } {
+    let last = std.sys.Clock.now() + wait
+    loop {
+        let news = ""
+        let _ = ask_control(seat) { mut b => try {
+            let asked: Vec<u32> = [b.put(t.at, BUS_PROPERTIES, "Get", [.Text { s: "$A11Y.Accessible" }, .Text { s: "Name" }]) for t in near]
+            for k in 0..near.len() {
+                let said = b.reply_until(asked[k], last + NEAR_ANSWER_NS)?
+                if !said.is_empty() { news = near_words(near[k].said, said[0].text()) }
+                if !news.is_empty() { break }
+            }
+            true
+        } } ?? false
+        if !news.is_empty() || std.sys.Clock.now() >= last { return news }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+priv fn was_on(was: bool) -> str { if was { "it is off now, and was on" } else { "it is on now, and was off" } }
+
+/// Whether a press opens a list or a menu. In Wayland the app takes the person's keyboard for it, also from behind. The button of GTK 3
+/// does not say so, but it holds its menu.
+priv fn opens_list_there(seat: LinuxSeat, n: A11yNode) -> bool needs { Wires } {
+    if n.role == "combo box" || n.role == "menu" || n.states.contains("has popup") { return true }
+    n.role == "toggle button" && (ask_control(seat) { mut bus => try { !bus.children_of(n.at)?.is_empty() } } ?? true)
+}
+
+/// Waits up to `ms` until an element has a state, or has it no more.
+pub fn comes_to(mut bus: BusWire, n: A11yNode, state: str, on: bool, ms: u64) -> bool needs { Wires } fails { WireFault } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    loop {
+        let now = bus.look_again(n)? ?? return false
+        if now.states.contains(state) == on { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+}
+
+/// How long the control under a point gets to show what one click there did, in ns. The app takes the two pointer events from its
+/// queue and runs the control when the second one comes, so this is longer than `NEAR_WAIT_NS`.
+const POINT_WAIT_NS: u64 = 300_000_000
+
+/// What a click at a point can be read back from, by the control that lies there: the state of a control that goes on and off, the
+/// texts near a button, and nothing from each other control.
+@derive(Copy, Eq) pub enum PointProof { State, Texts, Nothing }
+
+pub fn PointProof.of(n: A11yNode) -> PointProof {
+    if !n.states.contains("enabled") && !n.states.contains("sensitive") { return .Nothing }
+    if n.is_switch() || n.states.contains("checkable") { return .State }
+    if n.role == "push button" || n.role == "button" { .Texts } else { .Nothing }
+}
+
+/// A click at a point that names no element. One plain click on a button or on a check box is read back as a press of that control
+/// is: an agent that clicks the numbers of parse_visual_regions has no token, and it still learns that the click did something. The
+/// click itself goes to the point, as the agent asked, and each other click stays unverifiable. That a click at a point can be read
+/// back from the control under it is an idea of Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.;
+/// platform-macos/src/os/click/hit_test.rs), as in driver/mac/press.blood. How Linux finds the control and what it reads are ours.
+/// With `looked` the caller found no control at the point a moment ago. A second look would find none either, and an app that hangs
+/// would hold it up for as long again.
+priv fn Press.at_point(p: Press, seat: LinuxSeat, d: Desk, t: Aim, way: Way, looked: bool) -> Done needs { Ground, Wires } fails { Refused } {
+    let reads = !looked && p.button == .Left && p.count == 1 && p.keys == 0
+    let under: Option<Row> = if reads && t.window is .Some(of) { System.control_at(of, t.at) } else { .None }
+    defer { if under is .Some(row) { System.let_go(row.el) } }
+    let now: Option<A11yNode> = match under { .Some(row) => match System.control(row.el) { .Some(one) => .Some(one.node.clone()), .None => .None }, .None => .None }
+    let proof: PointProof = match now { .Some(n) => PointProof.of(n), .None => .Nothing }
+    let was = match now { .Some(n) => n.states.contains("checked"), .None => false }
+    let near: Vec<NearText> = match now { .Some(n) if proof == .Texts => texts_near(seat, n), _ => [] }
+    // The app names a new window over accessibility when it makes it, and the desktop lists it only with its first picture.
+    let had: Option<u64> = match now { .Some(n) if proof != .Nothing => windows_named(seat, n, 300), _ => .None }
+    let (done, note) = p.to_spot(seat, d, t, way, t.who())?
+    if now is .Some(n) {
+        let news = match proof {
+            .State => if (ask_control(seat) { mut bus => try { comes_to(mut bus, n, "checked", !was, if p.quick { 0 } else { POINT_WAIT_NS / 1_000_000 })? } } ?? false) { was_on(was) } else { "" }
+            .Texts => if near.is_empty() { "" } else { near_change(seat, near, if p.quick { 0 } else { POINT_WAIT_NS }) }
+            .Nothing => ""
+        }
+        if !news.is_empty() { done.effect = .Confirmed; done.evidence = "${Aim { row: under.clone(), ..t.clone() }.who()} is at that point: $news"; done.hint = "" }
+        // A click on a button can open a window, as a press of it does. The app has made the window by now, and the desktop lists it
+        // later than the report waits by itself: on Mutter `click/new_window` did not tell of the window in one whole run.
+        if done.patience == ANSWER_WAIT { if had is .Some(before) { if (windows_named(seat, n, 200) ?? 0) > before { done.patience = WINDOW_WAIT } } }
+    }
+    add_sentence(mut done.hint, note)
+    done
+}
+
+/// Sends pointer events to the point of the target.
+priv fn Press.on_spot(p: Press, seat: LinuxSeat, d: Desk, t: Aim, way: Way, who: str) -> Done needs { Ground, Wires } fails { Refused } {
+    let (done, note) = p.to_spot(seat, d, t, way, who)?
+    add_sentence(mut done.hint, note)
+    done
+}
+
+/// The same, with the note about the way that the events took apart from the reply, for a caller that still changes the hint.
+priv fn Press.to_spot(p: Press, seat: LinuxSeat, d: Desk, t: Aim, way: Way, who: str) -> (Done, str) needs { Ground, Wires } fails { Refused } {
+    if !p.drawing.is_empty() { p.draw(d, t)? }
+    let done = Done { effect: .Unverifiable, route: if way == .Behind { .Events } else { .Global }, foreground: way == .InFront, summary: "${p.words()} $who", hint: "Read what changed before you click again, because a second click can undo the first." }
+    let button = p.button.on_linux()
+    d.lead(t, .Click, RING_MS, 0.0)
+    let at = t.inside()
+    let sent = d.act_on(seat, t, way, true) { mut x => try {
+        let held = x.modifier_keys(p.keys)?
+        d.apart(t.id, t.at, button)
+        // A window manager takes a click with Alt for itself, and only the agent's pair gets around it. KDE and GNOME have no such pair for us, and COSMIC has one for apps of X11 alone.
+        if way == .Behind || (way == .InFront && !held.is_empty() && !seat.is_told() && !(is_land(t.id) && x.is_cosmic())) { let w = x.window_at(t.id)?; x.click(w, at.x.to_i64(), at.y.to_i64(), button, p.count.to_u64(), held)? } else { x.refuse_grip(p.keys)?; x.click_as_person(t.at.x.to_i64(), t.at.y.to_i64(), button, p.count.to_u64(), held)? }
+        d.with { mut st => st.clicked = .Some((t.id, t.at, button, std.sys.Clock.now())) }
+        true
+    } }?
+    (done, sent.note())
+}
+
+/// What a word means for this element.
+@derive(Copy)
+pub enum LinuxAct { Click, Menu, None, Unknown, Run(u64) }
+
+/// The actions that a click stands for, in the words of the toolkits.
+const CLICK_VERBS: Vec<str> = ["click", "clickancestor", "activate", "press", "invoke", "toggle", "open", "jump", "dodefault"]
+/// The rows of lists. Their action opens the row, as a double click does, and a click only selects it.
+const ROWS: Vec<str> = ["table cell", "table row", "list item", "tree item"]
+const MENU_VERBS: Vec<str> = ["showmenu", "menu", "popup", "showcontextmenu"]
+
+/// `action` is a word of the contract, or the name that the element gives its action.
+pub fn linux_action(action: str, n: A11yNode) -> LinuxAct {
+    let exact = n.actions.find_index({ a => !a.is_empty() && a == action })
+    match linux_word(action) {
+        "press" | "axpress" => return if linux_click(n).is_some() { .Click } else { .None }
+        "showmenu" | "axshowmenu" => return .Menu
+        _ => ()
+    }
+    if exact is .Some(at) { return .Run(at) }
+    match linux_verb(n.actions, [linux_word(action)]) { .Some(at) => .Run(at), .None => .Unknown }
+}
+
+/// The place of the action that is the click of this element. Another one is never a guess: the first action of a text in GTK 4 deletes a
+/// line.
+pub fn linux_click(n: A11yNode) -> Option<u64> {
+    // The action "toggle" of Qt changes a button without a click, and an app that waits for the click hears nothing.
+    if linux_verb(n.actions, ["click", "press"]) is .Some(at) { return .Some(at) }
+    if ROWS.contains(n.role) || (n.role == "radio button" && linux_verb(n.actions, ["toggle"]).is_some()) { return .None }
+    if linux_verb(n.actions, CLICK_VERBS) is .Some(at) { return .Some(at) }
+    if n.is_switch() { linux_verb(n.actions, ["check", "uncheck"]) } else { .None }
+}
+
+/// The first action with one of these words. GTK 4 writes a group before the word, such as "clipboard.copy".
+pub fn linux_verb(actions: Vec<str>, words: Vec<str>) -> Option<u64> { actions.find_index({ a => words.contains(linux_word(a)) }) }
+
+priv fn linux_word(action: str) -> str {
+    let parts = action.split(".")
+    let out = ""
+    for c in std.text.lower(parts[parts.len() - 1]).chars() { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } }
+    out
+}
+
+/// Whether the element goes on and off.
+pub fn A11yNode.is_switch(n: A11yNode) -> bool { match n.role { "check box" | "radio button" | "toggle button" | "switch" | "check menu item" | "radio menu item" => true, _ => false } }
+
+/// Whether a click opens a list or a menu. Such a window takes the pointer that opened it. After an action of accessibility the toolkit
+/// takes the person's pointer, and after a click the one of the agent.
+priv fn opens_list_here(n: A11yNode) -> bool { n.states.contains("showing") && (n.role == "combo box" || n.role == "menu" || n.role == "toggle button") }

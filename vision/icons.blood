@@ -1,0 +1,167 @@
+namespace vision
+
+/// The loaded icon model. `side` is the width and the height of its input.
+@derive(Copy)
+pub struct Model { pub handle: u64, pub canvas: u64, pub side: u64 }
+
+/// Loads the compiled Core ML model in `path` (a folder with the ending `.mlmodelc`).
+pub fn Model.open(path: str, side: u64) -> Model needs { Mac } fails { Problem } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let url = Mac.folder_url(0, std.bytes.of_str(path), path.len().to_i64(), 1)
+    defer { Mac.release(url) }
+    let config = Mac.send(Mac.class(c"MLModelConfiguration"), Mac.sel(c"new"))
+    defer { Mac.release(config) }
+    let handle = Mac.send3(Mac.class(c"MLModel"), Mac.sel(c"modelWithContentsOfURL:configuration:error:"), url, config, 0)
+    if handle == 0 { fail Problem { code: "artifact_invalid", message: "Core ML cannot load the icon model at $path.", hint: "Install the vision add-on again." } }
+    let canvas: u64 = 0
+    if Mac.pixels(0, side, side, BGRA, 0, mut canvas) != 0 { fail Problem { code: "resource_limit", message: "macOS gave no memory for the picture.", hint: "Close some apps and try again." } }
+    Model { handle: Mac.retain(handle), canvas, side }
+}
+
+const BGRA: u32 = 0x42475241
+/// The first byte of a pixel is blue and the last one is not used.
+const PIXEL_ORDER: u32 = 0x2006
+/// Neighbor tiles share this many pixels, so an icon up to this size is whole in one of them.
+pub const SHARED: f64 = 128.0
+
+/// The part of the picture that goes into the model in one run, and its scale.
+@derive(Copy, Eq)
+pub struct Tile { pub x: f64, pub y: f64, pub scale: f64 }
+
+/// Cuts a picture into squares of `side` pixels. A picture that is only a little larger is made smaller instead.
+pub fn tiles(width: u64, height: u64, side: u64) -> Vec<Tile> {
+    let s = side.to_f64()
+    let long = std.num.max(width, height).to_f64()
+    if long <= s * 1.12 { return [Tile { x: 0.0, y: 0.0, scale: std.num.min(1.0, s / long) }] }
+    let out: Vec<Tile> = []
+    for y in starts(height.to_f64(), s) { for x in starts(width.to_f64(), s) { out.push(Tile { x, y, scale: 1.0 }) } }
+    out
+}
+
+priv fn starts(long: f64, side: f64) -> Vec<f64> {
+    if long <= side { return [0.0] }
+    let n = std.f64.ceil((long - SHARED) / (side - SHARED))
+    let out: Vec<f64> = []
+    let i: f64 = 0.0
+    while i < n { out.push(std.f64.round(i * (long - side) / (n - 1.0))); i += 1.0 }
+    out
+}
+
+/// Finds the icons and the controls of a picture.
+pub fn Model.find(m: Model, p: Picture, least: f64) -> Vec<Mark> needs { Mac } fails { Problem } {
+    let out: Vec<Mark> = []
+    for t in tiles(p.width, p.height, m.side) {
+        let pool = Mac.pool()
+        defer { Mac.drain(pool) }
+        m.fill(p, t)?
+        t.place(marks_of(m.run()?, m.side, m.side, least), p.width, p.height, mut out)
+    }
+    best_marks(out)
+}
+
+/// Brings what was found in one tile to its place in the picture.
+pub fn Tile.place(t: Tile, found: Vec<Mark>, width: u64, height: u64, mut out: Vec<Mark>) {
+    for mark in found {
+        let b = mark.box
+        let x = std.num.max(b.x / t.scale + t.x, 0.0)
+        let y = std.num.max(b.y / t.scale + t.y, 0.0)
+        let placed = Box { x, y, w: std.num.min(b.right() / t.scale + t.x, width.to_f64()) - x, h: std.num.min(b.bottom() / t.scale + t.y, height.to_f64()) - y }
+        if placed.w >= 1.0 && placed.h >= 1.0 { out.push(Mark { kind: mark.kind, box: placed, score: mark.score }) }
+    }
+}
+
+/// Draws one tile on the canvas. Core Graphics scales it and turns its colors into sRGB.
+priv fn Model.fill(m: Model, p: Picture, t: Tile) needs { Mac } fails { Problem } {
+    let s = m.side.to_f64()
+    let _ = Mac.lock(m.canvas, 0)
+    defer { let _ = Mac.unlock(m.canvas, 0) }
+    let name = cf("kCGColorSpaceSRGB")
+    let colors = Mac.colors(name)
+    defer { Mac.release(name) }
+    defer { Mac.release(colors) }
+    let c = Mac.canvas(Mac.base(m.canvas), m.side, m.side, 8, Mac.row(m.canvas), colors, PIXEL_ORDER)
+    if c == 0 { fail Problem { code: "inference_failed", message: "macOS cannot draw the picture for the icon model.", hint: "Take the screenshot again." } }
+    defer { Mac.release(c) }
+    let gray = 114.0 / 255.0
+    Mac.paint(c, gray, gray, gray, 1.0)
+    Mac.fill(c, Rect { x: 0.0, y: 0.0, width: s, height: s })
+    Mac.quality(c, 3)
+    let h = p.height.to_f64() * t.scale
+    Mac.draw(c, Rect { x: -t.x * t.scale, y: s - h + t.y * t.scale, width: p.width.to_f64() * t.scale, height: h }, p.image)
+}
+
+/// Runs the model on the canvas and returns its rows without gaps.
+priv fn Model.run(m: Model) -> Vec<f32> needs { Mac } fails { Problem } {
+    let broken = Problem { code: "inference_failed", message: "Core ML stopped with an error.", hint: "Take the screenshot again. If it happens again, install the vision add-on again." }
+    let key = cf("image")
+    let name = cf("rows")
+    defer { Mac.release(key) }
+    defer { Mac.release(name) }
+    let value = Mac.send1(Mac.class(c"MLFeatureValue"), Mac.sel(c"featureValueWithPixelBuffer:"), m.canvas)
+    let inputs = Mac.send2(Mac.class(c"NSDictionary"), Mac.sel(c"dictionaryWithObject:forKey:"), value, key)
+    let given = Mac.send2(Mac.send(Mac.class(c"MLDictionaryFeatureProvider"), Mac.sel(c"alloc")), Mac.sel(c"initWithDictionary:error:"), inputs, 0)
+    if given == 0 { fail broken }
+    defer { Mac.release(given) }
+    let error: u64 = 0
+    let got = Mac.attempt(m.handle, Mac.sel(c"predictionFromFeatures:error:"), given, mut error)
+    if got == 0 { fail Problem { code: "inference_failed", message: "Core ML stopped with an error${cause(error)}", hint: broken.hint.clone() } }
+    let feature = Mac.send1(got, Mac.sel(c"featureValueForName:"), name)
+    let rows = if feature == 0 { 0 } else { Mac.send(feature, Mac.sel(c"multiArrayValue")) }
+    // 65568 is Apple's number for 32-bit fractions.
+    if rows == 0 || Mac.send(rows, Mac.sel(c"dataType")) != 65568 { fail broken }
+    let shape = Mac.send(rows, Mac.sel(c"shape"))
+    let steps = Mac.send(rows, Mac.sel(c"strides"))
+    if Mac.count(shape) != 3 || whole(Mac.at(shape, 1)) != cells(m.side) || whole(Mac.at(shape, 2)) != WIDTH || whole(Mac.at(steps, 2)) != 1 { fail broken }
+    let step = whole(Mac.at(steps, 1))
+    let count = cells(m.side)
+    let from = Mac.send(rows, Mac.sel(c"dataPointer"))
+    let raw: Vec<f32> = std.Vec.filled(count * step, 0.0f32)
+    let _ = Mac.load(mut raw, from, count * step * 4)
+    if step == WIDTH { return raw }
+    let out: Vec<f32> = Vec.with_capacity(count * WIDTH)
+    for i in 0..count { for j in 0..WIDTH { out.push(raw[i * step + j]) } }
+    out
+}
+
+priv fn whole(n: u64) -> u64 needs { Mac } {
+    let v: i64 = 0
+    let _ = Mac.number(n, 4, mut v)
+    v.to_u64()
+}
+
+/// Four numbers for the box and one score for each kind.
+pub const WIDTH: u64 = 11
+const STRIDES: [u64; 3] = [8, 16, 32]
+
+/// How many places the model looks at: one for each 8, 16 and 32 pixels.
+pub fn cells(side: u64) -> u64 {
+    let n: u64 = 0
+    for s in STRIDES { n += (side / s) * (side / s) }
+    n
+}
+
+/// Turns the numbers of the model into boxes. A row holds the middle and the logarithm of the size, counted in cells.
+pub fn marks_of(rows: Vec<f32>, wide: u64, high: u64, least: f64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let at: u64 = 0
+    for s in STRIDES {
+        let step = s.to_f64()
+        for row in 0..high / s {
+            for column in 0..wide / s {
+                let best: u64 = 0
+                for k in 1..7u64 { if rows[at + 4 + k] > rows[at + 4 + best] { best = k } }
+                let score = rows[at + 4 + best].to_f64()
+                if score >= least {
+                    let w = std.f64.exp(std.num.min(rows[at + 2].to_f64(), 8.0)) * step
+                    let h = std.f64.exp(std.num.min(rows[at + 3].to_f64(), 8.0)) * step
+                    let x = (rows[at].to_f64() + column.to_f64()) * step - w / 2.0
+                    let y = (rows[at + 1].to_f64() + row.to_f64()) * step - h / 2.0
+                    out.push(Mark { kind: KINDS[best], box: Box { x, y, w, h }, score: std.num.min(score, 1.0) })
+                }
+                at += WIDTH
+            }
+        }
+    }
+    out
+}

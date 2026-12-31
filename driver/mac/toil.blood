@@ -1,0 +1,61 @@
+namespace drive
+
+// Whether the processes of an app work now. A page that is busy shows nothing new through accessibility until its work is done,
+// so the text of a field cannot tell a busy page from a page that dropped the keys. The processor time of its processes can.
+
+shareable extern service Toil {
+    fn kids(pid: i32, @ptr mut out: [i32], size: i32) -> i32 = "proc_listchildpids"
+    fn ticks() -> u64 = "mach_absolute_time"
+}
+
+/// The share of one processor that counts as work. A page in a loop uses a whole one. A browser at rest that answers our
+/// questions about its field uses less than a tenth.
+pub const TOIL_SHARE: f64 = 0.25
+/// The shortest time that one measure covers, so that one short burst does not count as work.
+const TOIL_SPAN_NS: u64 = 200_000_000
+/// The most processes of one app that a measure looks at.
+const TOIL_KIDS: u64 = 256
+
+/// Whether processes that used `spent` of processor time while the clock went on by `passed` did work. Both are in the same unit.
+pub fn is_toil(spent: u64, passed: u64) -> bool { passed > 0 && spent.to_f64() >= passed.to_f64() * TOIL_SHARE }
+
+/// The processor time that one process used since its start, in the unit of `mach_absolute_time`. 0 when the process is gone.
+pub fn toil_of(pid: i32) -> u64 needs { Mac } {
+    if pid <= 0 { return 0 }
+    let facts = ProcessFacts { skipped: [0; 15], seconds: 0, micros: 0 }
+    // PROC_PIDTASKINFO has 96 bytes. Its third and fourth numbers are the time in the program and the time in the system.
+    if Mac.about(pid, 4, 0, mut facts, 96) != 96 { return 0 }
+    facts.skipped[2] + facts.skipped[3]
+}
+
+/// The same for an app and the processes that it started. A browser draws each page in one of them.
+priv fn toil_of_family(pid: i32) -> u64 needs { Mac, Toil } {
+    if pid <= 0 { return 0 }
+    let kids: Vec<i32> = Vec.filled(TOIL_KIDS, 0)
+    let n = Toil.kids(pid, mut kids, (TOIL_KIDS * 4).to_i32())
+    let sum = toil_of(pid)
+    for i in 0..std.num.min(if n > 0 { n.to_u64() } else { 0u64 }, TOIL_KIDS) { sum += toil_of(kids[i]) }
+    sum
+}
+
+/// The work of one app over time. `pid` 0 never works.
+pub struct Toiling { pid: i32 = 0, used: u64 = 0, ticks: u64 = 0, at: u64 = 0, busy: bool = false }
+
+pub fn Toiling.of(pid: i32) -> Toiling needs { Mac, Toil, std.sys.Clock } {
+    if pid <= 0 { return Toiling {} }
+    Toiling { pid, used: toil_of_family(pid), ticks: Toil.ticks(), at: std.sys.Clock.now() }
+}
+
+/// Whether the app worked since the last measure. A new measure starts when the last one is old enough, and until then the
+/// answer of the last one counts. A process that ended takes its time away, and that is no work.
+pub fn Toiling.goes_on(mut t: Toiling) -> bool needs { Mac, Toil, std.sys.Clock } {
+    if t.pid <= 0 { return false }
+    let now = std.sys.Clock.now()
+    if now < t.at + TOIL_SPAN_NS { return t.busy }
+    let (used, ticks) = (toil_of_family(t.pid), Toil.ticks())
+    t.busy = used > t.used && ticks > t.ticks && is_toil(used - t.used, ticks - t.ticks)
+    t.used = used
+    t.ticks = ticks
+    t.at = now
+    t.busy
+}

@@ -1,0 +1,422 @@
+namespace drive
+
+// The press of a control or of a point on macOS. The rules for which button and
+// count means which action, and what a press means for a text field or for a part of a row, follow Cua Driver 0.85 (MIT,
+// Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/tools/click.rs and platform-macos/src/input/ax_actions.rs).
+
+/// Presses the target and says what changed.
+pub fn Press.on_mac(p: Press, a: Args, d: Desk, c: Caller, t: Aim) -> Reply needs { Ground } {
+    let way = way_of(a, t)
+    if way != .Behind || !p.can_open_menu(t) { return p.on_watch(a, d, c, t, way) }
+    let (r, kept) = with_keyboard_kept(t.pid, true) { p.on_watch(a, d, c, t, way) }
+    let lost = menu_took_keys(kept, t.pid)
+    if !lost.is_empty() { r.text = "${r.text}\n$lost" }
+    r
+}
+
+priv fn Press.on_watch(p: Press, a: Args, d: Desk, c: Caller, t: Aim, way: Way) -> Reply needs { Ground } {
+    let w = d.watch(a, c, t.pid)
+    let done = p.on_target(d, t, way) catch { Refused { reply } => return reply }
+    done.aimed(t, a)
+    d.report(w, move done)
+}
+
+/// Whether this press can open a menu, which takes the keyboard from the person.
+priv fn Press.can_open_menu(p: Press, t: Aim) -> bool needs { Mac } {
+    if p.button == .Left { if t.row is .Some(row) { return opens_menu(row.el, wire_action(p.action, action_names(row.el)) ?? "") } }
+    match t.window { .Some(w) => may_open_menu(w, t.at, p.button, p.keys), .None => false }
+}
+
+priv fn Press.on_target(p: Press, d: Desk, t: Aim, way: Way) -> Done needs { Ground } fails { Refused } {
+    if t.row is .Some(row) { p.on_control(d, t, way, row)? } else { p.on_point(d, t, way, t.who(), false)? }
+}
+
+priv fn Press.on_control(p: Press, d: Desk, t: Aim, way: Way, row: Row) -> Done needs { Ground } fails { Refused } {
+    let who = t.who()
+    if way == .Behind && p.button == .Left && p.keys == 0 { match sheet_place(t.pid, row.el, row.role) { .Some(.Cell(address)) => return click_cell(d, t, address, p.count)?, .Some(.Tab(name)) if p.count == 1 => return click_tab(d, t, name)?, _ => {} } }
+    let offered = action_names(row.el)
+    let wire = match wire_action(p.action, offered) { .Some(w) => w, .None => fail Refused { reply: refuse("invalid_arguments", "$who has no action ${p.action}.", "Use press, show_menu, pick, confirm, cancel, open, show_alternate_ui, show_default_ui, or a name from custom_actions of its row.").because("unknown_action") } }
+    if p.button == .Right && wire == "AXPress" { wire = "AXShowMenu" }
+    if p.count == 2 && offered.contains("AXOpen") { wire = "AXOpen" }
+    // No accessibility action stands for the middle button, for a fast series of clicks, for a held key, or for a right
+    // click on a control without a menu of its own. The pointer events do.
+    if p.button == .Middle || p.keys != 0 || p.count == 3 || (p.count == 2 && wire != "AXOpen") || (p.button == .Right && !offered.contains(wire)) {
+        if !t.placed { fail Refused { reply: refuse("element_not_visible", "$who has no place on the screen.", "Read the window again.").because("element_has_no_place") } }
+        return p.on_point(d, t, way, who, false)?
+    }
+    if way == .Behind { if t.window is .Some(w) { no_menu_of(w, row.el, wire, who)? } }
+    let press = wire == "AXPress" && p.button == .Left && p.count == 1
+    // A link inside native text offers nothing and says that it is disabled, but a click on it works.
+    if press && offered.is_empty() && row.role == "AXLink" && t.placed { return p.on_point(d, t, way, who, false)? }
+    if attribute_text(row.el, "AXEnabled") == "false" { fail Refused { reply: refuse("element_disabled", "$who is disabled, so nothing was sent.", "Do first what the app needs to enable it, then read the window again.") } }
+    if press && !offered.contains("AXPress") { return p.on_passive(d, t, way, row)? }
+    if press && way == .Behind && attribute_text(row.el, "AXSubrole") == "AXFullScreenButton" { return zoom_behind(d, t, row.el, offered)? }
+    let key = cf(wire)
+    defer { Mac.release(key) }
+    let before = Shown.of(row.el, wire)
+    defer { before.close() }
+    let patience = if opens_dialog(row.name) { PANEL_WAIT } else { wait_at(0, row.el) }
+    d.lead(t, .Click, RING_MS, 0.0)
+    if press && way == .Behind && is_new_tab(d, t, row) {
+        let k = KeyAim { t: Aim { row: .None, ..t.clone() }, way: .Behind }
+        return Done { summary: "Pressed $who", ..press_behind(d, mut k, NEW_TAB, .None)? }
+    }
+    let sent = d.deliver(t, way, false) { act_and_ask(t.pid, row.el, key) }?
+    let code = sent.answer
+    // While the menu of such a button is open, Chromium takes the whole page out of the tree, and no window tells the items.
+    let hides = press && row.role == "AXPopUpButton" && is_in_page(row.el)
+    let done = Done { effect: .Unverifiable, route: .Accessibility, foreground: way == .InFront, summary: if wire == "AXPress" { if code == 0 { "Pressed $who" } else { "Sent a press to $who" } } else { "Sent ${p.word(wire)} to $who" }, patience }
+    if code == 0 || code == CANNOT_COMPLETE {
+        done.evidence = before.change(row.el, p.quick)
+        if !done.evidence.is_empty() {
+            done.effect = .Confirmed
+            done.hint = if hides { POPUP_HINT } else if !sent.note().is_empty() { "" } else if before is .Menu { "Read the window for the items of the menu, and choose one." } else { "" }
+            add_sentence(mut done.hint, sent.note())
+            return done
+        }
+    }
+    // WebKit takes the press of a text field and leaves the keyboard in the field before, so this asks for it too.
+    if press && code == 0 && takes_text(row.role) && row.role != "AXComboBox" && is_in_page(row.el) {
+        let there = has_focus(t.pid, row.el, 50_000_000)
+        // The press went out already, so a refusal of this second step must not say that nothing was sent.
+        if !there { there = (d.deliver(t.under_way(), way, false) { set_flag(row.el, "AXFocused", true) == 0 && has_focus(t.pid, row.el, 200_000_000) } catch { Refused { .. } => Sent { answer: false } }).answer }
+        if there { return on_focus(done, sent.note(), who) }
+    }
+    // An app that opens a menu or a dialog answers only after that is closed.
+    if code != 0 && code != CANNOT_COMPLETE { fail Refused { reply: refuse("press_refused", "$who refused ${p.word(wire)} (code $code).", "Read its row for the actions that it offers, or click its position with x and y.") } }
+    done.hint = if code == 0 && hides { POPUP_HINT } else if code == 0 { "Read the window to see what changed." } else { "The app did not answer in time, so nobody knows whether the press arrived. It can show a menu or a dialog now. Read the window before you try again." }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// Whether a point lies in the corner of a window that holds its three round buttons.
+pub fn in_window_buttons(f: Rect, at: Point) -> bool { at.x >= f.x && at.x < f.x + 90.0 && at.y >= f.y && at.y < f.y + 44.0 }
+
+/// Makes the window as large as it can be behind the front. In full screen the window gets a Space of its own, and macOS would take the
+/// person there. The same button zooms the window when a person holds Option.
+priv fn zoom_behind(d: Desk, t: Aim, el: u64, offered: Vec<str>) -> Done needs { Ground } fails { Refused } {
+    if !offered.contains("AXZoomWindow") { fail Refused { reply: refuse("background_unavailable", "Full screen would take the person to another Space, so nothing was sent.", "Give the window a larger frame with set_window_frame, or ask the person and send delivery_mode \"foreground\".") } }
+    d.lead(t, .Click, RING_MS, 0.0)
+    let key = cf("AXZoomWindow")
+    defer { Mac.release(key) }
+    let before: Option<Window> = match t.window { .Some(w) => window(w.id), .None => Option.None }
+    let sent = d.deliver(t, .Behind, false) { act_and_ask(t.pid, el, key) }?
+    let done = Done { effect: .Unverifiable, route: .Accessibility, summary: "Zoomed the window", hint: "Full screen would take the person to another Space, so the window became as large as it can be instead." }
+    if before is .Some(old) {
+        let grew = comes_true(1_000_000_000, 40) { match window(old.id) { .Some(now) => now.frame.width != old.frame.width || now.frame.height != old.frame.height, .None => false } }
+        if grew { done.effect = .Confirmed; done.evidence = "the window has another size" }
+    }
+    add_sentence(mut done.hint, sent.note())
+    done
+}
+
+/// Whether this is the button for a new tab of a browser with Chromium. It would bring the browser to the front, so the item of
+/// `quiet_new_tab` does its work. The menu item with the shortcut has the name of the button, in every language. The browser gets the
+/// keyboard before the look at its menu: until then it has that item disabled, and it says so for a second more.
+priv fn is_new_tab(d: Desk, t: Aim, row: Row) -> bool needs { Ground } {
+    if row.role != "AXButton" || row.name.is_empty() || !is_in_tab_strip(row.el) || !runs_chromium(t.pid) || is_in_page(row.el) { return false }
+    let room = enter_room(d, t) catch { Refused { .. } => return false }
+    defer { room.leave(d, false) }
+    let item = item_for_keys(room.app, NEW_TAB, NEW_TAB.stroke(.None).code)
+    if item.el == 0 { return false }
+    defer { Mac.release(item.el) }
+    std.text.lower(item.title.trim()) == std.text.lower(row.name.trim())
+}
+
+/// Whether Chromium made this button for its row of tabs. It tells the class of each of its own controls, as a page does.
+priv fn is_in_tab_strip(el: u64) -> bool needs { Mac } {
+    let list = attribute(el, "AXDOMClassList")
+    if list == 0 { return false }
+    defer { Mac.release(list) }
+    if Mac.kind(list) != Mac.array_kind() { return false }
+    for i in 0..Mac.count(list).to_u64() {
+        let name = text_of(Mac.at(list, i.to_i64()))
+        if name.contains("TabStrip") || name.contains("NewTab") { return true }
+    }
+    false
+}
+
+/// The press of a control that offers none: it selects the row around it, gives a text field the keyboard, or clicks the
+/// middle of the control as a person does.
+priv fn Press.on_passive(p: Press, d: Desk, t: Aim, way: Way, row: Row) -> Done needs { Ground } fails { Refused } {
+    let who = t.who()
+    let done = Done { effect: .Confirmed, route: .Accessibility, foreground: way == .InFront, summary: "Selected the row of $who" }
+    let item = selectable_around(row.el)
+    defer { if item != 0 { Mac.release(item) } }
+    // The name of a file in a list is a text field too, and the keyboard in it would start to rename the file.
+    let writes = item == 0 && takes_text(row.role)
+    if item != 0 || writes { d.lead(t, .Click, RING_MS, 0.0) }
+    if item != 0 {
+        let sent = d.deliver(t, way, false) { set_flag(item, "AXSelected", true) == 0 && says_true(item, "AXSelected") }?
+        if sent.answer { done.evidence = "the row is selected"; done.hint = sent.note(); return done }
+    }
+    if writes {
+        if way == .Behind { calm_before_text(d, t, row.el) }
+        let sent = d.deliver(t, way, false) { set_flag(row.el, "AXFocused", true) == 0 && has_focus(t.pid, row.el, 200_000_000) }?
+        if sent.answer { return on_focus(done, sent.note(), who) }
+    }
+    let slides = holds_number(row.role)
+    // A click on the middle of a slider would change its value, and nobody asked for that.
+    if slides || !t.placed || !lies_at(t, row.el) { fail Refused { reply: refuse("press_refused", "$who offers no press, so nothing was sent.", if slides { "Change it with set_value." } else { "Read its row for the actions that it offers, or click its position with x and y." }) } }
+    let tried = item != 0 || writes
+    let clicked = p.on_point(d, if tried { t.under_way() } else { t.clone() }, way, who, tried)?
+    if writes && has_focus(t.pid, row.el, 200_000_000) { return on_focus(clicked, if way == .InFront { clicked.hint } else { "" }, who) }
+    if item != 0 && says_true(item, "AXSelected") { clicked.effect = .Confirmed; clicked.evidence = "the row is selected"; if way == .Behind { clicked.hint = "" } }
+    clicked
+}
+
+priv fn on_focus(d: Done, note: str, who: str) -> Done { Done { effect: .Confirmed, evidence: "the keyboard writes into it now", summary: "Put the text cursor into $who", hint: note.clone(), ..d.clone() } }
+
+pub fn takes_text(role: str) -> bool {
+    match role { "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXSearchField" | "AXComboBox" | "AXDateField" | "AXTimeField" => true, _ => false }
+}
+
+/// Whether a control with this role goes up and down.
+pub fn holds_number(role: str) -> bool {
+    match role { "AXSlider" | "AXIncrementor" | "AXStepper" | "AXScrollBar" | "AXValueIndicator" | "AXSplitter" => true, _ => false }
+}
+
+/// The row, cell or picture around an element that an app can select, kept for the caller, or 0.
+priv fn selectable_around(el: u64) -> u64 needs { Mac } {
+    first_around(el, 8) { at => match attribute_text(at, "AXRole") { "AXRow" | "AXCell" | "AXListItem" | "AXImage" => can_set(at, "AXSelected") && !attribute_text(at, "AXSelected").is_empty(), _ => false } }
+}
+
+/// Whether an attribute turns true within 200 milliseconds.
+priv fn says_true(el: u64, name: str) -> bool needs { Mac, std.sys.Clock } { comes_true(200_000_000, 20) { attribute_text(el, name) == "true" } }
+
+/// Whether an element has the keyboard of its window, now or within `wait`.
+priv fn has_focus(pid: i32, el: u64, wait: u64) -> bool needs { Mac, std.sys.Clock } {
+    let app = Mac.ax_app(pid)
+    defer { Mac.release(app) }
+    comes_true(wait, 20) {
+        if attribute_text(el, "AXFocused") == "true" { return true }
+        let now = attribute(app, "AXFocusedUIElement")
+        if now == 0 { return false }
+        defer { Mac.release(now) }
+        Mac.same(now, el) != 0
+    }
+}
+
+/// Whether the point of the target shows this element or a part of it.
+priv fn lies_at(t: Aim, el: u64) -> bool needs { Mac } {
+    let w = match t.window { .Some(w) => w.clone(), .None => return false }
+    let start = element_at(w, t.at)
+    if start == 0 { return false }
+    defer { Mac.release(start) }
+    let same = first_around(start, 8) { at => Mac.same(at, el) != 0 }
+    if same != 0 { Mac.release(same) }
+    same != 0
+}
+
+/// What a control shows before an action, for the few controls that show the effect of the action themselves, and for a button
+/// with texts beside it.
+priv enum Shown { Nothing, Value(str), Menu, Beside(Vec<Beside>) }
+
+/// A text beside a button, kept from before the press, with what it said then.
+priv struct Beside { el: u64, said: str }
+
+/// A button stands beside at most this many parts, or nobody looks: one in a list of hundreds has no text of its own.
+const BESIDE_PARTS: i64 = 40
+/// How many texts beside a button are read before and after the press.
+const BESIDE_KEPT: u64 = 4
+/// How long a text gets to change. An app that writes its text while it handles the press shows it at the first look. One that
+/// writes it a little later gets three more looks, 20 milliseconds apart.
+const BESIDE_WAIT: u64 = 60_000_000
+/// How many bytes of a text the evidence shows.
+const BESIDE_SHOWN: u64 = 80
+/// How long a text beside a button gets to change after a click at a point. The app takes the two pointer events from its queue
+/// and runs the button when the second one comes, so this is longer than `BESIDE_WAIT`.
+const POINT_WAIT: u64 = 300_000_000
+/// How long the report looks for a new window after a click at a point that was read back. The text changes while the app still
+/// works on the click, so this is no shorter than the usual wait. `patience_after` takes `ANSWER_WAIT` itself for "not set".
+const POINT_PATIENCE: u64 = ANSWER_WAIT + 1_000_000
+/// A read of a text that ends this long after the end of the wait ends the look: an app that hangs answers each read only after its
+/// time limit, and four such reads would cost four limits.
+const BESIDE_LATE: u64 = 250_000_000
+
+priv fn Shown.of(el: u64, wire: str) -> Shown needs { Mac } {
+    let role = attribute_text(el, "AXRole")
+    if (role == "AXPopUpButton" || role == "AXMenuButton") && (wire == "AXPress" || wire == "AXShowMenu") && !shows_menu(el) { return .Menu }
+    if wire == "AXPress" && (role == "AXCheckBox" || role == "AXRadioButton") { return .Value(attribute_text(el, "AXValue")) }
+    if wire == "AXPress" && role == "AXButton" {
+        let texts = texts_beside(el)
+        if !texts.is_empty() { return .Beside(texts) }
+    }
+    .Nothing
+}
+
+/// Lets the texts beside a button go.
+priv fn Shown.close(s: Shown) needs { Mac } {
+    if s is .Beside(texts) { for t in texts { Mac.release(t.el) } }
+}
+
+/// The texts that share their parent with a button, each kept for the caller, with what they say now. Many buttons show their
+/// effect there: a status line, a counter, a sum. That a press can be read back from the texts beside the button is an idea of Cua
+/// Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.; platform-macos/src/os/click/press.rs). The limits, the wait and the words are
+/// ours, and the evidence names what the text says.
+priv fn texts_beside(el: u64) -> Vec<Beside> needs { Mac } {
+    let out: Vec<Beside> = []
+    let parent = attribute(el, "AXParent")
+    if parent == 0 { return out }
+    defer { Mac.release(parent) }
+    let key = cf("AXChildren")
+    defer { Mac.release(key) }
+    let parts: i64 = 0
+    if Mac.ax_count(parent, key, mut parts) != 0 || parts > BESIDE_PARTS { return out }
+    for one in children(parent, "AXChildren") {
+        if out.len() < BESIDE_KEPT && Mac.same(one, el) == 0 && attribute_text(one, "AXRole") == "AXStaticText" {
+            if text_value(one) is .Some(said) { out.push(Beside { el: one, said }); continue }
+        }
+        Mac.release(one)
+    }
+    out
+}
+
+/// What a text says, or nothing when the app gives no answer. A text can be empty.
+priv fn text_value(el: u64) -> Option<str> needs { Mac } {
+    let v = attribute(el, "AXValue")
+    if v == 0 { return .None }
+    defer { Mac.release(v) }
+    .Some(plain(v))
+}
+
+/// The evidence for a text beside a button that says something else now, or nothing. A text without an answer proves no change.
+pub fn beside_words(old: str, now: Option<str>) -> str {
+    let .Some(new) = now else { return "" }
+    if new == old { return "" }
+    let was = if old.is_empty() { "was empty" } else { "said ${quoted(beside_short(old))}" }
+    if new.is_empty() { "the text beside it is empty now, and $was before" } else { "the text beside it says ${quoted(beside_short(new))} now, and $was before" }
+}
+
+priv fn beside_short(text: str) -> str { if text.len() > BESIDE_SHOWN { "${text[0..text.floor_char_boundary(BESIDE_SHOWN)]}…" } else { text.clone() } }
+
+/// Whether a control shows another value. An app that is busy gives no value, and that proves nothing.
+pub fn is_new_value(old: str, now: str) -> bool { !old.is_empty() && !now.is_empty() && now != old }
+
+/// What changed after a press through accessibility, in words, or nothing. A text beside a button gets `BESIDE_WAIT`, or one look
+/// when `quick` is true.
+priv fn Shown.change(s: Shown, el: u64, quick: bool) -> str needs { Ground } { s.change_within(el, if quick { 0 } else { BESIDE_WAIT }) }
+
+/// What the control at a point shows before a click there, and the control itself, kept for the caller, or 0. A button has the texts
+/// beside it, and a check box or a radio button has its value. A click at a point opens no menu behind the front, so nobody waits
+/// for one. That a click at a point can be read back from the control under it is an idea of Cua Driver 0.90 (MIT, Copyright (c)
+/// 2026 Cua AI, Inc.; platform-macos/src/os/click/hit_test.rs), which presses that control through accessibility. Blood Drive sends
+/// the click to the point, as the agent asked, and reads afterwards.
+priv fn Shown.at(w: Window, at: Point) -> (Shown, u64) needs { Mac } {
+    let el = element_at(w, at)
+    if el == 0 { return (.Nothing, 0) }
+    let shown = Shown.of(el, "AXPress")
+    if shown is .Menu { return (.Nothing, el) }
+    (shown, el)
+}
+
+/// What changed, in words, or nothing. A menu gets a second to come up, and a value must be the same in two reads. A text beside a
+/// button gets `wait` nanoseconds, with a look each 20 milliseconds, and one look when `wait` is 0.
+priv fn Shown.change_within(s: Shown, el: u64, wait: u64) -> str needs { Ground } {
+    let until = std.sys.Clock.now() + 1_000_000_000
+    match s {
+        .Nothing => {}
+        .Beside(texts) => {
+            let last = std.sys.Clock.now() + wait
+            while true {
+                for t in texts {
+                    let news = beside_words(t.said, text_value(t.el))
+                    if !news.is_empty() { return news }
+                    if std.sys.Clock.now() > last + BESIDE_LATE { return "" }
+                }
+                if std.sys.Clock.now() >= last { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+        .Menu => while std.sys.Clock.now() < until {
+            if shows_menu(el) { return "its menu is open" }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        .Value(old) => while std.sys.Clock.now() < until - 500_000_000 {
+            let now = attribute_text(el, "AXValue")
+            if is_new_value(old, now) {
+                std.sys.Clock.sleep(std.time.millis(100))
+                if attribute_text(el, "AXValue") == now { return "its value is $now, and was $old" }
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+    ""
+}
+
+priv fn Press.word(p: Press, wire: str) -> str { if wire == "AXShowMenu" { "show_menu" } else { p.action.clone() } }
+
+priv const POPUP_HINT: str = "A page can hide its rows while this menu is open. Close it with press_key and escape, read the window, and choose the item with set_value and its title."
+
+/// Sends pointer events to the point of the target. `shown` is true when the cursor of the agent shows this press already.
+priv fn Press.on_point(p: Press, d: Desk, t: Aim, way: Way, who: str, shown: bool) -> Done needs { Ground } fails { Refused } {
+    if !p.drawing.is_empty() { p.draw(d, t)? }
+    let done = Done { effect: .Unverifiable, route: .Global, foreground: way == .InFront, summary: "${p.words()} $who", hint: "Read what changed before you click again, because a second click can undo the first." }
+    if way != .Behind {
+        if !shown { d.lead(t, .Click, RING_MS, 0.0) }
+        let sent = d.deliver(t, way, true) { d.click_pointer(t.at, p.button, p.count, p.keys) }?
+        if !sent.answer { fail Refused { reply: left_refusal() } }
+        add_sentence(mut done.hint, sent.note())
+        return done
+    }
+    let calls = Calls.need("Use an element_token.")?
+    let w = t.here()?
+    if p.button == .Left && p.count == 1 && p.keys == 0 && in_window_buttons(w.frame, t.at) {
+        let el = element_at(w, t.at)
+        defer { if el != 0 { Mac.release(el) } }
+        if el != 0 && attribute_text(el, "AXSubrole") == "AXFullScreenButton" { return zoom_behind(d, t, el, action_names(el))? }
+    }
+    let kit = toolkit(t.pid)
+    if kit == .LibreOffice || (kit == .Tk && t.row.is_none()) { return p.without_pointer(d, t, w)? }
+    no_menu_at(w, t.at, p.button, p.keys, "at that point")?
+    // One plain click on a button or on a check box can be read back as a press of that control can: an agent that clicks the
+    // numbers of parse_visual_regions has no token, and it still learns that the click did something.
+    let (before, under) = if p.button == .Left && p.count == 1 && p.keys == 0 { Shown.at(w, t.at) } else { (Shown.Nothing, 0u64) }
+    defer { before.close() }
+    defer { if under != 0 { Mac.release(under) } }
+    if !shown { d.lead(t, .Click, RING_MS, CLICK_LEAD) }
+    let sent = d.deliver(t, way, true) { click_at(calls, w, t.inside(), p.button, p.count, p.keys, kit) }?
+    if !sent.answer { fail Refused { reply: refuse("background_unavailable", "macOS did not accept window ${w.id} as a target.", "Read the window again, or use an element_token.") } }
+    done.route = .Events
+    let news = before.change_within(under, if p.quick { 0 } else { POINT_WAIT })
+    if !news.is_empty() { done.effect = .Confirmed; done.evidence = news; done.hint = ""; done.patience = POINT_PATIENCE }
+    done
+}
+
+/// The click at a point of an app that drops the pointer events of an agent, or puts them where the pointer of the person is. The
+/// control at the point takes it instead, when it can.
+priv fn Press.without_pointer(p: Press, d: Desk, t: Aim, w: Window) -> Done needs { Ground } fails { Refused } {
+    let el = element_at(w, t.at)
+    if el != 0 && p.button == .Left && p.keys == 0 {
+        let role = attribute_text(el, "AXRole")
+        match sheet_place(t.pid, el, role) {
+            .Some(.Cell(address)) => { defer { Mac.release(el) }; return click_cell(d, t, address, p.count)? }
+            .Some(.Tab(name)) if p.count == 1 => { defer { Mac.release(el) }; return click_tab(d, t, name)? }
+            _ => {}
+        }
+        if p.count == 1 && !takes_text(role) && action_names(el).contains("AXPress") {
+            defer { Mac.release(el) }
+            let row = Row { el, role, name: control_name(el), frame: Rect { x: t.at.x, y: t.at.y, width: 1.0, height: 1.0 } }
+            return p.on_control(d, Aim { row: .Some(row.clone()), ..t.clone() }, .Behind, row)?
+        }
+    }
+    if el != 0 { Mac.release(el) }
+    fail Refused { reply: refuse("background_unavailable", "${w.app} takes a click only from the pointer of the person, so nothing was sent.", "Use an element_token, keys or the menu bar. A click at a point needs delivery_mode \"foreground\", when the person allows it.") }
+}
+
+/// The name that macOS uses for an action: one of the known words, or an action that this control defines itself.
+pub fn wire_action(action: str, offered: Vec<str>) -> Option<str> {
+    let word = std.text.lower(action).replace("_", "").replace("-", "")
+    if word.starts_with("ax") { word = word[2..word.len()].clone() }
+    match word {
+        "press" | "click" => .Some("AXPress")
+        "showmenu" | "rightclick" => .Some("AXShowMenu")
+        "pick" => .Some("AXPick")
+        "confirm" => .Some("AXConfirm")
+        "cancel" => .Some("AXCancel")
+        "open" => .Some("AXOpen")
+        "showalternateui" => .Some("AXShowAlternateUI")
+        "showdefaultui" => .Some("AXShowDefaultUI")
+        _ => match offered.find_index({ o => o == action || (!o.starts_with("AX") && custom_name(o) == action) }) { .Some(at) => .Some(offered[at].clone()), .None => .None }
+    }
+}

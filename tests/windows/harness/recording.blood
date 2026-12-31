@@ -1,0 +1,858 @@
+/// Windows recording, redaction, password/clipboard privacy, concurrency, and path-protection suite.
+/// Ports `tests/windows/guest/recording.py`.
+namespace win_harness
+
+pub const WH_REC_SECRET: str = "Hammer-Lemon-2486"
+
+priv linear struct RecWork {
+    home: str,
+    out_root: str,
+    folder: str,
+    looks: Vec<std.json.Value>,
+    scene: WhScene,
+    donor_pid: u32,
+    donor_win: u64,
+    cover_pid: u32,
+    cover_win: u64,
+}
+
+priv fn rec_work_new(home: str, name: str, page: str) -> Result<RecWork, str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let out_root = wh_join_path(wh_join_path(home, "out"), "recording")
+    let folder = wh_join_path(out_root, name)
+    wh_remove_tree_retry(folder, 5)
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}") }
+    let scene = wh_scene_new(home, wh_empty_obj(), Map.new<str, std.json.Value>())?
+    let doc = std.json.Value.parse(
+        "{\"apps\":[{\"name\":\"Donor\",\"app\":\"donor\",\"at\":[60,80],\"page\":\"$page\"},{\"name\":\"Cover\",\"app\":\"cover\",\"at\":[900,480],\"size\":[300,260]}]}",
+    ) catch { std.json.Bad { .. } => wh_empty_obj() }
+    if scene.open(doc) is .Err(e) {
+        scene.close()
+        return .Err(e)
+    }
+    let d_pid = match scene.names.lookup("Donor.pid") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u32(), .None => 0u32 }
+    let d_win = match scene.names.lookup("Donor.window") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+    let c_pid = match scene.names.lookup("Cover.pid") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u32(), .None => 0u32 }
+    let c_win = match scene.names.lookup("Cover.window") { .Some(v) => (wh_num_f64(v) ?? 0.0).to_u64(), .None => 0u64 }
+    .Ok(RecWork {
+        home: home.clone(),
+        out_root: out_root,
+        folder: folder,
+        looks: [],
+        scene: move scene,
+        donor_pid: d_pid,
+        donor_win: d_win,
+        cover_pid: c_pid,
+        cover_win: c_win,
+    })
+}
+
+priv fn RecWork.close(move w: RecWork) needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    let RecWork { folder, looks, scene, .. } = move w
+    let looks_json = wh_py_json_dumps_utf8(std.json.Value.List { items: looks.items })
+    let looks_path = wh_join_path(folder, "looks.json")
+    scene.close()
+    let _ = wh_write_text(looks_path, looks_json)
+}
+
+priv fn RecWork.donor_args(w: RecWork) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("pid", std.json.Value.from_u64(w.donor_pid.to_u64()))
+    m.insert("window_id", std.json.Value.from_u64(w.donor_win))
+    m
+}
+
+priv fn RecWork.cover_args(w: RecWork) -> Map<str, std.json.Value> {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("pid", std.json.Value.from_u64(w.cover_pid.to_u64()))
+    m.insert("window_id", std.json.Value.from_u64(w.cover_win))
+    m
+}
+
+priv fn RecWork.look(mut w: RecWork, what: str, tape: str, more: Map<str, std.json.Value>) {
+    let rel = std.path.relative(w.out_root, tape).replace("\\", "/")
+    let m = Map.new<str, std.json.Value>()
+    m.insert("look", std.json.Value.Str { value: what.clone() })
+    m.insert("tape", std.json.Value.Str { value: rel })
+    for k in more.keys_view() {
+        if more.get_view(k) is .Some(v) { m.insert(k.clone(), v.to_owned()) }
+    }
+    w.looks.push(wh_obj_from_map(m))
+}
+
+priv fn rec_call(a: WhAgent, tool: str, args: Map<str, std.json.Value>) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let reply = a.call_tool(tool, wh_obj_from_map(args))?
+    match reply.get_view("structuredContent") {
+        .Some(v) => .Ok(v.to_owned()),
+        .None => .Ok(wh_empty_obj()),
+    }
+}
+
+priv fn rec_drive(a: WhAgent, donor_pid: u32, donor_win: u64, script: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let full = "const app = await drive.getApp({pid: $donor_pid, windowId: $donor_win});\n$script"
+    let args = Map.new<str, std.json.Value>()
+    args.insert("script", std.json.Value.Str { value: full })
+    let reply = a.call_tool("run_script", wh_obj_from_map(args))?
+    if wh_json_bool(reply, "isError", false) {
+        let s = wh_py_json_dumps_utf8(wh_told(reply))
+        let cut = if s.len() > 900 { s[0..900].clone() } else { s }
+        return .Err("run_script error: $cut")
+    }
+    .Ok(())
+}
+
+priv fn rec_start(a: WhAgent, folder: str, more: Map<str, std.json.Value>) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let args = more.clone()
+    args.insert("output_dir", std.json.Value.Str { value: folder.clone() })
+    let got = rec_call(a, "start_recording", args)?
+    if !wh_json_bool(got, "recording", false) {
+        return .Err("start_recording failed: ${wh_py_json_dumps_utf8(got)}")
+    }
+    .Ok(folder.clone())
+}
+
+priv fn rec_shift(a: WhAgent, donor_pid: u32, donor_win: u64, x: i64, session: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let args = Map.new<str, std.json.Value>()
+    args.insert("pid", std.json.Value.from_u64(donor_pid.to_u64()))
+    args.insert("window_id", std.json.Value.from_u64(donor_win))
+    args.insert("x", std.json.Value.from_i64(x))
+    args.insert("y", std.json.Value.from_i64(80))
+    args.insert("width", std.json.Value.from_i64(760))
+    args.insert("height", std.json.Value.from_i64(600))
+    if session is .Some(s) { args.insert("session", std.json.Value.Str { value: s.clone() }) }
+    let _ = rec_call(a, "set_window_frame", args)?
+    .Ok(())
+}
+
+priv fn rec_copy(text: str, secret: bool) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock } {
+    let m = Map.new<str, std.json.Value>()
+    m.insert("text", std.json.Value.Str { value: text.clone() })
+    let types: Vec<std.json.Value> = if secret {
+        [std.json.Value.Str { value: "ExcludeClipboardContentFromMonitorProcessing" }]
+    } else {
+        []
+    }
+    m.insert("types", std.json.Value.List { items: types.items })
+    seen_fill_clipboard(wh_obj_from_map(m))
+}
+
+priv fn rec_click_and_paste(x: i32, y: i32, text: str, secret: bool) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock } {
+    if std.os.target() is .Windows {
+        let _ = WinUser.set_cursor_pos(x, y)
+        WinUser.mouse_event(2, 0, 0, 0, 0)
+        WinUser.mouse_event(4, 0, 0, 0, 0)
+    }
+    rec_copy(text, secret)?
+    wh_sleep_ms(200)
+    if std.os.target() is .Windows {
+        WinUser.keybd_event(0x11, 0, 0, 0)
+        WinUser.keybd_event(0x56, 0, 0, 0)
+        WinUser.keybd_event(0x56, 0, 2, 0)
+        WinUser.keybd_event(0x11, 0, 2, 0)
+    }
+    .Ok(())
+}
+
+priv fn rec_wait_typed(scene: WhScene, text: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let d = wh_now_ms() + 8_000
+    while wh_now_ms() < d {
+        for line in scene.lines() {
+            if line.get_view("value") is .Some(v) {
+                if wh_py_json_dumps_utf8(v.to_owned()).contains(text) { return .Ok(()) }
+            }
+        }
+        wh_sleep_ms(30)
+    }
+    .Err("no '$text' in the app in 8 s")
+}
+
+priv fn RecWork.shows(mut w: RecWork, tape: str) -> Result<(), str> needs { WinApi, std.sys.Fs } {
+    let (raw, wide, high) = seen_screen(.None)
+    let out_png = wh_join_path(wh_parent_path(tape), "${wh_basename(tape)}-screen.png")
+    wh_save_bgra_png(out_png, raw.view_of(), wide, high)?
+    w.look("secret_on_screen", tape, Map.new<str, std.json.Value>())
+    .Ok(())
+}
+
+priv fn rec_turns(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with("turn-") { out.push(wh_join_path(folder, e.name)) }
+    }
+    out.sort()
+    out
+}
+
+priv fn rec_file_set(folder: str) -> Set<str> needs { std.sys.Fs } {
+    let out = Set.new<str>()
+    for rel in wh_walk_files(folder) { let _ = out.insert(rel.clone()) }
+    out
+}
+
+priv fn rec_unc(p: str) -> str {
+    let body = if p.len() >= 2 { p[2..p.len()].clone() } else { p.clone() }
+    "\\\\localhost\\C$$$body"
+}
+
+priv struct RecPlacesPaths {
+    home: str,
+    tape: str,
+    short: str,
+    link: str,
+    disk: str,
+}
+
+priv fn rec_part_places_checks(
+    a: WhAgent,
+    p: RecPlacesPaths,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let home = p.home
+    let tape = p.tape
+    let short = p.short
+    let link = p.link
+    let disk = p.disk
+    let insides: Vec<str> = [
+        home.clone(),
+        std.text.ascii_upper_str(home),
+        "${home.replace("\\", "/")}/",
+        "$home.",
+        "$home ",
+        "$home\\tape",
+        "\\\\?\\$home",
+        rec_unc(wh_join_path(home, "tape")),
+        "$short\\tape",
+        link.clone(),
+        wh_join_path(link, "tape"),
+        "$disk\\tape",
+    ]
+    for inside in insides {
+        let args = Map.new<str, std.json.Value>()
+        args.insert("output_dir", std.json.Value.Str { value: inside.clone() })
+        let got = rec_call(a, "start_recording", args)?
+        if wh_json_str(got, "code") != "path_protected" {
+            return .Err("inside '$inside' did not get path_protected: ${wh_py_json_dumps_utf8(got)}")
+        }
+    }
+    let wrongs: Vec<(str, str)> = [
+        ("tape", "invalid_arguments"),
+        ("C:tape", "invalid_arguments"),
+        ("\\\\.\\$tape", "invalid_arguments"),
+        ("$tape:hidden", "path_protected"),
+        ("C:\\", "path_protected"),
+    ]
+    let last_got = wh_empty_obj()
+    for pair in wrongs {
+        let args = Map.new<str, std.json.Value>()
+        args.insert("output_dir", std.json.Value.Str { value: pair.0.clone() })
+        let got = rec_call(a, "start_recording", args)?
+        if wh_json_str(got, "code") != pair.1 {
+            return .Err("wrong '${pair.0}' got '${wh_json_str(got, "code")}' != '${pair.1}'")
+        }
+        last_got = got
+    }
+    if !wh_json_str(last_got, "hint").contains("C:\\recording") {
+        return .Err("missing C:\\recording hint: ${wh_py_json_dumps_utf8(last_got)}")
+    }
+    .Ok(())
+}
+
+priv fn rec_part_places(mut w: RecWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    if rec_call(a, "list_windows", Map.new<str, std.json.Value>()) is .Err(e) {
+        a.close()
+        return .Err(e)
+    }
+    let home = wh_env_get_ci(w.scene.env, "BLOOD_DRIVE_HOME") ?? ""
+    let tape = wh_join_path(w.folder, "tape")
+    let short = wh_short_path(home)
+    let link = wh_join_path(w.folder, "link")
+    let disk = "Q:"
+    let _ = wh_run_cmd("cmd", ["/c", "mklink", "/J", link.clone(), home.clone()], .None, 15_000)
+    let _ = wh_run_cmd("cmd", ["/c", "subst", disk.clone(), home.clone()], .None, 15_000)
+    let check_res = rec_part_places_checks(a, RecPlacesPaths { home: home, tape: tape, short: short, link: link.clone(), disk: disk.clone() })
+    let _ = wh_run_cmd("subst", [disk, "/d"], .None, 15_000)
+    let _ = wh_run_cmd("cmd", ["/c", "rmdir", link], .None, 15_000)
+    if check_res is .Err(e) { a.close(); return .Err(e) }
+    for i in 0..3u64 {
+        let real = wh_join_path(w.folder, "tape$i")
+        let form = match i {
+            0 => real.clone(),
+            1 => real.replace("\\", "/"),
+            _ => rec_unc(real),
+        }
+        let args = Map.new<str, std.json.Value>()
+        args.insert("output_dir", std.json.Value.Str { value: form.clone() })
+        let r1 = match rec_call(a, "start_recording", args) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+        let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+        if !wh_json_bool(r1, "recording", false) || !(std.sys.Fs.exists(wh_join_path(real, "session.json")) ?? false) {
+            a.close()
+            return .Err("recording form '$form' failed")
+        }
+    }
+    a.close()
+    .Ok(())
+}
+
+priv fn rec_part_files(mut w: RecWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let ours = wh_join_path(w.folder, "Blood")
+    let theirs = wh_join_path(w.folder, "Cua")
+    for pair in [("Blood Drive", ours.clone()), ("Cua Driver", theirs.clone())] {
+        let a = w.scene.new_agent(pair.0, false)?
+        let st_opts = Map.new<str, std.json.Value>()
+        st_opts.insert("state_timeout_ms", std.json.Value.from_i64(5000))
+        if rec_start(a, pair.1, st_opts) is .Err(e) { a.close(); return .Err(e) }
+        let _ = rec_call(a, "get_window_state", w.donor_args())
+        let c_args = w.donor_args()
+        c_args.insert("x", w.scene.fill_str(r"$Donor.donate.x"))
+        c_args.insert("y", w.scene.fill_str(r"$Donor.donate.y"))
+        let _ = rec_call(a, "click", c_args)
+        let tree = match rec_call(a, "get_window_state", w.donor_args()) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+        let wrap = Map.new<str, std.json.Value>()
+        wrap.insert("structuredContent", tree)
+        let pin_tok = match wh_row(wh_obj_from_map(wrap), "\"Pin\"") { .Ok(t) => t, .Err(e) => { a.close(); return .Err(e) } }
+        let p_args = Map.new<str, std.json.Value>()
+        p_args.insert("element_token", pin_tok)
+        let _ = rec_call(a, "click", p_args)
+        let _ = rec_shift(a, w.donor_pid, w.donor_win, 100, .None)
+        let _ = rec_shift(a, w.donor_pid, w.donor_win, 60, .None)
+        let bad_args = Map.new<str, std.json.Value>()
+        bad_args.insert("element_token", std.json.Value.Str { value: "s00000000:1" })
+        let _ = rec_call(a, "click", bad_args)
+        let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+        a.close()
+    }
+    let our_set = rec_file_set(ours)
+    let their_set = rec_file_set(theirs)
+    let only_theirs: Vec<str> = []
+    let only_ours: Vec<str> = []
+    for f in their_set.items_view() { if !our_set.contains(f) { only_theirs.push(f.clone()) } }
+    for f in our_set.items_view() { if !their_set.contains(f) { only_ours.push(f.clone()) } }
+    only_theirs.sort()
+    only_ours.sort()
+    wh_println("      files that only Cua Driver has: [${std.text.join(only_theirs, ", ")}] and only Blood Drive: [${std.text.join(only_ours, ", ")}]")
+    if !only_theirs.is_empty() { return .Err("missing files compared to Cua Driver: ${std.text.join(only_theirs, ", ")}") }
+    for f in our_set.items_view() {
+        if their_set.contains(f) && f.ends_with(".json") {
+            let ov = wh_parse_json_file(wh_join_path(ours, f)) ?? wh_empty_obj()
+            let tv = wh_parse_json_file(wh_join_path(theirs, f)) ?? wh_empty_obj()
+            let om = wh_obj_map(ov)
+            let tm = wh_obj_map(tv)
+            for k in tm.keys_view() {
+                if !om.contains(k) { return .Err("$f lacks $k") }
+            }
+        }
+    }
+    let our_turns = rec_turns(ours)
+    if our_turns.is_empty() { return .Err("no turns recorded") }
+    let first = our_turns[0].clone()
+    let action = wh_parse_json_file(wh_join_path(first, "action.json")) ?? wh_empty_obj()
+    let pt = wh_reach(action, "click_point")
+    let px = wh_json_f64(pt, "x", -999.0)
+    let py = wh_json_f64(pt, "y", -999.0)
+    let dx = wh_num_f64(w.scene.fill_str(r"$Donor.donate.x")) ?? 0.0
+    let dy = wh_num_f64(w.scene.fill_str(r"$Donor.donate.y")) ?? 0.0
+    if wh_json_str(action, "tool") != "click" || std.f64.abs(px - dx) > 2.0 || std.f64.abs(py - dy) > 2.0 {
+        return .Err("click_point mismatch: ($px,$py) vs ($dx,$dy)")
+    }
+    let b_img = image.decode(std.sys.Fs.read(wh_join_path(first, "before.png")) catch { _ => return .Err("read before.png") }, image.Caps {}) catch { _ => return .Err("decode before.png") }
+    let c_img = image.decode(std.sys.Fs.read(wh_join_path(first, "click.png")) catch { _ => return .Err("read click.png") }, image.Caps {}) catch { _ => return .Err("decode click.png") }
+    let a_img = image.decode(std.sys.Fs.read(wh_join_path(first, "after.png")) catch { _ => return .Err("read after.png") }, image.Caps {}) catch { _ => return .Err("decode after.png") }
+    let cx = std.f64.round_ties_even(px).to_i64()
+    let cy = std.f64.round_ties_even(py).to_i64()
+    let diff_count: u64 = 0
+    for ddx in -20..=20i64 {
+        for ddy in -20..=20i64 {
+            let x = cx + ddx
+            let y = cy + ddy
+            if x >= 0 && y >= 0 && x.to_u64() < b_img.w.to_u64() && y.to_u64() < b_img.h.to_u64() && x.to_u64() < c_img.w.to_u64() && y.to_u64() < c_img.h.to_u64() {
+                let off = (y.to_u64() * b_img.w.to_u64() + x.to_u64()) * 4
+                if b_img.pixels[off] != c_img.pixels[off] || b_img.pixels[off + 1] != c_img.pixels[off + 1] || b_img.pixels[off + 2] != c_img.pixels[off + 2] {
+                    diff_count += 1
+                }
+            }
+        }
+    }
+    if diff_count <= 100 { return .Err("click.png has no mark (diff=$diff_count)") }
+    if b_img.w != 760 || b_img.h != 600 || a_img.w != 760 || a_img.h != 600 || b_img.pixels == a_img.pixels {
+        return .Err("before/after size or diff invalid (${b_img.w}x${b_img.h})")
+    }
+    let before_state = wh_parse_json_file(wh_join_path(first, "before_state.json")) ?? wh_empty_obj()
+    if !wh_json_str(before_state, "tree_markdown").contains("\"Donate\"") {
+        return .Err("before_state.json lacks Donate")
+    }
+    let refused = our_turns[our_turns.len() - 1].clone()
+    let ref_act = wh_parse_json_file(wh_join_path(refused, "action.json")) ?? wh_empty_obj()
+    let ref_ev = wh_read_text_or_empty(wh_join_path(refused, "evidence.json"))
+    if !wh_json_bool(ref_act, "result_error", false) || !ref_ev.contains("action_refused") {
+        return .Err("refused turn missing error/action_refused")
+    }
+    let sess = wh_parse_json_file(wh_join_path(ours, "session.json")) ?? wh_empty_obj()
+    let sample_count = wh_json_i64(wh_reach(sess, "cursor"), "sample_count", 0)
+    let cursor_lines = wh_read_text_or_empty(wh_join_path(ours, "cursor.jsonl")).trim().split("\n").len().to_i64()
+    if sample_count != cursor_lines || sample_count <= 10 {
+        return .Err("cursor sample_count=$sample_count lines=$cursor_lines")
+    }
+    .Ok(())
+}
+
+priv fn rec_moving_setup(
+    w: RecWork,
+    a: WhAgent,
+    name: str,
+    session: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    rec_shift(a, w.donor_pid, w.donor_win, 60, session)?
+    let opts = Map.new<str, std.json.Value>()
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    if session is .Some(s) { opts.insert("session", std.json.Value.Str { value: s.clone() }) }
+    let folder = rec_start(a, wh_join_path(w.folder, name), opts)?
+    let st_args = Map.new<str, std.json.Value>()
+    if session is .Some(s) { st_args.insert("session", std.json.Value.Str { value: s.clone() }) }
+    let st = rec_call(a, "get_recording_state", st_args)?
+    if !wh_json_bool(st, "video_active", false) { return .Err("video not active: ${wh_py_json_dumps_utf8(st)}") }
+    wh_sleep_ms(1500)
+    rec_shift(a, w.donor_pid, w.donor_win, 500, session)?
+    wh_sleep_ms(2000)
+    .Ok(folder)
+}
+
+priv fn rec_moving_finish(mut w: RecWork, folder: str) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let d = wh_now_ms() + 5_000
+    while wh_now_ms() < d && !wh_blood_drive_subcmd_pids("film").is_empty() { wh_sleep_ms(30) }
+    if !wh_blood_drive_subcmd_pids("film").is_empty() { return .Err("film process did not end in 5 s") }
+    let ts = rec_turns(folder)
+    if ts.is_empty() { return .Err("no turns in $folder") }
+    let step = wh_parse_json_file(wh_join_path(ts[0], "action.json")) ?? wh_empty_obj()
+    let more = Map.new<str, std.json.Value>()
+    more.insert("began", std.json.Value.from_f64(wh_json_f64(step, "t_start_ms_from_session_start", 0.0) / 1000.0))
+    more.insert("moved", std.json.Value.from_f64(wh_json_f64(step, "t_ms_from_session_start", 0.0) / 1000.0))
+    w.look("moving", folder, more)
+    let sess = wh_parse_json_file(wh_join_path(folder, "session.json")) ?? wh_empty_obj()
+    .Ok(wh_reach(sess, "video"))
+}
+
+priv fn rec_part_video_ends(mut w: RecWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    let other = match w.scene.new_agent("Blood Drive", false) { .Ok(o) => o, .Err(e) => { a.close(); return .Err(e) } }
+
+    let f_stop = match rec_moving_setup(w, a, "stop", .None) { .Ok(f) => f, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    let v_stop = match rec_moving_finish(mut w, f_stop) { .Ok(v) => v, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    if !wh_json_bool(v_stop, "finalized", false) { a.close(); other.close(); return .Err("stop video not finalized") }
+
+    let f_sess = match rec_moving_setup(w, a, "session", .Some("reel")) { .Ok(f) => f, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    let end_args = Map.new<str, std.json.Value>()
+    end_args.insert("session", std.json.Value.Str { value: "reel" })
+    let _ = rec_call(a, "end_session", end_args)
+    let v_sess = match rec_moving_finish(mut w, f_sess) { .Ok(v) => v, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    if !wh_json_bool(v_sess, "finalized", false) { a.close(); other.close(); return .Err("session video not finalized") }
+
+    let gone = match w.scene.new_agent("Blood Drive", false) { .Ok(g) => g, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    let f_lost = match rec_moving_setup(w, gone, "lost", .None) { .Ok(f) => f, .Err(e) => { gone.close(); a.close(); other.close(); return .Err(e) } }
+    gone.kill_now()
+    gone.close()
+    let d_lost = wh_now_ms() + 10_000
+    while wh_now_ms() < d_lost {
+        if wh_parse_json_file(wh_join_path(f_lost, "session.json")) is .Some(sv) {
+            if wh_json_bool(wh_reach(sv, "video"), "finalized", false) { break }
+        }
+        wh_sleep_ms(30)
+    }
+    let _ = match rec_moving_finish(mut w, f_lost) { .Ok(v) => v, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    let other_st = match rec_call(other, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    a.close()
+    other.close()
+    if wh_json_bool(other_st, "recording", true) { return .Err("other agent still saw recording=true") }
+
+    let last = w.scene.new_agent("Blood Drive", false)?
+    let f_killed = match rec_moving_setup(w, last, "killed", .None) { .Ok(f) => f, .Err(e) => { last.close(); return .Err(e) } }
+    let serves = wh_blood_drive_subcmd_pids("serve")
+    if !serves.is_empty() { wh_taskkill_pid(serves[0]) }
+    last.close()
+    let v_killed = rec_moving_finish(mut w, f_killed)?
+    if wh_json_bool(v_killed, "finalized", true) { return .Err("killed video should have finalized=false") }
+
+    // Held film process killed with serve app
+    let again = w.scene.new_agent("Blood Drive", false)?
+    let opts_v = Map.new<str, std.json.Value>()
+    opts_v.insert("record_video", std.json.Value.Bool { value: true })
+    if rec_start(again, wh_join_path(w.folder, "held"), opts_v) is .Err(e) { again.close(); return .Err(e) }
+    let makers = wh_blood_drive_subcmd_pids("film")
+    let serves2 = wh_blood_drive_subcmd_pids("serve")
+    if makers.len() != 1 || serves2.is_empty() { again.close(); return .Err("expected 1 film maker and serve app") }
+    let _ = wh_suspend_process(makers[0], true)
+    wh_taskkill_pid(serves2[0])
+    again.close()
+    let d_held = wh_now_ms() + 5_000
+    while wh_now_ms() < d_held && !wh_blood_drive_subcmd_pids("film").is_empty() { wh_sleep_ms(30) }
+    if !wh_blood_drive_subcmd_pids("film").is_empty() { return .Err("held film process survived") }
+
+    // Film maker killed mid-recording
+    let fresh = w.scene.new_agent("Blood Drive", false)?
+    let tape = match rec_start(fresh, wh_join_path(w.folder, "died"), opts_v) { .Ok(t) => t, .Err(e) => { fresh.close(); return .Err(e) } }
+    let m2 = wh_blood_drive_subcmd_pids("film")
+    if m2.is_empty() { fresh.close(); return .Err("no film process for died") }
+    wh_taskkill_pid(m2[0])
+    let d_died = wh_now_ms() + 5_000
+    let died_state = wh_empty_obj()
+    while wh_now_ms() < d_died {
+        if rec_call(fresh, "get_recording_state", Map.new<str, std.json.Value>()) is .Ok(st) {
+            if !wh_json_bool(st, "video_active", true) { died_state = st; break }
+        }
+        wh_sleep_ms(30)
+    }
+    if !wh_json_bool(died_state, "recording", false) || wh_json_str(died_state, "last_error").is_empty() {
+        fresh.close()
+        return .Err("unexpected state after film death: ${wh_py_json_dumps_utf8(died_state)}")
+    }
+    wh_println("      after the end of its process: ${wh_json_str(died_state, "last_error")}")
+    let dr = rec_drive(fresh, w.donor_pid, w.donor_win, "await app.click({name: \"Donate\"});")
+    let _ = rec_call(fresh, "stop_recording", Map.new<str, std.json.Value>())
+    fresh.close()
+    if dr is .Err(e) { return .Err(e) }
+    if rec_turns(tape).len() != 1 { return .Err("expected 1 turn after film death") }
+    .Ok(())
+}
+
+priv fn rec_part_long_video(mut w: RecWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    let opts = Map.new<str, std.json.Value>()
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    let folder = match rec_start(a, wh_join_path(w.folder, "long"), opts) { .Ok(f) => f, .Err(e) => { a.close(); return .Err(e) } }
+    wh_sleep_ms(35_000)
+    let st = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    a.close()
+    if !wh_json_bool(st, "video_active", false) || !wh_json_str(st, "last_error").is_empty() {
+        return .Err("long_video failed: ${wh_py_json_dumps_utf8(st)}")
+    }
+    let more = Map.new<str, std.json.Value>()
+    more.insert("least", std.json.Value.from_i64(34))
+    more.insert("most", std.json.Value.from_i64(38))
+    w.look("length", folder, more)
+    .Ok(())
+}
+
+priv fn rec_part_pointer(mut w: RecWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    let _ = rec_call(a, "get_window_state", w.donor_args())
+    let opts = Map.new<str, std.json.Value>()
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    let folder = match rec_start(a, wh_join_path(w.folder, "tape"), opts) { .Ok(f) => f, .Err(e) => { a.close(); return .Err(e) } }
+    seen_park(1100, 300)
+    if std.os.target() is .Windows {
+        WinUser.mouse_event(1, 1, 0, 0, 0)
+        WinUser.mouse_event(1, -1, 0, 0, 0)
+    }
+    wh_sleep_ms(1000)
+    let c_args = w.donor_args()
+    c_args.insert("x", std.json.Value.from_i64(500))
+    c_args.insert("y", std.json.Value.from_i64(500))
+    let _ = rec_call(a, "click", c_args)
+    wh_sleep_ms(1500)
+    let (raw, wide, high) = seen_screen(.None)
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    a.close()
+    wh_save_bgra_png(wh_join_path(wh_parent_path(folder), "tape-screen.png"), raw.view_of(), wide, high)?
+    let more = Map.new<str, std.json.Value>()
+    let pv: Vec<std.json.Value> = [std.json.Value.from_i64(1100), std.json.Value.from_i64(300)]
+    let av: Vec<std.json.Value> = [std.json.Value.from_i64(560), std.json.Value.from_i64(580)]
+    more.insert("person", std.json.Value.List { items: pv.items })
+    more.insert("agent", std.json.Value.List { items: av.items })
+    w.look("pointer", folder, more)
+    .Ok(())
+}
+
+priv fn rec_part_secrets(mut w: RecWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    let opts = Map.new<str, std.json.Value>()
+    let rlist: Vec<std.json.Value> = [std.json.Value.Str { value: WH_REC_SECRET }]
+    opts.insert("redact_values", std.json.Value.List { items: rlist.items })
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    let folder = match rec_start(a, wh_join_path(w.folder, "tape"), opts) { .Ok(f) => f, .Err(e) => { a.close(); return .Err(e) } }
+    let st = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+    if wh_json_bool(st, "video_active", true) || !wh_json_str(st, "last_error").contains("redact_values") {
+        a.close()
+        return .Err("expected video blocked by redact_values: ${wh_py_json_dumps_utf8(st)}")
+    }
+    let prefix = WH_REC_SECRET[0..9]
+    let js = "await app.typeText(\"Ana $WH_REC_SECRET Lima\", {name: \"Full name\"});\nawait app.click({name: \"Search donors\"});\nfor (const letter of \"$prefix\") await app.pressKey(letter);\nawait drive.call(\"clipboard_write\", {text: \"$WH_REC_SECRET\"});\nawait app.hotkey([\"ctrl\", \"a\"]);\nawait app.hotkey([\"ctrl\", \"v\"]);\nawait app.setValue({name: \"Amount\"}, \"7\");\n"
+    if rec_drive(a, w.donor_pid, w.donor_win, js) is .Err(e) { a.close(); return .Err(e) }
+    if rec_wait_typed(w.scene, "Ana $WH_REC_SECRET Lima") is .Err(e) { a.close(); return .Err(e) }
+    if rec_wait_typed(w.scene, "\"$WH_REC_SECRET\"") is .Err(e) { a.close(); return .Err(e) }
+    if w.shows(folder) is .Err(e) { a.close(); return .Err(e) }
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    a.close()
+    w.look("no_secret", folder, Map.new<str, std.json.Value>())
+    if std.sys.Fs.exists(wh_join_path(folder, "recording.mp4")) ?? false {
+        return .Err("recording.mp4 should not exist when redact_values is set")
+    }
+    let ts = rec_turns(folder)
+    let any_redacted = false
+    for t in ts {
+        let act = wh_parse_json_file(wh_join_path(t, "action.json")) ?? wh_empty_obj()
+        if wh_json_bool(act, "redacted", false) { any_redacted = true }
+    }
+    let after0 = if ts.is_empty() { wh_empty_obj() } else { wh_parse_json_file(wh_join_path(ts[0], "after_state.json")) ?? wh_empty_obj() }
+    if !any_redacted || !wh_json_str(after0, "tree_markdown").contains("[redacted]") {
+        return .Err("redaction markers missing")
+    }
+    .Ok(())
+}
+
+priv fn rec_part_password(mut w: RecWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    let other = match w.scene.new_agent("Blood Drive", false) { .Ok(o) => o, .Err(e) => { a.close(); return .Err(e) } }
+    let opts = Map.new<str, std.json.Value>()
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    let folder = match rec_start(a, wh_join_path(w.folder, "tape"), opts) { .Ok(f) => f, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    wh_sleep_ms(1000)
+    if rec_drive(a, w.donor_pid, w.donor_win, "await app.click({name: \"Passcode\"});") is .Err(e) { a.close(); other.close(); return .Err(e) }
+    if rec_drive(other, w.donor_pid, w.donor_win, "await app.typeText(\"x\", {name: \"Passcode\"});") is .Err(e) { a.close(); other.close(); return .Err(e) }
+    let st = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); other.close(); return .Err(e) } }
+    if !wh_json_bool(st, "recording", false) || wh_json_bool(st, "video_active", true) || !wh_json_str(st, "last_error").contains("password") {
+        a.close(); other.close()
+        return .Err("expected video stopped on password: ${wh_py_json_dumps_utf8(st)}")
+    }
+    let js = "await app.typeText(\"$WH_REC_SECRET\", {name: \"Passcode\"}); await app.typeText(\"$WH_REC_SECRET\", {name: \"Full name\"}); await app.click({name: \"Search donors\"});"
+    let r = rec_drive(a, w.donor_pid, w.donor_win, js)
+    let wt = rec_wait_typed(w.scene, WH_REC_SECRET)
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    a.close()
+    other.close()
+    if r is .Err(e) { return .Err(e) }
+    if wt is .Err(e) { return .Err(e) }
+    w.look("no_secret", folder, Map.new<str, std.json.Value>())
+    w.look("video_without_secret", folder, Map.new<str, std.json.Value>())
+    .Ok(())
+}
+
+priv fn rec_part_concealed(mut w: RecWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    if rec_copy("a plain text", false) is .Err(e) { a.close(); return .Err(e) }
+    let _ = rec_call(a, "bring_to_front", w.donor_args())
+    let opts = Map.new<str, std.json.Value>()
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    let folder = match rec_start(a, wh_join_path(w.folder, "tape"), opts) { .Ok(f) => f, .Err(e) => { a.close(); return .Err(e) } }
+    if rec_drive(a, w.donor_pid, w.donor_win, "await app.click({name: \"Full name\"});") is .Err(e) { a.close(); return .Err(e) }
+    wh_sleep_ms(1000)
+    if rec_copy("another plain text", false) is .Err(e) { a.close(); return .Err(e) }
+    wh_sleep_ms(1000)
+    let st0 = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+    if !wh_json_bool(st0, "video_active", false) { a.close(); return .Err("a plain copy ended the video") }
+    let fx = (wh_num_f64(w.scene.fill_str(r"$Donor.full-name.screen_x")) ?? 0.0).to_i32()
+    let fy = (wh_num_f64(w.scene.fill_str(r"$Donor.full-name.screen_y")) ?? 0.0).to_i32()
+    if rec_click_and_paste(fx, fy, WH_REC_SECRET, true) is .Err(e) { a.close(); return .Err(e) }
+    if rec_wait_typed(w.scene, WH_REC_SECRET) is .Err(e) { a.close(); return .Err(e) }
+    if w.shows(folder) is .Err(e) { a.close(); return .Err(e) }
+    if rec_copy("a plain text", false) is .Err(e) { a.close(); return .Err(e) }
+    wh_sleep_ms(500)
+    let st1 = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+    if !wh_json_bool(st1, "recording", false) || wh_json_bool(st1, "video_active", true) || !wh_json_str(st1, "last_error").contains("clipboard") {
+        a.close()
+        return .Err("expected video stopped on clipboard secret: ${wh_py_json_dumps_utf8(st1)}")
+    }
+    let _ = rec_drive(a, w.donor_pid, w.donor_win, "await app.click({name: \"Search donors\"});")
+    let _ = rec_call(a, "get_window_state", w.cover_args())
+    let cc = w.cover_args()
+    cc.insert("x", std.json.Value.from_i64(100))
+    cc.insert("y", std.json.Value.from_i64(100))
+    let _ = rec_call(a, "click", cc)
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    w.look("no_secret", folder, Map.new<str, std.json.Value>())
+    let ts = rec_turns(folder)
+    if ts.len() < 3 { a.close(); return .Err("expected 3 turns in concealed, got ${ts.len()}") }
+    let first_has_after = std.sys.Fs.exists(wh_join_path(ts[0], "after.png")) ?? false
+    let middle_has_png = for f in wh_walk_files(ts[1]) {
+        if f.ends_with(".png") { break true }
+    } else { false }
+    let last_has_after = std.sys.Fs.exists(wh_join_path(ts[2], "after.png")) ?? false
+    if !first_has_after || middle_has_png || !last_has_after {
+        a.close()
+        return .Err("png suppression wrong: first=$first_has_after mid=$middle_has_png last=$last_has_after")
+    }
+    let mid_ev = wh_read_text_or_empty(wh_join_path(ts[1], "evidence.json"))
+    if !mid_ev.contains("privacy_suppressed") { a.close(); return .Err("middle turn missing privacy_suppressed") }
+    w.look("video_without_secret", folder, Map.new<str, std.json.Value>())
+    let late = match rec_start(a, wh_join_path(w.folder, "again"), opts) { .Ok(f) => f, .Err(e) => { a.close(); return .Err(e) } }
+    let st2 = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); return .Err(e) } }
+    a.close()
+    if wh_json_bool(st2, "video_active", true) || !wh_json_str(st2, "last_error").contains("Donor could have got a password") || (std.sys.Fs.exists(wh_join_path(late, "recording.mp4")) ?? false) {
+        return .Err("second video should have been blocked: ${wh_py_json_dumps_utf8(st2)}")
+    }
+    .Ok(())
+}
+
+priv linear struct RecTogetherArg {
+    agent: WhAgent,
+    pid: u32,
+    win: u64,
+    times: u64,
+}
+
+priv fn rec_together_worker(move arg: RecTogetherArg) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let RecTogetherArg { agent, pid, win, times } = move arg
+    let base = Map.new<str, std.json.Value>()
+    base.insert("pid", std.json.Value.from_u64(pid.to_u64()))
+    base.insert("window_id", std.json.Value.from_u64(win))
+    let _ = rec_call(agent, "get_window_state", base)
+    for i in 0..times {
+        let ca = base.clone()
+        ca.insert("x", std.json.Value.from_i64(100))
+        ca.insert("y", std.json.Value.from_i64(100 + i.to_i64()))
+        let _ = rec_call(agent, "click", ca)
+    }
+    agent.close()
+}
+
+priv fn rec_part_together(mut w: RecWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads } {
+    let a = w.scene.new_agent("Blood Drive", false)?
+    let b = match w.scene.new_agent("Blood Drive", false) { .Ok(x) => x, .Err(e) => { a.close(); return .Err(e) } }
+    let opts = Map.new<str, std.json.Value>()
+    opts.insert("record_video", std.json.Value.Bool { value: true })
+    let t1 = match rec_start(a, wh_join_path(w.folder, "one"), opts) { .Ok(f) => f, .Err(e) => { a.close(); b.close(); return .Err(e) } }
+    let t2 = match rec_start(b, wh_join_path(w.folder, "two"), opts) { .Ok(f) => f, .Err(e) => { a.close(); b.close(); return .Err(e) } }
+    if wh_blood_drive_subcmd_pids("film").len() != 2 {
+        a.close(); b.close()
+        return .Err("expected 2 concurrent film processes")
+    }
+    let a_sh = a.share()
+    let b_sh = b.share()
+    let d_pid = w.donor_pid
+    let d_win = w.donor_win
+    let c_pid = w.cover_pid
+    let c_win = w.cover_win
+    let arg_a = RecTogetherArg { agent: move a_sh, pid: d_pid, win: d_win, times: 4 }
+    let arg_b = RecTogetherArg { agent: move b_sh, pid: c_pid, win: c_win, times: 6 }
+    let ta = match std.sys.Thread.spawn(move arg_a, std.sys.Thread.Options {}, { move x =>
+        rec_together_worker(move x)
+    }) {
+        .Ok(th) => move th,
+        .Err(std.sys.Thread.SpawnError { arg: a_err, error: e }) => {
+            let RecTogetherArg { agent: ag_err, .. } = move a_err
+            ag_err.close()
+            let RecTogetherArg { agent: bg_err, .. } = move arg_b
+            bg_err.close()
+            a.close(); b.close()
+            return .Err("spawn ta ${e.path}: ${e.kind.message()}")
+        }
+    }
+    let tb = match std.sys.Thread.spawn(move arg_b, std.sys.Thread.Options {}, { move x =>
+        rec_together_worker(move x)
+    }) {
+        .Ok(th) => move th,
+        .Err(std.sys.Thread.SpawnError { arg: b_err, error: e }) => {
+            let RecTogetherArg { agent: bg_err, .. } = move b_err
+            bg_err.close()
+            ta.join()
+            a.close(); b.close()
+            return .Err("spawn tb ${e.path}: ${e.kind.message()}")
+        }
+    }
+    ta.join()
+    tb.join()
+    let _ = rec_call(b, "stop_recording", Map.new<str, std.json.Value>())
+    let sa = match rec_call(a, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); b.close(); return .Err(e) } }
+    let sb = match rec_call(b, "get_recording_state", Map.new<str, std.json.Value>()) { .Ok(v) => v, .Err(e) => { a.close(); b.close(); return .Err(e) } }
+    b.close()
+    if !wh_json_bool(sa, "video_active", false) || wh_json_bool(sb, "recording", true) || wh_blood_drive_subcmd_pids("film").len() != 1 {
+        a.close()
+        return .Err("unexpected state after stopping b")
+    }
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    let checks: Vec<(str, u64, u64)> = [(t1, d_win, 4), (t2, c_win, 6)]
+    for ck in checks {
+        let ts = rec_turns(ck.0)
+        if ts.len() != ck.2 { a.close(); return .Err("tape ${ck.0} had ${ts.len()} turns != ${ck.2}") }
+        for i in 0..ck.2 {
+            let act = wh_parse_json_file(wh_join_path(ts[i], "action.json")) ?? wh_empty_obj()
+            let args = wh_reach(act, "arguments")
+            if wh_json_i64(args, "y", -1) != 100 + i.to_i64() || wh_json_i64(args, "window_id", -1) != ck.1.to_i64() {
+                a.close()
+                return .Err("tape ${ck.0} turn $i mismatch: ${wh_py_json_dumps_utf8(args)}")
+            }
+        }
+        let more = Map.new<str, std.json.Value>()
+        more.insert("least", std.json.Value.from_f64(0.5))
+        more.insert("most", std.json.Value.from_f64(60.0))
+        w.look("length", ck.0, more)
+    }
+    if rec_start(a, wh_join_path(w.folder, "hangs"), Map.new<str, std.json.Value>()) is .Err(e) { a.close(); return .Err(e) }
+    let _ = wh_suspend_process(w.donor_pid, true)
+    let began = wh_now_sec()
+    let ca = w.donor_args()
+    ca.insert("x", std.json.Value.from_i64(100))
+    ca.insert("y", std.json.Value.from_i64(100))
+    let got_res = rec_call(a, "click", ca)
+    let took = wh_now_sec() - began
+    let _ = wh_suspend_process(w.donor_pid, false)
+    let _ = rec_call(a, "stop_recording", Map.new<str, std.json.Value>())
+    a.close()
+    let got = got_res?
+    let code = wh_json_str(got, "code")
+    wh_println("      a recorded click on an app that hangs: $code after $took s")
+    if code != "app_unresponsive" || took >= 6.0 {
+        return .Err("expected app_unresponsive in <6 s, got '$code' in $took s")
+    }
+    .Ok(())
+}
+
+/// CLI entrypoint for `recording [PART..]`.
+pub fn recording_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let parts: Vec<(str, str)> = [
+        ("places", "buttons"),
+        ("files", "buttons"),
+        ("video_ends", "buttons"),
+        ("long_video", "buttons"),
+        ("pointer", "buttons"),
+        ("secrets", "text"),
+        ("password", "text"),
+        ("concealed", "text"),
+        ("together", "buttons"),
+    ]
+    let names: Vec<str> = []
+    for p in parts { names.push(p.0.clone()) }
+    if wh_known(args, names) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let home = wh_home_dir()
+    let out_root = wh_join_path(wh_join_path(home, "out"), "recording")
+    std.sys.Fs.make_dir_all(out_root) catch { std.sys.IoError { kind, path } => { wh_eprintln("mkdir $path: ${kind.message()}"); return 1 } }
+    let good = true
+    for p in parts {
+        let part = p.0
+        let page = p.1
+        if !args.is_empty() && !args.contains(part) { continue }
+        let began = wh_now_sec()
+        match rec_work_new(home, part, page) {
+            .Err(e) => {
+                good = false
+                wh_println("FAIL  $part: $e")
+            }
+            .Ok(w) => {
+                let res: Result<(), str> = match part {
+                    "places" => rec_part_places(mut w),
+                    "files" => rec_part_files(mut w),
+                    "video_ends" => rec_part_video_ends(mut w),
+                    "long_video" => rec_part_long_video(mut w),
+                    "pointer" => rec_part_pointer(mut w),
+                    "secrets" => rec_part_secrets(mut w),
+                    "password" => rec_part_password(mut w),
+                    "concealed" => rec_part_concealed(mut w),
+                    "together" => rec_part_together(mut w),
+                    _ => .Err("unknown part $part"),
+                }
+                w.close()
+                match res {
+                    .Ok(_) => wh_println("pass  $part in ${(wh_now_sec() - began).to_i64()} s"),
+                    .Err(e) => {
+                        good = false
+                        let cut = if e.len() > 1500 { e[0..1500].clone() } else { e }
+                        wh_println("FAIL  $part: $cut")
+                    }
+                }
+            }
+        }
+    }
+    if good { 0 } else { 1 }
+}

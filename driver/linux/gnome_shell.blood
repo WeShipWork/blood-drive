@@ -1,0 +1,297 @@
+namespace drive
+
+// The extension for the shell of GNOME, as `blood-drive permissions grant` writes it. Its names exist in GNOME Shell 46 to 51.
+
+pub const SHELL_NAME: str = "blood-drive@weship.work"
+
+/// The versions of the shell that load it. The next one can change what it calls, so it is not in the list before somebody tried it.
+pub const SHELL_FACTS: str = "{\"uuid\":\"blood-drive@weship.work\",\"name\":\"Blood Drive\",\"description\":\"An agent sees and uses the apps of this computer.\",\"url\":\"https://github.com/WeShipWork/blood-drive\",\"shell-version\":[\"46\",\"47\",\"48\",\"49\",\"50\",\"51\"],\"session-modes\":[\"user\",\"unlock-dialog\"]}\n"
+
+/// The part that the shell reads once in each session.
+pub const SHELL_LOADER: str = """
+// Blood Drive in the shell of GNOME. It answers only the program that the person let in with "blood-drive permissions grant".
+// The shell reads this file once in each session, so it only finds the working part. That one lies in a file with its checksum in the name,
+// and a new version of Blood Drive brings its own without a new login.
+import Gio from 'gi://Gio';
+import GioUnix from 'gi://GioUnix';
+import GLib from 'gi://GLib';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+const FACE = '<node><interface name="work.weship.BloodDrive">' +
+  '<method name="Ask"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="out"/></method>' +
+  '<method name="Shoot"><arg type="s" direction="in"/><arg type="h" direction="in"/><arg type="s" direction="out"/></method></interface></node>';
+
+export default class BloodDrive extends Extension {
+  enable() {
+    this.on = true;
+    this.ready = this.load().catch(e => console.warn('Blood Drive: ' + e));
+    this.face = Gio.DBusExportedObject.wrapJSObject(FACE, this);
+    this.face.export(Gio.DBus.session, '/work/weship/BloodDrive');
+  }
+
+  disable() { this.on = false; this.face.unexport(); this.teller?.end(); this.face = this.teller = null; }
+
+  word(name) { return new TextDecoder().decode(GLib.file_get_contents(this.path + '/' + name)[1]).trim(); }
+
+  // Takes the working part that the file "made" names.
+  async load() {
+    const made = this.word('made');
+    const { Teller } = await import(Gio.File.new_for_path(this.path + '/teller-' + made + '.js').get_uri());
+    if (!this.on) return false;
+    this.teller?.end();
+    this.teller = new Teller(made);
+    return true;
+  }
+
+  // Whether the program that asks is the one in the file "program" beside this one.
+  lets(call) {
+    try {
+      const [pid] = Gio.DBus.session.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'GetConnectionUnixProcessID', new GLib.Variant('(s)', [call.get_sender()]), null, 0, 1000, null).deepUnpack();
+      if (GLib.file_read_link('/proc/' + pid + '/exe').replace(' (deleted)', '') == this.word('program')) return true;
+    } catch (e) { console.warn('Blood Drive: ' + e); }
+    call.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'The person did not let this program in.');
+    return false;
+  }
+
+  async AskAsync([what, about], call) {
+    if (!this.lets(call)) return;
+    try {
+      if (what == 'load') this.ready = this.load();
+      const loaded = await this.ready;
+      call.return_value(new GLib.Variant('(s)', [JSON.stringify(what == 'load' ? loaded : this.teller[what](JSON.parse(about)))]));
+    } catch (e) { call.return_dbus_error('work.weship.BloodDrive.Fault', String(e)); }
+  }
+
+  async ShootAsync([about, at], call, files) {
+    if (!this.lets(call)) return;
+    try {
+      await this.ready;
+      const fd = files.get(at), p = await this.teller.shoot(JSON.parse(about));
+      const to = new GioUnix.OutputStream({ fd, close_fd: true });
+      call.return_value(new GLib.Variant('(s)', [JSON.stringify({ wide: p.get_width(), tall: p.get_height(), stride: p.get_rowstride(), size: p.get_byte_length(), parts: p.get_n_channels() })]));
+      to.write_all_async(p.read_pixel_bytes().toArray(), 0, null, (_, r) => { try { to.write_all_finish(r); } catch (e) { } to.close(null); });
+    } catch (e) { call.return_dbus_error('work.weship.BloodDrive.Fault', String(e)); }
+  }
+}
+"""
+
+/// The working part.
+pub const SHELL_WORDS: str = """
+// The working part of Blood Drive in the shell of GNOME. It tells what no protocol tells: windows, places and pictures, and it moves the
+// pointer and the keys of the person for the agent.
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
+import Shell from 'gi://Shell';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {PACKAGE_VERSION} from 'resource:///org/gnome/shell/misc/config.js';
+
+const T = Meta.WindowType;
+const KINDS = new Map([[T.DESKTOP, 'desktop'], [T.DOCK, 'dock'], [T.TOOLTIP, 'tooltip'], [T.NOTIFICATION, 'notification'], [T.SPLASHSCREEN, 'notification'],
+  [T.POPUP_MENU, 'popup_menu'], [T.DROPDOWN_MENU, 'popup_menu'], [T.MENU, 'popup_menu'], [T.COMBO, 'popup_menu'], [T.OVERRIDE_OTHER, 'popup_menu'],
+  [T.DIALOG, 'dialog'], [T.MODAL_DIALOG, 'dialog']]);
+const list = r => [r.x, r.y, r.width, r.height];
+// From the back to the front. The list of the actors gets a new order only with the next picture.
+const all = () => global.display.sort_windows_by_stacking(global.get_window_actors().map(a => a.meta_window).filter(w => w));
+const here = id => all().find(w => String(w.get_id()) == id);
+const old = w => w.get_client_type() == Meta.WindowClientType.X11;
+// GNOME 46 forgets a turn of the wheel below this part of a step.
+const LEAST = parseInt(PACKAGE_VERSION) < 47 ? 0.02 : 0;
+const turn = n => n && Math.sign(n) * Math.max(Math.abs(n), LEAST);
+const wide = w => w.is_maximized ? w.is_maximized() : w.get_maximized() == 3;
+const kind = w => KINDS.get(w.get_window_type()) ?? (w.is_override_redirect() ? 'popup_menu' : 'normal');
+// How many points of its app, or pixels of the X server, one point of the shell has.
+const dots = w => w.stage_to_protocol_rect ? w.stage_to_protocol_rect(new Mtk.Rectangle({ width: 1200, height: 1200 })).width / 1200 : 1;
+// The displays with their names. The shell gives a script no list of names, so this asks for those that a display without a screen has.
+const screens = () => {
+  const names = new Map(), known = global.backend.get_monitor_manager();
+  for (let i = 0; i < 40; i++) { const at = known.get_monitor_for_connector('Meta-' + i); if (at >= 0) names.set(at, 'Meta-' + i); }
+  return Main.layoutManager.monitors.map(m => ({ name: names.get(m.index) ?? String(m.index), place: list(m), scale: global.display.get_monitor_scale(m.index) }));
+};
+// The same before an app of X11 is there: the X server has the pixels of the densest display, or a number that the person chose. Up to
+// GNOME 49 it does so only when two words are in a setting, and it has the points of the shell otherwise.
+const dense = () => {
+  const [now, before] = ['org.gnome.mutter.wayland', 'org.gnome.mutter'].map(schema_id => new Gio.Settings({ schema_id }));
+  const chosen = now.settings_schema.has_key('xwayland-scaling-factor') ? Math.round(now.get_double('xwayland-scaling-factor')) : 0;
+  const words = before.settings_schema.has_key('experimental-features') ? before.get_strv('experimental-features') : [];
+  if (!now.settings_schema.has_key('xwayland-scaling-factor') && !['scale-monitor-framebuffer', 'xwayland-native-scaling'].every(w => words.includes(w))) return 1;
+  return chosen || Math.ceil(Math.max(1, ...screens().map(s => s.scale)));
+};
+const low = s => String(s || '').toLowerCase();
+
+export class Teller {
+  constructor(made) {
+    this.made = made;
+    this.pointer = this.keys = null;
+    this.guard([]);
+    this.watch = global.display.connect('notify::focus-window', () => this.keep());
+    this.order = global.display.connect('restacked', () => this.cover());
+    this.ours = [];
+    this.walls = [];
+    this.inside = false;
+    this.change = Main.layoutManager.connect('monitors-changed', () => this.build());
+  }
+
+  end() {
+    global.display.disconnect(this.watch);
+    global.display.disconnect(this.order);
+    Main.layoutManager.disconnect(this.change);
+    this.ours = [];
+    this.build();
+    if (this.later) this.corners(true);
+    if (this.soon) GLib.source_remove(this.soon);
+    this.pointer = this.keys = null;
+  }
+
+  // One more display that an agent made. Nobody would see the pointer of the person there, so walls around it let it out and never in.
+  fence(name) { this.ours.push(name); this.build(); return true; }
+
+  build() {
+    for (const w of this.walls) w.destroy();
+    const all = screens().filter(s => this.ours.includes(s.name));
+    this.ours = all.map(s => s.name);
+    this.walls = [];
+    if (this.inside) return;
+    const wall = (x1, y1, x2, y2, way) => this.walls.push(new Meta.Barrier({ backend: global.backend, x1, y1, x2, y2, directions: Meta.BarrierDirection[way] }));
+    for (const { place: [x, y, wide, high] } of all) {
+      if (x > 0) wall(x - 1, y, x - 1, y + high, 'NEGATIVE_X');
+      if (y > 0) wall(x, y - 1, x + wide, y - 1, 'NEGATIVE_Y');
+      wall(x + wide, y, x + wide, y + high, 'POSITIVE_X');
+      wall(x, y + high, x + wide, y + high, 'POSITIVE_Y');
+    }
+  }
+
+  // The agent goes there with the pointer of the person for a moment, when the person agreed to an action in the foreground.
+  enter(x, y) {
+    const inside = screens().some(({ name, place: [left, top, wide, high] }) => this.ours.includes(name) && x >= left && y >= top && x < left + wide && y < top + high);
+    if (inside != this.inside) { this.inside = inside; this.build(); }
+  }
+
+  // The corner that opens the overview has walls, and one of them also stops a pointer that comes out of there. While the agent moves the
+  // pointer of the person, and a moment longer, they are gone.
+  corners(up) {
+    if (this.later) GLib.source_remove(this.later);
+    this.later = up ? 0 : GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => { this.later = 0; this.corners(true); return GLib.SOURCE_REMOVE; });
+    for (const c of Main.layoutManager.hotCorners) c?.setBarrierSize(up ? Main.layoutManager.panelBox.height : 0);
+  }
+
+  scene() {
+    const now = global.workspace_manager.get_active_workspace_index();
+    const windows = all().map(w => {
+      const frame = w.get_frame_rect(), at = w.is_on_all_workspaces() ? -1 : w.get_workspace()?.index() ?? -1, over = w.get_transient_for();
+      return { id: String(w.get_id()), title: w.get_title() ?? '', app: w.get_wm_class() ?? '', name: w.get_wm_class_instance() ?? '', pid: w.get_pid(), x11: old(w) ? parseInt(w.get_description()) || 1 : 0,
+        place: list(old(w) ? w.frame_rect_to_client_rect(frame) : frame), frame: list(frame), picture: list(w.get_buffer_rect()), shown: !w.minimized && !w.is_hidden() && (at < 0 || at == now),
+        active: w.has_focus(), full: w.is_fullscreen(), wide: !!wide(w), desktop: at, kind: kind(w), over: over ? String(over.get_id()) : '', moves: w.allows_move(), sizes: w.allows_resize(), dots: dots(w) };
+    });
+    const [x, y] = global.get_pointer();
+    const one = all().find(old), grain = one ? dots(one) : dense();
+    return { made: this.made, grain, windows, screens: screens(), pointer: [x, y], desktop: now, desktops: global.workspace_manager.n_workspaces, held: Main.modalCount > 0,
+      grip: new Gio.Settings({ schema_id: 'org.gnome.desktop.wm.preferences' }).get_string('mouse-button-modifier') };
+  }
+
+  front(o) { const w = here(o.id); if (!w) return false; w.activate(global.get_current_time()); return true; }
+
+  push(o) {
+    const w = here(o.id);
+    if (!w) return false;
+    if (wide(w)) { if (w.is_maximized) w.unmaximize(); else w.unmaximize(3); }
+    const [x, y, width, height] = o.place.map(Math.round);
+    w.move_resize_frame(true, x, y, width, height);
+    return true;
+  }
+
+  // A window that an agent's app brings to the front loses it again. The list stays until the next one.
+  guard(list) {
+    this.kept = list; this.from = Date.now(); this.seen = {};
+    for (const o of list) o.above = this.over(o.front).map(w => String(w.get_id()));
+    return true;
+  }
+
+  // The windows that lie over this one.
+  over(id) { const each = all(), at = each.findIndex(w => String(w.get_id()) == id); return at < 0 ? [] : each.slice(at + 1); }
+
+  // Whether an app that has to stay behind owns this window.
+  behind(o, n) { return o.pids.includes(n.get_pid()) || !o.known.includes(String(n.get_id())) && (o.names.includes(low(n.get_wm_class())) || o.names.includes(low(n.get_wm_class_instance()))); }
+
+  // The shell puts a new window on top after it gave the focus back, so the order gets a look of its own.
+  cover() {
+    const now = Date.now();
+    for (const o of this.kept) {
+      const w = here(o.front);
+      if (now - this.from > o.ms || !w || w.minimized || w !== global.display.focus_window) continue;
+      const come = this.over(o.front).filter(n => !n.minimized && !n.is_override_redirect() && !o.above.includes(String(n.get_id())) && this.behind(o, n));
+      for (const n of come) this.seen[String(n.get_id())] ??= now;
+      if (come.some(n => !o.start || now - this.seen[String(n.get_id())] <= 400)) w.raise();
+    }
+  }
+
+  keep() {
+    const n = global.display.focus_window;
+    if (!n) return;
+    const id = String(n.get_id()), now = Date.now();
+    for (const o of this.kept) {
+      if (now - this.from > o.ms) continue;
+      const w = here(o.front);
+      // The person went to another window, so that one is theirs now.
+      if (!this.behind(o, n)) { o.front = id; o.above = this.over(id).map(w => String(w.get_id())); continue; }
+      if (!w || w === n || w.minimized) continue;
+      if (!this.seen[id]) this.seen[id] = now;
+      // A new app that comes forward again later was probably clicked by the person.
+      if (o.start && now - this.seen[id] > 400) continue;
+      w.activate(global.get_current_time());
+      // The new window goes on top right after this, and `restacked` comes only with the next picture. On a busy computer that takes long.
+      this.soon ||= GLib.idle_add(GLib.PRIORITY_HIGH, () => { this.soon = 0; this.cover(); return GLib.SOURCE_REMOVE; });
+      return;
+    }
+  }
+
+  // The hands of the person, in the numbers of XTEST: 2 and 3 a key down and up, 4 and 5 a button, 6 a place. The buttons 4 to 7 are the wheel, and 7
+  // is a turn of it in points.
+  // A dialog of the shell can open after the driver looked. It would get every press, so none goes out, and what is down still comes up.
+  // An X server that starts can hang for good when a mouse comes, so the devices wait for the first call. It is empty, and "new" asks for a pause.
+  input(list) {
+    if (!this.pointer) {
+      const seat = (global.stage.context?.get_backend() ?? Clutter.get_default_backend()).get_default_seat();
+      this.pointer = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+      this.keys = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+      return 'new';
+    }
+    let refused = false;
+    for (const [what, detail, x, y] of list) {
+      const now = GLib.get_monotonic_time(), down = what == 2 || what == 4 ? 1 : 0;
+      if (down && (Main.modalCount > 0 || Main.sessionMode.isLocked)) { refused = true; continue; }
+      if (what == 6) { this.corners(false); if (this.ours.length) this.enter(x, y); this.pointer.notify_absolute_motion(now, x, y); }
+      else if (what == 7) this.pointer.notify_scroll_continuous(now, turn(x), turn(y), Clutter.ScrollSource.CONTINUOUS, Clutter.ScrollFinishFlags.NONE);
+      else if (what < 4) this.keys.notify_key(now, detail - 8, down);
+      else if (detail < 4 || detail > 7) this.pointer.notify_button(now, detail, down);
+      else if (down) this.pointer.notify_discrete_scroll(now, detail - 4, Clutter.ScrollSource.WHEEL);
+    }
+    if (refused) throw new Error('A dialog of the desktop has the keyboard.');
+    return true;
+  }
+
+  // The pixels of one window without its shadow, or of a part of the screen. Only the shell's own way here: get_data and read_pixels of the
+  // stage end the whole shell when a script calls them.
+  async shoot(o) {
+    let texture, part, cursor = null, at = [0, 0, 1];
+    if (o.id) {
+      const w = here(o.id);
+      texture = w.get_compositor_private().paint_to_content(null).get_texture();
+      const [f, b] = [w.get_frame_rect(), w.get_buffer_rect()], grain = texture.get_width() / b.width;
+      part = [f.x - b.x, f.y - b.y, f.width, f.height].map(v => Math.round(v * grain));
+    } else {
+      const shooter = new Shell.Screenshot();
+      const [content, grain, sign, spot, size] = await new Promise((yes, no) => shooter.screenshot_stage_to_content((s, r) => { try { yes(s.screenshot_stage_to_content_finish(r)); } catch (e) { no(e); } }));
+      texture = content.get_texture();
+      part = o.place.map(v => Math.round(v * grain));
+      if (o.cursor && sign) { cursor = sign.get_texture(); at = [spot.x * grain - part[0], spot.y * grain - part[1], size]; }
+    }
+    part[2] = Math.min(part[2], texture.get_width() - part[0]);
+    part[3] = Math.min(part[3], texture.get_height() - part[1]);
+    const waste = Gio.MemoryOutputStream.new_resizable();
+    return await new Promise((yes, no) => Shell.Screenshot.composite_to_stream(texture, ...part, 1, cursor, ...at, waste, (_, r) => { try { yes(Shell.Screenshot.composite_to_stream_finish(r)); } catch (e) { no(e); } }));
+  }
+}
+"""

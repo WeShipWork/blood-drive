@@ -1,0 +1,284 @@
+namespace drive
+
+// Virtual displays, and the layout of the person's own displays around them. The private classes with their order of calls, and
+// the rule that the driver writes the layout down first and puts it back, come from Cua Driver 0.85 (MIT, Copyright (c) 2026
+// Cua AI, Inc.; platform-macos/src/virtual_display.rs). The identity of a display, the wait for a calm layout and the repair
+// after a display has gone are new.
+
+shareable extern service Glass {
+    fn online(room: u32, @ptr mut ids: [u32], mut n: u32) -> i32 = "CGGetOnlineDisplayList"
+    fn bounds(id: u32) -> Rect = "CGDisplayBounds"
+    fn mirrors(id: u32) -> u32 = "CGDisplayMirrorsDisplay"
+    fn mode(id: u32) -> u64 = "CGDisplayCopyDisplayMode"
+    fn mode_wide(mode: u64) -> u64 = "CGDisplayModeGetWidth"
+    fn mode_high(mode: u64) -> u64 = "CGDisplayModeGetHeight"
+    fn mode_pixels_wide(mode: u64) -> u64 = "CGDisplayModeGetPixelWidth"
+    fn mode_pixels_high(mode: u64) -> u64 = "CGDisplayModeGetPixelHeight"
+    fn mode_rate(mode: u64) -> f64 = "CGDisplayModeGetRefreshRate"
+    fn mode_flags(mode: u64) -> u32 = "CGDisplayModeGetIOFlags"
+
+    fn begin(mut change: u64) -> i32 = "CGBeginDisplayConfiguration"
+    fn set_mode(change: u64, id: u32, mode: u64, options: u64) -> i32 = "CGConfigureDisplayWithDisplayMode"
+    fn set_origin(change: u64, id: u32, x: i32, y: i32) -> i32 = "CGConfigureDisplayOrigin"
+    fn set_mirror(change: u64, id: u32, master: u32) -> i32 = "CGConfigureDisplayMirrorOfDisplay"
+    fn complete(change: u64, scope: u32) -> i32 = "CGCompleteDisplayConfiguration"
+
+    fn load_appkit() -> u8 = "NSApplicationLoad"
+    fn queue(priority: i64, flags: u64) -> u64 = "dispatch_get_global_queue"
+    fn responds(class: u64, sel: u64) -> u8 = "class_respondsToSelector"
+    fn send_number(to: u64, sel: u64, n: u32) = "objc_msgSend"
+    fn send_pair(to: u64, sel: u64, a: f64, b: f64) = "objc_msgSend"
+    fn init_mode(to: u64, sel: u64, width: u32, height: u32, rate: f64) -> u64 = "objc_msgSend"
+    fn send_yes(to: u64, sel: u64, a: u64) -> u8 = "objc_msgSend"
+}
+
+/// Call this once on the main thread, before its run loop starts. A program without AppKit that changes the layout does not see any
+/// later change: its list of displays stays as it was after its own change.
+pub fn watch_displays() needs { Glass } { let _ = Glass.load_appkit() }
+
+/// What a display shows. Two modes with the same facts look the same to the person.
+@derive(Copy, Eq)
+pub struct Mode { pub wide: u64, pub high: u64, pub pixels_wide: u64, pub pixels_high: u64, pub rate: f64, pub flags: u32 }
+
+/// One display that is on. `mirrors` is the display whose picture it shows, or 0. `mode` is a kept CGDisplayMode, or 0:
+/// a virtual display has none. `loose` means that macOS chooses its place (see `without`).
+pub struct Monitor { pub id: u32, pub frame: Rect, pub mirrors: u32 = 0, pub mode: u64 = 0, pub shows: Option<Mode> = .None, pub loose: bool = false }
+
+/// All displays that are on. Give them to `let_screens_go`.
+pub fn screens() -> Vec<Monitor> needs { Mac, Glass } {
+    let ids: Vec<u32> = std.Vec.filled(32, 0u32)
+    let n: u32 = 0
+    if Glass.online(32, mut ids, mut n) != 0 { return [] }
+    let out: Vec<Monitor> = []
+    for i in 0..n.to_u64() {
+        let mode = Glass.mode(ids[i])
+        let shows: Option<Mode> = if mode == 0 { .None } else { .Some(Mode { wide: Glass.mode_wide(mode), high: Glass.mode_high(mode), pixels_wide: Glass.mode_pixels_wide(mode), pixels_high: Glass.mode_pixels_high(mode), rate: Glass.mode_rate(mode), flags: Glass.mode_flags(mode) }) }
+        out.push(Monitor { id: ids[i], frame: Glass.bounds(ids[i]), mirrors: Glass.mirrors(ids[i]), mode, shows })
+    }
+    out
+}
+
+pub fn let_screens_go(list: Vec<Monitor>) needs { Mac } { for s in list { if s.mode != 0 { Mac.release(s.mode) } } }
+
+priv fn is_online(id: u32) -> bool needs { Mac, Glass } {
+    let now = screens()
+    defer { let_screens_go(now) }
+    now.any({ s => s.id == id && s.frame.width > 0.0 && s.frame.height > 0.0 })
+}
+
+/// One change of the layout. macOS makes all changes of one repair together.
+@derive(Copy, Eq)
+pub enum Fix {
+    /// The display shows its own picture, not that of another one.
+    Own { id: u32 },
+    Shows { id: u32 },
+    Place { id: u32, x: f64, y: f64 },
+    Mirrors { id: u32, master: u32 },
+}
+
+/// What brings the person's displays back to the way they `were`, and puts the display `fresh` at the right of them. `fresh` is 0
+/// when no new display came. A display that the person has unplugged since then stays out.
+pub fn fixes(were: Vec<Monitor>, now: Vec<Monitor>, fresh: u32) -> Vec<Fix> {
+    let out: Vec<Fix> = []
+    let old = were.filter({ s => now.any({ n => n.id == s.id }) })
+    let own = old.filter({ s => s.mirrors == 0 })
+    let new = now.filter({ n => n.id == fresh && fresh != 0 })
+    for n in new { if n.mirrors != 0 { out.push(.Own { id: n.id }) } }
+    for s in own { if screen_in(now, s.id).mirrors != 0 { out.push(.Own { id: s.id }) } }
+    for s in own { if s.mode != 0 && screen_in(now, s.id).shows != s.shows { out.push(.Shows { id: s.id }) } }
+    // The main display is the one at 0,0. When another one takes that place, macOS moves all of them, so all go back, the main one first.
+    let fixed = own.filter({ s => !s.loose })
+    if fixed.any({ s => let n = screen_in(now, s.id); n.frame.x != s.frame.x || n.frame.y != s.frame.y }) {
+        for main in [true, false] { for s in fixed { if (s.frame.x == 0.0 && s.frame.y == 0.0) == main { out.push(.Place { id: s.id, x: s.frame.x, y: s.frame.y }) } } }
+    }
+    for s in old { if s.mirrors != 0 && old.any({ o => o.id == s.mirrors }) && screen_in(now, s.id).mirrors != s.mirrors { out.push(.Mirrors { id: s.id, master: s.mirrors }) } }
+    for n in new {
+        let at = place_beside(old)
+        if n.mirrors != 0 || n.frame.x != at.x || n.frame.y != at.y { out.push(.Place { id: n.id, x: at.x, y: at.y }) }
+    }
+    out
+}
+
+/// The displays that stay when the display `gone` ends. macOS keeps all displays in one piece. So it closes the gap and moves each
+/// display that hung together with the main one only through `gone`, and it takes no other place for it. Such a display is loose, and so is one that showed the picture of `gone`.
+pub fn without(all: Vec<Monitor>, gone: u32) -> Vec<Monitor> {
+    let left = all.filter({ s => s.id != gone })
+    for s in mut left { s.loose = s.mirrors == gone || s.frame.x != 0.0 || s.frame.y != 0.0 }
+    let grows = true
+    while grows {
+        grows = false
+        for i in 0..left.len() {
+            if left[i].loose && left[i].mirrors != gone && left.any({ s => !s.loose && s.frame.touches(left[i].frame) }) {
+                left[i].loose = false
+                grows = true
+            }
+        }
+    }
+    left
+}
+
+/// Whether two displays have an edge or a corner in common, or cover each other.
+priv fn Rect.touches(r: Rect, other: Rect) -> bool { r.x <= other.x + other.width && other.x <= r.x + r.width && r.y <= other.y + other.height && other.y <= r.y + r.height }
+
+priv fn screen_in(list: Vec<Monitor>, id: u32) -> Monitor {
+    for s in list { if s.id == id { return s.clone() } }
+    Monitor { id, frame: Rect.zero() }
+}
+
+/// The top right corner of the display that reaches farthest to the right. A new display there covers none and leaves no gap.
+pub fn place_beside(list: Vec<Monitor>) -> Point {
+    let at = Point { x: 0.0, y: 0.0 }
+    let first = true
+    for s in list {
+        if first || s.frame.x + s.frame.width > at.x { at = Point { x: s.frame.x + s.frame.width, y: s.frame.y } }
+        first = false
+    }
+    at
+}
+
+/// Repairs the layout until macOS leaves it alone for a tenth of a second. macOS can change it more than once while a display
+/// comes or goes. False means that it did not stay.
+priv fn arrange(were: Vec<Monitor>, fresh: u32) -> bool needs { Mac, Glass, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 4_000_000_000
+    let calm: u64 = 0
+    while std.sys.Clock.now() < until {
+        let now = screens()
+        let todo = fixes(were, now, fresh)
+        let_screens_go(now)
+        calm = if todo.is_empty() { calm + 1 } else { 0 }
+        if calm == 6 { return true }
+        if !todo.is_empty() { apply(todo, were) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+/// The change holds until the person logs out and never enters the settings of their displays.
+priv fn apply(todo: Vec<Fix>, were: Vec<Monitor>) needs { Glass } {
+    let change: u64 = 0
+    if Glass.begin(mut change) != 0 { return }
+    for f in todo {
+        // A display can go while this runs. The next look at the layout then has another list, so an error needs no answer here.
+        let _ = match f {
+            .Own { id } => Glass.set_mirror(change, id, 0)
+            .Shows { id } => Glass.set_mode(change, id, screen_in(were, id).mode, 0)
+            .Place { id, x, y } => Glass.set_origin(change, id, x.to_i32(), y.to_i32())
+            .Mirrors { id, master } => Glass.set_mirror(change, id, master)
+        }
+    }
+    let _ = Glass.complete(change, 1)
+}
+
+/// The name in the form that macOS keeps. A display whose name has only letters of some scripts, such as Chinese, Japanese or Thai,
+/// gets no name at all. One space at the end is enough to keep it.
+pub fn title_of(name: str) -> str { if std.bytes.of_str(name).any({ b => b < 128 }) { name.clone() } else { "$name " } }
+
+/// Makes a display with one pixel for each point, at the right of all others. The other displays keep their place, their mode and
+/// their mirrors. `twin` tells displays of the same size apart.
+///
+/// macOS knows a display by its maker, its kind and its number, and remembers the layout and the size for them. A new one makes it
+/// choose a layout, and then the person's display can show another mode for some tenths of a second. So a display of the same size
+/// gets the same number again, and one of another size never does.
+pub fn make_display(width: u32, height: u32, twin: u32, name: str) -> Virtual needs { Mac, Glass, std.sys.Clock } fails { NoDisplay } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let (sketch, setup, one, display) = display_classes()?
+    let were = screens()
+    defer { let_screens_go(were) }
+    if were.is_empty() { fail NoDisplay { why: "macOS did not tell which displays are on" } }
+
+    let plan = Mac.send(sketch, Mac.sel(c"new"))
+    defer { Mac.release(plan) }
+    let title = cf(title_of(name))
+    defer { Mac.release(title) }
+    let _ = Mac.send1(plan, Mac.sel(c"setName:"), title)
+    Glass.send_number(plan, Mac.sel(c"setMaxPixelsWide:"), width)
+    Glass.send_number(plan, Mac.sel(c"setMaxPixelsHigh:"), height)
+    // 110 pixels for each inch, and the colors of sRGB.
+    Glass.send_pair(plan, Mac.sel(c"setSizeInMillimeters:"), width.to_f64() * 25.4 / 110.0, height.to_f64() * 25.4 / 110.0)
+    Glass.send_pair(plan, Mac.sel(c"setWhitePoint:"), 0.3127, 0.3290)
+    Glass.send_pair(plan, Mac.sel(c"setRedPrimary:"), 0.64, 0.33)
+    Glass.send_pair(plan, Mac.sel(c"setGreenPrimary:"), 0.30, 0.60)
+    Glass.send_pair(plan, Mac.sel(c"setBluePrimary:"), 0.15, 0.06)
+    Glass.send_number(plan, Mac.sel(c"setVendorID:"), 0x0984)
+    Glass.send_number(plan, Mac.sel(c"setProductID:"), 0xB100 + twin)
+    Glass.send_number(plan, Mac.sel(c"setSerialNum:"), (width << 16) | height)
+    let _ = Mac.send1(plan, Mac.sel(c"setQueue:"), Glass.queue(2, 0))
+
+    let mode = Glass.init_mode(Mac.send(one, Mac.sel(c"alloc")), Mac.sel(c"initWithWidth:height:refreshRate:"), width, height, 60.0)
+    defer { if mode != 0 { Mac.release(mode) } }
+    let settings = Mac.send(setup, Mac.sel(c"new"))
+    defer { Mac.release(settings) }
+    Glass.send_number(settings, Mac.sel(c"setHiDPI:"), 0)
+    let _ = Mac.send1(settings, Mac.sel(c"setModes:"), Mac.send1(Mac.class(c"NSArray"), Mac.sel(c"arrayWithObject:"), mode))
+
+    let handle = Mac.send1(Mac.send(display, Mac.sel(c"alloc")), Mac.sel(c"initWithDescriptor:"), plan)
+    if handle == 0 { fail NoDisplay { why: "macOS made no display from this size and name" } }
+    let id = Mac.send_i32(handle, Mac.sel(c"displayID")).to_u32()
+    let taken = id != 0 && Glass.send_yes(handle, Mac.sel(c"applySettings:"), settings) != 0
+    let on = taken && wait_for(id, true)
+    if !on || !arrange(were, id) {
+        Mac.release(handle)
+        let _ = wait_for(id, false)
+        let _ = arrange(were, 0)
+        fail NoDisplay { why: if !taken { "macOS did not accept the settings of the display" } else if !on { "the display did not turn on" } else { "macOS did not keep the person's displays as they were, so the display is gone again" } }
+    }
+    Virtual { handle, id, frame: Glass.bounds(id) }
+}
+
+/// The virtual displays that are on, of any program, and those of the person.
+pub fn display_places() -> Vec<(u32, Rect)> needs { Mac, Glass } {
+    let on = screens()
+    defer { let_screens_go(on) }
+    [(s.id, s.frame) for s in on]
+}
+
+/// Ends a display. macOS puts the windows that are still on it back where they were before, and the person's displays stay as
+/// they are. macOS sometimes lays such a window over the one that the person works in, so that one comes to the front again.
+pub fn drop_display(handle: u64, id: u32) -> Parting needs { Mac, Glass, std.sys.Clock } {
+    let all = screens()
+    defer { let_screens_go(all) }
+    let (were, ended) = (windows(), Glass.bounds(id))
+    let pool = Mac.pool()
+    Mac.release(handle)
+    Mac.drain(pool)
+    let gone = wait_for(id, false)
+    // At once, and again when the layout is calm, because the windows do not all come back in the same moment.
+    if covered(were, windows(), ended) is .Some(w) { raise(w.pid, w.id) }
+    let same = arrange(without(all, id), 0)
+    if covered(were, windows(), ended) is .Some(w) { raise(w.pid, w.id) }
+    if !gone { .StillOn } else if same { .Gone } else { .Moved }
+}
+
+/// The window that was in front on the person's displays, when one from the ended display lies over all windows now. When the
+/// person brought another window to the front meanwhile, that one stays there. Both lists go from front to back.
+pub fn covered(were: Vec<Window>, now: Vec<Window>, ended: Rect) -> Option<Window> {
+    let was = were.find_index({ w => w.is_in_layout() && !ended.holds_middle_of(w.frame) }) ?? return .None
+    let top = now.find_index({ w => w.is_in_layout() }) ?? return .None
+    let came = were.any({ w => w.id == now[top].id && ended.holds_middle_of(w.frame) })
+    let still = now.any({ w => w.id == were[was].id && w.order >= 0 })
+    if came && still { .Some(were[was].clone()) } else { .None }
+}
+
+/// A window that a person sees as one. Each app also has a strip of the menu bar on each display, and it can lie over all others.
+priv fn Window.is_in_layout(w: Window) -> bool { w.order >= 0 && w.layer == 0 && w.frame.height > 40.0 }
+
+/// Waits up to two seconds until a display is on, or until it is off.
+priv fn wait_for(id: u32, on: bool) -> bool needs { Mac, Glass, std.sys.Clock } { comes_true(2_000_000_000, 10) { is_online(id) == on } }
+
+/// The private classes of CoreGraphics. macOS can drop one of them or one of their methods, and a message to a method that is not
+/// there would end the app, so each one is checked first.
+pub fn display_classes() -> (u64, u64, u64, u64) needs { Mac, Glass } fails { NoDisplay } {
+    let sketch = Mac.class(c"CGVirtualDisplayDescriptor")
+    let setup = Mac.class(c"CGVirtualDisplaySettings")
+    let one = Mac.class(c"CGVirtualDisplayMode")
+    let display = Mac.class(c"CGVirtualDisplay")
+    if sketch == 0 || setup == 0 || one == 0 || display == 0 { fail NoDisplay { why: "this macOS has no virtual displays" } }
+    let known = true
+    for sel in [c"setName:", c"setMaxPixelsWide:", c"setMaxPixelsHigh:", c"setSizeInMillimeters:", c"setWhitePoint:", c"setRedPrimary:", c"setGreenPrimary:", c"setBluePrimary:", c"setVendorID:", c"setProductID:", c"setSerialNum:", c"setQueue:"] { known = known && Glass.responds(sketch, Mac.sel(sel)) != 0 }
+    for sel in [c"setHiDPI:", c"setModes:"] { known = known && Glass.responds(setup, Mac.sel(sel)) != 0 }
+    known = known && Glass.responds(one, Mac.sel(c"initWithWidth:height:refreshRate:")) != 0
+    for sel in [c"initWithDescriptor:", c"applySettings:", c"displayID"] { known = known && Glass.responds(display, Mac.sel(sel)) != 0 }
+    if !known { fail NoDisplay { why: "this macOS makes virtual displays in another way" } }
+    (sketch, setup, one, display)
+}

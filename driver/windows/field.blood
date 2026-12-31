@@ -1,0 +1,297 @@
+namespace drive
+
+// The control with the keyboard of a window on Windows: who it is, what it holds, and how it gets the keyboard while its window stays behind
+// others. Each window remembers its own control, so the person's window keeps the keyboard of the person.
+
+/// What is known about the control with the keyboard.
+pub struct WinField {
+    /// The object of the control, or 0 when the app names none. `WinWriter` lets it go.
+    pub el: u64 = 0
+    pub node: WinNode = WinNode {}
+    /// The window that hears the keys, and its class.
+    pub pane: u64 = 0
+    pub class: str = ""
+    pub value: Option<str> = .None
+    /// The selected part, or the text cursor when it is empty. Nothing when the app does not tell.
+    pub range: Option<TextRange> = .None
+    /// Whether it takes a text, and whether that text can have more than one line.
+    pub writes: bool = false
+    pub lines: bool = false
+    /// The toolkit of a window that hears no posted keys, or nothing.
+    pub kit: str = ""
+}
+
+pub fn WinField.is_web(f: WinField) -> bool { f.class.starts_with("Chrome_") }
+pub fn WinField.is_terminal(f: WinField) -> bool { f.class == "ConsoleWindowClass" || f.class.starts_with("CASCADIA_") }
+pub fn WinField.is_multi(f: WinField) -> bool { f.lines }
+pub fn WinField.is_secret(f: WinField) -> bool { f.node.password }
+
+/// Whether typed letters become text there. Elsewhere they select items or run commands.
+pub fn WinField.takes_text(f: WinField) -> bool {
+    if f.is_terminal() { return true }
+    if f.el == 0 || !f.node.enabled { return false }
+    match f.node.kind { "Edit" | "Document" | "Spinner" | "ComboBox" => f.writes, _ => f.writes && f.is_web() }
+}
+
+/// The words for the control in a reply.
+pub fn WinField.who(f: WinField) -> str {
+    if f.el == 0 { return "the window" }
+    let name = f.node.name.trim()
+    "${if f.is_secret() { "the password field" } else { f.node.kind }}${if name.is_empty() { "" } else { " \"${short_text(name)}\"" }}"
+}
+
+/// The next step for a field that shows a new text, or nothing. A page decides for itself.
+pub fn WinField.draft_hint(f: WinField) -> str {
+    if f.is_web() || f.is_secret() || f.is_terminal() || !f.takes_text() { return "" }
+    if f.is_multi() { return "An area for long text keeps the text as you left it. Save it in the app when the app does not do that by itself." }
+    if !f.kit.is_empty() { return "Some apps take a text over only when the work in the field ends, and here only the person's keyboard can do that. When the person agrees, send tab with press_key and delivery_mode \"foreground\"." }
+    "Some apps take a text over only when the work in the field ends. Press tab or return with press_key when you are done, or use set_value."
+}
+
+/// What a control holds now. A field that hides its text gives one dot for each character.
+pub fn WinField.held(f: WinField) -> Option<str> needs { Panes } {
+    let (el, pane, n) = (f.el, f.pane, f.node.clone())
+    if el == 0 { return .None }
+    if n.password && is_old_field(f.class) {
+        let count: u64 = 0
+        // WM_GETTEXTLENGTH
+        if Win.ask(pane, 0xE, 0, 0, 2, 1000, mut count) == 0 { return .None }
+        let dots = ""
+        for _ in 0..std.num.min(count, 10_000) { dots.push("•") }
+        return .Some(dots)
+    }
+    if is_old_field(f.class) { if old_text(pane, 0xE, 0xD, 0) is .Some(text) { return .Some(text) } }
+    // A hidden text of WPF is always empty here, so it says nothing about what came.
+    if n.password && !f.kit.is_empty() { return .None }
+    if element_flag(el, 30043, true) { return match element_fact(el, 30045, true) { .Text { value } => .Some(value.clone()), _ => .None } }
+    if n.kind != "Edit" && n.kind != "Document" && !f.writes { return .None }
+    written_text(el)
+}
+
+/// The whole text of a control that gives it only as a document, as a field with styles does.
+pub fn written_text(el: u64) -> Option<str> needs { Panes } {
+    let way = element_way(el, .Text)
+    if way == 0 { return .None }
+    defer { com_drop(way) }
+    let all: u64 = 0
+    if WinCall.get(slot(way, 7), way, mut all) < 0 || all == 0 { return .None }
+    defer { com_drop(all) }
+    .Some(part_text(all))
+}
+
+/// Whether a person can write into a text that has no value, as in a field with styles of WPF. A document that is only for reading says so.
+priv fn is_open_text(el: u64) -> bool needs { Panes } {
+    let way = element_way(el, .Text)
+    if way == 0 { return false }
+    defer { com_drop(way) }
+    let all: u64 = 0
+    if WinCall.get(slot(way, 7), way, mut all) < 0 || all == 0 { return false }
+    defer { com_drop(all) }
+    // IsReadOnly in a struct VARIANT. A text of both kinds gives an object, and "no" is 0.
+    let v: Vec<u64> = [0, 0, 0]
+    if WinCall.mark(slot(all, 9), all, 40015, mut v) < 0 { return false }
+    if v[0] & 0xFFFF == 13 { com_drop(v[1]) }
+    v[0] & 0xFFFF == 11 && v[1] & 0xFFFF == 0
+}
+
+/// The signs of a part of a text.
+priv fn part_text(part: u64) -> str needs { WinCore, WinCom, WinCall } {
+    let out: u64 = 0
+    if WinCall.ask_small(slot(part, 12), part, -1, mut out) < 0 { "" } else { com_text(out) }
+}
+
+priv fn units_in(s: str) -> i64 {
+    let n: i64 = 0
+    for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// The selected part of a text, when the app counts the same signs as `value`.
+pub fn picked_range(el: u64, value: Option<str>) -> Option<TextRange> needs { Panes } {
+    let whole = value ?? return .None
+    let way = element_way(el, .Text)
+    if way == 0 { return old_range(element_fact(el, 30020, true).whole(0).to_u64(), whole) }
+    defer { com_drop(way) }
+    let (all, some, one, before): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    defer { for x in [before, one, some, all] { com_drop(x) } }
+    if WinCall.get(slot(way, 7), way, mut all) < 0 || all == 0 || WinCall.get(slot(way, 5), way, mut some) < 0 || some == 0 { return .None }
+    if WinCall.ask_small(slot(some, 4), some, 0, mut one) < 0 || one == 0 || WinCall.get(slot(all, 3), all, mut before) < 0 || before == 0 { return .None }
+    if part_text(all) != whole { return .None }
+    // The part before the selection ends where the selection starts.
+    if WinCall.put_end(slot(before, 15), before, 1, one, 0) < 0 { return .None }
+    .Some(TextRange { at: units_in(part_text(before)), len: units_in(part_text(one)) })
+}
+
+/// The selected part of a text field of Windows itself, which tells it only by a message.
+priv fn old_range(w: u64, whole: str) -> Option<TextRange> needs { Win } {
+    let class = if w == 0 { "" } else { pane_class(w) }
+    if !is_old_field(class) { return .None }
+    // EM_GETSEL: the start and the end, with two bytes for each. A longer text has no room there.
+    let both = (ask_old(w, 0xB0, 0, 0) ?? return .None).to_u64() & 0xFFFF_FFFF
+    if units_in(whole) > 0xFFFF { return .None }
+    // A rich text field counts the end of a line as one sign, and its text has two there.
+    if std.text.lower(class).contains("richedit") && whole.contains("\r\n") { return .None }
+    let (at, end) = ((both & 0xFFFF).to_i64(), (both >> 16).to_i64())
+    if end < at { .None } else { .Some(TextRange { at, len: end - at }) }
+}
+
+/// The text that is selected in a control, or nothing when it does not tell.
+pub fn picked_text(el: u64) -> Option<str> needs { Panes } {
+    let way = element_way(el, .Text)
+    if way == 0 {
+        let whole = element_text(el, 30045, true)
+        let r = picked_range(el, .Some(whole.clone())) ?? return .None
+        let units = wide(whole)
+        let (from, to) = (r.at.to_u64(), (r.at + r.len).to_u64())
+        return if to > units.len() { .None } else { .Some(std.utf16.utf16_to_utf8_lossy(units[from..to])) }
+    }
+    defer { com_drop(way) }
+    let (some, one): (u64, u64) = (0, 0)
+    defer { for x in [one, some] { com_drop(x) } }
+    if WinCall.get(slot(way, 5), way, mut some) < 0 || some == 0 || WinCall.ask_small(slot(some, 4), some, 0, mut one) < 0 || one == 0 { return .None }
+    .Some(part_text(one))
+}
+
+/// Selects a part of a text in its field, or puts the text cursor there. `r` counts the UTF-16 units of `whole`.
+priv fn pick_range(f: WinField, whole: str, r: TextRange) needs { Panes } {
+    if is_old_field(f.class) {
+        // EM_SETSEL. It takes the numbers as they are.
+        let no: u64 = 0
+        let _ = Win.ask(f.pane, 0xB1, r.at.to_u64(), (r.at + r.len).to_u64(), 2, 1000, mut no)
+        return
+    }
+    let way = element_way(f.el, .Text)
+    if way == 0 { return }
+    defer { com_drop(way) }
+    let (all, end): (u64, u64) = (0, 0)
+    defer { for x in [end, all] { com_drop(x) } }
+    if WinCall.get(slot(way, 7), way, mut all) < 0 || all == 0 { return }
+    // Of the other places, only the end can be named without counting in the units of the app.
+    if r.len != 0 || r.at != units_in(whole) { return }
+    if WinCall.get(slot(all, 3), all, mut end) < 0 || end == 0 || WinCall.put_end(slot(end, 15), end, 0, all, 1) < 0 { return }
+    let _ = WinCall.plain(slot(end, 16), end)
+}
+
+/// Puts the text cursor behind `at` UTF-16 units of `whole`, without the keyboard. Each app counts its text in units of its own, so the part
+/// before the cursor is read back.
+pub fn put_cursor(el: u64, whole: str, at: i64) needs { Panes } {
+    let way = element_way(el, .Text)
+    if way == 0 { return }
+    defer { com_drop(way) }
+    let (all, part): (u64, u64) = (0, 0)
+    defer { for x in [part, all] { com_drop(x) } }
+    if WinCall.get(slot(way, 7), way, mut all) < 0 || all == 0 || part_text(all) != whole { return }
+    if WinCall.get(slot(all, 3), all, mut part) < 0 || part == 0 || WinCall.put_end(slot(part, 15), part, 1, all, 0) < 0 { return }
+    let off = at - units_in(part_text(part))
+    for _ in 0..4 {
+        if off == 0 { break }
+        let went: i32 = 0
+        if WinCall.move_end(slot(part, 14), part, 1, 0, off.to_i32(), mut went) < 0 { return }
+        off = at - units_in(part_text(part))
+    }
+    if off != 0 || WinCall.put_end(slot(part, 15), part, 0, part, 1) < 0 { return }
+    let _ = WinCall.plain(slot(part, 16), part)
+}
+
+/// A control as the field that a text goes to.
+pub fn WinKit.field_at(k: WinKit, el: u64, top: u64) -> WinField needs { Panes } {
+    let own = element_fact(el, 30020, true).whole(0)
+    let class = pane_class(top)
+    let web = class.starts_with("Chrome_")
+    let pane = if own > 0 && !web { own.to_u64() } else { top }
+    let n = k.node_now(el) ?? return WinField { pane, class: pane_class(pane), kit: deaf_kit(class) }
+    let f = WinField { el, node: n.clone(), pane, class: pane_class(pane), kit: deaf_kit(class) }
+    if is_old_field(f.class) {
+        // ES_MULTILINE and ES_READONLY
+        f.lines = Win.long(pane, -16) & 4 != 0
+        f.writes = Win.long(pane, -16) & 0x800 == 0
+    } else {
+        f.lines = n.kind == "Document" || element_text(el, 30102, true).contains("multiline=true")
+        f.writes = n.able.contains("set_value") || (n.kind == "Document" && !web && is_open_text(el))
+    }
+    f.value = f.held()
+    if !f.is_secret() { f.range = picked_range(el, f.value) }
+    f
+}
+
+/// The control with the keyboard of a window, for the caller to let go.
+pub fn WinKit.keyed_in(k: WinKit, top: u64) -> WinField needs { Panes } {
+    let class = pane_class(top)
+    if keyed_pane(top) == 0 { wake_keys(top) }
+    let pane = keyed_pane(top)
+    let own = if pane != 0 && pane != top && !class.starts_with("Chrome_") && deaf_kit(class).is_empty() { k.of_window(pane) } else { 0u64 }
+    let el = if own != 0 { own } else { k.keyed_below(top) }
+    if el == 0 { return WinField { pane: if pane != 0 { pane } else { top }, class: pane_class(if pane != 0 { pane } else { top }), kit: deaf_kit(class) } }
+    let f = k.field_at(el, top)
+    // The window itself or its page as the place of the keyboard says nothing about a control.
+    if (f.node.kind == "Window" || f.node.kind == "Pane" || (f.node.kind == "Document" && !f.writes)) && !f.is_terminal() { com_drop(el); f.el = 0; f.node = WinNode {}; f.value = .None; f.range = .None }
+    f
+}
+
+/// Asks the app below `top` which control has the keyboard.
+pub fn WinKit.keyed_below(k: WinKit, top: u64) -> u64 needs { Panes } {
+    let start = k.of_window(top)
+    if start == 0 { return 0 }
+    defer { com_drop(start) }
+    let (only, out): (u64, u64) = (0, 0)
+    // The struct VARIANT with the kind for yes and no, and yes.
+    let yes: Vec<u8> = [11, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    if WinCall.way(slot(k.automation, 23), k.automation, 30008, yes, mut only) < 0 || only == 0 { return 0 }
+    defer { com_drop(only) }
+    if WinCall.find(slot(start, 7), start, 4, only, k.request, mut out) < 0 { 0 } else { out }
+}
+
+/// Lets a window that is behind choose again the control that had its keyboard. A program forgets it when another window comes forward, and
+/// the window itself still knows it.
+pub fn wake_keys(top: u64) needs { Win, WinCore } {
+    let _ = focus_pane(top)
+}
+
+/// How long an app may take to give one of its windows the keyboard, in milliseconds.
+const WIN_FOCUS_MS: u32 = 1500
+
+/// Gives a window the keyboard of its own thread. `SetFocus` comes back only when the app has worked off the change, and a field that checks
+/// its text then can show a dialog first. So a thread of its own does it, and one that takes too long stays behind until the app goes on.
+pub fn focus_pane(w: u64) -> bool needs { WinCore } {
+    let id: u32 = 0
+    let h = WinCore.new_thread(0, 0, WinCore.focus_fn().raw(), w, 0, mut id)
+    if h == 0 { return false }
+    defer { let _ = WinCore.close(h) }
+    WinCore.wait(h, WIN_FOCUS_MS) == 0
+}
+
+@c_fn("drive_focus")
+fn windows_focus(w: u64) -> u32 needs { Win, WinCore } {
+    if std.os.target() is .Windows {
+        let pid: u32 = 0
+        let (me, it) = (WinCore.thread(), Win.owner(w, mut pid))
+        if it == 0 || Win.join(me, it, 1) == 0 { return 1 }
+        let _ = Win.focus(w)
+        let _ = Win.join(me, it, 0)
+    }
+    0
+}
+
+/// Gives a control the keyboard of its window. A new text follows the old one there, as for a person who clicks behind it. False when the
+/// control does not take the keyboard.
+pub fn WinField.take_keys(mut f: WinField, t: Aim) -> bool needs { Panes, System, std.sys.Clock } {
+    let top = t.id.to_u64()
+    let own = if f.pane == top { 0u64 } else { f.pane }
+    if has_keys(top, f.el, own, 0) { return true }
+    // An app behind gets its text without the keyboard.
+    if keys_to_control(t, f.el, own) != .Took || !has_keys(top, f.el, own, 500) { return false }
+    if !f.takes_text() { return true }
+    let whole = f.value ?? return true
+    // Some apps select all of the text now, and a new text would replace it.
+    let r = match f.range { .Some(old) => if old.at == 0 { TextRange { at: units_in(whole), len: 0 } } else { old }, .None => TextRange { at: units_in(whole), len: 0 } }
+    pick_range(f, whole, r)
+    f.range = if f.is_secret() { .None } else { match picked_range(f.el, f.value) { .Some(now) => .Some(now), .None => .Some(r) } }
+    true
+}
+
+/// Whether two objects stand for the same control.
+pub fn WinKit.is_same(k: WinKit, a: u64, b: u64) -> bool needs { WinCore, WinCall } {
+    if a == b { return true }
+    let same: i32 = 0
+    a != 0 && b != 0 && WinCall.same(slot(k.automation, 3), k.automation, a, b, mut same) >= 0 && same != 0
+}

@@ -1,0 +1,253 @@
+namespace drive
+
+// KDE. KWin runs a script that any program of the person hands it, and the script can call back over the bus. So each question is one small
+// script, which is gone after its answer: nothing stays installed, and a question takes about 2 ms. The names in the scripts come from the
+// API for scripts of KWin 6. Pictures come from its service ScreenShot2, and the input of the person from its protocol "fake input". KWin
+// gives both only to a program whose desktop file asks for them.
+
+const KWIN: str = "org.kde.KWin"
+
+/// How long KWin gets for one answer, in milliseconds.
+const KWIN_WAIT: u64 = 3000
+
+/// What each script begins with. `here` gives a window by its name, and `told` says what there is to know about it.
+const KWIN_WORDS: str = """
+const list = r => [r.x, r.y, r.width, r.height];
+const here = id => workspace.stackingOrder.find(w => String(w.internalId) == id);
+const kind = w => w.desktopWindow ? 'desktop' : w.dock ? 'dock' : w.tooltip ? 'tooltip' : w.notification || w.criticalNotification || w.onScreenDisplay ? 'notification'
+  : w.popupWindow || w.popupMenu || w.dropdownMenu || w.comboBox || w.menu || w.appletPopup ? 'popup_menu' : w.dialog || w.transient ? 'dialog' : 'normal';
+const at = w => w.onAllDesktops || !w.desktops.length ? -1 : w.desktops[0].x11DesktopNumber - 1;
+const now = workspace.currentDesktop.x11DesktopNumber - 1;
+const does = {
+  scene: ids => {
+    const known = ids.map(id => [id, workspace.getClient(id)]).filter(p => p[1]);
+    const windows = workspace.stackingOrder.filter(w => !w.deleted).map(w => {
+      const x = known.find(p => p[1] === w), old = String(w).startsWith('KWin::X11Window');
+      return { id: String(w.internalId), title: w.caption, app: w.resourceClass || w.desktopFileName, name: w.resourceName, pid: w.pid, x11: x ? x[0] : old ? 1 : 0,
+        place: list(w.clientGeometry), frame: list(w.frameGeometry), picture: list(w.bufferGeometry), shown: !w.minimized && !w.hidden && (at(w) < 0 || at(w) == now),
+        active: w.active, full: w.fullScreen, wide: w.maximizeMode == 3, desktop: at(w), kind: kind(w), over: w.transientFor ? String(w.transientFor.internalId) : '', moves: w.moveable, sizes: w.resizeable };
+    });
+    const front = workspace.activeWindow;
+    return { windows, screens: workspace.screens.map(s => ({ name: s.name, place: list(s.geometry), scale: s.devicePixelRatio })), pointer: [workspace.cursorPos.x, workspace.cursorPos.y],
+      desktop: now, desktops: workspace.desktops.length, held: !!front && ['dock', 'popup_menu', 'notification'].includes(kind(front)) };
+  },
+  front: o => { const w = here(o.id); if (!w) return false; if (w.minimized) w.minimized = false; workspace.activeWindow = w; return true; },
+  push: o => { const w = here(o.id); if (!w) return false; if (w.maximizeMode) w.setMaximize(false, false); const [x, y, width, height] = o.place; w.frameGeometry = { x, y, width, height }; return true; },
+  // Stays until the next one. A window that an agent's app brings to the front loses it again before the person's window hears of that.
+  guard: list => {
+    const low = s => String(s || '').toLowerCase(), from = Date.now(), seen = {};
+    const mine = (o, n) => o.pids.includes(n.pid) || !o.known.includes(String(n.internalId)) && (o.names.includes(low(n.resourceClass)) || o.names.includes(low(n.resourceName)));
+    workspace.windowActivated.connect(n => {
+      if (!n) return;
+      for (const o of list) {
+        const w = here(o.front), id = String(n.internalId);
+        if (Date.now() - from > o.ms) continue;
+        // The person went to another window, so that one is theirs now.
+        if (!mine(o, n)) { o.front = id; continue; }
+        if (!w || w === n || w.minimized) continue;
+        if (!seen[id]) seen[id] = Date.now();
+        // A new app that comes forward again later was probably clicked by the person.
+        if (o.start && Date.now() - seen[id] > 400) continue;
+        workspace.activeWindow = w;
+        return;
+      }
+    });
+    return true;
+  },
+};
+"""
+
+/// Runs one script inside KWin and gives what it says.
+///
+/// KWin counts the scripts that it holds and calls a new one by that number. When one of them left, the number belongs to another script
+/// already, and `run` with it does nothing. `start` needs no number: it begins with each script that did not run yet.
+///
+/// With a name in `stays`, the script stays in KWin under it, and `goes` names one that ends now. A name serves only once: KWin refuses a
+/// script while an ended one with the same name is not quite gone.
+pub fn BusWire.ask_kwin(mut b: BusWire, folder: str, what: str, about: str, stays: str, goes: str) -> str needs { Wires } fails { WireFault } {
+    if b.friend.is_empty() {
+        let said = b.ask(BUS_DAEMON, "org.freedesktop.DBus", "GetNameOwner", [.Text { s: KWIN }]) catch { WireFault { .. } => fail WireFault { code: "not_there", message: "KWin does not answer on the bus of this session." } }
+        b.friend = if said.is_empty() { "" } else { said[0].text() }
+    }
+    let name = if !stays.is_empty() { stays.clone() } else { "blood-drive${b.me.replace(":", "-").replace(".", "-")}-${b.sent}" }
+    let file = "$folder/$name.js"
+    let answer = "callDBus('${b.me}', '/', 'work.weship.BloodDrive', "
+    let words = "$KWIN_WORDS\ntry { $answer'answer', JSON.stringify(does.$what($about))); } catch (e) { $answer'fault', String(e)); }\n"
+    std.sys.Fs.write(file, std.bytes.of_str(words)) catch { std.sys.IoError { .. } => fail WireFault { code: "no_memory", message: "Blood Drive cannot write its question for KWin to $folder." } }
+    b.calls.clear()
+    let place = BusSpot { name: KWIN, path: "/Scripting" }
+    if !goes.is_empty() { let _ = b.put(place, "org.kde.kwin.Scripting", "unloadScript", [.Text { s: goes.clone() }]) }
+    let ran = try {
+        let n = b.put(place, "org.kde.kwin.Scripting", "loadScript", [.Text { s: file.clone() }, .Text { s: name.clone() }])
+        let _ = b.put(place, "org.kde.kwin.Scripting", "start", [])
+        let said = b.reply(n)?
+        if said.is_empty() || said[0].num() < 0 { fail WireFault { code: "compositor_refused", message: "KWin took no script." } }
+        b.next_call(KWIN_WAIT)?
+    }
+    if stays.is_empty() { let _ = b.put(place, "org.kde.kwin.Scripting", "unloadScript", [.Text { s: name }]) }
+    b.flush() ?? ()
+    std.sys.Fs.remove(file) ?? ()
+    let call = ran?
+    let text = if call.values.is_empty() { "" } else { call.values[0].text() }
+    if call.member != "answer" { fail WireFault { code: "compositor_refused", message: "KWin could not run a script of Blood Drive: $text" } }
+    text
+}
+
+/// Ends a script that stayed in KWin.
+pub fn BusWire.end_kwin_script(mut b: BusWire, name: str) needs { Wires } fails { WireFault } { let _ = b.ask(BusSpot { name: KWIN, path: "/Scripting" }, "org.kde.kwin.Scripting", "unloadScript", [.Text { s: name.clone() }])? }
+
+const KWIN_SHOOTER: str = "org.kde.KWin.ScreenShot2"
+
+/// What the agent and the person read when KWin does not know this program.
+pub const KWIN_CLOSED: str = "KDE gives pictures and the pointer only to programs that the person let in, and Blood Drive is not one of them yet."
+
+/// The pixels of one window without its frame, its shadow and the pointer, also when others cover it.
+pub fn XWire.kwin_window(mut x: XWire, id: str) -> Pixels needs { Wires } fails { WireFault } {
+    x.helper.shoot_kwin("CaptureWindow", [.Text { s: id.clone() }], [("include-decoration", false), ("include-shadow", false), ("include-cursor", false), ("native-resolution", true)])?.plain()
+}
+
+/// The pixels of a part of the desktop, as the person sees it, without the pointer.
+pub fn XWire.kwin_area(mut x: XWire, r: Rect) -> Pixels needs { Wires } fails { WireFault } {
+    let of = a11y_pixels([r.x.to_i64(), r.y.to_i64(), r.width.to_i64(), r.height.to_i64()], 1.0 / x.told_points()?)
+    x.helper.shoot_kwin("CaptureArea", [.Whole { n: of[0].to_i32() }, .Whole { n: of[1].to_i32() }, .Count { n: of[2].to_u32() }, .Count { n: of[3].to_u32() }], [("include-cursor", false), ("native-resolution", true)])?.plain()
+}
+
+/// A picture as KWin writes it: rows of four bytes for each pixel. `red` is the place of the red one, 0 or 2.
+pub struct KwinPicture { pub wide: u64, pub tall: u64, pub stride: u64, pub red: u64, pub raw: Vec<u8> }
+
+pub fn KwinPicture.plain(p: KwinPicture) -> Pixels {
+    let pixels: Vec<u8> = Vec.with_capacity(p.wide * p.tall * 3)
+    for y in 0..p.tall { for i in 0..p.wide { let at = y * p.stride + i * 4; pixels.push(p.raw[at + p.red]); pixels.push(p.raw[at + 1]); pixels.push(p.raw[at + 2 - p.red]) } }
+    Pixels { width: p.wide, height: p.tall, pixels }
+}
+
+/// The two ends of a pipe: where we read a picture, and where the desktop writes it.
+pub fn picture_pipe() -> (i32, i32) needs { Wires } fails { WireFault } {
+    let ends: Vec<u8> = Vec.filled(8, 0u8)
+    // O_CLOEXEC: no program that we start gets an end of it.
+    if LandTie.pipe(mut ends, 0x80000) != 0 { fail WireFault { code: "no_memory", message: "The system gave no pipe for a picture." } }
+    (std.bytes.load_u32_le(ends, 0).to_i32(), std.bytes.load_u32_le(ends, 4).to_i32())
+}
+
+priv fn BusWire.shoot_kwin(mut b: BusWire, way: str, what: Vec<BusWord>, wish: Vec<(str, bool)>) -> KwinPicture needs { Wires } fails { WireFault } {
+    let (from, to) = picture_pipe()?
+    let words = what.clone()
+    words.push(.Options { of: wish.clone() })
+    words.push(.File { fd: to })
+    let place = BusSpot { name: KWIN, path: "/org/kde/KWin/ScreenShot2" }
+    let ran = try {
+        let n = b.put(place, KWIN_SHOOTER, way, words)
+        let sent = try { b.flush()? }
+        std.sys.Net.close_quiet(std.os.from_raw(to))
+        sent?
+        let said = b.reply(n) catch { WireFault { code, message } => {
+            if message.contains("NoAuthorized") { fail WireFault { code: "permission_missing", message: KWIN_CLOSED } }
+            if message.contains("UnknownObject") || message.contains("UnknownMethod") { fail WireFault { code: "not_offered", message: "This KWin takes no pictures, because it draws without OpenGL." } }
+            fail WireFault { code, message }
+        } }
+        let (wide, tall, stride, form) = (kwin_number(said, "width"), kwin_number(said, "height"), kwin_number(said, "stride"), kwin_number(said, "format"))
+        let size = stride * tall
+        if size == 0 || size > 1 << 30 || stride < wide * 4 { fail WireFault { code: "no_picture", message: "KWin gave no picture." } }
+        // QImage counts its forms: 4 to 6 are blue, green, red and alpha, and 16 to 18 begin with red.
+        let red: u64 = match form { 4 | 5 | 6 => 2, 16 | 17 | 18 => 0, _ => fail WireFault { code: "unsupported_screen", message: "KWin gives pictures in the form $form, which Blood Drive cannot read." } }
+        KwinPicture { wide, tall, stride, red, raw: read_whole(from, size)? }
+    }
+    std.sys.Net.close_quiet(std.os.from_raw(from))
+    ran?
+}
+
+/// Before the name of a screen, where a feeder films with KWin and not at a socket.
+const KWIN_FILM: str = "kwin\n"
+
+/// A whole screen with the pointer of the person in it.
+priv fn BusWire.kwin_screen(mut b: BusWire, name: str) -> KwinPicture needs { Wires } fails { WireFault } {
+    b.shoot_kwin("CaptureScreen", [.Text { s: name.clone() }], [("include-cursor", true), ("native-resolution", true)])?
+}
+
+/// Looks what KWin gives for one screen.
+pub fn XWire.kwin_camera(mut x: XWire, screen: Rect) -> LandCamera needs { Wires } fails { WireFault } {
+    let name = match x.told_desk([])?.screens.find({ s => same_frame(told_rect(s.place), screen) }) { .Some(s) => s.name.clone(), .None => fail WireFault { code: "no_picture", message: "KWin does not name the screen of the person." } }
+    let p = x.helper.kwin_screen(name)?
+    LandCamera { socket: "$KWIN_FILM$name\n${x.seat.bus}", wide: p.wide, tall: p.tall, form: if p.red == 2 { "bgr0" } else { "rgb0" } }
+}
+
+/// Films with KWin or the shell of GNOME until somebody ends this process, or until the screen changes its size, which a video cannot do. False when the words are
+/// for neither.
+pub fn feed_from_teller(words: str, to: i32) -> bool needs { Wires } {
+    let gnome = words.starts_with(SHELL_FILM)
+    if !gnome && !words.starts_with(KWIN_FILM) { return false }
+    let parts = words.split("\n")
+    if parts.len() != 3 { return true }
+    let b = BusWire.open(parts[2]) catch { WireFault { .. } => return true }
+    let _ = try {
+        let first = if gnome { b.shell_frame(parts[1])? } else { b.kwin_screen(parts[1])? }
+        let due = std.sys.Clock.now()
+        loop {
+            let asked = std.sys.Clock.now()
+            let p = if gnome { b.shell_frame(parts[1])? } else { b.kwin_screen(parts[1])? }
+            let took = std.sys.Clock.now() - asked
+            if p.wide != first.wide || p.tall != first.tall { break }
+            for y in 0..p.tall { std.os.write_raw_all(to, p.raw[y * p.stride..y * p.stride + p.wide * 4]) catch { std.os.Errno { .. } => fail WireFault { code: "no_picture", message: "The video ended." } } }
+            due += 1_000_000_000 / FILM_RATE
+            let now = std.sys.Clock.now()
+            // A desktop that draws in software needs longer for a picture than the pace allows. Then it rests as long as the picture took,
+            // so that the apps and the actions of the agent get half of its time. Without the rest the film asked again at once.
+            if due > now { std.sys.Clock.sleep(std.time.nanos(due - now)) } else { std.sys.Clock.sleep(std.time.nanos(took)); due = std.sys.Clock.now() }
+        }
+    }
+    b.close()
+    true
+}
+
+/// A number in the answer about a picture, which is a list of names and values.
+priv fn kwin_number(said: Vec<BusValue>, name: str) -> u64 {
+    if said.is_empty() { return 0 }
+    for one in said[0].list() { let pair = one.list(); if pair.len() == 2 && pair[0].text() == name { return std.num.max(pair[1].num(), 0).to_u64() } }
+    0
+}
+
+/// Reads this many bytes from a pipe.
+pub fn read_whole(fd: i32, size: u64) -> Vec<u8> needs { Wires } fails { WireFault } {
+    let raw: Vec<u8> = Vec.with_capacity(size)
+    let part: Vec<u8> = Vec.filled(1 << 20, 0u8)
+    let until = std.sys.Clock.now() + KWIN_WAIT * 1_000_000
+    while raw.len() < size {
+        let n = if land_waits(fd, until) { std.os.Libc.read(fd, mut part) ?? 0 } else { 0 }
+        if n <= 0 { fail WireFault { code: "no_picture", message: "The picture of KWin is not complete." } }
+        raw.push_bytes(part[0..std.num.min(n.to_u64(), size - raw.len())])
+    }
+    raw
+}
+
+priv fn land_pair(a: u32, b: u32) -> std.bytes.Bytes { let w = land_word(a); w.push_u32_le(b); w }
+
+/// Queues a turn of the person's wheel by so many points. "Fake input" has no steps of a wheel, only points.
+pub fn XWire.kwin_wheel(mut x: XWire, button: u8, by: f64) { x.land.put(x.person.pointer, 3, land_pair(if button >= 6 { 1 } else { 0 }, land_fixed(if button == 5 || button == 7 { by } else { -by }))) }
+
+/// Queues one event of the person's devices, in the numbers of XTEST. "Fake input" counts buttons and keys as Linux does.
+pub fn XWire.kwin_fake(mut x: XWire, kind: u8, detail: u8, px: i64, py: i64) {
+    let to = x.person.pointer
+    match kind {
+        6 => x.land.put(to, 9, land_pair(land_fixed(px.to_f64() / x.grain), land_fixed(py.to_f64() / x.grain)))
+        4 | 5 => if detail >= 4 && detail <= 7 { if kind == 4 { let way = x.notch; x.kwin_wheel(detail, way) } } else { x.land.put(to, 2, land_pair(land_button(detail), if kind == 4 { 1 } else { 0 })) }
+        2 | 3 => if detail >= 8 { x.land.put(to, 10, land_pair(detail.to_u32() - 8, if kind == 2 { 1 } else { 0 })) }
+        _ => ()
+    }
+}
+
+const KWIN_INPUT: str = "org_kde_kwin_fake_input"
+
+/// The devices of the person, which KWin moves for us.
+pub fn XWire.kwin_hands(mut x: XWire) needs { Wires } fails { WireFault } {
+    let _ = x.told_points()?
+    if x.person.pointer != 0 { return }
+    x.on_land()?
+    if !x.land.offers(KWIN_INPUT) { fail WireFault { code: "permission_missing", message: KWIN_CLOSED } }
+    let id = x.land.bind(KWIN_INPUT, 4)?
+    let b = std.bytes.Bytes.new()
+    land_say(mut b, "Blood Drive")
+    land_say(mut b, "An agent works for you")
+    x.land.put(id, 0, b)
+    x.land.sync()?
+    x.person = LandHands { pointer: id }
+}

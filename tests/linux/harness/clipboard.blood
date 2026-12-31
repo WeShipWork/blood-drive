@@ -1,0 +1,477 @@
+/// X11 and Wayland clipboard reader/writer independent of both drivers (port of `tests/linux/guest/clipboard.py`).
+namespace linux_harness
+
+/// Percent-encodes a filesystem path for `file://...` URI list (matching `urllib.parse.quote`).
+pub fn cb_percent_encode(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(path) {
+        let safe = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~' || b == '/'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? path.clone()
+}
+
+priv fn cb_hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Percent-decodes a URI path (matching `urllib.parse.unquote`).
+pub fn cb_percent_decode(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let i: u64 = 0u64
+    while i < bs.len() {
+        if bs[i] == '%' && i + 2u64 < bs.len() {
+            if cb_hex_val(bs[i + 1u64]) is .Some(hi) {
+                if cb_hex_val(bs[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts the decoded path from the first line of a `text/uri-list` payload.
+pub fn cb_parse_uri_file_path(uri_list: str) -> Option<str> {
+    let first = ""
+    for line in uri_list.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            first = trimmed
+            break
+        }
+    }
+    if first.is_empty() { return .None }
+    let body = if first.starts_with("file://") {
+        let after = first[7..first.len()].clone()
+        // Strip optional authority (`file://localhost/path` -> `/path`)
+        if after.starts_with("/") {
+            after
+        } else {
+            let slash = after.find("/") catch { NotFound => return .None }
+            after[slash..after.len()].clone()
+        }
+    } else if first.contains("://") {
+        return .None
+    } else {
+        first
+    }
+    .Some(cb_percent_decode(body))
+}
+
+priv fn cb_is_talk_atom(name: str) -> bool {
+    match name {
+        "TARGETS" | "TIMESTAMP" | "MULTIPLE" | "SAVE_TARGETS" => true
+        _ => false
+    }
+}
+
+/// PNG dimensions and `#rrggbb` color of pixel `(1, 1)`, decoding only the first 2 rows so huge images stay lightweight.
+pub struct CbPngInfo {
+    pub width: u64
+    pub height: u64
+    pub color: str
+}
+
+priv fn cb_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xffff_ffffu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xedb8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xffff_ffffu32
+}
+
+priv fn cb_png_chunk(name: [u8], data: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(4u64 + data.len())
+    body.push_bytes(name)
+    body.push_bytes(data)
+    let crc = cb_crc32(body.view_of())
+    let out = std.bytes.Bytes.with_capacity(12u64 + data.len())
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn cb_hex_2(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(2u64)
+    b.push_byte(digits.byte((v >> 4u8).to_u64()))
+    b.push_byte(digits.byte((v & 15u8).to_u64()))
+    b.to_str() ?? "00"
+}
+
+/// Computes `{"width", "height", "color"}` for a PNG byte slice, decoding at most 2 rows.
+pub fn cb_png_summary(raw: [u8]) -> Option<CbPngInfo> {
+    if raw.len() < 33u64 { return .None }
+    let at: u64 = 8u64
+    let head: Vec<u8> = []
+    let packed = std.bytes.Bytes.new()
+    while at + 12u64 <= raw.len() {
+        let size = std.bytes.load_u32_be(raw, at).to_u64()
+        let name = raw[at + 4u64..at + 8u64]
+        if at + 12u64 + size > raw.len() { break }
+        let part = raw[at + 8u64..at + 8u64 + size]
+        if name == std.bytes.of_str("IHDR").view_of() {
+            head.clear()
+            head.push_bytes(part)
+        } else if name == std.bytes.of_str("IDAT").view_of() {
+            packed.push_bytes(part)
+        }
+        at += 12u64 + size
+    }
+    if head.len() < 13u64 { return .None }
+    let width = std.bytes.load_u32_be(head.view_of(), 0u64).to_u64()
+    let height = std.bytes.load_u32_be(head.view_of(), 4u64).to_u64()
+    let depth = head[8].to_u64()
+    let kind = head[9]
+    let channels: u64 = match kind {
+        0u8 => 1u64
+        2u8 => 3u64
+        3u8 => 1u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => return .None
+    }
+    let row_bytes = 1u64 + (width * depth * channels + 7u64) / 8u64
+    let need_rows: u64 = if height < 2u64 { height } else { 2u64 }
+    let want_bytes = need_rows * row_bytes
+    let inflated = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: want_bytes }) catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => {
+            // Fall back to full decode for small PNGs if inflate_zlib enforces exact stream end.
+            let img = image.decode(raw, image.Caps {}) catch {
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+            }
+            let px_x: u64 = if img.w > 1u32 { 1u64 } else { 0u64 }
+            let px_y: u64 = if img.h > 1u32 { 1u64 } else { 0u64 }
+            let idx = (px_y * img.w.to_u64() + px_x) * 4u64
+            if idx + 3u64 > img.pixels.len() { return .None }
+            let col = "#${cb_hex_2(img.pixels[idx])}${cb_hex_2(img.pixels[idx + 1u64])}${cb_hex_2(img.pixels[idx + 2u64])}"
+            return .Some(CbPngInfo { width, height, color: col })
+        }
+    }
+    let small_hdr = std.bytes.Bytes.new()
+    small_hdr.push_bytes(head.view_of()[0..4u64])
+    small_hdr.push_u32_be(need_rows.to_u32())
+    small_hdr.push_bytes(head.view_of()[8..13u64])
+    let recompressed = std.compress.deflate.deflate_zlib(inflated.view_of())
+    let small_png = std.bytes.Bytes.new()
+    small_png.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    small_png.push_bytes(cb_png_chunk(std.bytes.of_str("IHDR").view_of(), small_hdr.view_of()).view_of())
+    small_png.push_bytes(cb_png_chunk(std.bytes.of_str("IDAT").view_of(), recompressed.view_of()).view_of())
+    small_png.push_bytes(cb_png_chunk(std.bytes.of_str("IEND").view_of(), []).view_of())
+    let img = image.decode(small_png.view_of(), image.Caps.default()) catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
+    }
+    let px_x: u64 = if img.w > 1u32 { 1u64 } else { 0u64 }
+    let px_y: u64 = if img.h > 1u32 { 1u64 } else { 0u64 }
+    let idx = (px_y * img.w.to_u64() + px_x) * 4u64
+    if idx + 3u64 > img.pixels.len() { return .None }
+    let col = "#${cb_hex_2(img.pixels[idx])}${cb_hex_2(img.pixels[idx + 1u64])}${cb_hex_2(img.pixels[idx + 2u64])}"
+    .Some(CbPngInfo { width, height, color: col })
+}
+
+// --- X11 Selection clipboard owner & reader ---
+
+priv fn cb_x11_serve(forms: Map<str, Vec<u8>>) needs { HarnessSys } fails { HarnessFault } {
+    if !(std.os.target() is .Linux) {
+        fail HarnessFault { code: "unsupported_os", message: "X11 clipboard requires Linux" }
+    }
+    let d = XDisplay.open("")?
+    defer { d.close() }
+    let win = LinuxX11.create_simple_window(d.handle, d.root, 0i32, 0i32, 1u32, 1u32, 0u32, 0u64, 0u64)
+    defer { let _ = LinuxX11.destroy_window(d.handle, win) }
+    let clipboard_atom = d.intern("CLIPBOARD")
+    let targets_atom = d.intern("TARGETS")
+    let timestamp_atom = d.intern("TIMESTAMP")
+    let atom_type = d.intern("ATOM")
+    let target_atoms: Vec<u64> = [targets_atom, timestamp_atom]
+    let by_atom = Map.new<u64, Vec<u8>>()
+    for name in forms.keys_view() {
+        let a = d.intern(name)
+        target_atoms.push(a)
+        if forms.get_view(name) is .Some(val) {
+            by_atom.insert(a, val.to_owned())
+        }
+    }
+    let _ = LinuxX11.set_selection_owner(d.handle, clipboard_atom, win, 0u64)
+    let _ = LinuxX11.sync(d.handle, 0i32)
+    lh_println("ready")
+    let ev: Vec<u8> = Vec.filled(192u64, 0u8)
+    loop {
+        let _ = LinuxX11.next_event(d.handle, mut ev)
+        let ev_type = std.bytes.load_u32_le(ev.view_of(), 0u64)
+        // SelectionClear = 29
+        if ev_type == 29u32 { return }
+        // SelectionRequest = 30
+        // 64-bit XSelectionRequestEvent: +32 owner, +40 requestor, +48 selection, +56 target, +64 property, +72 time
+        if ev_type == 30u32 {
+            let requestor = std.bytes.load_u64_le(ev.view_of(), 40u64)
+            let selection = std.bytes.load_u64_le(ev.view_of(), 48u64)
+            let target = std.bytes.load_u64_le(ev.view_of(), 56u64)
+            let prop_in = std.bytes.load_u64_le(ev.view_of(), 64u64)
+            let time_val = std.bytes.load_u64_le(ev.view_of(), 72u64)
+            let prop = if prop_in == 0u64 { target } else { prop_in }
+            let reply_prop = prop
+            if target == targets_atom {
+                let b = std.bytes.Bytes.with_capacity(target_atoms.len() * 8u64)
+                for a in target_atoms { b.push_u64_le(a) }
+                // PropModeReplace = 0
+                let _ = LinuxX11.change_property(d.handle, requestor, prop, atom_type, 32i32, 0i32, b.view_of(), target_atoms.len().to_i32())
+            } else if by_atom.get_view(target) is .Some(data) {
+                let payload = data.to_owned()
+                let _ = LinuxX11.change_property(d.handle, requestor, prop, target, 8i32, 0i32, payload.view_of(), payload.len().to_i32())
+            } else {
+                reply_prop = 0u64
+            }
+            // Build XSelectionEvent (type = 31)
+            let notify = std.bytes.Bytes.with_capacity(192u64)
+            notify.push_u32_le(31u32)
+            notify.push_u32_le(0u32)
+            notify.push_u64_le(0u64) // serial
+            notify.push_u32_le(1u32) // send_event
+            notify.push_u32_le(0u32)
+            notify.push_u64_le(d.handle)
+            notify.push_u64_le(requestor)
+            notify.push_u64_le(selection)
+            notify.push_u64_le(target)
+            notify.push_u64_le(reply_prop)
+            notify.push_u64_le(time_val)
+            while notify.len() < 192u64 { notify.push_byte(0u8) }
+            let _ = LinuxX11.send_event(d.handle, requestor, 0i32, 0i64, notify.view_of())
+            let _ = LinuxX11.flush(d.handle)
+        }
+    }
+}
+
+priv fn cb_x11_convert_once(mut d: XDisplay, win: u64, selection: u64, target: u64, prop: u64) -> Option<XProp> needs { LinuxX11, LinuxPosix, std.sys.Clock } {
+    if !(std.os.target() is .Linux) { return .None }
+    let _ = LinuxX11.delete_property(d.handle, win, prop)
+    let _ = LinuxX11.convert_selection(d.handle, selection, target, prop, win, 0u64)
+    let _ = LinuxX11.flush(d.handle)
+    let ev: Vec<u8> = Vec.filled(192u64, 0u8)
+    let until = std.sys.Clock.now() + 3_000_000_000u64
+    let incr_atom = d.intern("INCR")
+    while std.sys.Clock.now() < until {
+        if LinuxX11.pending(d.handle) > 0i32 {
+            let _ = LinuxX11.next_event(d.handle, mut ev)
+            let ev_type = std.bytes.load_u32_le(ev.view_of(), 0u64)
+            if ev_type == 31u32 {
+                let got_prop = std.bytes.load_u64_le(ev.view_of(), 56u64)
+                if got_prop == 0u64 { return .None }
+                let first = d.get_property(win, prop)
+                if first is .Some(p) {
+                    if p.prop_type != incr_atom {
+                        return .Some(p)
+                    }
+                    // INCR chunked transfer
+                    let acc = std.bytes.Bytes.new()
+                    let _ = LinuxX11.select_input(d.handle, win, 0x40_0000i64)
+                    let _ = LinuxX11.delete_property(d.handle, win, prop)
+                    let _ = LinuxX11.flush(d.handle)
+                    let incr_end = std.sys.Clock.now() + 10_000_000_000u64
+                    while std.sys.Clock.now() < incr_end {
+                        if LinuxX11.pending(d.handle) > 0i32 {
+                            let _ = LinuxX11.next_event(d.handle, mut ev)
+                            if std.bytes.load_u32_le(ev.view_of(), 0u64) == 28u32
+                                && std.bytes.load_u64_le(ev.view_of(), 40u64) == prop
+                                && std.bytes.load_u32_le(ev.view_of(), 56u64) == 0u32
+                            {
+                                if d.get_property(win, prop) is .Some(chunk) {
+                                    let _ = LinuxX11.delete_property(d.handle, win, prop)
+                                    let _ = LinuxX11.flush(d.handle)
+                                    if chunk.raw.is_empty() {
+                                        return .Some(XProp { prop_type: target, format: 8i32, nitems: acc.len(), raw: std.bytes.Bytes.into_vec(move acc) })
+                                    }
+                                    acc.push_bytes(chunk.raw.view_of())
+                                }
+                            }
+                        } else {
+                            lh_sleep_ms(5u64)
+                        }
+                    }
+                    return .Some(XProp { prop_type: target, format: 8i32, nitems: acc.len(), raw: std.bytes.Bytes.into_vec(move acc) })
+                }
+                return .None
+            }
+        } else {
+            lh_sleep_ms(5u64)
+        }
+    }
+    .None
+}
+
+priv fn cb_x11_read_all() -> (Vec<str>, Map<str, Vec<u8>>) needs { LinuxX11, LinuxPosix, std.sys.Clock } fails { HarnessFault } {
+    let d = XDisplay.open("")?
+    defer { d.close() }
+    let win = LinuxX11.create_simple_window(d.handle, d.root, 0i32, 0i32, 1u32, 1u32, 0u32, 0u64, 0u64)
+    defer { let _ = LinuxX11.destroy_window(d.handle, win) }
+    let clipboard_atom = d.intern("CLIPBOARD")
+    let targets_atom = d.intern("TARGETS")
+    let prop_atom = d.intern("BD_CLIP_OUT")
+    let names: Vec<str> = []
+    if cb_x11_convert_once(mut d, win, clipboard_atom, targets_atom, prop_atom) is .Some(tp) {
+        for atom in tp.u64_items() {
+            let nm = d.atom_name(atom)
+            if !nm.is_empty() { names.push(nm) }
+        }
+    }
+    let contents = Map.new<str, Vec<u8>>()
+    for wanted in ["UTF8_STRING", "text/uri-list", "image/png"] {
+        if names.contains(wanted) {
+            let t_atom = d.intern(wanted)
+            if cb_x11_convert_once(mut d, win, clipboard_atom, t_atom, prop_atom) is .Some(p) {
+                contents.insert(wanted.clone(), p.raw)
+            }
+        }
+    }
+    (names, contents)
+}
+
+/// Reads the current clipboard and formats the JSON result matching `clipboard.py`.
+pub fn clipboard_holds_json(env: Map<str, str>) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let is_land = !lh_env_get(env, "WAYLAND_DISPLAY").is_empty()
+    let (names, contents) = if is_land { land_paste_all(env)? } else { cb_x11_read_all()? }
+    let type_set = Set.new<str>()
+    for n in names {
+        if !cb_is_talk_atom(n) {
+            let _ = type_set.insert(n.clone())
+        }
+    }
+    let types: Vec<str> = []
+    for t in type_set.items_view() { types.push(t.clone()) }
+    types.sort()
+    let type_vals: Vec<std.json.Value> = []
+    for t in types { type_vals.push(std.json.Value.Str { value: t.clone() }) }
+
+    let text_val = match contents.get_view("UTF8_STRING") {
+        .Some(v) => std.json.Value.Str { value: std.text.from_utf8_lossy(v.to_owned().view_of()) }
+        .None => std.json.Value.Null
+    }
+    let file_val = match contents.get_view("text/uri-list") {
+        .Some(v) => {
+            let s = std.text.from_utf8_lossy(v.to_owned().view_of())
+            match cb_parse_uri_file_path(s) {
+                .Some(p) => std.json.Value.Str { value: p }
+                .None => std.json.Value.Null
+            }
+        }
+        .None => std.json.Value.Null
+    }
+    let image_val = match contents.get_view("image/png") {
+        .Some(v) => {
+            let raw = v.to_owned()
+            match cb_png_summary(raw.view_of()) {
+                .Some(info) => {
+                    let iks: Vec<str> = ["width", "height", "color"]
+                    let ivs: Vec<std.json.Value> = [
+                        std.json.Value.from_u64(info.width),
+                        std.json.Value.from_u64(info.height),
+                        std.json.Value.Str { value: info.color },
+                    ]
+                    std.json.Value.Object { keys: iks.items, values: ivs.items }
+                }
+                .None => std.json.Value.Null
+            }
+        }
+        .None => std.json.Value.Null
+    }
+
+    let ks: Vec<str> = ["types", "text", "file", "image"]
+    let vs: Vec<std.json.Value> = [
+        std.json.Value.List { items: type_vals.items },
+        text_val,
+        file_val,
+        image_val,
+    ]
+    std.json.Value.Object { keys: ks.items, values: vs.items }
+}
+
+/// CLI entrypoint for `linux-harness clipboard [set FILE]`.
+pub fn run_clipboard(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
+    let env = lh_env_map()
+    if args.len() >= 2u64 && args[0] == "set" {
+        let raw = std.sys.Fs.read_text(args[1]) catch {
+            std.sys.IoError { .. } => { lh_eprintln("clipboard set: cannot read ${args[1]}"); return 1u8 }
+            std.Malformed { .. } => { lh_eprintln("clipboard set: invalid UTF-8 in ${args[1]}"); return 1u8 }
+        }
+        let want = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => { lh_eprintln("clipboard set: invalid JSON in ${args[1]}"); return 1u8 }
+        }
+        let forms = Map.new<str, Vec<u8>>()
+        if want.get_view("text") is .Some(tv) {
+            if tv.as_str() is .Some(t) {
+                let tb = std.bytes.of_str(t)
+                forms.insert("UTF8_STRING", tb.clone())
+                forms.insert("text/plain;charset=utf-8", tb)
+            }
+        }
+        if want.get_view("file") is .Some(fv) {
+            if fv.as_str() is .Some(f) {
+                let uri = "file://${cb_percent_encode(f)}\r\n"
+                forms.insert("text/uri-list", std.bytes.of_str(uri))
+            }
+        }
+        if want.get_view("image") is .Some(iv) {
+            if iv.as_str() is .Some(img_path) {
+                let bytes = std.sys.Fs.read(img_path) catch {
+                    std.sys.IoError { .. } => { lh_eprintln("clipboard set: cannot read image $img_path"); return 1u8 }
+                }
+                forms.insert("image/png", bytes)
+            }
+        }
+        if want.get_view("types") is .Some(tyv) {
+            for item in jc_list_items(tyv.to_owned()) {
+                if item.as_str() is .Some(tn) {
+                    forms.insert(tn, std.bytes.of_str("secret"))
+                }
+            }
+        }
+        let is_land = !lh_env_get(env, "WAYLAND_DISPLAY").is_empty()
+        if is_land && !land_on_gnome(env) {
+            land_copy(env, forms) catch {
+                HarnessFault { message, .. } => { lh_eprintln("clipboard set failed: $message"); return 1u8 }
+            }
+            return 0u8
+        }
+        cb_x11_serve(forms) catch {
+            HarnessFault { message, .. } => { lh_eprintln("clipboard set failed: $message"); return 1u8 }
+        }
+        return 0u8
+    }
+    let holds = clipboard_holds_json(env) catch {
+        HarnessFault { message, .. } => { lh_eprintln("clipboard read failed: $message"); return 1u8 }
+    }
+    lh_println(jc_py_json_dumps_utf8(holds))
+    0u8
+}

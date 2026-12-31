@@ -1,0 +1,139 @@
+/// Blood Drive: code from text: `Function` and its three companions, and `eval`.
+///
+/// Text compiles into the program that runs, under the same limits, and it sees the globals and nothing else. `eval` by
+/// its own name would also read the locals around it. Here it refuses a text that names one, so that a script never
+/// goes on with the wrong value.
+namespace ps
+
+priv const EVAL_FUNCTION: u32 = 930u32
+priv const EVAL_GLOBAL: u32 = 931u32
+priv const EVAL_DIRECT: u32 = 932u32
+
+/// Bits of the sort of a function.
+priv const EVAL_ASYNC: u64 = 1u64
+priv const EVAL_GENERATOR: u64 = 2u64
+
+/// Memory of one compiled instruction in all its tables, and of one function besides its instructions.
+priv const EVAL_INST_BYTES: u64 = 32u64
+priv const EVAL_PROTO_BYTES: u64 = 256u64
+
+priv fn eval_sort(one: FuncProto) -> u64 {
+    (if one.is_async { EVAL_ASYNC } else { 0 }) + if one.is_generator { EVAL_GENERATOR } else { 0 }
+}
+
+priv fn eval_setup(mut vm: Vm) {
+    vm.fn_protos[0] = vm.protos.function_proto
+    let others: Vec<(i64, str)> = [(1, "AsyncFunction"), (2, "GeneratorFunction"), (3, "AsyncGeneratorFunction")]
+    for (sort, name) in others {
+        let proto = heap_alloc_obj(mut vm.heap, KIND_ORDINARY, vm.protos.function_proto.to_i32(), 0)
+        let ctor = bi_core_new_native(mut vm, name, EVAL_FUNCTION, sort, 1, true)
+        obj_define_prop(mut vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false, val_obj(proto), 0)
+        obj_define_prop(mut vm.heap, proto, ATOM_CONSTRUCTOR, false, ctor, PROP_FIXED)
+        if vm.globals.lookup(str_intern(mut vm.strs, "Function")) is .Some(parent) { vm.heap.objs[val_as_id(ctor).to_u64()].proto = val_as_id(parent).to_i32() }
+        let tag = str_intern(mut vm.strs, name)
+        obj_define_prop(mut vm.heap, proto, SYM_TO_STRING_TAG, true, val_str(tag), PROP_FIXED)
+        if sort > 1 {
+            let made = if sort == 2 { vm.protos.gen_proto } else { vm.protos.async_gen_proto }
+            obj_define_prop(mut vm.heap, proto, ATOM_PROTOTYPE, false, val_obj(made), PROP_FIXED)
+            obj_define_prop(mut vm.heap, made, ATOM_CONSTRUCTOR, false, val_obj(proto), PROP_FIXED)
+        }
+        vm.fn_protos[sort.to_u64()] = proto
+    }
+    let global = bi_core_new_native(mut vm, "eval", EVAL_GLOBAL, 0, 1, false)
+    vm_define_global(mut vm, "eval", global)
+    let direct = bi_core_new_native(mut vm, "%eval", EVAL_DIRECT, 0, 1, false)
+    vm_define_global(mut vm, "%eval", direct)
+}
+
+priv fn eval_dispatch(mut vm: Vm, id: u32, data: i64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if id == EVAL_FUNCTION { return eval_function(mut vm, data, args) }
+    if id == EVAL_GLOBAL { return eval_text(mut vm, bi_core_arg(args, 0), "", SLOT_UNDEF) }
+    // The arguments of a call by name: what `eval` is now, the names around it, `this`, and what the script gave.
+    let callee = bi_core_arg(args, 0)
+    let given = if args.len() > 3 { args.slice(3, args.len()) } else { [] }
+    if val_is_obj(callee) && ops_obj_kind(vm, val_as_id(callee)) == KIND_NATIVE && vm.heap.natives[vm.heap.objs[val_as_id(callee).to_u64()].payload.to_u64()].native_id == EVAL_GLOBAL {
+        // The helper is a global too, so a script can call it with anything.
+        if args.len() < 3 || !val_is_str(args[1]) {
+            vm_throw_type(mut vm, "eval lost the names around it.")
+            return SLOT_UNDEF
+        }
+        let around = str_get_utf8(vm.strs, val_as_id(args[1]))
+        return eval_text(mut vm, bi_core_arg(given, 0), around, args[2])
+    }
+    if !ops_is_callable(vm, callee) {
+        vm_throw_type(mut vm, "eval is not a function.")
+        return SLOT_UNDEF
+    }
+    vm_call(mut vm, callee, SLOT_UNDEF, given) ?? SLOT_UNDEF
+}
+
+/// Runs a text as global code and answers its last value.
+priv fn eval_text(mut vm: Vm, given: Slot, around: str, receiver: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_str(given) { return given }
+    let text = str_get_utf8(vm.strs, val_as_id(given))
+    let strict = around.starts_with("!")
+    let .Some(entry) = eval_compile(mut vm, text, "<eval>", if strict { COMP_EVAL_STRICT } else { COMP_EVAL_SLOPPY }, if strict { around[1..].clone() } else { around }) else { return SLOT_UNDEF }
+    if entry == COMP_NONE { return SLOT_UNDEF }
+    vm_exec_module_sync(mut vm, entry, receiver) ?? SLOT_UNDEF
+}
+
+/// `Function(...names, body)` and its companions: a function of the globals.
+priv fn eval_function(mut vm: Vm, sort: i64, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let texts: Vec<str> = []
+    for one in args {
+        let .Some(id) = ops_to_string(mut vm, one) else { return SLOT_UNDEF }
+        texts.push(str_get_utf8(vm.strs, id))
+    }
+    let body = texts.pop() ?? ""
+    let names = std.text.join(texts, ",")
+    let head = "${if sort == 1 || sort == 3 { "async " } else { "" }}function${if sort > 1 { "*" } else { "" }}"
+    // Each part must be whole by itself: a body that closes the function and opens another one is an error.
+    for part in ["(${head} anonymous(${names}\n) {\n})", "(${head} anonymous() {\n${body}\n})"] {
+        if !eval_is_function(ps_parse_program(part, vm.limits.max_source_bytes)) {
+            eval_refuse(mut vm, part, ps_parse_program(part, vm.limits.max_source_bytes))
+            return SLOT_UNDEF
+        }
+    }
+    let .Some(entry) = eval_compile(mut vm, "(${head} anonymous(${names}\n) {\n${body}\n})", "<anonymous>", COMP_EVAL_SLOPPY, "") else { return SLOT_UNDEF }
+    vm_exec_module_sync(mut vm, entry, SLOT_UNDEF) ?? SLOT_UNDEF
+}
+
+/// Whether the text is one function and nothing else.
+priv fn eval_is_function(parsed: ParseResult) -> bool {
+    if !parsed.ok || parsed.body_len != 1 { return false }
+    let only = parsed.arena.stmts[parsed.arena.id_pool[parsed.body_start]]
+    only.kind == STMT_EXPR && parsed.arena.exprs[only.a].kind == EXPR_FUNC
+}
+
+priv fn eval_refuse(mut vm: Vm, text: str, parsed: ParseResult) {
+    let fault = if parsed.ok { diag_parse("The text is more than one function", text, 0) } else { parsed.error }
+    let words = diag_format_parse_error(fault, text, "<anonymous>").message
+    vm_throw_syntax(mut vm, if words.starts_with("SyntaxError: ") { words[13..].clone() } else { words })
+}
+
+/// Compiles a text into the program that runs. `COMP_NONE` stands for a text without any code.
+priv fn eval_compile(mut vm: Vm, text: str, name: str, mode: u8, around: str) -> Option<u32> {
+    let parsed = ps_parse_program(text, vm.limits.max_source_bytes)
+    if !parsed.ok {
+        if parsed.error.message == "Code cannot be empty." { return .Some(COMP_NONE) }
+        eval_refuse(mut vm, text, parsed)
+        return .None
+    }
+    let made = comp_compile_ast_full(parsed.arena, parsed.body_start, parsed.body_len, text, name, vm.labels.cfg.enabled, true, [], mode, mut vm.strs)
+    if !made.ok {
+        eval_refuse(mut vm, text, ParseResult { ok: false, arena: ast_arena_new(), body_start: 0, body_len: 0, error: made.error })
+        return .None
+    }
+    let locals = around.split(",")
+    for id in made.program.globals {
+        let used = str_get_utf8(vm.strs, id)
+        if used.is_empty() || !locals.contains(used) { continue }
+        vm_throw_err(mut vm, "EvalError", "eval reads only global names here, and '$used' belongs to the code around it. Give the value to the text: new Function('$used', text)($used).")
+        return .None
+    }
+    let bytes = text.len() * 2
+    for one in made.program.protos { bytes += one.code.len() * EVAL_INST_BYTES + EVAL_PROTO_BYTES }
+    vm.code_bytes += bytes
+    if !bi_arr_charge(mut vm, bytes) { return .None }
+    .Some(vm_merge_module_program(mut vm, move made.program, name, text))
+}

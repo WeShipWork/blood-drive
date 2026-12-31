@@ -1,0 +1,343 @@
+namespace drive
+
+// How Windows starts an app in the background, for the tool `launch_app`. A program starts as a process of its own with the wish to open
+// without the front, and an app of the Store through the manager of Windows for such apps. The three ways, and that Chromium needs
+// words of its own to draw a covered page, follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-windows/src/tools/launch_app.rs and packaged_launch.rs).
+
+/// How long an app gets for its first window, and how long after its own process has ended.
+const WIN_START_WAIT_NS: u64 = 12_000_000_000
+const WIN_HANDED_WAIT_NS: u64 = 3_000_000_000
+
+/// Chromium stops to draw a page, and drops its controls, when other windows cover it. These words end that.
+const AWAKE_FEATURE: str = "CalculateNativeWinOcclusion"
+const AWAKE_WORDS: Vec<str> = ["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"]
+
+pub fn launch_on_windows(q: LaunchAsk, d: Desk) -> Up needs { World } fails { Refused } {
+    let all = win_apps_now()
+    let app = find_on_windows(all, q.id, q.name)?
+    match std.text.lower(file_stem(app.program)) { "blood-drive" | "cua-driver" => { fail Refused { reply: no_start("protected_host", "launch_app does not start a driver.", "The driver that answers you runs already.", false) } }, _ => () }
+    // Node reads its own arguments, also inside an app that is made with Electron.
+    if q.arguments.any({ one => opens_inspector(one) }) && carries_node(app) { fail Refused { reply: refuse("invalid_arguments", "Nothing was started: an open inspector of ${app.name} would give every program on this computer the data of the person.", "Start it without the inspector. Blood Drive reads and uses the app without it.").because("remote_debugging_refused") } }
+    let targets = q.targets()?
+    if q.port > 0 && !app.is_program() { fail Refused { reply: no_start("launch_failed", "${app.name} is no program of its own, and Windows gives such an app no environment. So webkit_inspector_port reaches nothing. Nothing was started.", "Call launch_app without webkit_inspector_port.", false) } }
+    // Two agents that start one app at the same moment would each believe that it is new.
+    let up = d.queue("start ${app.id}") { try { app.start_here(q, d, all, targets)? } }
+    match up { .Ok { value } => value, .Err { error } => fail error }
+}
+
+/// Starts the app, or finds the one that runs, and waits for its window.
+priv fn WinApp.start_here(app: WinApp, q: LaunchAsk, d: Desk, all: Vec<WinApp>, targets: Vec<str>) -> Up needs { World } fails { Refused } {
+    let before = windows_windows()
+    let running = app.running_here(all, before)
+    if q.needs_new() && !q.fresh && !running.is_empty() { fail Refused { reply: runs_already(app.name, running[0], false) } }
+    let up = Up { pid: 0, id: app.id.clone(), name: app.name.clone(), owner: .Nobody, port: q.port, before: System.front() }
+    let own = before.filter({ w => running.contains(w.pid) && w.layer == 0 })
+    // It runs and shows a window, so there is nothing to start.
+    if !q.fresh && targets.is_empty() && !own.is_empty() { up.pid = own[0].pid; return d.up_on_windows(up, q.session, false) }
+    let number = d.stay_for_app(app, top_windows())
+    let first = app.send_start(q, targets) catch { Refused { reply } => { d.with { mut st => st.end_app_stay(number) }; fail Refused { reply } } }
+    d.with { mut st => st.stay_with_app(number, first, std.sys.Clock.now()) }
+    let wait = WinWait { app: app.clone(), first, known: [w.id for w in before], running: running.clone() }
+    up.pid = wait.for_window(all)
+    if up.pid == 0 {
+        d.with { mut st => st.end_app_stay(number) }
+        fail Refused { reply: no_start("launch_failed", "${app.name} started${if first > 0 { " as pid $first" } else { "" }} and ended at once.", CRASH_HINT, true) }
+    }
+    let pid = up.pid
+    d.with { mut st => st.stay_with_app(number, pid, std.sys.Clock.now()) }
+    // The watch gives the front back within some milliseconds, and an app can take it right after its window shows.
+    for _ in 0..25u64 {
+        std.sys.Clock.sleep(std.time.millis(20))
+        if System.front() != pid { break }
+    }
+    if d.with({ mut st => st.app_stay(number) }) is .Some(s) { up.pushes = s.pushes }
+    up.out = up.before != pid && System.front() == pid
+    d.up_on_windows(up, q.session, !running.contains(pid))
+}
+
+/// Writes down who the app belongs to, and lists its windows.
+priv fn Desk.up_on_windows(d: Desk, up: Up, session: str, began: bool) -> Up needs { World } {
+    let one = Launched { session: session.clone(), pid: up.pid, born: System.born(up.pid), program: System.program(up.pid) }
+    let owner = d.with { mut st => st.claim(one, began) }
+    let some = windows_windows().filter({ w => w.pid == one.pid && w.layer == 0 && w.frame.width > 1.0 && w.frame.height > 1.0 })
+    Up { owner, shown: System.listed(some, some), ..up.clone() }
+}
+
+/// The processes of an app, those with a window first.
+priv fn WinApp.running_here(app: WinApp, all: Vec<WinApp>, wins: Vec<Window>) -> Vec<i32> needs { WinCore } {
+    let out: Vec<i32> = []
+    for w in wins { if w.pid > 0 && w.layer == 0 && !out.contains(w.pid) && same_id(win_app_id(all, w.pid), app.id) { out.push(w.pid) } }
+    if !out.is_empty() { return out }
+    for p in windows_processes() { if !is_helper(windows_program(p.pid)) && same_id(win_app_id(all, p.pid), app.id) { out.push(p.pid) } }
+    out.sort()
+    out
+}
+
+/// A start whose window has to come. `first` is its process, or 0 when Windows did not name one.
+struct WinWait { app: WinApp, first: i32, known: Vec<u32>, running: Vec<i32> }
+
+/// The process whose window came of the start, or 0 when there is none and nothing runs. The window can belong to a process that the first
+/// one started, or to one that ran before and took the wish over. An app that takes files in its open window opens no new one, so then the
+/// running process is the answer.
+priv fn WinWait.for_window(one: WinWait, all: Vec<WinApp>) -> i32 needs { Panes, std.sys.Clock } {
+    let began = std.sys.Clock.now()
+    let (since, last) = (began, "")
+    let gone: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let wins = windows_windows().filter({ w => w.layer == 0 && w.frame.width > 1.0 && !one.known.contains(w.id) })
+        let family = if wins.is_empty() { [] } else { windows_processes() }
+        let mine = wins.filter({ w => is_child_of(family, w.pid, [one.first]) || same_id(win_app_id(all, w.pid), one.app.id) || holds_consoles(windows_program(w.pid)) })
+        let names = std.text.join(["${w.id} ${w.title}" for w in mine], "\n")
+        if names != last { last = names; since = now }
+        // A window can come up without its title, or for a moment before the window of the file.
+        let settled = now - since > 250_000_000 && (mine.any({ w => !w.title.trim().is_empty() }) || now - began > 1_500_000_000)
+        if !mine.is_empty() && settled { return mine[0].pid }
+        // Windows names no process for an app of the Store that ran already.
+        if gone == 0 && (one.first == 0 || windows_born(one.first) == 0) { gone = now }
+        if gone != 0 && now - gone > (if one.running.is_empty() { WIN_HANDED_WAIT_NS } else { 1_000_000_000 }) { return if one.running.is_empty() { 0 } else { one.running[0] } }
+        if now - began > WIN_START_WAIT_NS { return if gone == 0 { one.first } else { 0 } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The app that the agent means: an entry of the Start menu by its id or its name, a program or a link by its path, or a program that
+/// Windows knows by its short name.
+pub fn find_on_windows(all: Vec<WinApp>, id: str, name: str) -> WinApp needs { World } fails { Refused } {
+    if !id.is_empty() {
+        if all.find({ a => same_id(a.id, id) }) is .Some(a) { return a.clone() }
+        if app_at_path(all, id) is .Some(a) { return a.clone() }
+        fail Refused { reply: no_start("app_not_installed", "No app with the id $id is installed.", "Look for the id in list_apps, or give a name.", false) }
+    }
+    if all.find({ a => same_id(a.id, name) || same_id(a.place(), name) }) is .Some(a) { return a.clone() }
+    if is_windows_path(name) { if app_at_path(all, name) is .Some(a) { return a.clone() } }
+    let m = match_win_app(name, all)
+    if m.found is .Some(i) { if same_id(all[i].name, name) { return all[i].clone() } }
+    if program_by_word(name) is .Some(path) { if app_at_path(all, path) is .Some(a) { return a.clone() } }
+    if m.found is .Some(i) { return all[i].clone() }
+    let close = std.text.join(m.close, ", ")
+    if m.many { fail Refused { reply: no_start("app_name_ambiguous", "Several apps answer to $name: $close.", "Give the full name of one of them, or its bundle_id.", false) } }
+    fail Refused { reply: no_start("app_not_installed", "No app with the name $name is installed.${if close.is_empty() { "" } else { " Close names: $close." }}", "Look for it in list_apps, or give the full path of its program.", false) }
+}
+
+/// The app of a file: a program, or a link to one. Its id is that of its entry when it has one.
+priv fn app_at_path(all: Vec<WinApp>, path: str) -> Option<WinApp> needs { Panes, std.sys.Fs } {
+    if !is_windows_path(path) || !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let at = path.replace("/", "\\")
+    let words = ""
+    if std.text.lower(at).ends_with(".lnk") {
+        let link = app_of_link(at)
+        if link.program.is_empty() { return .None }
+        at = link.program.clone()
+        words = link.words.clone()
+    }
+    if !std.text.lower(at).ends_with(".exe") { return .None }
+    if app_of_program(all, at) is .Some(a) { return .Some(WinApp { program: at.clone(), words: if words.is_empty() { a.words.clone() } else { words.clone() }, ..a.clone() }) }
+    .Some(WinApp { id: at.clone(), name: windows_name(at), program: at.clone(), words })
+}
+
+/// The program that Windows starts for a short word such as `msedge` or `charmap.exe`: one that its setup wrote down, or one of Windows.
+priv fn program_by_word(word: str) -> Option<str> needs { WinCore, std.sys.Fs } {
+    let file = word.trim()
+    if file.is_empty() || file.contains("\\") || file.contains("/") || file.contains(":") || file.contains("..") { return .None }
+    if !std.text.lower(file).ends_with(".exe") { file = "$file.exe" }
+    for root in [CURRENT_USER, LOCAL_MACHINE] {
+        let path = registry_text(root, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$file", "")
+        if is_windows_path(path) && (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    let own = windows_own_program(file)
+    if !own.is_empty() && (std.sys.Fs.exists(own) ?? false) { return .Some(own) }
+    .None
+}
+
+/// Whether a program carries Node, as an app that is made with Electron does. Its installer can put the app into a folder for each
+/// version, beside a small program that starts the newest.
+priv fn carries_node(app: WinApp) -> bool needs { std.sys.Fs } {
+    if !app.is_program() { return !app.package.is_empty() && folder_has_node("${app.package}\\app") }
+    let parts = app.program.split("\\")
+    let folder = std.text.join(parts.slice(0, parts.len() - 1), "\\")
+    if folder_has_node(folder) { return true }
+    for one in std.sys.Fs.list(folder) ?? [] { if one.kind == .Dir && std.text.lower(one.name).starts_with("app-") && folder_has_node("$folder\\${one.name}") { return true } }
+    false
+}
+
+priv fn folder_has_node(folder: str) -> bool needs { std.sys.Fs } {
+    ["app.asar", "app\\package.json", "electron.asar", "default_app.asar"].any({ one => std.sys.Fs.exists("$folder\\resources\\$one") ?? false })
+}
+
+/// Sends the start. The result is the process, or 0 when Windows does not name it.
+priv fn WinApp.send_start(app: WinApp, q: LaunchAsk, targets: Vec<str>) -> i32 needs { World } fails { Refused } {
+    let words: Vec<str> = []
+    for one in q.arguments { words.push(one.clone()) }
+    if app.is_program() {
+        let line = "${quoted_word(app.program)}${if app.words.is_empty() { "" } else { " ${app.words}" }}"
+        for one in words_for_browser(app.program, words) { line.push(" ${quoted_word(one)}") }
+        for one in targets { line.push(" ${quoted_word(one)}") }
+        return start_program(app, line, q.inspector(), q.home)?
+    }
+    if !app.package.is_empty() { return app.start_package(words, targets)? }
+    // The entry of the File Explorer opens its start page and takes no folder. Its program takes one.
+    if app.id == EXPLORER_ID && !(words.is_empty() && targets.is_empty()) {
+        let own = registry_text(LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "SystemRoot")
+        let line = quoted_word("${if own.is_empty() { "C:\\Windows" } else { own }}\\explorer.exe")
+        for one in words { line.push(" ${quoted_word(one)}") }
+        for one in targets { line.push(" ${quoted_word(one)}") }
+        return start_program(app, line, [], q.home)?
+    }
+    for one in targets { words.push(one.clone()) }
+    app.start_by_shell(std.text.join([quoted_word(one) for one in words], " "))?
+}
+
+/// The arguments with those that keep a covered page of a browser awake. Chromium reads only the last list of features to switch off, so
+/// a list from the agent gets ours too.
+pub fn words_for_browser(program: str, given: Vec<str>) -> Vec<str> {
+    if !is_chromium(program) { return given.clone() }
+    let out: Vec<str> = []
+    let named = false
+    for one in given { if one.starts_with("--disable-features=") { named = true; out.push("$one,$AWAKE_FEATURE") } else { out.push(one.clone()) } }
+    if !named { out.push("--disable-features=$AWAKE_FEATURE") }
+    for one in AWAKE_WORDS { if !out.contains(one) { out.push(one.clone()) } }
+    out
+}
+
+/// One argument in the command line of Windows, which is one text. The program takes it apart by the rules of the C library: a quote keeps
+/// a word together, and backslashes count double before a quote alone.
+pub fn quoted_word(word: str) -> str {
+    if !word.is_empty() && !word.contains(" ") && !word.contains("\t") && !word.contains("\n") && !word.contains("\"") { return word.clone() }
+    let out = "\""
+    let slashes: u64 = 0
+    for c in word.chars() {
+        if c == '\\' { slashes += 1; continue }
+        for _ in 0..if c == '"' { 2 * slashes + 1 } else { slashes } { out.push("\\") }
+        slashes = 0
+        out.push_char(c)
+    }
+    for _ in 0..2 * slashes { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+/// Starts a program with the environment that a fresh login of the person has. Blood Drive can run with keys in its own environment, from
+/// the terminal of an agent, and they are nothing for an app.
+priv fn start_program(app: WinApp, line: str, more: Vec<str>, home: str) -> i32 needs { WinCore } fails { Refused } {
+    let login = login_words()
+    // Without the folders of Windows in its environment a program ends at once.
+    if login.is_empty() { fail Refused { reply: no_start("launch_failed", "Windows gave no environment for ${app.name}. Nothing was started.", "Try again. When it stays like this, ask the person to log out and in again.", false) } }
+    let words: Vec<u16> = []
+    for one in with_words(login, more) { for u in wide(one) { words.push(u) } }
+    words.push(0)
+    // The struct STARTUPINFOW: its size, the wish to say how to show the window, no waiting pointer, and SW_SHOWNOACTIVATE.
+    let facts: Vec<u8> = Vec.filled(104, 0u8)
+    put_number(mut facts, 0, 104, 4)
+    put_number(mut facts, 60, 0x81, 4)
+    put_number(mut facts, 64, 4, 2)
+    let folder = if is_windows_path(home) { home.clone() } else { "C:\\" }
+    let out: Vec<u8> = Vec.filled(24, 0u8)
+    let why: u32 = 0
+    // A new console for a program that needs one, an environment in UTF-16, and out of the group of processes that ends with a terminal.
+    // Windows refuses the last wish inside of some groups.
+    for how in [0x0100_0410u32, 0x410] {
+        let text = wide(line)
+        if WinCore.start(0, mut text, 0, 0, 0, how, words, wide(folder), facts, mut out) != 0 {
+            for at in [0u64, 8] { let _ = WinCore.close(bytes_number(out, at, 8)) }
+            return bytes_number(out, 16, 4).to_i32()
+        }
+        why = WinCore.why()
+        if why == 740 { fail Refused { reply: administrator_refusal("${app.name} wants the rights of an administrator, and Windows would ask the person for them in front of everything. Nothing was started.", "Ask the person to start it. Blood Drive cannot act in its windows.").with("error", std.json.encode("administrator_app")).with("launch_state", launch_state(false, false, false)) } }
+    }
+    fail Refused { reply: no_start("launch_failed", "Windows did not start ${app.name} (error $why).", "Check the app with list_apps, then try again.", true) }
+}
+
+/// The environment of a fresh login, as `NAME=value`.
+priv fn login_words() -> Vec<str> needs { WinCore } {
+    let (h, t, block): (u64, u64, u64) = (WinCore.process(ASK_PROCESS, 0, WinCore.me()), 0, 0)
+    // TOKEN_QUERY and TOKEN_DUPLICATE
+    if h != 0 { let _ = WinCore.token(h, 10, mut t); let _ = WinCore.close(h) }
+    let good = WinCore.words(mut block, t, 0)
+    if t != 0 { let _ = WinCore.close(t) }
+    if good == 0 || block == 0 { return [] }
+    let out: Vec<str> = []
+    let at = block
+    for _ in 0..4000u64 {
+        let one = text_there(at)
+        if one.is_empty() { break }
+        at += 2 * (WinCore.text_len(at).to_u64() + 1)
+        out.push(move one)
+    }
+    let _ = WinCore.drop_words(block)
+    out
+}
+
+/// The environment with some more words. A new one takes the place of the old one with its name.
+pub fn with_words(all: Vec<str>, more: Vec<str>) -> Vec<str> {
+    let out = all.clone()
+    for one in more {
+        let name = std.text.lower("${one.split("=")[0]}=")
+        out.retain({ o => !std.text.lower(o).starts_with(name) })
+        out.push(one.clone())
+    }
+    out
+}
+
+/// Starts an app of a package. The manager of Windows for them runs beside the desktop, so its answer names the process.
+priv fn WinApp.start_package(app: WinApp, words: Vec<str>, targets: Vec<str>) -> i32 needs { Panes } fails { Refused } {
+    let manager: u64 = 0
+    // 4 asks for an object in a program of its own.
+    let made = WinCom.make(guid("45ba127d-10a8-46ea-8ab7-56ea9078943c"), 0, 4, guid("2e941141-7f97-4756-ba1d-9decde894a3d"), mut manager)
+    if made < 0 || manager == 0 { fail app.not_started(made) }
+    defer { com_drop(manager) }
+    let id = wide(app.id)
+    let pid: u32 = 0
+    let last: i32 = 0
+    if targets.is_empty() || !words.is_empty() {
+        let line = [quoted_word(one) for one in words]
+        for one in targets { line.push(quoted_word(one)) }
+        // 2 keeps Windows from a message on the screen when it fails.
+        last = WinCall.activate(slot(manager, 3), manager, id, wide(std.text.join(line, " ")), 2, mut pid)
+        if last < 0 { fail app.not_started(last) }
+        return pid.to_i32()
+    }
+    for one in targets {
+        let item: u64 = 0
+        let list: u64 = 0
+        last = WinCom.shell_item(wide(one), 0, guid(SHELL_ITEM), mut item)
+        if last >= 0 { last = WinCom.shell_list(item, guid("b63ea76d-1f85-456f-a19c-48159efa858b"), mut list) }
+        if last >= 0 { last = if is_windows_path(one) { WinCall.open_files(slot(manager, 4), manager, id, list, 0, mut pid) } else { WinCall.open_pages(slot(manager, 5), manager, id, list, mut pid) } }
+        com_drop(list)
+        com_drop(item)
+        // An app that says nothing about this kind of file can still read its place from the arguments.
+        if last < 0 { last = WinCall.activate(slot(manager, 3), manager, id, wide(quoted_word(one)), 2, mut pid) }
+        if last < 0 { fail app.not_started(last) }
+    }
+    pid.to_i32()
+}
+
+pub fn is_console_of_management(place: str) -> bool { let low = std.text.lower(place); low.ends_with(".msc") || low.ends_with("\\mmc.exe") }
+
+/// The number of a failure as Microsoft writes it.
+pub fn hex_eight(n: i32) -> str { let all = n.to_u32(); "${hex_four((all >> 16).to_u16())}${hex_four((all & 0xFFFF).to_u16())}" }
+
+priv fn WinApp.not_started(app: WinApp, why: i32) -> Refused { Refused { reply: no_start("launch_failed", "Windows did not start ${app.name} (error 0x${hex_eight(why)}).", "Check the app with list_apps, then try again.", true) } }
+
+/// Lets the shell open an entry that is no program, such as a console of management. It can hand the work to a process that runs already.
+priv fn WinApp.start_by_shell(app: WinApp, words: str) -> i32 needs { Panes } fails { Refused } {
+    // Windows starts these with the rights of an administrator, and often without a question. They would keep the front, and nobody of us
+    // could act in them or end them.
+    if is_console_of_management(app.id) || is_console_of_management(app.program) { fail Refused { reply: administrator_refusal("${app.name} is a console of Windows, which runs with the rights of an administrator. Nothing was started.", "Ask the person to start it. Blood Drive cannot act in its windows.").with("error", std.json.encode("administrator_app")).with("launch_state", launch_state(false, false, false)) } }
+    let (verb, file, line) = (wide("open"), wide(app.place()), wide(words))
+    let (a, b, c): (u64, u64, u64) = (WinCom.new_text(verb, (verb.len() - 1).to_u32()), WinCom.new_text(file, (file.len() - 1).to_u32()), WinCom.new_text(line, (line.len() - 1).to_u32()))
+    defer { for one in [a, b, c] { WinCom.free_text(one) } }
+    // The struct SHELLEXECUTEINFOW: its size, then to keep the process, to wait for a talk with it, and to show no message, and at the end
+    // SW_SHOWNOACTIVATE.
+    let facts: Vec<u64> = [112 | (0x540 << 32), 0, a, b, c, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+    if WinCore.run(mut facts) == 0 {
+        let why = WinCore.why()
+        fail Refused { reply: no_start("launch_failed", "Windows did not open ${app.name} (error $why).", "Check the app with list_apps, then try again.", true) }
+    }
+    let h = facts[13]
+    if h == 0 { return 0 }
+    let pid = WinCore.number_of(h)
+    let _ = WinCore.close(h)
+    pid.to_i32()
+}

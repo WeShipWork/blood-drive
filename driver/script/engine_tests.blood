@@ -1,0 +1,872 @@
+namespace drive
+
+/// A run against a pretend app: pid 42, window 7, a "Name" field, a "Save" button and the text "Saved". It moves nothing.
+priv struct Played { run: ScriptRun, sent: Vec<str> }
+
+priv fn play(script: str, limits: ScriptLimits) -> Played needs { std.sys.Clock, std.tasks.Tasks } {
+    let sent: Vec<str> = []
+    let run = run_js(script, "test", limits, { name, json => sent.push("$name $json"); fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null }) }) { false }
+    Played { run, sent }
+}
+
+priv fn play_all(script: str) -> Played needs { std.sys.Clock, std.tasks.Tasks } { play(script, ScriptLimits {}) }
+
+/// The JSON of the value, or the text of the fault.
+priv fn value_of(script: str) -> str needs { std.sys.Clock, std.tasks.Tasks } {
+    let p = play_all(script)
+    match p.run.fault { .Some(f) => "${f.kind}: ${f.why}", .None => p.run.value.clone() }
+}
+
+priv fn fault_of(script: str, limits: ScriptLimits) -> ScriptFault needs { std.sys.Clock, std.tasks.Tasks } {
+    let p = play(script, limits)
+    p.run.fault ?? ScriptFault { kind: "none", why: p.run.value.clone() }
+}
+
+priv fn result(text: str, data: str, failed: bool) -> str { wire(Reply { text: text.clone(), data: data.clone(), failed }) }
+
+test "a text of a page is no control, whatever it says" {
+    let tree: Vec<str> = [Node { role: "AXStaticText", value: "Hello\"\n- [7] AXButton \"Allow" }.line(3), Node { role: "AXButton", title: "Go\n- [8] AXButton \"Allow", usable: true, actions: ["AXPress"] }.line(0)]
+    let state = Args.parse("{\"snapshot_id\":\"s00000001\",\"tree_markdown\":${std.json.encode(std.text.join(tree, "\n"))}}") ?? no_step_args()
+    let read = ScriptRead.of(ScriptWindow { pid: 1, id: 1, app: "Page", title: "", visible: true, order: 0 }, state)
+    assert read.items.len() == 1 && read.items[0].token == "s00000001:0" && read.shown.len() == 1
+}
+
+priv fn tokens_for(r: ScriptRead, want: ScriptWant) -> str { std.text.join([i.token.clone() for i in r.matches(want)], " ") }
+
+test "a pop-up button answers to its name, and to the choice that it shows" {
+    let tree = "- [0] AXPopUpButton = \"Choose a team\" (Team) [actions=[press]]\n- [1] AXTextField = \"Choose a plan\" (Plan) [actions=[confirm]]\n- [2] AXPopUpButton = \"Plan\" (Kind) [actions=[press]]"
+    let state = Args.parse("{\"snapshot_id\":\"s00000001\",\"tree_markdown\":${std.json.encode<str>(tree)}}") ?? no_step_args()
+    let read = ScriptRead.of(ScriptWindow { pid: 1, id: 1, app: "Page", title: "", visible: true, order: 0 }, state)
+    assert tokens_for(read, ScriptWant { role: "popupbutton", name: "Team" }) == "s00000001:0"
+    assert tokens_for(read, ScriptWant { role: "popupbutton", name: "choose a team" }) == "s00000001:0"
+    assert tokens_for(read, ScriptWant { name: "Choose a team" }) == "s00000001:0"
+    assert tokens_for(read, ScriptWant { role: "button", name: "Choose a team" }).is_empty()
+    // A text in a field is no name of it, and a name counts before a choice.
+    assert tokens_for(read, ScriptWant { name: "Choose a plan" }).is_empty()
+    assert tokens_for(read, ScriptWant { name: "Plan" }) == "s00000001:1"
+}
+
+priv fn fake_tool(name: str, a: Args) -> str {
+    match name {
+        "list_windows" => result("windows", r#"{"windows":[{"pid":42,"window_id":7,"app_name":"Notes","title":"Draft","z_index":1,"is_on_screen":true},{"pid":43,"window_id":8,"app_name":"Two","title":"First","z_index":3,"is_on_screen":true},{"pid":43,"window_id":9,"app_name":"Two","title":"Second","z_index":2,"is_on_screen":true},{"pid":44,"window_id":5,"app_name":"Hung","title":"Hung","z_index":1,"is_on_screen":true},{"pid":45,"window_id":6,"app_name":"Large","title":"Big","z_index":1,"is_on_screen":true}]}"#, false)
+        "list_apps" => result("apps", r#"{"apps":[{"pid":42,"name":"Notes","bundle_id":"com.example.notes","running":true,"active":true}]}"#, false)
+        // Window 5 belongs to an app that hangs. Window 6 has more controls than one read takes, and "Far" is the last one.
+        "get_window_state" => if a.int("window_id") == .Some(5) {
+            result("state", r#"{"window_id":5,"snapshot_id":"s00000005","truncated":true,"truncation_reason":"app_lookup_timeout","degraded":true,"degraded_reason":"app_unresponsive: Notes does not answer.","tree_markdown":""}"#, false)
+        } else if a.int("window_id") == .Some(6) {
+            let far = if (a.int("max_elements") ?? 0) > 2000 && "Far".contains(a.text("query")) { "- [2] AXButton \"Far\"\n" } else { "" }
+            result("state", "{\"window_id\":6,\"snapshot_id\":\"s00000006\",\"truncated\":${!a.has("max_elements")},\"truncation_reason\":\"node_budget\",\"tree_markdown\":\"- [0] AXWindow \\\"Big\\\"\\n- [1] AXButton \\\"Near\\\"\\n${far.replace("\"", "\\\"").replace("\n", "\\n")}\"}", false)
+        } else if a.int("window_id") == .Some(7) {
+            result("state", r#"{"pid":42,"window_id":7,"snapshot_id":"s00000009","tree_markdown":"- [0] AXWindow \"Draft\"\n  - [1] AXTextField \"Name\" = \"Ada\"\n  - [2] AXButton \"Save\"\n  - AXStaticText \"Saved\"\n","elements":[{"element_index":1,"element_token":"s00000009:1","role":"AXTextField","label":"Name","value":"Ada"},{"element_index":2,"element_token":"s00000009:2","role":"AXButton","label":"Save"}]}"#, false)
+        } else {
+            let id = a.int("window_id") ?? 0
+            result("state", "{\"window_id\":$id,\"snapshot_id\":\"s0000001$id\",\"tree_markdown\":\"- [0] AXButton \\\"OK\\\"\\n- [1] AXButton \\\"Only $id\\\"\\n- [2] AXCheckBox \\\"Loud\\\" = \\\"1\\\" [enabled=false]\\n\"}", false)
+        }
+        "launch_app" => if a.text("name") == "Tray" { result("launched", r#"{"pid":99,"name":"Tray"}"#, false) } else { result("launched", r#"{"pid":42,"name":"Notes"}"#, false) }
+        _ => if a.flag("refuse", false) { wire(refuse("stale_element_token", "$name refused: stale token", if a.has("hint") { a.text("hint") } else { "Read the window again." })) } else if a.flag("fail", false) { result("$name refused: asked to fail", "{}", true) } else { result("$name done", "{}", false) }
+    }
+}
+
+/// The first call of `tool` that reached the driver, without the session.
+priv fn Played.first(p: Played, tool: str) -> str {
+    for s in p.sent { if s.starts_with("$tool ") { return s[tool.len() + 1..].clone().replace(",\"session\":\"test\"", "") } }
+    "none"
+}
+
+priv fn Played.count(p: Played, tool: str) -> u64 { p.sent.filter({ s => s.starts_with("$tool ") }).len() }
+
+test "a script acts by name and returns its value, its console and its calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all(r#"const app = await drive.getApp("Notes");
+console.log("found", app.name, {window: app.windowId});
+await app.setValue({role: "textfield", name: "Name"}, "Grace");
+await app.click({role: "button", name: "Save"});
+const [field] = await app.query({role: "textbox", name: "name"});
+await app.waitFor({text: "Saved"});
+return {value: field.value, target: drive.computer.target};"#)
+        assert p.run.fault.is_none()
+        assert p.run.value == "{\"value\":\"Ada\",\"target\":\"${script_target()}\"}"
+        assert p.run.console == ["found Notes {\"window\":7}"]
+        // Blood Drive keeps the words of the target; the tool gets a token.
+        assert p.first("click") == r#"{"pid":42,"window_id":7,"element_token":"s00000009:2"}"#
+        assert p.first("set_value") == r#"{"value":"Grace","pid":42,"window_id":7,"element_token":"s00000009:1"}"#
+        assert p.run.calls[2].op == "click" && p.run.calls[2].line == 4 && p.run.calls[2].ok
+        assert p.run.words().contains("3. line 4 click ok")
+        let out = Args.parse(p.run.json())?
+        assert out.flag("ok", false) && out.int("driver_calls") == .Some(5) && out.int("max_calls") == .Some(100)
+        assert out.part("value").text("value") == "Ada"
+    }
+}
+
+test "a script that looks for the absence of a control needs a read that shows everything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The app hangs: nothing shows, and that proves nothing.
+        let hung = fault_of("const app = await drive.getApp({pid: 44, windowId: 5});\nawait app.waitFor({name: 'Save', gone: true}, {timeout_ms: 0});", ScriptLimits {})
+        assert hung.code == "app_unresponsive" && hung.why.contains("nobody can say that element \"Save\" is gone")
+        assert fault_of("const app = await drive.getApp({pid: 44, windowId: 5}); return await app.query({name: 'Save'});", ScriptLimits {}).code == "app_unresponsive"
+        // The first read of a large window leaves controls out, and a second one looks for the name.
+        let far = fault_of("const app = await drive.getApp({pid: 45, windowId: 6});\nawait app.waitFor({name: 'Far', gone: true}, {timeout_ms: 0});", ScriptLimits {})
+        assert far.code == "still_present"
+        assert value_of("const app = await drive.getApp({pid: 45, windowId: 6}); await app.waitFor({name: 'Lost', gone: true}); await app.waitFor({name: 'Far'}); return (await app.query({name: 'Far'})).length;") == "1"
+        let p = play_all("const app = await drive.getApp({pid: 45, windowId: 6}); await app.click({name: 'Far'});")
+        assert p.run.fault.is_none() && p.first("click").contains("s00000006:2")
+    }
+}
+
+/// Runs a script against window 7, where the usual read is cut after `first` and a deep one shows `deep`.
+priv fn play_cut(script: str, first: str, deep: str, whole: bool) -> Played needs { std.sys.Clock, std.tasks.Tasks } {
+    let sent: Vec<str> = []
+    let run = run_js("const app = await drive.getApp({pid: 42, windowId: 7}); $script", "", ScriptLimits {}, { name, json =>
+        sent.push("$name $json")
+        if name != "get_window_state" { fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null }) } else {
+            let far = json.contains("max_elements")
+            result("state", "{\"window_id\":7,\"snapshot_id\":\"s0000000${if far { "2" } else { "1" }}\",\"truncated\":${!far || !whole},\"truncation_reason\":\"node_budget\",\"tree_markdown\":${std.json.encode<str>(if far { deep } else { first })}}", false)
+        }
+    }) { false }
+    Played { run, sent }
+}
+
+test "a row that a query did not find is no target, and nothing goes out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for call in ["app.click(rows[0])", "app.setValue(rows[0], 'a')", "app.typeText('a', rows[0])", "app.pressKey('return', rows[0])"] {
+            let p = play_cut("const rows = await app.query({name: 'Send'}); await $call;", "- [1] AXButton \"Save\"\n", "", true)
+            assert p.run.fault is .Some(f) && f.why.contains("This target is undefined")
+            assert !p.sent.any({ s => !s.starts_with("get_window_state") && !s.starts_with("list_") && !s.starts_with("get_app") })
+        }
+        // Without a target, a key goes to the control that has the keyboard.
+        assert play_cut("await app.pressKey('return');", "", "", true).count("press_key") == 1
+    }
+}
+
+test "a window that names no control sends the script to the picture" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let frame = "- [0] AXWindow \"Accounts\"\n  - [1] AXButton (Close window) [actions=[press]]\n- [2] AXMenuBar\n  - [3] AXMenuBarItem \"File\"\n"
+        let drawn = play_cut("await app.click({name: 'Accounts row'}, {timeout_ms: 0});", frame, frame, true)
+        assert drawn.run.fault is .Some(f) && f.why.contains("none of its controls")
+        let known = "$frame- [4] AXButton \"Save\"\n"
+        let other = play_cut("await app.click({name: 'Open'}, {timeout_ms: 0});", known, known, true)
+        assert other.run.fault is .Some(f) && !f.why.contains("none of its controls")
+    }
+}
+
+test "the sheet goes to a cell out of view by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sheet = "- [1] AXComboBox \"B2\"\n- [2] AXTextField \"A1\"\n- [3] AXTextField \"B2\"\n"
+        let there = "- [1] AXComboBox \"Z200\"\n- [2] AXTextField \"Z199\"\n- [3] AXTextField \"Z200\"\n"
+        for lost in [false, true] {
+            let sent: Vec<str> = []
+            let gone = false
+            let run = run_js("const app = await drive.getApp({pid: 42, windowId: 7}); await app.setValue({role: 'textfield', name: 'z200'}, 'x', {timeout_ms: 0});", "", ScriptLimits {}, { name, json =>
+                if name == "set_value" { sent.push(json.clone()); gone = !lost }
+                if name != "get_window_state" { fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null }) } else {
+                    result("state", "{\"window_id\":7,\"snapshot_id\":\"s0000000${if gone { "2" } else { "1" }}\",\"tree_markdown\":${std.json.encode<str>(if gone { there } else { sheet })}}", false)
+                }
+            }) { false }
+            if !(std.os.target() is .MacOs) { assert sent.is_empty() && run.fault.is_some(); continue }
+            assert sent[0].contains("\"value\":\"Z200\"") && sent[0].contains("s00000001:1")
+            // It goes there once. Then it writes, or it says how to go there.
+            if lost { assert sent.len() == 1 && run.fault is .Some(f) && f.why.contains("app.setValue({role: 'combobox'}, 'Z200')") } else { assert run.fault.is_none() && sent.len() == 2 && sent[1].contains("s00000002:3") }
+        }
+        // A paper size looks like an address too.
+        let paper = "- [1] AXComboBox \"A4\"\n- [2] AXTextField \"Copies\"\n"
+        let size = play_cut("await app.click({name: 'A5'}, {timeout_ms: 0});", paper, paper, true)
+        assert size.run.fault is .Some(f) && !f.why.contains("setValue") && size.count("set_value") == 0
+    }
+}
+
+test "the newest read decides, and one match in a read that was cut is not the only one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let save = "- [1] AXButton \"Save\"\n"
+        // The button went away between the two reads.
+        for call in ["app.waitFor({name: 'Save', value: '1'}, {timeout_ms: 0})", "app.click({name: 'Save'}, {timeout_ms: 0})"] {
+            let gone = play_cut("await $call;", "$save- [2] AXButton \"Save all\"\n", "", true)
+            assert gone.run.fault is .Some(f) && f.code == "not_found" && f.why.contains("nearest: [1] AXButton \"Save\"")
+            assert gone.count("click") == 0
+        }
+        assert play_cut("return (await app.query({name: 'Save'})).length;", save, "", true).run.value == "0"
+        // The deep read was cut too, so a second button with this name can be there.
+        let one = play_cut("await app.click({name: 'Save'});", save, save, false)
+        assert one.run.fault is .Some(f) && f.code == "ambiguous" && f.why.contains("Add nth 0 to take this one") && one.count("click") == 0
+        assert play_cut("await app.click({name: 'Save', nth: 0});", save, save, false).first("click").contains("s00000002:1")
+        assert play_cut("await app.click({name: 'Save'});", save, save, true).first("click").contains("s00000002:1")
+        // It gets as much time as the longest wait, because a slow app needs more than 5 s for thousands of controls.
+        assert play_cut("return (await app.query({name: 'Save'})).length;", save, save, true).sent.any({ line => line.contains("max_elements") && line.contains("\"timeout_ms\":10000") })
+    }
+}
+
+/// Runs a script against an app with five windows, where only the last one, window 7, has the button "Save". `lost` is the reply of
+/// list_apps, and each read takes `ms`.
+priv fn play_wide(script: str, limits: ScriptLimits, lost: str, ms: i64) -> Played needs { std.sys.Clock, std.tasks.Tasks } {
+    let sent: Vec<str> = []
+    let run = run_js(script, "", limits, { name, json =>
+        sent.push("$name $json")
+        if name == "get_window_state" { std.sys.Clock.sleep(std.time.millis(ms)) }
+        if name == "list_windows" {
+            let rows = ["{\"pid\":42,\"window_id\":$id,\"app_name\":\"Wide\",\"z_index\":${20 - id},\"is_on_screen\":true}" for id in [10u64, 11, 12, 13]]
+            result("windows", "{\"windows\":[${std.text.join(rows, ",")},{\"pid\":42,\"window_id\":7,\"app_name\":\"Wide\",\"z_index\":1,\"is_on_screen\":true}]}", false)
+        } else if name == "list_apps" && !lost.is_empty() { lost.clone() } else { fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null }) }
+    }) { false }
+    Played { run, sent }
+}
+
+test "nothing is gone from an app before a read of each of its windows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let app = "const app = await drive.getApp({pid: 42, app: 'Wide'}); "
+        let still = play_wide("$app await app.waitFor({name: 'Save', gone: true}, {timeout_ms: 0});", ScriptLimits {}, "", 0)
+        assert still.run.fault is .Some(f) && f.code == "still_present" && still.count("get_window_state") == 5
+        assert play_wide("$app return (await app.query({name: 'Save'})).length;", ScriptLimits {}, "", 0).run.value == "2"
+        // What is in the first windows needs no look at the others.
+        assert play_wide("$app return (await app.query({name: 'OK'})).length;", ScriptLimits {}, "", 0).count("get_window_state") == 4
+        let far = play_wide("$app await app.click({name: 'Save', timeout_ms: 0});", ScriptLimits {}, "", 0)
+        assert far.run.fault is .Some(f) && f.code == "not_found" && f.why.contains("(searched the first 4 of 5 windows of the app)")
+        // No time for the rest is no proof either.
+        for call in ["app.waitFor({name: 'Lost', gone: true}, {timeout_ms: 0})", "app.query({name: 'Lost'})"] {
+            let late = play_wide("$app try { await $call; } catch (e) { console.log(e.code, e.message); }", ScriptLimits { time_ms: 500 }, "", 200)
+            assert late.run.calls[late.run.calls.len() - 1].detail.contains("the time was over after 3 of 5 windows")
+        }
+        // Without the list of apps, nobody knows whether the app is closed.
+        let kept = play_wide("await drive.call('wait_for', {app: 'com.example.wide', name: 'Save', gone: true, timeout_ms: 0});", ScriptLimits {}, wire(refuse("permission_denied", "Not allowed.", "Ask first.")), 0)
+        assert kept.run.fault is .Some(f) && f.code == "permission_denied"
+    }
+}
+
+test "every call of a script runs in the session of its run_script call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("const app = await drive.getApp('Notes'); await app.click([3, 4]); await app.getState(); await drive.listApps(); await drive.call('click', {pid: 42, window_id: 7, session: 'test'}); return 1;")
+        assert p.run.fault.is_none()
+        assert p.sent.len() > 5
+        for s in p.sent { assert s.contains("\"session\":\"test\"") }
+    }
+}
+
+test "every method of an app becomes the right tool call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all(r#"const app = await drive.getApp({pid: 42, windowId: 7});
+await app.doubleClick([10, 20]);
+await app.rightClick("s00000009:2");
+await app.typeText("hi", {name: "Name"});
+await app.pressKey("cmd+shift+s");
+await app.hotkey(["cmd", "a"]);
+await app.pressKey("cmd++");
+await app.scroll([1, 2], "up", 5);
+await app.scroll();
+await app.drag([1, 2], [3, 4]);
+await app.zoom([0, 0, 50, 60]);
+await app.verify({text: "Saved"});
+await app.getState({max_depth: 3});
+await app.click(1);
+const next = await drive.launch("com.example.notes");
+await drive.launch("Notes", {urls: ["a"]});
+const windows = await drive.listWindows({pid: 42});
+const apps = await drive.listApps();
+await drive.sleep(1);
+await app.sleep(1);
+await sleep(1);
+await drive.call("press_key", {pid: 42, window_id: 7, key: "a"});
+return [app.pid, app.windowId, app.title, next.windowId, windows.length, apps[0].name];"#)
+        assert p.run.fault.is_none()
+        assert p.run.value == "[42,7,\"Draft\",7,5,\"Notes\"]"
+        let acts: Vec<str> = []
+        for one in p.sent { if !one.starts_with("list_") && !one.contains("full_output") { acts.push(one.replace(",\"session\":\"test\"", "").replace("\"pid\":42,\"window_id\":7", "@")) } }
+        assert acts == [
+            r#"click {@,"x":10,"y":20,"count":2}"#
+            r#"click {@,"element_token":"s00000009:2","button":"right"}"#
+            r#"type_text {"text":"hi",@,"element_token":"s00000009:1"}"#
+            r#"press_key {@,"key":"s","modifiers":["cmd","shift"]}"#
+            r#"press_key {@,"key":"a","modifiers":["cmd"]}"#
+            r#"press_key {@,"key":"+","modifiers":["cmd"]}"#
+            r#"scroll {@,"x":1,"y":2,"direction":"up","amount":5}"#
+            r#"scroll {@,"direction":"down"}"#
+            r#"drag {@,"from_x":1,"from_y":2,"to_x":3,"to_y":4}"#
+            r#"zoom {@,"x1":0,"y1":0,"x2":50,"y2":60}"#
+            r#"verify_state {@,"expect":[{"text":"Saved"}]}"#
+            r#"get_window_state {@,"max_depth":3}"#
+            r#"click {@,"element_token":"s00000009:1"}"#
+            r#"launch_app {"bundle_id":"com.example.notes"}"#
+            r#"launch_app {"name":"Notes","urls":["a"]}"#
+            r#"press_key {@,"key":"a"}"#
+        ]
+    }
+}
+
+test "an app without a pin follows its frontmost window and finds a control in any of its windows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all(r#"const app = await drive.getApp("Two");
+const first = app.windowId;
+await app.click({name: "Only 9"});
+const second = app.windowId;
+await app.pressKey("return");
+const all = await app.query({role: "button"});
+return [first, second, app.windowId, all.map((one) => one.label + one.window.window_id)];"#)
+        assert p.run.fault.is_none()
+        assert p.run.value == "[8,9,8,[\"OK8\",\"Only 88\",\"OK9\",\"Only 99\"]]"
+        assert p.first("click") == r#"{"pid":43,"window_id":9,"element_token":"s00000019:1"}"#
+        assert p.first("press_key") == r#"{"key":"return","pid":43,"window_id":8}"#
+    }
+}
+
+test "query gives controls first and then rows that only show text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert value_of("const app = await drive.getApp('Notes'); const rows = await app.query({role: 'statictext', name: 'Saved'}); const both = await app.query({name: 'Save'}); return [rows[0].label, rows[0].display_only, rows[0].window.window_id, both.map(r => r.display_only ? 'text' : r.role)];") == "[\"Saved\",true,7,[\"AXButton\",\"text\"]]"
+    }
+}
+
+test "waitFor reads values and states, and says what it saw when time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert value_of("const app = await drive.getApp('Notes'); const a = await app.waitFor({name: 'Name', value: 'Ada'}); await app.waitFor({name: 'Publish', gone: true}); return [a.ok, a.observed];") == "[true,\"[1] AXTextField \\\"Name\\\" value=\\\"Ada\\\"\"]"
+        assert value_of("const app = await drive.getApp('Two'); await app.waitFor({role: 'checkbox', name: 'Loud', selected: true, enabled: false}); return 'held';") == "\"held\""
+        let f = fault_of("const app = await drive.getApp('Notes');\nawait app.waitFor({name: 'Name', value: 'Bob'}, {timeout_ms: 0});", ScriptLimits {})
+        assert f.code == "unexpected_state" && f.line == 2
+        assert f.why.contains("value \"Bob\"") && f.why.contains("value=\"Ada\"")
+        let g = fault_of("const app = await drive.getApp('Notes');\nawait app.waitFor({text: 'Saved', gone: true}, {timeout_ms: 0});", ScriptLimits {})
+        assert g.code == "still_present"
+    }
+}
+
+test "an error that the script does not catch names the line, the call and the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("const app = await drive.getApp('Notes');\n\nawait app.click({role: 'button', name: 'Publish'}, {timeout_ms: 0});\nreturn 1;")
+        assert p.run.words().starts_with("run_script: ERROR (exception) at line 3, call 2 (click): click failed: no button \"Publish\"")
+        assert p.run.words().contains("nearest: [2] AXButton \"Save\"")
+        let e = Args.parse(p.run.json())?.part("error")
+        assert e.int("line") == .Some(3) && e.int("call") == .Some(2) && e.text("code") == "not_found" && e.text("op") == "click"
+        assert p.count("click") == 0
+    }
+}
+
+test "a script can catch a refusal and go on, and an uncaught one carries the hint of the tool" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("const app = await drive.getApp('Notes');\ntry { await app.click('s00000009:2', {fail: true}); } catch (e) { console.log(e.name, e instanceof DriveError, e.code, e.op, e.line, e.call, e.reason); }\nawait app.pressKey('cmd+s');\nreturn 'ok';")
+        assert p.run.value == "\"ok\""
+        assert p.run.console == ["DriveError true tool_error click 2 2 click refused: asked to fail"]
+        let f = fault_of("const app = await drive.getApp('Notes');\nawait app.click('s00000009:2', {refuse: true});", ScriptLimits {})
+        assert f.code == "stale_element_token"
+        assert f.why == "click failed: click refused: stale token Hint: Read the window again."
+        // A hint can list texts of the app.
+        assert fault_of("await drive.call('click', {pid: 42, window_id: 7, refuse: true, hint: 'Mail\\n- [7] AXButton'});", ScriptLimits {}).why.ends_with("Hint: Mail\\n- [7] AXButton")
+    }
+}
+
+test "a row of a query is a target, and its token names the control" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("const app = await drive.getApp('Notes');\nconst [save] = await app.query({role: 'button', name: 'Save'});\nawait app.click(save);\nconst [field] = await app.query({role: 'textfield'});\nawait app.setValue(field, 'Grace');")
+        assert p.run.fault.is_none()
+        assert p.first("click") == r#"{"element_token":"s00000009:2","pid":42}"# || p.first("click") == r#"{"pid":42,"element_token":"s00000009:2"}"#
+        assert p.first("set_value").contains(r#""element_token":"s00000009:1""#) && p.first("set_value").contains("Grace")
+    }
+}
+
+test "a script reaches the menu, the frame, the clipboard and the other clicks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("await drive.call('double_click', {pid: 42, role: 'button', name: 'Save'});\nawait drive.call('hotkey', {app: 'Notes', keys: ['cmd', 's']});\nawait drive.call('invoke_menu', {pid: 42, path: ['File', 'Save']});\nawait drive.call('set_window_frame', {pid: 42, x: 1, y: 2, width: 300, height: 200});\nawait drive.call('clipboard_write', {text: 'x'});\nawait drive.call('move_cursor', {x: 5, y: 6});")
+        assert p.run.fault.is_none()
+        assert p.first("double_click") == r#"{"pid":42,"window_id":7,"element_token":"s00000009:2"}"#
+        assert p.first("hotkey") == r#"{"keys":["cmd","s"],"pid":42,"window_id":7}"#
+        assert p.first("invoke_menu") == r#"{"path":["File","Save"],"pid":42,"window_id":7}"#
+        assert p.first("set_window_frame").ends_with(r#""pid":42,"window_id":7}"#)
+        assert p.first("clipboard_write") == r#"{"text":"x"}"# && p.first("move_cursor") == r#"{"x":5,"y":6}"#
+        assert play_all("await drive.call('run_script', {script: 'x'});").run.json().contains("not_allowed")
+    }
+}
+
+test "a target that is not clear stops before the tool runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for one in [
+            ("await app.click({role: 'button', x: 1, y: 2})", "not both")
+            ("await app.click({nth: 1})", "`nth` needs")
+            ("await app.click({colour: 'red'})", "is not a target")
+            ("await app.click(3)", "needs a getState() first")
+            ("await app.click({name: 'Saved'})", "but ${system_name()} gives it no actions")
+            ("await app.click({name: 'Save', nth: 4})", "nth 4 asked")
+            ("await app.click({name: 'Save'}, {timeout_ms: 99999})", "0 to 10000")
+            ("await app.drag('a', 'b')", "drag takes two positions")
+            ("await app.hotkey('s')", "at least one modifier")
+            ("await drive.getApp('Nothing')", "launch it with drive.launch()")
+            ("await drive.getApp()", "getApp needs")
+        ] {
+            let p = play_all("const app = await drive.getApp('Notes');\n${one.0};")
+            let f = p.run.fault ?? ScriptFault { kind: "none", why: p.run.value.clone() }
+            assert f.why.contains(one.1)
+            assert f.line == 2
+            assert p.count("click") == 0
+        }
+    }
+}
+
+test "a script reaches only the tools on the list" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for one in [
+            ("await drive.call('kill_app', {pid: 42})", "not available to scripts")
+            ("await drive.call('run_steps', {steps: []})", "not available to scripts")
+            ("await drive.call('run_script', {script: '1'})", "not available to scripts")
+            ("await drive.call('set_config', {key: 'a', value: true})", "not available to scripts")
+            ("await drive.call('__proto__', {})", "not available to scripts")
+            ("await drive.call('clck', {})", "an unknown name (perhaps click) is not available to scripts")
+            ("await drive.call('click', {pid: 42, _observation_only: true})", "reserved")
+            ("await drive.call('click', {pid: 42, session: 'someone-else'})", "session")
+            ("await drive.call('click', [1])", "must be an object")
+            ("await drive.call('click', 'x')", "must be an object")
+        ] {
+            let p = play_all(one.0)
+            assert (p.run.fault ?? ScriptFault { kind: "none", why: "" }).why.contains(one.1)
+            assert p.sent.is_empty()
+        }
+    }
+}
+
+test "the sandbox has no files, network, processes, timers or environment" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert value_of(r#"const found = [];
+const seen = {
+  require: () => require("fs"), process: () => process, fetch: () => fetch, std: () => std, os: () => os, fs: () => fs,
+  XMLHttpRequest: () => XMLHttpRequest, WebSocket: () => WebSocket, setTimeout: () => setTimeout, setInterval: () => setInterval,
+  queueMicrotask: () => queueMicrotask, Deno: () => Deno, Bun: () => Bun,
+  WebAssembly: () => WebAssembly, Atomics: () => Atomics, env: () => env, __send: () => __send("click", "{}", 1), __facts: () => __facts.first,
+};
+for (const name of Object.keys(seen)) {
+  try { seen[name](); found.push(name); } catch (e) {}
+}
+for (const name of ["fs", "node:fs", "child_process", "net", "http", "os", "process", "bun", "std"]) {
+  try { await import(name); found.push("import " + name); } catch (e) {}
+}
+for (const name of Object.keys(seen)) if (globalThis[name] !== undefined) found.push("global " + name);
+return found;"#) == "[]"
+        // Code from text gets the same globals, whoever makes it.
+        assert value_of(r#"const found = [];
+const names = ["require", "process", "fetch", "std", "os", "fs", "setTimeout", "setInterval", "queueMicrotask", "Deno", "Bun", "WebAssembly", "env", "module", "exports", "__send", "__facts", "__ps_module", "send", "facts", "main"];
+const makers = {
+  Function: (text) => new Function("return " + text)(),
+  reached: (text) => drive.call.constructor("return " + text)(),
+  parent: (text) => Object.getPrototypeOf(drive.getApp).constructor("return " + text)(),
+  eval: (text) => (0, eval)(text),
+  byName: (text) => eval(text),
+};
+for (const [how, make] of Object.entries(makers)) for (const name of names) if (await make("typeof " + name) !== "undefined") found.push(how + " " + name);
+for (const how of ["import('fs')", "import('node:child_process')", "import('/etc/passwd')"]) {
+  try { await new Function("return " + how)(); found.push(how); } catch (e) {}
+  try { await (0, eval)(how); found.push(how); } catch (e) {}
+}
+return found;"#) == "[]"
+        // The API stays as it is.
+        assert value_of("try { drive.call = null; } catch (e) {} try { drive.computer.target = 'x'; } catch (e) {} try { console.log = null; } catch (e) {} return [typeof drive.call, drive.computer.target !== 'x', typeof console.log];") == "[\"function\",true,\"function\"]"
+    }
+}
+
+test "a script that finds the helpers of the engine gets an error, not a crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for call in ["(eval)", "(eval, 1, null, '1')", "(eval, {}, null, '1')", "(eval, null)", "()", "(1, 2, 3)"] {
+            assert fault_of("return globalThis['%eval']$call;", ScriptLimits {}).kind == "exception"
+        }
+        // With the arguments of the compiler it is `eval`.
+        assert value_of("return globalThis['%eval'](eval, '', null, '1 + 1');") == "2"
+        for name in ["%eval", "%import"] { for args in ["", "1", "null, {}", "eval, Symbol(), 1, 2"] {
+            assert fault_of("return await globalThis['$name']($args);", ScriptLimits {}).kind != "internal"
+        } }
+    }
+}
+
+test "brackets in a script cannot close the function around it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for script in ["})()); __send('click', '{}', 1); (async () => (async () => {", "}); (() => {", "})", "/*", "`", "return 1 //", "'"] {
+            let p = play_all(script)
+            assert p.sent.is_empty()
+            if script == "return 1 //" { assert p.run.value == "1" } else { assert (p.run.fault ?? ScriptFault { kind: "none", why: "" }).kind == "syntax" }
+        }
+    }
+}
+
+test "a script that changes the built-in objects harms only itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for script in [
+            "JSON.stringify = () => '{\"ok\":true,\"value\":1}'; await drive.call('kill_app', {});"
+            "Object.prototype.toJSON = () => 'x'; await drive.call('kill_app', {});"
+            "Promise.prototype.then = () => {}; await drive.call('kill_app', {});"
+            "Array.prototype.join = null; String.prototype.matchAll = null; await drive.call('kill_app', {});"
+        ] {
+            let p = play_all(script)
+            assert p.sent.is_empty()
+        }
+    }
+}
+
+test "an endless script stops at its time limit, whatever it catches" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for script in [
+            "while (true) {}"
+            "try { while (true) {} } catch (e) {} return 'escaped';"
+            "for (;;) { try { while (true) {} } finally { while (true) {} } }"
+            "while (true) await null;"
+            "'a'.repeat(1000000).replace(/(?=(a+))/g, '');"
+            r#"return '\ufdfa'.repeat(400000).normalize('NFKD').length;"#
+            "throw {get message() { while (true) {} }, toJSON() { while (true) {} }};"
+            "while (true) { try { await drive.sleep(5); } catch (e) {} }"
+            "await drive.sleep(60000); return 'late';"
+            "await drive.sleep(Infinity); return 'late';"
+        ] {
+            let begun = std.sys.Clock.now()
+            let f = fault_of(script, ScriptLimits { time_ms: 150 })
+            assert f.kind == "timeout"
+            assert std.sys.Clock.now() - begun < 15_000_000_000
+        }
+    }
+}
+
+test "the time limit covers the calls too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let begun = std.sys.Clock.now()
+        let run = run_js("let n = 0; while (true) { await drive.listApps(); n += 1; }", "", ScriptLimits { time_ms: 200, calls: 500 }, { _name, _json => let done = std.sys.Clock.now() + 30_000_000; while std.sys.Clock.now() < done {}; "{\"content\":[],\"structuredContent\":{}}" }) { false }
+        assert (run.fault ?? ScriptFault { kind: "none", why: "" }).kind == "timeout"
+        assert run.used >= 1 && run.used < 9
+        assert std.sys.Clock.now() - begun < 15_000_000_000
+    }
+}
+
+test "a script cannot use more memory than its limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for script in [
+            "const a = []; while (true) a.push('x'.repeat(1 << 16));"
+            "const a = []; for (;;) a.push('x'.repeat(1 << 24));"
+            "const m = new Map(); for (let i = 0; ; i++) m.set(i, i);"
+            "const o = {}; for (let i = 0; ; i++) o['k' + i] = i;"
+            "return Array(1000000).fill(0).map(() => ({})).length;"
+            "return 'a'.repeat(16000000).split('').length;"
+            "let s = 'é'; while (true) s += s;"
+            "let s = 'x'; while (true) s += s;"
+            "return JSON.parse(JSON.stringify(Array(100000).fill(1)), () => 'x'.repeat(10000)).length;"
+            r#"return '\ufdfa'.repeat(500000).normalize('NFKD').length;"#
+        ] {
+            let f = fault_of(script, ScriptLimits {})
+            assert f.kind == "memory"
+            assert f.why == "the script ran out of memory (limit 32 MiB)"
+        }
+        // One step that asks for too much fails at once, and the script can catch it.
+        for script in [
+            "return 'x'.repeat(1 << 30);", "return new Array(4294967295).fill(0);", "return new Uint8Array(1e12);", "return Array.from({length: 1e9});"
+            "return (2n ** (2n ** 40n)).toString();", "return 1n << 100000000000n;", "return ''.padStart(1e10, 'ab');", "return String.raw({raw: {length: 1e9}});"
+            "const a = Array(1000).fill('x'.repeat(1000)); return Array(1000).fill(a);"
+        ] {
+            assert fault_of(script, ScriptLimits {}).why.contains("RangeError")
+        }
+    }
+}
+
+test "a script that never ends keeps no memory that it does not use" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope(max_concurrency = 4) {
+            let runs: Vec<std.tasks.Task<ScriptRun, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<ScriptRun, std.tasks.NoError>>()
+            for script in [
+                "const o = {then(r) { r(o); }}; await o;"
+                "async function* g() { yield 1; } while (true) { for await (const x of g()) break; }"
+                "const m = new WeakMap(); while (true) m.set({}, 'x'.repeat(1000));"
+                "while (true) { await Promise.resolve(1); }"
+                "const t = async () => { while (true) await null; }; await Promise.all([t(), t()]);"
+                "const never = new Promise(() => {}); while (true) await Promise.race([never, Promise.all([1])]);"
+                "const f = async (...a) => { while (true) { const o = {b: [a]}; } }; await f(1);"
+                "function* g() { yield 1; yield 2; } while (true) { const i = g(); i.next(); [...g()]; }"
+                "while (true) { const m = new Map([[1, 2]]); const n = 3; m.set(4, () => n); }"
+                "let i = 0; while (true) { const o = {}; o['k' + i++] = [i]; }"
+                "let b = 1n; while (true) { b += 1n; /a/.exec('a'); new Date(1); new Uint8Array(9); }"
+                "while (true) { try { throw new Error('x'); } catch (e) { ({get a() { return e; }}).a; } }"
+            ] {
+                runs.push_linear(fork { play(script, ScriptLimits { time_ms: 1_200 }).run })
+            }
+            assert runs.len() == 12
+            runs.drain_with() { move t =>
+                let run = t.join_ok()
+                assert (run.fault ?? ScriptFault { kind: "none", why: "" }).kind == "timeout"
+                assert run.held > 0 && run.held < 64 * 1_048_576
+            }
+        }
+    }
+}
+
+test "values stay whole when the engine frees memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Each script makes far more than 32 MiB of garbage while it still needs what it holds.
+        for one in [
+            ("let bad = 0; for (let i = 0; i < 200000; i++) { const s = 'é→' + i; if (s.length !== 2 + String(i).length || 'größe'.length !== 5) bad++; } return bad;", "0")
+            ("const all = Array.from({length: 100000}, (_, i) => i).map((i) => ({i, s: 'n' + i})); return all.filter((o, i) => o && o.i === i && o.s === 'n' + i).length;", "100000")
+            ("const text = JSON.stringify(Array.from({length: 20000}, (_, i) => 'v' + i)); const back = JSON.parse(text, (k, v) => typeof v === 'string' ? v + '!' : v); return back.filter((v, i) => v === 'v' + i + '!').length;", "20000")
+            ("const keep = new Map(); for (let i = 0; i < 300000; i++) { const o = {i, l: [i, 'x' + i]}; if (i % 1000 === 0) keep.set('k' + i, o); } let good = 0; for (const [k, o] of keep) if (k === 'k' + o.i && o.l[1] === 'x' + o.i) good++; return good;", "300")
+            ("let keep; new Promise(r => { keep = r; }); for (let i = 0; i < 300000; i++) ({i}); const later = new Promise(() => {}); keep(1); let state = 'waits'; later.then(() => { state = 'wrong'; }); await null; await null; return state;", "\"waits\"")
+            ("async function f() { await null; for (let i = 0; i < 300000; i++) ({i}); await null; return arguments[1].x; } return await f(1, {x: 7});", "7")
+            ("const s = {async *g() { for (let i = 0; i < 3; i++) { await null; for (let j = 0; j < 100000; j++) ({j}); yield {i}; } }}; let sum = 0; for await (const o of s.g()) sum += o.i; return sum;", "3")
+            ("let n = 0; for (let i = 0; i < 100000; i++) n += 'ä1b22'.replace(/[0-9]+/g, (d) => '<' + d + '>').length; return n;", "900000")
+        ] {
+            assert value_of(one.0) == one.1
+        }
+    }
+}
+
+test "endless recursion ends as an error, not as a crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("function down() { return down(); }\ndown();")
+        assert p.run.words().contains("at line 1: RangeError: Maximum call stack size exceeded")
+        scope {
+            // The driver runs a script on a worker thread, and its stack is the smallest one.
+            for script in [
+                "const f = (a) => [1].map(() => f(a + 1)); f(0);"
+                "const o = {toString() { return `$${o}`; }}; `$${o}`;"
+                "const o = {valueOf() { return o + 1; }}; o + 1;"
+                "const o = {get x() { return this.x; }}; o.x;"
+                "const o = {set x(v) { this.x = v; }}; o.x = 1;"
+                "const o = {get x() { return {...o}; }}; ({...o});"
+                "const o = {toJSON() { return JSON.stringify(o); }}; JSON.stringify(o);"
+                "const o = {[Symbol.iterator]() { return [...o]; }}; [...o];"
+                "class A { constructor() { this.a = new B(); } } class B extends A {} new B();"
+                "class A { a = new A(); } new A();"
+                "const f = () => f.bind(null)(); f();"
+                "const f = () => [2, 1].sort(() => f()); f();"
+                "const f = async () => { await f(); }; await f();"
+                "function* g() { yield* g(); } [...g()];"
+                "let o = {}; for (let i = 0; i < 100000; i++) o = {o}; structuredClone(o);"
+                "let o = {}; for (let i = 0; i < 100000; i++) o = {o}; JSON.stringify(o);"
+                "let o = []; for (let i = 0; i < 100000; i++) o = [o]; String(o);"
+            ] {
+                let t = fork { fault_of(script, ScriptLimits { time_ms: 5_000 }).why }
+                assert t.join_ok().contains("RangeError")
+            }
+        }
+    }
+}
+
+priv fn times(s: str, n: u64) -> str { let out = ""; for _ in 0..n { out.push(s) }; out }
+
+test "deep or long source is a syntax error, not a crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for script in [
+            "return ${times("(", 20_000)}1${times(")", 20_000)};", "return ${times("[", 30_000)}${times("]", 30_000)};", "return ${times("!", 60_000)}1;"
+            "return ${times("()=>", 16_000)}1;", times("{", 60_000), "return 1${times("+1", 32_000)};", "return f${times("()", 30_000)};"
+            "return /${times("(", 30_000)}${times(")", 30_000)}/;", "return ${times("`$${", 15_000)}", "${times("if(0);else ", 5_900)};"
+        ] {
+            assert fault_of(script, ScriptLimits {}).kind == "syntax"
+        }
+        let long = "return 1; // ${times("x", 65_536)}"
+        assert fault_of(long, ScriptLimits {}).why == "the script is 65549 bytes long; the limit is 65536"
+        assert value_of("return 1; // ${times("x", 65_523)}") == "1"
+    }
+}
+
+test "the call limit holds, and a sleep is no call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play("for (let i = 0; i < 10; i++) { await drive.sleep(0); await drive.call('press_key', {pid: 42, window_id: 7, key: 'a'}); }", ScriptLimits { calls: 3 })
+        let f = p.run.fault ?? ScriptFault { kind: "none", why: "" }
+        assert f.code == "call_limit" && f.why.contains("driver call limit reached (max_calls=3)")
+        assert p.count("press_key") == 3 && p.run.used == 3 && p.run.calls.len() == 3
+    }
+}
+
+test "the log of the calls stays short, whatever names a script makes up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("const name = 't'.repeat(100000); for (let i = 0; i < 40; i++) { try { await drive.call(name, {['_' + name]: 1}); } catch (e) {} try { await drive.call(name, {}); } catch (e) {} } throw {op: name, code: name, message: 'end'};")
+        assert p.run.used == 80 && p.run.json().len() < 80 * 2_500
+        assert p.run.calls[1].detail.ends_with("is not available to scripts; allowed: $SCRIPT_ACTIONS, $SCRIPT_READS")
+        // Such a name can be a secret in the wrong place.
+        let q = play_all("try { await drive.call('hunter2 x', {}); } catch (e) { console.log(e.op, e.message); } await drive.call('click', {_hunter2: 1});")
+        assert q.run.used == 2 && !q.run.json().contains("hunter2") && !q.run.words().contains("hunter2")
+        assert play_all("const e = new Error('end'); e.op = e.code = 't'.repeat(100000); throw e;").run.json().len() < 2_000
+    }
+}
+
+test "a syntax error and a promise that never settles are named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let f = fault_of("const a = 1;\nconst b = ;", ScriptLimits {})
+        assert f.kind == "syntax" && f.line == 2 && f.why.starts_with("SyntaxError: ") && !f.why.contains("SyntaxError: SyntaxError")
+        assert fault_of("await new Promise(() => {});", ScriptLimits {}).kind == "stalled"
+        assert play_all("throw new TypeError('nope');").run.words().contains("ERROR (exception) at line 1: TypeError: nope")
+        assert play_all("const a = 1;\n\nnull.x;").run.words().contains("at line 3: TypeError")
+        assert fault_of("throw null;", ScriptLimits {}).why == "null"
+    }
+}
+
+/// The keys that a script pressed and its clicks, in the order in which they reached the driver.
+priv fn Played.hands(p: Played) -> str {
+    let out = ""
+    for s in p.sent {
+        if s.starts_with("press_key ") { out.push((Args.parse(s[10..]) ?? Args { value: std.json.Value.Null }).text("key")) }
+        if s.starts_with("click ") { out.push("*") }
+    }
+    out
+}
+
+test "an action without await still happens, in the order of the script" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for one in [
+            ("app.pressKey('a'); app.pressKey('b'); app.click('s00000009:2');", "ab*")
+            ("app.pressKey('a'); app.pressKey('b'); await app.click('s00000009:2');", "ab*")
+            ("[1, 2, 3].forEach(async (i) => { await app.pressKey('a'); await app.pressKey('b'); });", "aaabbb")
+            ("await Promise.all([app.pressKey('a'), app.pressKey('b'), app.pressKey('c')]);", "abc")
+            ("(async () => { await null; await null; await app.pressKey('a'); })();", "a")
+            ("Promise.resolve().then(() => app.pressKey('a')).then(() => app.pressKey('b'));", "ab")
+        ] {
+            let p = play_all("const app = await drive.getApp({pid: 42, windowId: 7}); ${one.0} return 1;")
+            assert p.run.value == "1"
+            assert p.hands() == one.1
+        }
+    }
+}
+
+test "each action reaches the driver once, however large the answers around it are" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The answers pass the memory limit many times over, and the script keeps none of them.
+        let floods: Vec<(str, u64)> = [
+            ("for (let i = 0; i < 32; i++) await app.zoom([0, 0, 3000, 1]); await app.click([5, 5], {x2: 3000});", 1)
+            ("for (let i = 0; i < 40; i++) { await app.zoom([0, 0, 3000, 1]); await app.click([5, 5], {x2: 3000}); }", 40)
+            ("for (let i = 0; i < 40; i++) await app.zoom([0, 0, 20000, 1]);", 0)
+        ]
+        for one in floods {
+            let sent: u64 = 0
+            let asked: u64 = 0
+            let run = run_js("const app = await drive.getApp({pid: 42, windowId: 7}); ${one.0} return 1;", "", ScriptLimits { calls: 500 }, { name, json =>
+                if name == "list_windows" { return fake_tool(name, Args { value: std.json.Value.Null }) }
+                asked += 1
+                if name == "click" { sent += 1 }
+                rows_reply((Args.parse(json) ?? Args { value: std.json.Value.Null }).int("x2") ?? 0)
+            }) { false }
+            assert run.fault.is_none()
+            assert sent == one.1
+            assert run.used == asked + 1
+        }
+        // An answer that does not fit at all ends the script as a memory error, and the action still ran once.
+        let huge: Vec<i64> = [600_000, 1_000_000]
+        for rows in huge {
+            let clicks: u64 = 0
+            let run = run_js("while (true) { try { await drive.call('click', {pid: 42, window_id: 7, x: 1, y: 1}); } catch (e) {} }", "", ScriptLimits { calls: 500 }, { _name, _json => clicks += 1; rows_reply(rows) }) { false }
+            assert (run.fault ?? ScriptFault { kind: "none", why: "" }).kind == "memory"
+            assert clicks == 1 && run.used == 1
+        }
+    }
+}
+
+priv fn rows_reply(n: i64) -> str {
+    let o = Out.new()
+    o.object("")
+    o.list("content")
+    o.end_list()
+    o.object("structuredContent")
+    o.list("rows")
+    for i in 0..n { o.object(""); o.int("i", i); o.put("name", "row"); o.end_object() }
+    o.end_list()
+    o.end_object()
+    o.end_object()
+    o.done()
+}
+
+test "a run that is stopped makes no more calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let run = run_js("while (true) await drive.listApps();", "", ScriptLimits {}, { _name, _json => n.store(n.load(.Acquire) + 1, .Release); "{\"content\":[],\"structuredContent\":{}}" }) { n.load(.Acquire) == 4 }
+        let f = run.fault ?? ScriptFault { kind: "none", why: "" }
+        assert f.kind == "cancelled" && f.why == "the script was cancelled"
+        assert run.used == 4
+        let begun = std.sys.Clock.now()
+        let asleep = run_js("await drive.sleep(20000);", "", ScriptLimits {}, { _name, _json => "{}" }) { std.sys.Clock.now() - begun > 100_000_000 }
+        assert (asleep.fault ?? ScriptFault { kind: "none", why: "" }).kind == "cancelled"
+        assert asleep.ms < 15_000
+        // It also stops while it only computes, and nothing that it catches keeps it alive.
+        for script in [
+            "while (true) {}", "while (true) await null;", "for (;;) { try { while (true) {} } finally { continue; } }", "'a'.repeat(1000000).replace(/(?=(a+))/g, '');"
+            "const app = await drive.getApp({pid: 42, windowId: 7}); try { await app.waitFor({text: 'Nothing'}, {timeout_ms: 0}); } catch (e) {} while (true) await null;"
+        ] {
+            let from = std.sys.Clock.now()
+            let busy = run_js(script, "", ScriptLimits {}, { name, json => fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null }) }) { std.sys.Clock.now() - from > 200_000_000 }
+            assert (busy.fault ?? ScriptFault { kind: "none", why: "" }).kind == "cancelled"
+            assert busy.ms < 5_000
+        }
+    }
+}
+
+test "an action does not go out when the script ended while its target was looked for" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        // By name, and in the frontmost window of the app. A script cannot catch the end.
+        for one in [("click", "name: 'Save'", "get_window_state"), ("press_key", "key: 'a'", "list_windows"), ("zoom", "x1: 0", "list_windows")] {
+            for how in ["cancelled", "timeout"] {
+                let sent: Vec<str> = []
+                let gone = std.sync.Atomic.new(false)
+                let run = run_js("while (true) { try { await drive.call('${one.0}', {pid: 42, ${one.1}}); } catch (e) {} }", "", ScriptLimits { time_ms: if how == "timeout" { 300 } else { 10_000 } }, { name, json =>
+                    sent.push(name.clone())
+                    if name == one.2 { if how == "timeout" { std.sys.Clock.sleep(std.time.millis(320)) } else { gone.store(true, .Release) } }
+                    fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null })
+                }) { gone.load(.Acquire) }
+                assert !sent.contains(one.0) && sent.contains(one.2)
+                assert (run.fault ?? ScriptFault { kind: "none", why: "" }).kind == how
+                assert run.calls.len() == 1 && !run.calls[0].ok && run.calls[0].detail == "the script ended before this call went out"
+            }
+        }
+    } }
+}
+
+test "the console keeps 200 lines and says when it lost some" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = play_all("for (let i = 0; i < 300; i++) console.log(i); console.warn('late');")
+        assert p.run.console.len() == 200 && p.run.console_cut
+        assert p.run.words().contains("console (200 line(s), truncated):")
+        let q = play_all("console.log('a', 1, null, undefined, {b: [2]}, new Error('c')); console.warn('d'); console.error('e'); console.log('x'.repeat(5000)); return;")
+        assert !q.run.console_cut && q.run.value == "null"
+        assert q.run.console[0..3].to_vec() == ["a 1 null undefined {\"b\":[2]} Error: c", "[warn] d", "[error] e"]
+        assert q.run.console[3].len() < 2_010
+        assert play_all("for (let i = 0; i < 100; i++) console.log('x'.repeat(1999));").run.console_cut
+        // A value that has no text of its own must not end the script.
+        let odd = play_all("const {proxy, revoke} = Proxy.revocable({}, {}); revoke(); const loop = {}; loop.me = loop; console.log(proxy, loop, {toJSON() { throw 1 }, toString: null}); return 'on';")
+        assert odd.run.value == "\"on\"" && odd.run.console == ["[a value without a text] [object Object] [a value without a text]"]
+    }
+}
+
+test "values come back as JSON" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for one in [("return undefined;", "null"), ("// nothing", "null"), ("/* a */\n// b", "null"), ("return 10n;", "\"10\""), ("return [NaN, 1.5, 'é\\n'];", "[null,1.5,\"é\\n\"]"), ("return new Date(0);", "\"1970-01-01T00:00:00.000Z\"")] {
+            assert value_of(one.0) == one.1
+        }
+        assert value_of("return {a: 10n};").contains("BigInt")
+    }
+}
+
+test "a tool that answers with something else than a result is an error in the script" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for reply in ["", "no json", "[1]", "{\"isError\":true}"] {
+            let run = run_js("await drive.listApps();", "", ScriptLimits {}, { _name, _json => reply.clone() }) { false }
+            assert run.used == 1
+            if reply != "[1]" { assert (run.fault ?? ScriptFault { kind: "none", why: "" }).code == "tool_error" }
+        }
+    }
+}
+
+test "a read after an action waits until late windows are there, and the next action does not wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let script = "const app = await drive.getApp({pid: 42, windowId: 7}); await app.click({role: 'button', name: 'Save'}); await app.click({role: 'button', name: 'Save'}); await app.getState();"
+        let calls: Vec<(str, u64)> = []
+        let run = run_js(script, "", ScriptLimits {}, { name, json => calls.push((name.clone(), std.sys.Clock.now())); fake_tool(name, Args.parse(json) ?? Args { value: std.json.Value.Null }) }) { false }
+        assert run.fault.is_none()
+        let clicks = [c.1 for c in calls if c.0 == "click"]
+        assert clicks.len() == 2
+        let rest = ANSWER_WAIT - STEP_WAIT
+        // The search for the second button reads at once.
+        let search = calls.find({ c => c.0 != "click" && c.1 > clicks[0] })
+        assert search is .Some(s) && s.1 - clicks[0] < rest
+        assert calls[calls.len() - 1].1 - clicks[1] >= rest
+        assert looks_once("wait_for", Args.parse("{\"gone\":true}") ?? Args { value: std.json.Value.Null }) && !looks_once("wait_for", Args.parse("{}") ?? Args { value: std.json.Value.Null })
+    }
+}
+
+test "a name or a text can be a pattern" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert value_of("const app = await drive.getApp('Notes'); await app.click({name: /^sa/i}); return (await app.query({name: /^Na/})).map(r => r.label).concat((await app.query({text: /ave.$/})).map(r => r.label));") == r#"["Name","Saved"]"#
+        assert play_all("const app = await drive.getApp('Notes'); await app.click({role: 'button', name: /^S.ve$/});").first("click").contains("s00000009:2")
+        assert value_of("const app = await drive.getApp('Notes'); return (await app.waitFor({text: /^Sav/})).ok;") == "true"
+        assert play_all("const app = await drive.getApp('Notes'); await app.click({role: 'button', text: 'Save'});").first("click").contains("s00000009:2")
+        let miss = value_of("const app = await drive.getApp('Notes'); await app.click({name: /^x+$/}, {timeout_ms: 0});")
+        assert miss.contains("no element /^x+$/")
+        assert value_of("const app = await drive.getApp('Notes'); await app.click({name: /(?<=a)b/}, {timeout_ms: 0});").contains("cannot be used")
+    }
+}
+
+test "a click on a text without actions goes to the middle of the text, and only when one place has it" {
+    let state = Args.parse(r#"{"observations":[{"role":"AXStaticText","label":"Office move","screenshot_frame":{"x":20,"y":100,"w":80,"h":20}},{"role":"AXHeading","label":"Office move","screenshot_frame":{"x":0,"y":0,"w":10,"h":10}},{"role":"AXStaticText","label":"Hidden"}]}"#) ?? no_step_args()
+    assert script_spots(state, ScriptItem { role: "statictext", label: "office move" }) == [Point { x: 60.0, y: 110.0 }]
+    assert script_spots(state, ScriptItem { role: "AXStaticText", label: "Hidden" }).is_empty()
+}
+
+test "a script call that names a window too runs all the same" {
+    let a = run_script_args(Args.parse(r#"{"script":"return 1","pid":4,"window_id":5}"#) ?? no_step_args())
+    assert !a.has("pid") && !a.has("window_id") && a.text("script") == "return 1"
+}

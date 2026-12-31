@@ -1,0 +1,138 @@
+namespace drive
+
+/// What Blood Drive did to make a browser describe its pages. `born` tells a new process from an old one with the same number.
+@derive(Copy)
+pub struct WebApp { pub pid: i32, pub born: u64, pub asked: u64 = 0, pub web: bool = false, pub ready: bool = false }
+
+/// Chromium builds the tree of a page only when an assistive app asks for it, and then it needs up to some seconds.
+/// This asks once for each process and waits for the page. Native apps refuse the question and lose no time.
+/// The attributes and waiting times come from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; ax/enablement.rs).
+pub fn wake_web(d: Desk, pid: i32, app: u64, parts: Vec<u64>) needs { Mac, std.sys.Clock } {
+    let born = born_at(pid)
+    let one = d.with { mut s =>
+        for w in s.web { if w.pid == pid && w.born == born { return w } }
+        WebApp { pid, born }
+    }
+    if one.asked > 0 && !one.web { return }
+    if one.ready { refresh(app, parts); return }
+    let first = one.asked == 0
+    // Each new request starts Chrome's own countdown again, so a repeat must wait longer than that.
+    if first || std.sys.Clock.now() - one.asked > 30_000_000_000 {
+        one.web = ask_for_pages(pid, app)
+        one.asked = std.sys.Clock.now()
+        first = one.web
+    }
+    let until = std.sys.Clock.now() + (if first { 4_000_000_000u64 } else { 0u64 })
+    while one.web && !one.ready {
+        let page = page_in(parts)
+        if page != 0 { one.ready = true; Mac.release(page) } else {
+            if std.sys.Clock.now() >= until { break }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    // The page grows for a moment after its first part appears.
+    if one.ready { std.sys.Clock.sleep(std.time.millis(300)) }
+    d.with { mut s => remember(mut s.web, one) }
+}
+
+priv fn remember(mut known: Vec<WebApp>, one: WebApp) {
+    known.retain { w => w.pid != one.pid }
+    known.push(one)
+}
+
+/// When a process started, or 0 when it is gone. With the number of the process it names one process for good.
+pub fn born_at(pid: i32) -> u64 needs { Mac } {
+    let facts = ProcessFacts { skipped: [0; 15], seconds: 0, micros: 0 }
+    if Mac.about(pid, 3, 0, mut facts, 136) != 136 { return 0 }
+    facts.seconds * 1_000_000 + facts.micros
+}
+
+priv fn ask_for_pages(pid: i32, app: u64) -> bool needs { Mac } {
+    let code = set_flag(app, "AXManualAccessibility", true)
+    if code == 0 { return true }
+    // Native apps accept the older attribute too and change how they behave, so it goes only to Chromium.
+    if code != -25205 || !is_chromium(program_of(pid)) { return false }
+    set_flag(app, "AXEnhancedUserInterface", true) == 0 || attribute_text(app, "AXEnhancedUserInterface") == "true"
+}
+
+/// Sets a true or false attribute. Returns the code of macOS, where 0 means that the app accepted it.
+pub fn set_flag(el: u64, name: str, on: bool) -> i32 needs { Mac } {
+    let key = cf(name)
+    defer { Mac.release(key) }
+    let at = Mac.dlsym(0xFFFFFFFFFFFFFFFE, if on { c"kCFBooleanTrue" } else { c"kCFBooleanFalse" })
+    let value: u64 = 0
+    let _ = Mac.load(mut value, at, 8)
+    Mac.ax_set(el, key, value)
+}
+
+/// Whether the program at this path is a browser or an app that is built on Chromium.
+pub fn is_chromium(program: str) -> bool {
+    for word in std.text.lower(program).replace("/", " ").replace("\\", " ").replace(".", " ").replace("-", " ").split(" ") {
+        match word { "chrome" | "chromium" | "electron" | "brave" | "edge" | "msedge" | "vivaldi" | "opera" | "arc" | "thorium" | "iridium" | "yandex" | "helium" => return true, _ => () }
+    }
+    false
+}
+
+/// Whether an app draws its pages with Chromium, also when its name does not say so.
+pub fn runs_chromium(pid: i32) -> bool needs { Mac, std.sys.Fs } { holds_chromium(program_of(pid)) }
+
+/// The same for the program at this path. Apps bring Chromium along in one of three frameworks.
+pub fn holds_chromium(program: str) -> bool needs { std.sys.Fs } {
+    if is_chromium(program) { return true }
+    let end = program.find(".app/Contents/") ?? return false
+    let parts = "${program[0..end]}.app/Contents/Frameworks"
+    ["Electron Framework.framework", "Chromium Embedded Framework.framework", "nwjs Framework.framework"].any({ name => std.sys.Fs.exists("$parts/$name") ?? false })
+}
+
+/// The first page with content in these parts, kept for the caller, or 0.
+priv fn page_in(parts: Vec<u64>) -> u64 needs { Mac } {
+    let looks: u64 = 400
+    for p in parts {
+        let page = find_page(p, 10, mut looks)
+        if page != 0 { return page }
+    }
+    0
+}
+
+/// WebKit begins to describe a page when somebody asks for it, and needs about 0.35 seconds. This waits for the page, and once
+/// only in a window that has none.
+pub fn page_comes(d: Desk, window: u32, parts: Vec<u64>) -> bool needs { Mac, std.sys.Clock } {
+    if d.with({ mut st => st.pageless.contains(window) }) { return false }
+    let until = std.sys.Clock.now() + 1_000_000_000
+    while std.sys.Clock.now() < until {
+        let page = page_in(parts)
+        if page != 0 { Mac.release(page); return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    d.with { mut st =>
+        if st.pageless.len() >= 200 { st.pageless = [] }
+        st.pageless.push(window)
+    }
+    false
+}
+
+priv fn find_page(el: u64, depth: u64, mut looks: u64) -> u64 needs { Mac } {
+    if depth == 0 || looks == 0 { return 0 }
+    looks -= 1
+    let role = attribute_text(el, "AXRole")
+    if role == "AXMenuBar" { return 0 }
+    let found: u64 = 0
+    let kids = children(el, "AXChildren")
+    if role == "AXWebArea" && !kids.is_empty() { found = Mac.retain(el) }
+    for k in kids {
+        if found == 0 { found = find_page(k, depth - 1, mut looks) }
+        Mac.release(k)
+    }
+    found
+}
+
+/// A covered Chromium window keeps back the changes of its page until someone asks it something.
+/// A question about one point has no effect on the page and brings the tree up to date.
+priv fn refresh(app: u64, parts: Vec<u64>) needs { Mac } {
+    let page = page_in(parts)
+    if page == 0 { return }
+    let f = frame_of(page)
+    Mac.release(page)
+    let hit: u64 = 0
+    if Mac.ax_hit(app, (f.x + f.width / 2.0).to_f32(), (f.y + f.height / 2.0).to_f32(), mut hit) == 0 && hit != 0 { Mac.release(hit) }
+}

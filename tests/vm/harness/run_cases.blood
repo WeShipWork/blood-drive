@@ -1,0 +1,2077 @@
+/// Full macOS case runner comparing Blood Drive & Cua Driver and writing out/compare.json.
+/// Port of tests/vm/guest/run_cases.py, plus shared Scene / Eye / Talk / keyboard helpers.
+namespace vm_harness
+
+pub const CASE_PORT: i64 = 8765
+pub const CASE_SETTLE_MS: u64 = 600
+
+pub fn test_apps_dir() -> str needs { std.sys.Env } {
+    std.path.join(drive_home(), "test-apps")
+}
+
+pub fn case_log_path() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(drive_home(), "out"), "apps.log")
+}
+
+pub fn chrome_binary_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("DRIVE_CHROME") is .Some(p) {
+        if !p.is_empty() { return .Some(p) }
+    }
+    let root = std.path.join(home_dir(), "chrome")
+    let entries = std.sys.Fs.list(root) ?? []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        let candidate = std.path.join(
+            std.path.join(root, e.name),
+            "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+        )
+        if std.sys.Fs.exists(candidate) ?? false {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Converts the image in a tool reply into a BMP `Bitmap` via macOS `sips` (matching run_cases.bitmap).
+pub fn reply_bitmap(reply: std.json.Value) -> Result<Option<Bitmap>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(b64) = reply_image_b64(reply) else { return .Ok(.None) }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64), std.enc.Base64.Standard) catch {
+        std.Malformed { .. } => return .Err("invalid base64 image in reply"),
+    }
+    let folder = make_temp_dir("drive-bmp")?
+    defer { let _ = try std.sys.Fs.remove_tree(folder) }
+    let pic_path = std.path.join(folder, "picture")
+    let bmp_path = std.path.join(folder, "plain.bmp")
+    write_bytes_file(pic_path, raw)?
+    let out = run_capture("sips", ["-s", "format", "bmp", pic_path.clone(), "--out", bmp_path.clone()], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("sips bmp conversion failed: ${out.stderr}")
+    }
+    let bmp_bytes = std.sys.Fs.read(bmp_path) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path failed: ${kind.message()}"),
+    }
+    .Ok(.Some(Bitmap.from_bytes(move bmp_bytes)))
+}
+
+pub fn reply_colors(reply: std.json.Value, places: Vec<str>) -> Result<Map<str, str>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let maybe_bmp = reply_bitmap(reply)?
+    let out = Map.new<str, str>()
+    match maybe_bmp {
+        .None => {
+            for p in places { out.insert(p.clone(), "no picture") }
+        }
+        .Some(bmp) => {
+            for p in places {
+                let parts = p.split(",")
+                if parts.len() >= 2 {
+                    let x = std.num.parse_i64(parts[0].trim()) catch {
+                        std.Malformed => -1,
+                        std.Overflow => -1,
+                    }
+                    let y = std.num.parse_i64(parts[1].trim()) catch {
+                        std.Malformed => -1,
+                        std.Overflow => -1,
+                    }
+                    out.insert(p.clone(), rgb_to_hex(bmp.at(x, y)))
+                } else {
+                    out.insert(p.clone(), "outside")
+                }
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Polls `pred` every 100ms up to `seconds`, failing with front app info on timeout.
+pub fn wait_until<T>(what: str, seconds: f64, pred: () -> Option<T>) -> Result<T, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let deadline = now_secs() + seconds
+    while now_secs() < deadline {
+        if pred() is .Some(found) { return .Ok(found) }
+        sleep_ms(100)
+    }
+    let front = match witness_state() {
+        .Ok(st) => val_str(st, "front"),
+        .Err(_) => "(unknown)",
+    }
+    .Err("no $what after $seconds seconds. In front: $front")
+}
+
+pub fn wait_bool(what: str, seconds: f64, pred: () -> bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let deadline = now_secs() + seconds
+    while now_secs() < deadline {
+        if pred() { return .Ok(()) }
+        sleep_ms(100)
+    }
+    let front = match witness_state() {
+        .Ok(st) => val_str(st, "front"),
+        .Err(_) => "(unknown)",
+    }
+    .Err("no $what after $seconds seconds. In front: $front")
+}
+
+// ============================================================================
+// Case Agent / Tools connection helpers
+// ============================================================================
+
+pub fn driver_extra_env() -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    [
+        ("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"),
+        ("CUA_DRIVER_RS_UPDATE_CHECK", "false"),
+        ("BLOOD_DRIVE_RELEASES", WORLD_RELEASES_URL),
+        ("BLOOD_DRIVE_VISION", vision_card_path()),
+    ]
+}
+
+pub fn connect_case_agent(d: Driver, full: bool) -> Result<Agent, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    Agent.driver(d, full, driver_extra_env())
+}
+
+pub fn connect_tools() -> Result<Agent, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    connect_case_agent(blood_driver(), true)
+}
+
+pub fn connect_cua_tools() -> Result<Agent, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    connect_case_agent(cua_driver(), true)
+}
+
+// ============================================================================
+// Finder window cleanup
+// ============================================================================
+
+pub fn finder_windows() -> Set<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let out = Set.new<str>()
+    let .Ok(st) = witness_state() else { return out }
+    if st.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_str(w, "app") == "Finder" && val_bool(w, "shown", false) {
+                let _ = out.insert("${val_i64(w, "pid", 0)}:${val_i64(w, "id", 0)}")
+            }
+        }
+    }
+    out
+}
+
+pub fn close_finder(old: Set<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let cur = finder_windows()
+    let fresh: Vec<(i64, i64)> = []
+    for key in cur.items_view() {
+        if !old.contains(key) {
+            let parts = key.split(":")
+            if parts.len() == 2 {
+                let pid: Option<i64> = try std.num.parse_i64(parts[0])
+                let wid: Option<i64> = try std.num.parse_i64(parts[1])
+                if pid is .Some(p) {
+                    if wid is .Some(w) { fresh.push((p, w)) }
+                }
+            }
+        }
+    }
+    if fresh.is_empty() { return }
+    let running = run_quiet("pgrep", ["-x", "blood-drive"]) == 0
+    for item in fresh {
+        let payload = json_dumps_compact(json_obj([
+            ("pid", json_i64(item.0)),
+            ("window_id", json_i64(item.1)),
+            ("path", json_list([json_str("File"), json_str("Close Window")])),
+            ("delivery_mode", json_str("foreground")),
+        ]))
+        let _ = run_quiet(BLOOD_PROGRAM, ["call", "invoke_menu", payload])
+    }
+    if !running { blood_driver().stop() }
+}
+
+// ============================================================================
+// Scene — test apps started fresh + name map + cleanup
+// ============================================================================
+
+pub linear struct Scene {
+    pub names: Map<str, std.json.Value>,
+    pub running_pids: Vec<i32>,
+    pub folders: Vec<str>,
+    pub front: Option<str>,
+    pub file_path: str,
+    pub log_path: str,
+    pub apps_dir: str,
+    pub serves: bool,
+    pub mark: u64,
+    pub finder_before: Set<str>,
+    priv display_child: Option<std.sys.IoChild>,
+}
+
+pub fn Scene.open(
+    case_doc: std.json.Value,
+    around: Map<str, std.json.Value>,
+    move release_state: Option<Shared<Mutex<ReleaseState>>>,
+) -> Result<Scene, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let rs_holder = move release_state
+    defer {
+        if move rs_holder is .Some(rs) { Shared.release_mutex(move rs) }
+    }
+    let apps_dir = test_apps_dir()
+    let log_path = case_log_path()
+    let tmp_dir = make_temp_dir("drive-scene")?
+    let resolved_dir = std.sys.Fs.resolve(tmp_dir) catch {
+        std.sys.IoError { .. } => tmp_dir.clone(),
+    }
+    let file_path = std.path.join(resolved_dir, "bag.txt")
+    write_text_file(file_path, "bag\n")?
+    let bags_dir = std.path.join(resolved_dir, "bags")
+    std.sys.Fs.make_dir_all(bags_dir) catch {
+        std.sys.IoError { kind, path } => return .Err("mkdir $path failed: ${kind.message()}"),
+    }
+    let donor_link = std.path.join(resolved_dir, "Donor.app")
+    let _ = vm_symlink(std.path.join(apps_dir, "Donor.app"), donor_link)
+
+    let names = around.clone()
+    names.insert("apps", json_str(apps_dir))
+    names.insert("log", json_str(log_path))
+    names.insert("file", json_str(file_path))
+    names.insert("folder", json_str(bags_dir))
+    names.insert("link", json_str(donor_link))
+
+    let _ = run_quiet("defaults", ["write", "com.apple.TextEdit", "ApplePersistenceIgnoreState", "-bool", "YES"])
+    let finder_before = finder_windows()
+
+    let scene = Scene {
+        names: names,
+        running_pids: [],
+        folders: [tmp_dir],
+        front: .None,
+        file_path: file_path,
+        log_path: log_path,
+        apps_dir: apps_dir,
+        serves: false,
+        mark: 0,
+        finder_before: finder_before,
+        display_child: .None,
+    }
+    let pass_rs = std.mem.replace(mut rs_holder, .None)
+    let set_res = scene.set_case(case_doc, move pass_rs)
+    if set_res is .Err(e) {
+        scene.close()
+        return .Err(e)
+    }
+    if case_doc.get_view("display") is .Some(dv) {
+        let sz: Vec<str> = []
+        for item in list_items(dv.to_owned()) { sz.push(py_str(item)) }
+        let add_res = scene.add_display(sz)
+        if add_res is .Err(e) {
+            scene.close()
+            return .Err(e)
+        }
+    }
+    .Ok(move scene)
+}
+
+pub fn Scene.lines(s: Scene) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let raw = read_text_or(s.log_path, "")
+    let parts = raw.split("\n")
+    let out: Vec<std.json.Value> = []
+    if parts.len() <= 1 { return out }
+    for i in 0..(parts.len() - 1) {
+        if parse_json_strict(parts[i]) is .Ok(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn Scene.spawn_detached(mut s: Scene, words: Vec<str>) -> Result<i32, str> needs { std.sys.Process } {
+    if words.is_empty() { return .Err("Scene.spawn_detached: empty command") }
+    let cmd = std.sys.command(words[0])
+    cmd.args = words.slice(1, words.len())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn ${words[0]} ($path) failed: ${kind.message()}"),
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p.to_i32(),
+        .Err(de) => {
+            let std.sys.IoDetachError { child: c, error } = move de
+            c.abort()
+            return .Err("detach failed: ${error.kind.message()}")
+        }
+    }
+    s.running_pids.push(pid)
+    .Ok(pid)
+}
+
+pub fn Scene.spawn(mut s: Scene, words: Vec<str>) -> Result<i32, str> needs { std.sys.Process } {
+    s.spawn_detached(words)
+}
+
+pub fn Scene.set_apps(mut s: Scene, case_doc: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    s.set_case(case_doc, .None)
+}
+
+pub fn Scene.spawn_wait_line(mut s: Scene, words: Vec<str>, expected_substr: str) -> Result<i32, str> needs { std.sys.Process, std.sys.Clock } {
+    if words.is_empty() { return .Err("Scene.spawn_wait_line: empty command") }
+    let cmd = std.sys.command(words[0])
+    cmd.args = words.slice(1, words.len())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn ${words[0]} ($path) failed: ${kind.message()}"),
+    }
+    let buf = std.bytes.Bytes.new()
+    let deadline = now_ns() + 15_000_000_000
+    let got_line = false
+    while now_ns() < deadline {
+        let n = child.read_stdout_within(mut buf, 200_000_000) catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n > 0 {
+            let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+            if txt.contains("\n") {
+                got_line = txt.contains(expected_substr)
+                break
+            }
+        }
+    }
+    if !got_line {
+        child.abort()
+        return .Err("expected '$expected_substr' from ${words[0]}")
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p.to_i32(),
+        .Err(de) => {
+            let std.sys.IoDetachError { child: c, error } = move de
+            c.abort()
+            return .Err("detach failed: ${error.kind.message()}")
+        }
+    }
+    s.running_pids.push(pid)
+    .Ok(pid)
+}
+
+pub fn vm_web_serve_cmd(drive: str, apps_dir: str, port: i64, log_path: str) -> Vec<str> {
+    [
+        std.path.join(drive, "drive-tools"),
+        "web-serve",
+        "--dir",
+        std.path.join(apps_dir, "web"),
+        "--port",
+        "$port",
+        "--log",
+        log_path.clone(),
+    ]
+}
+
+pub fn Scene.start_app(mut s: Scene, app: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let name = val_str(app, "name")
+    let kind = val_str(app, "app")
+    let front = vm_in_front(app)
+    if vm_is_web_app(kind) && !s.serves {
+        let _ = s.spawn_wait_line(
+            vm_web_serve_cmd(drive_home(), s.apps_dir, CASE_PORT, s.log_path),
+            "port",
+        )?
+        s.serves = true
+    }
+    let at_str: Option<str> = match app.get_view("at") {
+        .Some(av) => {
+            let ps: Vec<str> = []
+            for x in list_items(av.to_owned()) { ps.push(py_str(x)) }
+            .Some(std.text.join(ps, ","))
+        }
+        .None => .None,
+    }
+    let size_str: Option<str> = match app.get_view("size") {
+        .Some(sv) => {
+            let ps: Vec<str> = []
+            for x in list_items(sv.to_owned()) { ps.push(py_str(x)) }
+            .Some(std.text.join(ps, ","))
+        }
+        .None => .None,
+    }
+    let page = match app.get_view("page") {
+        .Some(pv) => pv.as_str() ?? "buttons",
+        .None => "buttons",
+    }
+    let url = "http://127.0.0.1:$CASE_PORT/?app=$name&page=$page"
+    let flags: Vec<str> = []
+    if app.get_view("flags") is .Some(fv) {
+        for item in list_items(fv.to_owned()) {
+            if item.as_str() is .Some(fl) { flags.push(fl) }
+        }
+    }
+    let words: Vec<str> = []
+    if kind == "chromium" {
+        let .Some(chrome) = chrome_binary_path() else {
+            return .Err("The machine has no Chrome for Testing in ~/chrome.")
+        }
+        let prof = make_temp_dir("drive-chrome")?
+        s.folders.push(prof.clone())
+        words.push(chrome)
+        words.push("--user-data-dir=$prof")
+        words.push("--no-first-run")
+        words.push("--no-default-browser-check")
+        words.push("--disable-sync")
+        words.push("--use-mock-keychain")
+        words.push("--disable-component-update")
+        words.push("--window-position=${at_str ?? "200,150"}")
+        words.push("--window-size=${size_str ?? "800,560"}")
+        words.push(url)
+    } else {
+        let title = vm_app_title(kind)
+        let bin = std.path.join(std.path.join(s.apps_dir, "$title.app"), "Contents/MacOS/$title")
+        words.push(bin)
+        words.push("--log")
+        words.push(s.log_path.clone())
+        words.push("--title")
+        words.push(name.clone())
+        if at_str is .Some(a) { words.push("--at"); words.push(a) }
+        if size_str is .Some(sz) { words.push("--size"); words.push(sz) }
+        for fl in flags { words.push(fl.clone()) }
+        if vm_is_web_app(kind) {
+            words.push("--url")
+            words.push(url)
+        } else if app.get_view("page").is_some() {
+            words.push("--page")
+            words.push(page)
+        }
+        if front && kind != "cover" { words.push("--activate") }
+    }
+    let pid = s.spawn_detached(words)?
+    let ready_ev = if kind == "cover" || flags.contains("--slow-start") { "ready" } else { "places" }
+    let log_p = s.log_path.clone()
+    wait_bool("start of $name", 40.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        let ok = false
+        if parts.len() > 1 {
+            for i in 0..(parts.len() - 1) {
+                if parse_json_strict(parts[i]) is .Ok(line) {
+                    if val_str(line, "app") == name && val_str(line, "event") == ready_ev {
+                        ok = true
+                        break
+                    }
+                }
+            }
+        }
+        ok
+    }?
+    let win = wait_until("window of $name", 20.0) {
+        let .Ok(st) = witness_state() else { return .None }
+        let best: Option<std.json.Value> = .None
+        let best_area: f64 = -1.0
+        if st.get_view("windows") is .Some(wv) {
+            for w in list_items(wv.to_owned()) {
+                if val_i64(w, "pid", -1) == pid.to_i64() && val_bool(w, "shown", false) {
+                    let area = val_f64(w, "width", 0.0) * val_f64(w, "height", 0.0)
+                    if area > best_area { best_area = area; best = .Some(w.clone()) }
+                }
+            }
+        }
+        best
+    }?
+    s.names.insert("$name.pid", json_i64(pid.to_i64()))
+    s.names.insert("$name.window", json_i64(val_i64(win, "id", 0)))
+    for k in ["x", "y", "width", "height"] {
+        if win.get_view(k) is .Some(v) { s.names.insert("$name.$k", v.to_owned()) }
+    }
+    if front { s.front = .Some(name) }
+    if kind == "chromium" { sleep_ms(1500) }
+    .Ok(())
+}
+
+pub fn Scene.place(mut s: Scene, app_names: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Ok(st) = witness_state() else { return }
+    let by_id = Map.new<i64, std.json.Value>()
+    if st.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) { by_id.insert(val_i64(w, "id", -1), w.clone()) }
+    }
+    for name in app_names {
+        let wid_opt: Option<i64> = match s.names.get_view("$name.window") {
+            .Some(v) => val_i64_opt(v.to_owned()),
+            .None => .None,
+        }
+        let .Some(wid) = wid_opt else { continue }
+        if by_id.get_view(wid) is .Some(w) {
+            for k in ["x", "y", "width", "height"] {
+                if w.get_view(k) is .Some(kv) { s.names.insert("$name.$k", kv.to_owned()) }
+            }
+        }
+    }
+}
+
+pub fn Scene.set_case(
+    mut s: Scene,
+    case_doc: std.json.Value,
+    move release_state: Option<Shared<Mutex<ReleaseState>>>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    defer {
+        if move release_state is .Some(rs) { Shared.release_mutex(move rs) }
+    }
+    let apps_raw = match case_doc.get_view("apps") {
+        .Some(av) => list_items(av.to_owned()),
+        .None => [],
+    }
+    let out_dir = std.path.parent(s.log_path) catch { NotFound => "" }
+    if !out_dir.is_empty() { let _ = try std.sys.Fs.make_dir_all(out_dir) }
+    write_text_file(s.log_path, "")?
+    let wbin = witness_bin()?
+    let park = run_capture(wbin, ["park", "1000", "740"], "", .None)?
+    if !(park.status is .Code { code: 0 }) {
+        return .Err("witness park failed: ${park.stderr}")
+    }
+    // Start back apps first, front apps last.
+    let ordered: Vec<std.json.Value> = []
+    for a in apps_raw { if !vm_in_front(a) { ordered.push(a.clone()) } }
+    for a in apps_raw { if vm_in_front(a) { ordered.push(a.clone()) } }
+    let app_names: Vec<str> = []
+    for a in ordered {
+        s.start_app(a)?
+        app_names.push(val_str(a, "name"))
+    }
+    sleep_ms(CASE_SETTLE_MS)
+    s.place(app_names)
+    if case_doc.get_view("releases") is .Some(rv) {
+        let items = list_items(rv.to_owned())
+        if items.len() >= 2 {
+            let blood_rel: Option<str> = items[0].as_str()
+            let cua_rel = items[1].as_str() ?? ""
+            if release_state is .Some(rs) {
+                Shared.with_mutex(rs, { mut st => st.latest = blood_rel.clone() })
+            }
+            let cua_dir = std.path.join(home_dir(), ".cua-driver")
+            keep_cua_answer(cua_dir, cua_rel)?
+        }
+    }
+    if val_str(case_doc, "addon") == "absent" {
+        let _ = try std.sys.Fs.remove_tree(add_ons_dir())
+    }
+    if case_doc.get_view("clipboard") is .Some(cbv) {
+        let filled_cb = s.fill(cbv.to_owned())
+        let _ = world_clipboard(.Some(filled_cb))?
+    }
+    if s.front is .Some(fname) {
+        let fpid = match s.names.get_view("$fname.pid") {
+            .Some(v) => py_str(v.to_owned()),
+            .None => "",
+        }
+        let needle = " pid=$fpid "
+        wait_bool("$fname in front", 10.0) {
+            let .Ok(st) = witness_state() else { return false }
+            val_str(st, "front").contains(needle)
+        }?
+    }
+    s.mark = s.lines().len()
+    .Ok(())
+}
+
+pub fn Scene.end_app(mut s: Scene, name: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let pid_opt: Option<i64> = match s.names.get_view("$name.pid") {
+        .Some(v) => val_i64_opt(v.to_owned()),
+        .None => .None,
+    }
+    let .Some(pid) = pid_opt else { return .Err("unknown app pid for $name") }
+    let _ = vm_kill(pid.to_i32(), SIGKILL)
+    vm_waitpid_reap(pid.to_i32())
+    wait_bool("end of $name", 10.0) {
+        let .Ok(st) = witness_state() else { return false }
+        let any_left = false
+        if st.get_view("windows") is .Some(wv) {
+            for w in list_items(wv.to_owned()) {
+                if val_i64(w, "pid", -1) == pid { any_left = true; break }
+            }
+        }
+        !any_left
+    }
+}
+
+pub fn Scene.rest(s: Scene) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let log_p = s.log_path.clone()
+    wait_bool("rest", 10.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        if parts.len() <= 1 { return false }
+        let last_str = parts[parts.len() - 2]
+        let .Ok(line) = parse_json_strict(last_str) else { return false }
+        let tms = val_f64(line, "time_ms", 0.0)
+        wall_ms() - tms > 1000.0
+    }
+}
+
+pub fn Scene.add_display(mut s: Scene, size: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let bin = compile_guest_helper("display.m", ["clang", "-fobjc-arc", "-framework", "AppKit"])?
+    let cmd = std.sys.command(bin)
+    cmd.args = size.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("display helper failed ($path): ${kind.message()}"),
+    }
+    let buf = std.bytes.Bytes.new()
+    let deadline = now_ns() + 15_000_000_000
+    let ok = false
+    while now_ns() < deadline {
+        let n = child.read_stdout_within(mut buf, 200_000_000) catch { std.sys.IoError { .. } => 0 }
+        if n > 0 {
+            let txt = buf.to_str() catch { std.Malformed { .. } => "" }
+            if txt.contains("\n") { ok = txt.contains("display"); break }
+        }
+    }
+    if !ok {
+        child.abort()
+        return .Err("the second display did not come")
+    }
+    let old_child = std.mem.replace(mut s.display_child, .Some(move child))
+    match move old_child {
+        .Some(old) => old.abort(),
+        .None => (),
+    }
+    s.rest()?
+    s.mark = s.lines().len()
+    .Ok(())
+}
+
+pub fn Scene.resolve_names(s: Scene) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let out = s.names.clone()
+    for line in s.lines() {
+        if val_str(line, "event") == "places" && line.get_view("frame").is_none() {
+            let app_name = val_str(line, "app")
+            if line.get_view("controls") is .Some(cv) {
+                let cm = obj_map(cv.to_owned())
+                for control in cm.keys_view() {
+                    let .Some(rect_v) = cm.get_view(control) else { continue }
+                    let items = list_items(rect_v.to_owned())
+                    if items.len() < 4 { continue }
+                    let left = val_f64_opt(items[0]) ?? 0.0
+                    let top = val_f64_opt(items[1]) ?? 0.0
+                    let width = val_f64_opt(items[2]) ?? 0.0
+                    let height = val_f64_opt(items[3]) ?? 0.0
+                    let cx = left + width / 2.0
+                    let cy = top + height / 2.0
+                    out.insert("$app_name.$control.left", json_i64(std.f64.round_ties_even(left).to_i64()))
+                    out.insert("$app_name.$control.top", json_i64(std.f64.round_ties_even(top).to_i64()))
+                    out.insert("$app_name.$control.width", json_i64(std.f64.round_ties_even(width).to_i64()))
+                    out.insert("$app_name.$control.height", json_i64(std.f64.round_ties_even(height).to_i64()))
+                    out.insert("$app_name.$control.x", json_i64(std.f64.round_ties_even(cx).to_i64()))
+                    out.insert("$app_name.$control.y", json_i64(std.f64.round_ties_even(cy).to_i64()))
+                    if out.get_view("$app_name.x") is .Some(ax) {
+                        let base_x = val_f64_opt(ax.to_owned()) ?? 0.0
+                        out.insert("$app_name.$control.screen_x", json_i64(std.f64.round_ties_even(base_x + cx).to_i64()))
+                    }
+                    if out.get_view("$app_name.y") is .Some(ay) {
+                        let base_y = val_f64_opt(ay.to_owned()) ?? 0.0
+                        out.insert("$app_name.$control.screen_y", json_i64(std.f64.round_ties_even(base_y + cy).to_i64()))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Scene.fill(s: Scene, thing: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    fill_value(thing, s.resolve_names())
+}
+
+pub fn Scene.close(move s: Scene) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let Scene { names: _, running_pids, folders, front: _, file_path: _, log_path: _, apps_dir, serves: _, mark: _, finder_before, display_child } = move s
+    for pid in running_pids {
+        let _ = vm_killpg(pid, SIGKILL)
+        let _ = vm_kill(pid, SIGKILL)
+        vm_waitpid_reap(pid)
+    }
+    let _ = run_quiet("pkill", ["-9", "-f", "^$apps_dir/"])
+    let _ = run_quiet("pkill", ["-9", "-x", "Donor"])
+    let _ = run_quiet("pkill", ["-9", "-x", "TextEdit"])
+    let _ = run_quiet("defaults", ["delete", "com.apple.TextEdit", "ApplePersistenceIgnoreState"])
+    let _ = run_quiet("pkill", ["-x", "UserNotificationCenter"])
+    close_finder(finder_before)
+    match move display_child {
+        .Some(dc) => {
+            dc.close_stdin()
+            let _ = try dc.wait()
+            sleep_ms(1000)
+        }
+        .None => ()
+    }
+    for folder in folders {
+        let _ = try std.sys.Fs.remove_tree(folder)
+    }
+}
+
+// ============================================================================
+// Eye — screen observer via Cua Driver for cursor checks
+// ============================================================================
+
+pub linear struct Eye {
+    pub agent: Option<Agent>,
+    pub tip: Option<(i64, i64)>,
+    pub seen: Vec<Bitmap>,
+}
+
+pub fn Eye.open(needed: bool) -> Result<Eye, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let agent: Option<Agent> = if needed {
+        .Some(connect_case_agent(cua_driver(), true)?)
+    } else {
+        .None
+    }
+    .Ok(Eye { agent: move agent, tip: .None, seen: [] })
+}
+
+pub fn Eye.is_active(e: Eye) -> bool {
+    e.agent.is_some()
+}
+
+pub fn Eye.picture(mut e: Eye) -> Result<std.json.Value, str> needs { std.sys.Clock, std.sys.Process } {
+    let old = std.mem.replace(mut e.agent, .None)
+    let .Some(a) = move old else { return .Err("Eye has no agent") }
+    let res = a.call_reply("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))
+    let prev = std.mem.replace(mut e.agent, .Some(move a))
+    if move prev is .Some(x) { x.kill() }
+    res
+}
+
+pub fn Eye.follow_tip(mut e: Eye, args: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if args.get_view("x").is_none() { return }
+    let wid = val_i64(args, "window_id", -1)
+    let .Ok(st) = witness_state() else { return }
+    if st.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_i64(w, "id", -2) == wid {
+                let tx = std.f64.round_ties_even(val_f64(w, "x", 0.0) + val_f64(args, "x", 0.0)).to_i64()
+                let ty = std.f64.round_ties_even(val_f64(w, "y", 0.0) + val_f64(args, "y", 0.0)).to_i64()
+                e.tip = .Some((tx, ty))
+                return
+            }
+        }
+    }
+}
+
+pub fn Eye.film_for(mut e: Eye, seconds: f64) -> Result<Vec<Bitmap>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let deadline = now_secs() + seconds
+    let replies: Vec<std.json.Value> = []
+    while now_secs() < deadline {
+        replies.push(e.picture()?)
+    }
+    if replies.is_empty() { replies.push(e.picture()?) }
+    let pics: Vec<Bitmap> = []
+    for r in replies {
+        if reply_bitmap(r)? is .Some(bmp) { pics.push(move bmp) }
+    }
+    .Ok(pics)
+}
+
+pub fn Eye.keep(e: Eye, name: str) needs { std.sys.Fs, std.sys.Env } {
+    if e.seen.is_empty() { return }
+    let out_dir = std.path.join(drive_home(), "out")
+    let _ = write_bytes_file(std.path.join(out_dir, "$name-first.bmp"), e.seen[0].raw.clone())
+    let _ = write_bytes_file(std.path.join(out_dir, "$name-last.bmp"), e.seen[e.seen.len() - 1].raw.clone())
+}
+
+pub fn Eye.look(mut e: Eye, scene: Scene, wanted: std.json.Value) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let reply = e.picture()?
+    let sc = match reply.get_view("structuredContent") {
+        .Some(v) => v.to_owned(),
+        .None => json_empty_obj(),
+    }
+    let scale = val_f64(sc, "scale_factor", 1.0)
+    let st = witness_state()?
+    let wins = Map.new<i64, std.json.Value>()
+    if st.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) { wins.insert(val_i64(w, "id", -1), w.clone()) }
+    }
+    let wm = obj_map(wanted)
+    let places_map = Map.new<str, str>()
+    let place_list: Vec<str> = []
+    for key in wm.keys_view() {
+        let sp = key.find(" ") catch { NotFound => continue }
+        let wname = key[0..sp].clone()
+        let spot = key[sp + 1..key.len()].clone()
+        let wid = match scene.names.get_view("$wname.window") {
+            .Some(v) => val_i64_opt(v.to_owned()) ?? -1,
+            .None => -1,
+        }
+        let .Some(win) = wins.get_view(wid) else { continue }
+        let coords = spot.split(",")
+        if coords.len() < 2 { continue }
+        let sx = std.num.parse_f64(coords[0]) catch { std.Malformed => 0.0 }
+        let sy = std.num.parse_f64(coords[1]) catch { std.Malformed => 0.0 }
+        let px = std.f64.round_ties_even((val_f64(win.to_owned(), "x", 0.0) + sx) * scale).to_i64()
+        let py = std.f64.round_ties_even((val_f64(win.to_owned(), "y", 0.0) + sy) * scale).to_i64()
+        let coord_key = "$px,$py"
+        places_map.insert(key.clone(), coord_key.clone())
+        place_list.push(coord_key)
+    }
+    let seen = reply_colors(reply, place_list)?
+    let wrong_seen = Map.new<str, std.json.Value>()
+    let wrong_want = Map.new<str, std.json.Value>()
+    for key in places_map.keys_view() {
+        let at = places_map.lookup(key) ?? ""
+        let got_hex = seen.lookup(at) ?? "no picture"
+        let want_s = match wm.get_view(key) {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        let neg = want_s.starts_with("not ")
+        let target_hex = if neg { want_s[4..want_s.len()].clone() } else { want_s.clone() }
+        if alike_hex(got_hex, target_hex) == neg {
+            wrong_seen.insert(key.clone(), json_str(got_hex))
+            wrong_want.insert(key.clone(), json_str(want_s))
+        }
+    }
+    if wrong_seen.len() > 0 {
+        return .Ok("the screen shows ${json_dumps(obj_from_map(wrong_seen))}, wanted ${json_dumps(obj_from_map(wrong_want))}")
+    }
+    .Ok("")
+}
+
+pub fn Eye.close(move e: Eye) needs { std.sys.Process, std.sys.Clock } {
+    let Eye { agent, tip: _, seen: _ } = move e
+    match move agent {
+        .Some(a) => {
+            let _ = a.close()
+            cua_driver().stop()
+        }
+        .None => (),
+    }
+}
+
+// ============================================================================
+// Talk — named agents for a case (linear Vec of NamedAgent)
+// ============================================================================
+
+pub linear struct NamedAgent {
+    pub name: str,
+    pub agent: Agent,
+}
+
+pub linear struct Talk {
+    pub driver: Driver,
+    pub contract: Map<str, std.json.Value>,
+    pub scene: Scene,
+    pub full: bool,
+    priv agents: Vec<NamedAgent>,
+}
+
+pub fn Talk.open(
+    d: Driver,
+    case_doc: std.json.Value,
+    contract: Map<str, std.json.Value>,
+    around: Map<str, std.json.Value>,
+    move release_state: Option<Shared<Mutex<ReleaseState>>>,
+) -> Result<Talk, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let scene = Scene.open(case_doc, around, move release_state)?
+    let full = false
+    if case_doc.get_view("calls") is .Some(cv) {
+        for c in list_items(cv.to_owned()) {
+            let tool = val_str(c, "tool")
+            if contract.get_view(tool) is .Some(cdoc) {
+                if val_str(cdoc.to_owned(), "list") == "full" { full = true }
+            }
+        }
+    }
+    .Ok(Talk {
+        driver: d.clone(),
+        contract: contract.clone(),
+        scene: move scene,
+        full: full,
+        agents: Vec.new_linear<NamedAgent>(),
+    })
+}
+
+pub fn Talk.ensure_agent(mut t: Talk, name: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    for i in 0..t.agents.len() {
+        if t.agents[i].name == name { return .Ok(()) }
+    }
+    let a = connect_case_agent(t.driver, t.full)?
+    t.agents.push_linear(NamedAgent { name: name.clone(), agent: move a })
+    .Ok(())
+}
+
+pub fn Talk.find_agent_idx(mut t: Talk, name: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    t.ensure_agent(name)?
+    for i in 0..t.agents.len() {
+        if t.agents[i].name == name { return .Ok(i) }
+    }
+    .Err("agent $name missing")
+}
+
+pub fn Talk.call_one(mut t: Talk, call_doc: std.json.Value) -> Result<(std.json.Value, f64, u64), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    if call_doc.get_view("end") is .Some(ev) {
+        if ev.as_str() is .Some(target_name) { t.scene.end_app(target_name)? }
+    }
+    let aname = match call_doc.get_view("agent") {
+        .Some(v) => v.as_str() ?? "first",
+        .None => "first",
+    }
+    let tool = val_str(call_doc, "tool")
+    let raw_args = match call_doc.get_view("args") {
+        .Some(v) => v.to_owned(),
+        .None => json_empty_obj(),
+    }
+    let filled = t.scene.fill(raw_args)
+    let idx = t.find_agent_idx(aname)?
+    let began = now_secs()
+    let written = t.scene.lines().len()
+    let reply = t.agents[idx].agent.call_reply(tool, filled)?
+    let took_ms = std.f64.round_ties_even((now_secs() - began) * 10000.0) / 10.0
+    .Ok((reply, took_ms, written))
+}
+
+pub fn Talk.save(mut t: Talk, call_doc: std.json.Value, reply: std.json.Value) -> Result<(), str> {
+    let .Some(sv) = call_doc.get_view("save") else { return .Ok(()) }
+    let data = told(reply)
+    let sm = obj_map(sv.to_owned())
+    let row_re = regex.Matcher.compile("\\[(\\d+)\\]", regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return .Err("regex compile failed"),
+    }
+    for name in sm.keys_view() {
+        let .Some(pv) = sm.get_view(name) else { continue }
+        let path = pv.as_str() ?? ""
+        if path.starts_with("row ") {
+            let needle = path[4..path.len()]
+            let tree = val_str(data, "tree_markdown")
+            let hay = if !tree.is_empty() { tree } else { val_str(data, "text") }
+            let found_num: Option<str> = .None
+            for line in splitlines(hay) {
+                if line.contains(needle) {
+                    if row_re.captures(line) is .Some(cap) {
+                        if cap.text(line, 1) is .Some(num_s) {
+                            found_num = .Some(num_s)
+                            break
+                        }
+                    }
+                }
+            }
+            let .Some(num_s) = found_num else {
+                return .Err("${val_str(call_doc, "tool")} shows no row with $needle:\n${str_prefix(hay, 1500)}")
+            }
+            if data.get_view("snapshot_id") is .Some(snap_v) {
+                let snap = snap_v.as_str() ?? ""
+                t.scene.names.insert(name.clone(), json_str("$snap:$num_s"))
+            } else {
+                let n = std.num.parse_i64(num_s) catch { std.Malformed => 0, std.Overflow => 0 }
+                t.scene.names.insert(name.clone(), json_i64(n))
+            }
+        } else {
+            t.scene.names.insert(name.clone(), reach(data, path))
+        }
+    }
+    .Ok(())
+}
+
+pub fn Talk.close(move t: Talk) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let Talk { driver, contract: _, scene, full: _, agents } = move t
+    let wrong = ""
+    agents.drain_with({ move item =>
+        let NamedAgent { name: _, agent } = move item
+        if agent.close() is .Err(e) {
+            wrong = "${driver.name} did not end its connection: $e"
+        }
+    })
+    scene.close()
+    wrong
+}
+
+// ============================================================================
+// Case execution (`run_one_case`) + `put_settings_back` + `storm`
+// ============================================================================
+
+pub fn put_settings_back(d: Driver, calls: Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if calls.is_empty() { return }
+    let .Ok(a) = connect_case_agent(d, true) else { return }
+    for c in calls {
+        let tool = val_str(c, "tool")
+        let args = match c.get_view("args") {
+            .Some(v) => v.to_owned(),
+            .None => json_empty_obj(),
+        }
+        if a.call_reply(tool, args) is .Err(e) {
+            out_println("${d.name}: ${json_dumps(args)} was not put back: $e")
+        }
+    }
+    let _ = a.close()
+}
+
+priv fn call_has_watched(c: std.json.Value) -> bool {
+    c.get_view("screen").is_some() || c.get_view("effects").is_some() || c.get_view("looks").is_some()
+}
+
+priv fn witness_watch_reader(
+    wbin: str,
+    move lines_out: Shared<Mutex<Vec<(f64, str)>>>,
+    move first_tx: std.sync.Sink<Result<str, str>>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_mutex(move lines_out)
+        std.sync.Sink.release(move first_tx)
+        Shared.release_atomic(move stop_flag)
+    }
+    let wcmd = std.sys.command(wbin)
+    wcmd.args = ["watch"]
+    let wopts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = match (try std.sys.spawn_io(wcmd, wopts)) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            let _ = first_tx.send(.Err("witness watch failed: ${e.kind.message()}"))
+            return
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let pending: Vec<str> = []
+    let sent_first = false
+    loop {
+        if stop_flag.with({ a => a.load(std.sync.Ordering.Relaxed) }) { break }
+        let res: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 50_000_000)
+        match res {
+            .Ok(0) => {
+                extract_lines(mut buf, mut pending)
+                for line in pending {
+                    let t = line.trim()
+                    if !sent_first {
+                        let _ = first_tx.send(.Ok(t))
+                        sent_first = true
+                    } else {
+                        Shared.with_mutex(lines_out, { mut v => v.push((now_secs(), t.clone())) })
+                    }
+                }
+                pending.clear()
+                break
+            }
+            .Ok(_) => {
+                extract_lines(mut buf, mut pending)
+                for line in pending {
+                    let t = line.trim()
+                    if !sent_first {
+                        let _ = first_tx.send(.Ok(t))
+                        sent_first = true
+                    } else {
+                        Shared.with_mutex(lines_out, { mut v => v.push((now_secs(), t.clone())) })
+                    }
+                }
+                pending.clear()
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { break }
+            }
+        }
+    }
+    if !sent_first { let _ = first_tx.send(.Ok("")) }
+    child.abort()
+}
+
+/// Runs one case through one driver, returning the JSON record matching `run_cases.run()`.
+pub fn run_one_case(
+    d: Driver,
+    case_doc: std.json.Value,
+    contract: Map<str, std.json.Value>,
+    around: Map<str, std.json.Value>,
+    move release_state: Option<Shared<Mutex<ReleaseState>>>,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    let failed = Map.new<str, std.json.Value>()
+    let times: Vec<std.json.Value> = []
+    let same: Vec<std.json.Value> = []
+    let gives: Vec<std.json.Value> = []
+    let last_data = std.json.Value.Null
+    let ran: Vec<std.json.Value> = [json_str("answer")]
+
+    let calls = match case_doc.get_view("calls") {
+        .Some(cv) => list_items(cv.to_owned()),
+        .None => [],
+    }
+    let has_grants = false
+    let needs_eye = false
+    for c in calls {
+        if c.get_view("grants").is_some() { has_grants = true }
+        if d.name == "Blood Drive" && call_has_watched(c) { needs_eye = true }
+    }
+
+    let eye = match Eye.open(needs_eye) {
+        .Ok(e) => move e,
+        .Err(err) => {
+            if move release_state is .Some(rs) { Shared.release_mutex(move rs) }
+            failed.insert("answer", json_str(err))
+            return json_obj([
+                ("failed", obj_from_map(failed)),
+                ("ran", json_list(ran)),
+                ("ms", json_list(times)),
+                ("same", json_list(same)),
+                ("gives", json_list(gives)),
+                ("last", json_str("")),
+            ])
+        }
+    }
+
+    let talk = match Talk.open(d, case_doc, contract, around, move release_state) {
+        .Ok(t) => move t,
+        .Err(err) => {
+            eye.close()
+            failed.insert("answer", json_str(err))
+            return json_obj([
+                ("failed", obj_from_map(failed)),
+                ("ran", json_list(ran)),
+                ("ms", json_list(times)),
+                ("same", json_list(same)),
+                ("gives", json_list(gives)),
+                ("last", json_str("")),
+            ])
+        }
+    }
+
+    let run_err: Option<str> = .None
+    if d.name == "Blood Drive" && val_str(case_doc, "addon") == "installed" {
+        if install_vision(d.program, driver_extra_env()) is .Err(e) {
+            run_err = .Some(e)
+        }
+    }
+    if run_err.is_none() {
+        for c in calls {
+            let aname = match c.get_view("agent") {
+                .Some(v) => v.as_str() ?? "first",
+                .None => "first",
+            }
+            if talk.ensure_agent(aname) is .Err(e) {
+                run_err = .Some(e)
+                break
+            }
+        }
+    }
+
+    if run_err is .Some(err) {
+        failed.insert("answer", json_str(err))
+    } else {
+        // Start witness watch process inside a structured concurrency scope.
+        let wbin_res = witness_bin()
+        if wbin_res is .Err(err) {
+            failed.insert("answer", json_str(err))
+        } else {
+            let wbin = match wbin_res { .Ok(b) => b, .Err(_) => "" }
+            let watched_shared = Shared.new_mutex<Vec<(f64, str)>>([])
+            let first_ch = std.sync.Channel.new<Result<str, str>>(1)
+            let watch_stop = Shared.new_atomic<bool>(false)
+            scope {
+                let w_task = fork {
+                    witness_watch_reader(wbin, watched_shared.share(), first_ch.sink(), watch_stop.share())
+                }
+                let first_res = first_ch.recv() catch { std.sync.ChannelClosed { .. } => .Err("witness watch closed") }
+                let (first_front, completed_all) = match first_res {
+                    .Ok(ff) => (ff, true),
+                    .Err(we) => {
+                        failed.insert("answer", json_str(we))
+                        ("", false)
+                    }
+                }
+                let ci: u64 = 0
+                while completed_all && ci < calls.len() {
+                        // Collect a group of calls with `together: true`
+                        let group: Vec<std.json.Value> = []
+                        loop {
+                            group.push(calls[ci].clone())
+                            let tog = val_bool(calls[ci], "together", false)
+                            ci += 1
+                            if !tog || ci >= calls.len() { break }
+                        }
+                        // Execute group (for single call, run directly; for multi-call `together`, overlap via start/end!)
+                        let group_results: Vec<(std.json.Value, std.json.Value, f64, u64)> = []
+                        if group.len() == 1 {
+                            let one = group[0].clone()
+                            if one.get_view("grants") is .Some(gv) {
+                                let gm = Map.new<str, bool>()
+                                let gobj = obj_map(gv.to_owned())
+                                for gk in gobj.keys_view() {
+                                    if gobj.get_view(gk) is .Some(v) { gm.insert(gk.clone(), v.as_bool() ?? true) }
+                                }
+                                if world_grants(gm) is .Err(ge) {
+                                    failed.insert("answer", json_str(ge))
+                                    completed_all = false
+                                    break
+                                }
+                            }
+                            if eye.is_active() {
+                                let raw_a = match one.get_view("args") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+                                eye.follow_tip(talk.scene.fill(raw_a))
+                            }
+                            match talk.call_one(one) {
+                                .Ok((rep, ms, wr)) => group_results.push((one, rep, ms, wr)),
+                                .Err(ce) => {
+                                    failed.insert("answer", json_str(ce))
+                                    completed_all = false
+                                    break
+                                }
+                            }
+                        } else {
+                            // Overlap multiple `together` calls by starting each with 50ms stagger, then waiting for replies.
+                            let inflight: Vec<(std.json.Value, u64, i64, f64, u64)> = []
+                            let start_ok = true
+                            for gi in 0..group.len() {
+                                let one = group[gi].clone()
+                                if one.get_view("end") is .Some(ev) {
+                                    if ev.as_str() is .Some(en) {
+                                        if talk.scene.end_app(en) is .Err(ee) {
+                                            failed.insert("answer", json_str(ee))
+                                            start_ok = false
+                                            break
+                                        }
+                                    }
+                                }
+                                let aname = match one.get_view("agent") { .Some(v) => v.as_str() ?? "first", .None => "first" }
+                                let raw_a = match one.get_view("args") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+                                let filled = talk.scene.fill(raw_a)
+                                if eye.is_active() { eye.follow_tip(filled) }
+                                let idx_res = talk.find_agent_idx(aname)
+                                let idx = match idx_res {
+                                    .Ok(i) => i,
+                                    .Err(ie) => {
+                                        failed.insert("answer", json_str(ie))
+                                        start_ok = false
+                                        break
+                                    }
+                                }
+                                let began = now_secs()
+                                let written = talk.scene.lines().len()
+                                let req_id = match talk.agents[idx].agent.start(val_str(one, "tool"), filled) {
+                                    .Ok(rid) => rid,
+                                    .Err(re) => {
+                                        failed.insert("answer", json_str(re))
+                                        start_ok = false
+                                        break
+                                    }
+                                }
+                                inflight.push((one, idx, req_id, began, written))
+                                if val_bool(group[gi], "together", false) { sleep_ms(50) }
+                            }
+                            if !start_ok { completed_all = false; break }
+                            for item in inflight {
+                                let (one, idx, req_id, began, written) = item.clone()
+                                match talk.agents[idx].agent.end(req_id) {
+                                    .Ok(rep) => {
+                                        let ms = std.f64.round_ties_even((now_secs() - began) * 10000.0) / 10.0
+                                        group_results.push((one, rep, ms, written))
+                                    }
+                                    .Err(ee) => {
+                                        failed.insert("answer", json_str(ee))
+                                        completed_all = false
+                                        break
+                                    }
+                                }
+                            }
+                            if !completed_all { break }
+                        }
+
+                        // Judge each reply in the group
+                        let stop_calls = false
+                        for gr in group_results {
+                            let (call_doc, reply, took, written) = gr.clone()
+                            let tool = val_str(call_doc, "tool")
+                            let refused = val_bool(call_doc, "refused", false)
+                            times.push(json_f64(took))
+                            let data = told(reply)
+                            let text = reply_text(reply)
+                            if val_bool(reply, "isError", false) != refused {
+                                let raw_a = match call_doc.get_view("args") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+                                let verb = if val_bool(reply, "isError", false) { "failed" } else { "did not refuse" }
+                                failed.insert("answer", json_str("$tool ${json_dumps(raw_a)} $verb: ${str_prefix(text, 400)}"))
+                                stop_calls = true
+                                break
+                            }
+                            if refused {
+                                data = refusal(if data.is_null() { json_empty_obj() } else { data })
+                            }
+                            let rules = match contract.get_view(tool) {
+                                .Some(cdoc) => match cdoc.get_view("outputSchema") {
+                                    .Some(os) => os.to_owned(),
+                                    .None => json_empty_obj(),
+                                },
+                                .None => json_empty_obj(),
+                            }
+                            if !refused && obj_map(rules).len() > 0 {
+                                let wrong = schema_faults(data, rules, "reply")
+                                if !wrong.is_empty() {
+                                    let lim = if wrong.len() < 5 { wrong.len() } else { 5 }
+                                    failed.insert("schema", json_str("$tool: ${std.text.join(wrong.slice(0, lim), "; ")}"))
+                                }
+                            }
+                            if call_doc.get_view("within") is .Some(wv) {
+                                let lim_ms = val_f64_opt(wv.to_owned()) ?? took
+                                if took > lim_ms {
+                                    let prev = match failed.get_view("expect") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                    failed.insert("expect", json_str("$prev$tool took $took ms, wanted at most $lim_ms. "))
+                                }
+                            }
+                            if data.is_object() {
+                                if val_str(data, "hint").starts_with("Batch known actions with run_steps") {
+                                    let skip_h = Set.new<str>()
+                                    let _ = skip_h.insert("hint")
+                                    data = without_keys(data, skip_h)
+                                }
+                            }
+                            last_data = data.clone()
+                            if refused {
+                                gives.push(json_list([]))
+                            } else {
+                                let mems = set_to_sorted_vec(schema_members(data, rules, ""))
+                                let mvals: Vec<std.json.Value> = []
+                                for m in mems { mvals.push(json_str(m)) }
+                                gives.push(json_list(mvals))
+                            }
+                            if call_doc.get_view("expect") is .Some(ev) {
+                                let filled_exp = obj_map(talk.scene.fill(ev.to_owned()))
+                                for path in filled_exp.keys_view() {
+                                    let .Some(want_v) = filled_exp.get_view(path) else { continue }
+                                    let got = reach(data, path)
+                                    if !meets(got, want_v.to_owned()) {
+                                        let prev = match failed.get_view("expect") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                        failed.insert("expect", json_str("$prev$tool: $path is ${str_prefix(json_dumps_utf8(got), 1500)}, wanted ${json_dumps(want_v.to_owned())}. "))
+                                    }
+                                }
+                            }
+                            if call_doc.get_view("picture") is .Some(pv) {
+                                let filled_pic = obj_map(talk.scene.fill(pv.to_owned()))
+                                let plist: Vec<str> = []
+                                for k in filled_pic.keys_view() { plist.push(k.clone()) }
+                                match reply_colors(reply, plist) {
+                                    .Ok(seen_cols) => {
+                                        let all_ok = true
+                                        for k in seen_cols.keys_view() {
+                                            let got_c = seen_cols.lookup(k) ?? ""
+                                            let want_c = match filled_pic.get_view(k) { .Some(v) => v.as_str() ?? "", .None => "" }
+                                            if !alike_hex(got_c, want_c) { all_ok = false }
+                                        }
+                                        if !all_ok {
+                                            let sm = Map.new<str, std.json.Value>()
+                                            for k in seen_cols.keys_view() { sm.insert(k.clone(), json_str(seen_cols.lookup(k) ?? "")) }
+                                            failed.insert("picture", json_str("$tool: the pixels are ${json_dumps(obj_from_map(sm))}, wanted ${json_dumps(obj_from_map(filled_pic))}"))
+                                        }
+                                    }
+                                    .Err(pe) => failed.insert("picture", json_str("$tool: $pe")),
+                                }
+                            }
+                            let pause_s = val_f64(call_doc, "pause", 0.0)
+                            if call_doc.get_view("looks") is .Some(lv) && eye.is_active() {
+                                let dur = if pause_s > 0.0 { pause_s } else { 2.0 }
+                                match eye.film_for(dur) {
+                                    .Ok(pics) => {
+                                        eye.seen = pics.clone()
+                                        let tip = eye.tip ?? (0, 0)
+                                        let shown = set_to_sorted_vec(look_at_rest(pics, tip.0, tip.1))
+                                        let wanted_l: Vec<str> = []
+                                        for item in list_items(lv.to_owned()) {
+                                            if item.as_str() is .Some(s) { wanted_l.push(s) }
+                                        }
+                                        wanted_l.sort()
+                                        if shown != wanted_l {
+                                            eye.keep("looks-${times.len()}")
+                                            let prev = match failed.get_view("screen") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                            failed.insert("screen", json_str("$prev$tool: the cursor has the looks ${std.text.join(shown, ",")}, wanted ${std.text.join(wanted_l, ",")}. "))
+                                        }
+                                    }
+                                    .Err(le) => failed.insert("screen", json_str(le)),
+                                }
+                            } else if call_doc.get_view("effects") is .Some(efv) && eye.is_active() {
+                                let dur = if pause_s > 0.0 { pause_s } else { 2.0 }
+                                match eye.film_for(dur) {
+                                    .Ok(pics) => {
+                                        let tip = eye.tip ?? (0, 0)
+                                        let shown = set_to_sorted_vec(look_effects(pics, tip.0, tip.1))
+                                        let wanted_e: Vec<str> = []
+                                        for item in list_items(efv.to_owned()) {
+                                            if item.as_str() is .Some(s) { wanted_e.push(s) }
+                                        }
+                                        wanted_e.sort()
+                                        if shown != wanted_e {
+                                            let prev = match failed.get_view("screen") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                            failed.insert("screen", json_str("$prev$tool: the screen shows the effects ${std.text.join(shown, ",")}, wanted ${std.text.join(wanted_e, ",")}. "))
+                                        }
+                                    }
+                                    .Err(ee) => failed.insert("screen", json_str(ee)),
+                                }
+                            } else if eye.is_active() || !call_has_watched(call_doc) {
+                                sleep_secs(pause_s)
+                            }
+                            if call_doc.get_view("screen") is .Some(scv) && eye.is_active() {
+                                let filled_sc = talk.scene.fill(scv.to_owned())
+                                match eye.look(talk.scene, filled_sc) {
+                                    .Ok(wrong_s) => {
+                                        if !wrong_s.is_empty() {
+                                            let prev = match failed.get_view("screen") { .Some(v) => v.as_str() ?? "", .None => "" }
+                                            failed.insert("screen", json_str("$prev$tool: $wrong_s. "))
+                                        }
+                                    }
+                                    .Err(se) => failed.insert("screen", json_str(se)),
+                                }
+                            }
+                            if call_doc.get_view("same") is .Some(smv) {
+                                for item in list_items(talk.scene.fill(smv.to_owned())) {
+                                    if item.as_str() is .Some(path) {
+                                        same.push(json_list([json_str("$tool $path"), scrub(reach(data, path), talk.scene.names)]))
+                                    }
+                                }
+                            }
+                            if talk.save(call_doc, reply) is .Err(se) {
+                                failed.insert("answer", json_str(se))
+                                stop_calls = true
+                                break
+                            }
+                            if call_doc.get_view("until") is .Some(uv) {
+                                let item = talk.scene.fill(uv.to_owned())
+                                let log_p = talk.scene.log_path.clone()
+                                let wr = written
+                                let wres = wait_bool("line ${json_dumps(item)}", 5.0) {
+                                    let raw = read_text_or(log_p, "")
+                                    let parts = raw.split("\n")
+                                    if parts.len() <= 1 { return false }
+                                    let total = parts.len() - 1
+                                    if wr >= total { return false }
+                                    for li in wr..total {
+                                        if parse_json_strict(parts[li]) is .Ok(line) {
+                                            if fits(line, item) { return true }
+                                        }
+                                    }
+                                    false
+                                }
+                                if wres is .Err(we) {
+                                    failed.insert("answer", json_str(we))
+                                    stop_calls = true
+                                    break
+                                }
+                                sleep_ms(300)
+                            }
+                        }
+                        if stop_calls { completed_all = false; break }
+                    }
+
+                    if completed_all {
+                        ran.push(json_str("schema"))
+                        ran.push(json_str("expect"))
+                        ran.push(json_str("picture"))
+                        if eye.is_active() { ran.push(json_str("screen")) }
+                    }
+
+                    if case_doc.get_view("clipboard").is_some() {
+                        if world_clipboard(.None) is .Ok(cb) {
+                            let m = obj_map(cb)
+                            m.insert("app", json_str("clipboard"))
+                            m.insert("kind", json_str("clipboard"))
+                            m.insert("event", json_str("holds"))
+                            let _ = append_text_file(talk.scene.log_path, "${json_dumps_compact(obj_from_map(m))}\n")
+                        }
+                    }
+
+                    let wanted_log_val = match case_doc.get_view("log") {
+                        .Some(lv) => talk.scene.fill(lv.to_owned()),
+                        .None => json_list([]),
+                    }
+                    let wanted_log = list_items(wanted_log_val)
+                    let wait_sec = if failed.contains("answer") { 1.0 } else { 4.0 }
+                    let log_end = now_secs() + wait_sec
+                    while now_secs() < log_end {
+                        let all_lines = talk.scene.lines()
+                        let after = if talk.scene.mark < all_lines.len() { all_lines.slice(talk.scene.mark, all_lines.len()) } else { [] }
+                        let (_, miss) = compared(after, wanted_log)
+                        if miss.is_empty() { break }
+                        sleep_ms(50)
+                    }
+                    sleep_ms(CASE_SETTLE_MS)
+                    let all_lines = talk.scene.lines()
+                    let after = if talk.scene.mark < all_lines.len() { all_lines.slice(talk.scene.mark, all_lines.len()) } else { [] }
+                    let (extra, missing) = compared(after, wanted_log)
+                    if !extra.is_empty() || !missing.is_empty() {
+                        let ex_brief: Vec<std.json.Value> = []
+                        let ex_lim = if extra.len() < 8 { extra.len() } else { 8 }
+                        for i in 0..ex_lim { ex_brief.push(brief_line(extra[i])) }
+                        let non_desk: Vec<std.json.Value> = []
+                        for l in after { if val_str(l, "kind") != "desk" { non_desk.push(brief_line(l)) } }
+                        let nd_start = if non_desk.len() > 8 { non_desk.len() - 8 } else { 0 }
+                        let last_lines = non_desk.slice(nd_start, non_desk.len())
+                        failed.insert("log", json_str("never came: ${json_dumps(json_list(missing))}. Nobody wanted: ${json_dumps(json_list(ex_brief))}. The last lines: ${json_dumps(json_list(last_lines))}"))
+                    }
+                    if case_doc.get_view("file") is .Some(fv) {
+                        let want_f = fv.as_str() ?? ""
+                        let got_f = read_text_or(talk.scene.file_path, "")
+                        if got_f != want_f {
+                            failed.insert("file", json_str("it holds '${str_prefix(got_f, 200)}', wanted '$want_f'"))
+                        }
+                    }
+                    ran.push(json_str("log"))
+                    ran.push(json_str("file"))
+
+                    watch_stop.with({ a => a.store(true, std.sync.Ordering.Relaxed) })
+                    let () = w_task.join_ok()
+                    let watched = Shared.with_mutex(watched_shared, { mut v => v.clone() })
+                    let moved = strayed(first_front, watched, val_bool(case_doc, "returns", false))
+                    let lost: Vec<str> = []
+                    if talk.scene.front is .Some(fname) {
+                        for line in after {
+                            let ev = val_str(line, "event")
+                            if val_str(line, "app") == fname && (ev == "inactive" || ev == "resign_key") {
+                                lost.push("$fname wrote $ev")
+                            }
+                        }
+                    }
+                    let last_front = match witness_state() {
+                        .Ok(st) => val_str(st, "front"),
+                        .Err(_) => "",
+                    }
+                    if val_bool(case_doc, "back", false) {
+                        if last_front != first_front {
+                            failed.insert("stayed", json_str("first $first_front, and at the end $last_front"))
+                        }
+                    } else if (!moved.is_empty() || !lost.is_empty()) && !val_bool(case_doc, "moves", false) {
+                        let combined: Vec<str> = []
+                        let ml = if moved.len() < 4 { moved.len() } else { 4 }
+                        for i in 0..ml { combined.push(moved[i].clone()) }
+                        let ll = if lost.len() < 2 { lost.len() } else { 2 }
+                        for i in 0..ll { combined.push(lost[i].clone()) }
+                        failed.insert("stayed", json_str("first $first_front, then ${std.text.join(combined, ", ")}"))
+                    }
+                    ran.push(json_str("stayed"))
+                }
+                Shared.release_mutex(move watched_shared)
+                std.sync.Channel.release(move first_ch)
+                Shared.release_atomic(move watch_stop)
+        }
+    }
+
+    if has_grants { let _ = world_all_granted() }
+    if case_doc.get_view("clipboard").is_some() { let _ = world_clipboard(.Some(json_empty_obj())) }
+    eye.close()
+    let wrong_close = talk.close()
+    put_settings_back(d, unsent(calls, times.len()))
+    if has_grants { d.stop() }
+    if !wrong_close.is_empty() { failed.insert("answer", json_str(wrong_close)) }
+
+    let last_str = if failed.len() > 0 && !times.is_empty() {
+        str_prefix(json_dumps_utf8(last_data), 4000)
+    } else {
+        ""
+    }
+    json_obj([
+        ("failed", obj_from_map(failed)),
+        ("ran", json_list(ran)),
+        ("ms", json_list(times)),
+        ("same", json_list(same)),
+        ("gives", json_list(gives)),
+        ("last", json_str(last_str)),
+    ])
+}
+
+// ============================================================================
+// Storm — fuzzing with impossible numbers & contract text limits
+// ============================================================================
+
+pub fn text_limits(rules: std.json.Value, steps: Vec<Option<str>>) -> Vec<(Vec<Option<str>>, str)> {
+    let out: Vec<(Vec<Option<str>>, str)> = []
+    if !rules.is_object() { return out }
+    let wrong: Vec<str> = []
+    if val_i64(rules, "minLength", 0) > 0 { wrong.push("") }
+    if rules.get_view("maxLength") is .Some(ml) {
+        let n = (val_i64_opt(ml.to_owned()) ?? 0) + 1
+        let s = ""
+        for _ in 0..n { s.push("x") }
+        wrong.push(s)
+    }
+    if rules.get_view("pattern") is .Some(pv) {
+        if pv.as_str() is .Some(pat) {
+            if !regex_search(pat, "x") { wrong.push("x") }
+        }
+    }
+    for w in wrong { out.push((steps.clone(), w.clone())) }
+    if rules.get_view("properties") is .Some(props_v) {
+        if props_v.is_object() {
+            let pm = obj_map(props_v.to_owned())
+            for key in pm.keys_view() {
+                if pm.get_view(key) is .Some(inner) {
+                    let next_steps = steps.clone()
+                    next_steps.push(.Some(key.clone()))
+                    for pair in text_limits(inner.to_owned(), next_steps) { out.push(pair.clone()) }
+                }
+            }
+        }
+    }
+    if rules.get_view("items") is .Some(iv) {
+        let next_steps = steps.clone()
+        next_steps.push(.None)
+        for pair in text_limits(iv.to_owned(), next_steps) { out.push(pair.clone()) }
+    }
+    out
+}
+
+pub fn with_text(args: std.json.Value, steps: Vec<Option<str>>, text: str) -> std.json.Value {
+    if steps.is_empty() { return json_str(text) }
+    let rest = steps.slice(1, steps.len())
+    match steps[0] {
+        .None => json_list([with_text(std.json.Value.Null, rest, text)]),
+        .Some(k) => {
+            let m = if args.is_object() { obj_map(args) } else { Map.new<str, std.json.Value>() }
+            let cur: std.json.Value = match m.get_view(k) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+            m.insert(k.clone(), with_text(cur, rest, text))
+            obj_from_map(m)
+        }
+    }
+}
+
+pub fn limit_code(tool: str, place: str, args: std.json.Value) -> str {
+    if place == "capture_id" && tool != "get_window_state" && tool != "get_desktop_state" && tool != "parse_visual_regions" {
+        return "capture_id_invalid"
+    }
+    if place == "target.display_id" { return "invalid_action_target" }
+    if place == "element_token" {
+        return if args.get_view("pid").is_some() { "invalid_element_token" } else { "stale_element_token" }
+    }
+    if tool == "invoke_menu" && place.starts_with("path[") { "menu_path_unavailable" } else { "invalid_arguments" }
+}
+
+priv fn alive_blood_pids() -> Vec<str> needs { std.sys.Process } {
+    let .Ok(out) = run_capture("ps", ["-axo", "pid=,command="], "", .None) else { return [] }
+    let res: Vec<str> = []
+    for line in splitlines(out.stdout) {
+        if line.ends_with("MacOS/blood-drive") {
+            let trimmed = line.trim()
+            let sp = trimmed.find(" ") catch { NotFound => trimmed.len() }
+            res.push(trimmed[0..sp].clone())
+        }
+    }
+    res
+}
+
+pub fn run_storm(
+    tool: str,
+    case_doc: std.json.Value,
+    contract: Map<str, std.json.Value>,
+    around: Map<str, std.json.Value>,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let d = blood_driver()
+    let talk = match Talk.open(d, case_doc, contract, around, .None) {
+        .Ok(t) => move t,
+        .Err(e) => return "open failed: $e",
+    }
+    let broken: Vec<str> = []
+    let said = ""
+    let res_msg: Option<str> = .None
+    if talk.ensure_agent("first") is .Err(e) {
+        let _ = talk.close()
+        return "agent start: $e"
+    }
+    let calls = match case_doc.get_view("calls") {
+        .Some(cv) => list_items(cv.to_owned()),
+        .None => [],
+    }
+    let good = json_empty_obj()
+    for c in calls {
+        if val_str(c, "tool") == tool && !val_bool(c, "refused", false) {
+            good = c.clone()
+            break
+        }
+        match talk.call_one(c) {
+            .Ok((rep, _, _)) => {
+                if talk.save(c, rep) is .Err(se) { res_msg = .Some("setup save: $se"); break }
+            }
+            .Err(ce) => { res_msg = .Some("setup call: $ce"); break }
+        }
+    }
+    if res_msg is .Some(err) {
+        let _ = talk.close()
+        return err
+    }
+    let raw_args = match good.get_view("args") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+    let args = talk.scene.fill(raw_args)
+    let start_pids = alive_blood_pids()
+
+    let numbers: Vec<std.json.Value> = [
+        json_i64(-1), json_i64(0), json_i64(2147483648), json_i64(4294967297),
+        json_i64(4611686018427387904), json_i64(-9223372036854775807), json_f64(1.0e300),
+    ]
+    let others: Vec<std.json.Value> = [
+        json_list([]), json_empty_obj(), json_str("x"), json_str("nan"), json_str("-inf"), json_f64(12.5),
+    ]
+    let idx = match talk.find_agent_idx("first") { .Ok(i) => i, .Err(_) => 0 }
+    if contract.get_view(tool) is .Some(cdoc) {
+        if reach(cdoc.to_owned(), "inputSchema.properties").is_object() {
+            let props = obj_map(reach(cdoc.to_owned(), "inputSchema.properties"))
+            for key in props.keys_view() {
+                let .Some(rule_v) = props.get_view(key) else { continue }
+                let rule = rule_v.to_owned()
+                let kinds_str = json_dumps(match rule.get_view("type") { .Some(v) => v.to_owned(), .None => json_str("") })
+                let vals: Vec<std.json.Value> = []
+                if kinds_str.contains("integer") || kinds_str.contains("number") {
+                    for n in numbers { vals.push(n.clone()) }
+                }
+                for o in others { vals.push(o.clone()) }
+                if rule.get_view("properties") is .Some(ip) {
+                    let ipm = obj_map(ip.to_owned())
+                    let inner_vals = numbers.clone()
+                    inner_vals.push(json_str("nan"))
+                    inner_vals.push(json_str("inf"))
+                    for iv in inner_vals {
+                        let m = Map.new<str, std.json.Value>()
+                        for ik in ipm.keys_view() { m.insert(ik.clone(), iv.clone()) }
+                        vals.push(obj_from_map(m))
+                    }
+                }
+                for val in vals {
+                    said = "$key = ${json_dumps(val)}"
+                    let m = obj_map(args)
+                    m.insert(key.clone(), val.clone())
+                    if talk.agents[idx].agent.call_reply(tool, obj_from_map(m)) is .Err(e) {
+                        let _ = talk.close()
+                        return "$said: $e"
+                    }
+                }
+            }
+        }
+    }
+    said = "the list of the tools"
+    let list_res = talk.agents[idx].agent.ask("tools/list", json_empty_obj())
+    let list_val = match list_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _ = talk.close()
+            return "$said: $e"
+        }
+    }
+    let live_schema = json_empty_obj()
+    if list_val.get_view("tools") is .Some(tv) {
+        for one in list_items(tv.to_owned()) {
+            if val_str(one, "name") == tool {
+                live_schema = match one.get_view("inputSchema") { .Some(v) => v.to_owned(), .None => json_empty_obj() }
+                break
+            }
+        }
+    }
+    for pair in text_limits(live_schema, []) {
+        let (steps, text) = pair.clone()
+        let place_raw = ""
+        for st in steps {
+            match st {
+                .None => place_raw.push("[0]")
+                .Some(k) => place_raw.push(".$k")
+            }
+        }
+        let place = if place_raw.starts_with(".") { place_raw[1..place_raw.len()].clone() } else { place_raw }
+        said = "$place = a text of ${text.len()} characters"
+        let sent = with_text(args, steps, text)
+        match talk.agents[idx].agent.call_reply(tool, sent) {
+            .Ok(reply) => {
+                let words = reply_text(reply)
+                let code = val_str(refusal(told(reply)), "code")
+                let wanted = limit_code(tool, place, sent)
+                if !val_bool(reply, "isError", false) || code != wanted || !words.contains("$place must have") {
+                    broken.push("$said is outside the limit of the contract, and the answer is no refusal with the code $wanted that names the input: $code '${str_prefix(words, 300)}'.")
+                }
+            }
+            .Err(e) => {
+                let _ = talk.close()
+                return "$said: $e"
+            }
+        }
+    }
+    said = "after all values"
+    if talk.agents[idx].agent.ask("ping", json_empty_obj()) is .Err(e) {
+        let _ = talk.close()
+        return "$said: $e"
+    }
+    let still_same = alive_blood_pids() == start_pids
+    let _ = talk.close()
+    if still_same { std.text.join(broken, " ") } else { "the app stopped and came back" }
+}
+
+pub fn run_cases_main(tools_args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) { err_println(e); return 1 }
+    if chrome_binary_path().is_none() {
+        err_println("The machine has no Chrome for Testing in ~/chrome.")
+        return 1
+    }
+    let _ = run_quiet("pkill", ["-x", "universalAccessAuthWarn"])
+    if world_all_granted() is .Err(e) { err_println(e); return 1 }
+    let around = match world_names() {
+        .Ok(m) => m,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let cua_backup = cua_version_backup_new()
+    let rel_state = Shared.new_mutex(ReleaseState { latest: .None, stop: false })
+    let exit_rc: u8 = 0
+    scope {
+        let srv_task = fork { release_server_serve(rel_state.share(), 8766) }
+        sleep_ms(100)
+        blood_driver().stop()
+        cua_driver().stop()
+        close_finder(Set.new<str>())
+
+        let home = drive_home()
+        let vm_dir = std.path.join(home, "vm")
+        let contract_dir = std.path.join(home, "contract")
+        let contract = vm_load_contract(contract_dir)
+
+        let has_slash = false
+        for w in tools_args { if w.contains("/") { has_slash = true } }
+        if has_slash {
+            // `again` mode: run named cases with Blood Drive alone N times
+            let words = tools_args.clone()
+            let times: u64 = 1
+            if !words.is_empty() {
+                let last_w = words[words.len() - 1]
+                let parsed: Option<u64> = try std.num.parse_u64(last_w)
+                if parsed is .Some(n) {
+                    times = n
+                    words = words.slice(0, words.len() - 1)
+                }
+            }
+            let bad_counts = Map.new<str, u64>()
+            for _ in 0..times {
+                for name in words {
+                    let slash = name.find("/") catch { NotFound => continue }
+                    let tool = name[0..slash]
+                    let tcases = vm_cases_of(vm_dir, tool)
+                    let .Some(cdoc) = tcases.get_view(name) else {
+                        err_println("unknown case: $name")
+                        exit_rc = 1
+                        continue
+                    }
+                    let one = run_one_case(blood_driver(), cdoc.to_owned(), contract, around, .Some(rel_state.share()))
+                    let fobj = match one.get_view("failed") { .Some(v) => obj_map(v.to_owned()), .None => Map.new<str, std.json.Value>() }
+                    let is_bad = fobj.len() > 0
+                    let prev = bad_counts.lookup(name) ?? 0
+                    bad_counts.insert(name.clone(), prev + (if is_bad { 1 } else { 0 }))
+                    let ms_parts: Vec<str> = []
+                    if one.get_view("ms") is .Some(mv) {
+                        for m in list_items(mv.to_owned()) {
+                            let f = val_f64_opt(m) ?? 0.0
+                            ms_parts.push("${std.f64.round_ties_even(f).to_i64()}")
+                        }
+                    }
+                    let status = if is_bad { "FAIL" } else { "pass" }
+                    let line = "$status  $name  ${std.text.join(ms_parts, " ")} ms"
+                    for fk in fobj.keys_view() {
+                        let fw = match fobj.get_view(fk) { .Some(v) => py_str(v.to_owned()), .None => "" }
+                        line.push("\n      $fk: $fw")
+                    }
+                    out_println(line)
+                }
+            }
+            let summary: Vec<str> = []
+            for k in bad_counts.keys_view() {
+                let n = bad_counts.lookup(k) ?? 0
+                if n > 0 { exit_rc = 1 }
+                summary.push("$k: $n of $times failed")
+            }
+            out_println(std.text.join(summary, ", "))
+            blood_driver().stop()
+        } else {
+            let todo = Map.new<str, std.json.Value>()
+            for tool in tools_args {
+                let tcases = vm_cases_of(vm_dir, tool)
+                for cname in tcases.keys_view() {
+                    if tcases.get_view(cname) is .Some(cdoc) { todo.insert(cname.clone(), cdoc.to_owned()) }
+                }
+            }
+            let done = Map.new<str, Map<str, std.json.Value>>()
+            for cname in todo.keys_view() { done.insert(cname.clone(), Map.new<str, std.json.Value>()) }
+            let drivers: Vec<Driver> = [blood_driver(), cua_driver()]
+            let rng = std.rand.seeded(now_ns())
+            if rng.below(2) == 1 {
+                drivers = [cua_driver(), blood_driver()]
+            }
+            let storms = Map.new<str, std.json.Value>()
+            for drv in drivers {
+                if connect_case_agent(drv, true) is .Ok(a) { let _ = a.close() }
+                for cname in todo.keys_view() {
+                    let .Some(cdoc_v) = todo.get_view(cname) else { continue }
+                    let cdoc = cdoc_v.to_owned()
+                    if drv.name == "Cua Driver" && val_bool(cdoc, "ours", false) { continue }
+                    out_println("${drv.name}: $cname")
+                    let res = run_one_case(drv, cdoc, contract, around, .Some(rel_state.share()))
+                    let per = done.lookup(cname) ?? Map.new<str, std.json.Value>()
+                    per.insert(drv.name.clone(), res)
+                    done.insert(cname.clone(), per)
+                }
+                if drv.name == "Blood Drive" {
+                    for tool in tools_args {
+                        let tcases = vm_cases_of(vm_dir, tool)
+                        let picked: Option<std.json.Value> = .None
+                        for cname in tcases.keys_view() {
+                            let .Some(cdoc_v) = tcases.get_view(cname) else { continue }
+                            let cdoc = cdoc_v.to_owned()
+                            if cdoc.get_view("calls") is .Some(cv) {
+                                for one in list_items(cv.to_owned()) {
+                                    if val_str(one, "tool") == tool && !val_bool(one, "refused", false) {
+                                        picked = .Some(cdoc.clone())
+                                        break
+                                    }
+                                }
+                            }
+                            if picked.is_some() { break }
+                        }
+                        if picked is .Some(pc) {
+                            out_println("${drv.name}: $tool with impossible values")
+                            storms.insert(tool.clone(), json_str(run_storm(tool, pc, contract, around)))
+                        }
+                    }
+                }
+                drv.stop()
+            }
+            let done_obj = Map.new<str, std.json.Value>()
+            for cname in done.keys_view() {
+                if done.lookup(cname) is .Some(m) { done_obj.insert(cname.clone(), obj_from_map(m)) }
+            }
+            let mac_ver = match run_capture("sw_vers", ["-productVersion"], "", .None) {
+                .Ok(o) => o.stdout.trim(),
+                .Err(_) => "",
+            }
+            let compare_doc = json_obj([
+                ("macos", json_str(mac_ver)),
+                ("versions", json_obj([
+                    ("Blood Drive", json_str(blood_driver().version_str())),
+                    ("Cua Driver", json_str(cua_driver().version_str())),
+                ])),
+                ("cases", obj_from_map(done_obj)),
+                ("storms", obj_from_map(storms)),
+            ])
+            let out_path = std.path.join(std.path.join(home, "out"), "compare.json")
+            let _ = write_text_file(out_path, json_dumps_compact(compare_doc))
+        }
+        Shared.with_mutex(rel_state, { mut st => st.stop = true })
+        let () = srv_task.join_ok()
+    }
+    Shared.release_mutex(move rel_state)
+    cua_backup.put_back()
+    let _ = try std.sys.Fs.remove_tree(WORLD_FILES_DIR)
+    exit_rc
+}
+
+// ============================================================================
+// Shared helpers for calc / gtk / moves (from keyboard.py)
+// ============================================================================
+
+pub fn kb_cover_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Cover")),
+        ("app", json_str("cover")),
+        ("at", json_list([json_i64(180), json_i64(130)])),
+    ])
+}
+
+pub fn kb_canvases_apps() -> Vec<std.json.Value> {
+    [
+        json_obj([
+            ("name", json_str("Canvas")),
+            ("app", json_str("donor")),
+            ("at", json_list([json_i64(240), json_i64(190)])),
+            ("page", json_str("canvas")),
+        ]),
+        json_obj([
+            ("name", json_str("Easel")),
+            ("app", json_str("donor")),
+            ("at", json_list([json_i64(240), json_i64(190)])),
+            ("page", json_str("canvas")),
+        ]),
+    ]
+}
+
+pub fn kb_tokens(mut a: Agent, target: std.json.Value, texts: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Clock } {
+    let last_tree = ""
+    for _ in 0..20 {
+        let m = obj_map(target)
+        m.insert("include_screenshot", json_bool(false))
+        let res = a.call_timed("get_window_state", obj_from_map(m))?
+        let tree = val_str(res.sc, "tree_markdown")
+        last_tree = tree.clone()
+        let snap = val_str(res.sc, "snapshot_id")
+        let found: Vec<str> = []
+        let all_ok = true
+        for want in texts {
+            let row_opt: Option<str> = .None
+            for line in splitlines(tree) {
+                if line.contains(want) && line.trim().starts_with("- [") {
+                    let lb = line.find("[") catch { NotFound => continue }
+                    let after = line[lb + 1..line.len()]
+                    let rb = after.find("]") catch { NotFound => continue }
+                    row_opt = .Some("$snap:${after[0..rb]}")
+                    break
+                }
+            }
+            match row_opt {
+                .Some(tok) => found.push(tok),
+                .None => { all_ok = false; break }
+            }
+        }
+        if all_ok { return .Ok(found) }
+        sleep_ms(250)
+    }
+    .Err("no row for ${std.text.join(texts, ", ")} in ${str_suffix(last_tree, 1500)}")
+}
+
+pub fn kb_token(mut a: Agent, target: std.json.Value, text: str) -> Result<str, str> needs { std.sys.Clock } {
+    let toks = kb_tokens(mut a, target, [text.clone()])?
+    .Ok(toks[0].clone())
+}
+
+pub fn kb_strangers(scene: Scene, app: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for line in scene.lines() {
+        if val_str(line, "app") == app && val_str(line, "event") == "key_down" && is_truthy(reach(line, "source_pid")) {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+pub fn kb_begin(mut a: Agent, tool: str, args: std.json.Value) -> Result<(), str> {
+    let params = json_obj([("name", json_str(tool)), ("arguments", args.clone())])
+    a.send("tools/call", params, .Some(99))
+}
+
+pub fn kb_cancel(mut a: Agent) -> Result<(), str> {
+    a.cancel(99)
+}
+
+pub fn kb_is_answered(mut a: Agent) -> bool {
+    a.has_pending()
+}
+
+pub fn kb_drag_loop(
+    drag_args: std.json.Value,
+    duration_ms: i64,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move ok_flag: Shared<std.sync.Atomic<bool>>,
+    env: Vec<str>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_atomic(move stop_flag)
+        Shared.release_atomic(move ok_flag)
+    }
+    let .Ok(a) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    let pid = val_i64(drag_args, "pid", 0)
+    let wid = val_i64(drag_args, "window_id", 0)
+    let _ = a.call_timed("get_window_state", json_obj([("pid", json_i64(pid)), ("window_id", json_i64(wid))]))
+    let m = obj_map(drag_args)
+    m.insert("duration_ms", json_i64(duration_ms))
+    let full_args = obj_from_map(m)
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        if a.call_timed("drag", full_args) is .Ok(res) {
+            if res.sc.get_view("code").is_none() {
+                ok_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+            }
+        }
+    }
+    let _ = a.close()
+}

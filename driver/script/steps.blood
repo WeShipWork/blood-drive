@@ -1,0 +1,330 @@
+/// The plan behind `run_steps`: it reads every step before the first one runs, so a mistake in step 9 leaves the window as it is.
+/// The forms of a step, the other names for a tool, the waits and the codes follow Cua Driver 0.85 (MIT, Cua AI, Inc.;
+/// cua-driver-core/src/batch_tools.rs).
+namespace drive
+
+const STEP_TOOLS: str = "click, hover, set_value, type_text, press_key, scroll, drag"
+const STEP_READS: str = "get_window_state, get_desktop_state, get_browser_state, list_windows, verify_state"
+const STEP_MEMBERS: str = "tool, args, wait_for, expect, timeout_ms"
+/// The members that name a control or a window for a step. They never reach the tool.
+const STEP_SELECTORS: str = "role, name, label, nth, app, window"
+const STEP_KEYS: str = "return, enter, tab, escape, esc, space, backspace, up, down, left, right, home, end, pageup, pagedown"
+const STEPS_MOST: u64 = 64
+const STEP_CHECKS_MOST: u64 = 4
+const STEP_FIND_MS: i64 = 3_000
+const STEP_WAIT_MS: i64 = 5_000
+const STEP_EXPECT_MS: i64 = 2_000
+
+/// What a check may hold, in the words that `fault` reads.
+const STEP_CHECK: str = r#"{"type":"object","additionalProperties":false,"properties":{"role":{"type":"string"},"name":{"type":"string"},"label":{"type":"string"},"text":{"type":"string"},"nth":{"type":"integer","minimum":0},"app":{"type":"string"},"window":{"type":"string"},"pid":{"type":"integer"},"window_id":{"type":"integer","minimum":0},"gone":{"type":"boolean"},"value":{"type":"string"},"value_contains":{"type":"string"},"enabled":{"type":"boolean"},"selected":{"type":"boolean"},"timeout_ms":{"type":"integer","minimum":0,"maximum":10000}}}"#
+
+/// Why a plan cannot run. `step` counts from 0.
+pub struct StepFault { pub step: Option<u64> = .None, pub why: str }
+
+/// A condition with the window that it names and its longest wait.
+pub struct StepCheck { pub check: ScriptCheck, pub place: ScriptPlace, pub wait: u64 }
+
+/// One action. `args` are for the tool, without the words that name the window and the control.
+pub struct StepAct { pub tool: str, pub args: Args, pub place: ScriptPlace, pub want: ScriptWant, pub wait: u64 }
+
+/// `read` is the name of a read between two actions. It is left out, because it cannot change what comes after it. Only verify_state
+/// runs, with the arguments in `proof`: it checks the state, and nothing goes on when that is wrong.
+pub struct BatchStep { pub act: Option<StepAct> = .None, pub before: Option<StepCheck> = .None, pub after: Vec<StepCheck> = [], pub read: str = "", pub proof: Option<Args> = .None }
+
+pub fn BatchStep.name(s: BatchStep) -> str {
+    if s.act is .Some(act) { return act.tool.clone() }
+    if !s.read.is_empty() { return s.read.clone() }
+    if s.before.is_some() { "wait_for" } else { "expect" }
+}
+
+/// Everything that one call of run_steps asks for. `place` is the window of each step that names none.
+pub struct StepPlan {
+    pub steps: Vec<BatchStep> = []
+    pub pause: u64 = 0
+    pub place: ScriptPlace = ScriptPlace {}
+    /// The name of the session, or nothing.
+    pub session: str = ""
+    /// The number of the connection.
+    pub wire: u64 = 0
+    /// Whether a step that the background refuses may come to the front.
+    pub fallback: bool = false
+    /// The arguments of the read after the last step, and the other reads that the list ends with, each with its tool.
+    pub look: Option<Args> = .None
+    pub tail: Vec<(str, Args)> = []
+}
+
+/// The same arguments with a new value for one member. `json` is that value.
+pub fn step_with(a: Args, key: str, json: str) -> Args { Args { value: with_member(a.value, key, .Some(std.json.Value.parse(json) ?? .Null)) } }
+
+pub fn step_without(a: Args, key: str) -> Args { Args { value: with_member(a.value, key, .None) } }
+
+/// The members of both, where those of `over` win.
+priv fn step_merged(a: Args, over: Args) -> Args {
+    let out = a.clone()
+    if over.value is .Object { keys, values } { for i in 0..keys.len() { out = step_with(out, keys[i], values[i].encode()) } }
+    out
+}
+
+priv fn no_step_args() -> Args { Args { value: std.json.Value.parse("{}") ?? .Null } }
+
+/// The input rules of a tool, or nothing when Blood Drive does not have it.
+pub fn step_rules(tool: str) -> Option<Args> {
+    for one in listed(true) { if one.starts_with("{\"name\":\"$tool\",") { return .Some((Args.parse(one) ?? return .None).part("inputSchema")) } }
+    .None
+}
+
+/// Whether the rules of a tool have this input.
+pub fn step_takes(rules: Args, key: str) -> bool { rules.part("properties").has(key) }
+
+/// Reads the list of steps. `mode` is the delivery_mode of the whole call and `observe` its member of that name.
+pub fn StepPlan.read(mut p: StepPlan, raw: std.json.Value, mode: str, observe: Option<Args>) fails { StepFault } {
+    let count = raw.len()
+    if !raw.is_array() || count == 0 || count > STEPS_MOST { fail StepFault { why: "steps must hold 1 to $STEPS_MOST items, not ${if raw.is_array() { "$count" } else { sort_of(raw) }}" } }
+    let all = [Args { value: (raw.at_view(i) ?? std.json.Value.Null).to_owned() } for i in 0..count]
+    // The reads at the end are what `observe` is for. Members of `observe` itself win over those of such a step.
+    let acts = all.any({ one => step_read(one).is_none() })
+    let look = observe.clone()
+    let last_look: Option<Args> = .None
+    while acts && step_read(all[all.len() - 1]) is .Some(read) {
+        if read.0 == "verify_state" { break }
+        step_known(read.0, all.len() - 1)?
+        if read.0 == "get_window_state" || read.0 == "screenshot" {
+            // A read of its own has a picture, as the tool itself. The latest one counts.
+            if last_look.is_none() { last_look = .Some(if read.1.has("include_screenshot") { read.1 } else { step_with(read.1, "include_screenshot", "true") }) }
+        } else {
+            let rest: Vec<(str, Args)> = [(read.0.clone(), step_args_of(read.1, p.session, .None)?)]
+            for one in p.tail { rest.push(one.clone()) }
+            p.tail = rest
+        }
+        let _ = all.pop() ?? break
+    }
+    let skipped: Option<Args> = .None
+    let has_window = !p.place.is_empty()
+    for i in 0..all.len() {
+        if acts { if step_read(all[i]) is .Some(read) {
+            step_known(read.0, i)?
+            if read.0 == "verify_state" {
+                p.steps.push(BatchStep { read: read.0.clone(), proof: .Some(step_proof(read.1, i, p.session, has_window, i + 1 == all.len())?) })
+                continue
+            }
+            if read.0 == "get_window_state" { skipped = .Some(read.1) }
+            p.steps.push(BatchStep { read: read.0.clone() })
+            continue
+        } }
+        let s = step_of(all[i], i, p.session, has_window)?
+        if s.act is .Some(act) {
+            if !mode.is_empty() && !act.args.has("delivery_mode") { if step_rules(act.tool) is .Some(rules) { if step_takes(rules, "delivery_mode") { s.act = .Some(StepAct { args: step_with(act.args, "delivery_mode", std.json.encode<str>(mode)), ..act.clone() }) } } }
+        }
+        let names = s.names_window()
+        if s.needs_window() && !names && !has_window { fail StepFault { step: .Some(i), why: "names an element but no window: add app, or pid and window_id, to this step or to an earlier one" } }
+        has_window = has_window || names
+        p.steps.push(s)
+    }
+    if last_look is .Some(from_step) {
+        look = .Some(match look { .Some(own) => step_merged(from_step, own), .None => from_step.clone() })
+    }
+    if look.is_none() && has_window { look = skipped }
+    if look is .Some(l) { p.look = .Some(step_look(l, p.session, has_window)?) }
+}
+
+/// Whether the step tells a later step where to work.
+priv fn BatchStep.names_window(s: BatchStep) -> bool {
+    if s.act is .Some(act) { if !act.place.is_empty() || act.args.has("element_token") || act.args.part("target").has("window_id") { return true } }
+    if s.before is .Some(b) { if !b.place.is_empty() { return true } }
+    s.after.any { one => !one.place.is_empty() }
+}
+
+priv fn BatchStep.needs_window(s: BatchStep) -> bool {
+    if s.act is .Some(act) { if !act.want.is_empty() && act.place.is_empty() { return true } }
+    if s.before is .Some(b) { if b.place.is_empty() { return true } }
+    s.after.any { one => one.place.is_empty() }
+}
+
+/// A step that only reads, with its name and its arguments. One that also waits for something is no such step.
+priv fn step_read(step: Args) -> Option<(str, Args)> {
+    if step.has("wait_for") || step.has("expect") { return .None }
+    let name = step.text("tool")
+    let inner = step.part("args")
+    if name.is_empty() {
+        let own = step_own(step)
+        if own.len() != 1 { return .None }
+        name = own[0].clone()
+        inner = step.part(name)
+    } else if !step.has("args") {
+        inner = no_step_args()
+        for key in step_own(step) { inner = step_with(inner, key, step.json(key)) }
+    }
+    if !inner.value.is_object() { inner = no_step_args() }
+    if STEP_READS.split(", ").contains(name) { return .Some((name, inner)) }
+    if std.text.lower(name).contains("screenshot") { .Some(("screenshot", inner)) } else { .None }
+}
+
+/// The members of a step that belong to its action. An empty one says nothing.
+priv fn step_own(step: Args) -> Vec<str> {
+    let out: Vec<str> = []
+    if step.value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let empty = values[i].is_null() || (values[i].is_object() && values[i].len() == 0 && step.has("tool"))
+            if !empty && !STEP_MEMBERS.split(", ").contains(keys[i]) && !out.contains(keys[i]) { out.push(keys[i].clone()) }
+        }
+    }
+    out
+}
+
+priv fn step_of(raw: Args, i: u64, session: str, inherits: bool) -> BatchStep fails { StepFault } {
+    let s = BatchStep {}
+    if !raw.value.is_object() { fail StepFault { step: .Some(i), why: "must be an object: {tool, args} or {<tool>: args}" } }
+    let own = step_own(raw)
+    let name = raw.text("tool")
+    let args = no_step_args()
+    if raw.has("args") && !raw.part("args").value.is_object() { fail StepFault { step: .Some(i), why: "args must be an object" } }
+    if raw.has("tool") {
+        if name.is_empty() { fail StepFault { step: .Some(i), why: "tool must be the name of a tool" } }
+        if raw.has("args") {
+            if !own.is_empty() { fail StepFault { step: .Some(i), why: "unknown member ${said_name(own[0], [])} beside args: put every argument into args, or leave args out and write them beside tool" } }
+            args = raw.part("args")
+        } else { for key in own { args = step_with(args, key, raw.json(key)) } }
+    } else {
+        if raw.has("args") { fail StepFault { step: .Some(i), why: if own.is_empty() { "args without tool" } else { "${said_name(own[0], STEP_TOOLS.split(", "))} carries the arguments already: leave args out" } } }
+        if own.len() > 1 { fail StepFault { step: .Some(i), why: "one action for each step, not ${std.text.join([said_name(one, STEP_TOOLS.split(", ")) for one in own], ", ")}" } }
+        if own.len() == 1 {
+            name = own[0].clone()
+            args = raw.part(name)
+            if !args.value.is_object() { fail StepFault { step: .Some(i), why: "the arguments of ${said_name(name, STEP_TOOLS.split(", "))} must be an object" } }
+        }
+    }
+    let wait = raw.int("timeout_ms") ?? if raw.has("timeout_ms") { -1 } else { STEP_FIND_MS }
+    if wait < 0 || wait > 10_000 { fail StepFault { step: .Some(i), why: "timeout_ms must be a whole number from 0 to 10000" } }
+    if raw.has("wait_for") { s.before = .Some(step_check(raw.part("wait_for"), "wait_for", i, STEP_WAIT_MS)?) }
+    if raw.has("expect") {
+        let list = raw.part("expect")
+        // One check without a list around it is clear too.
+        if list.value.is_object() { s.after.push(step_check(list, "expect", i, STEP_EXPECT_MS)?) } else {
+            let n = list.value.len()
+            if !list.value.is_array() || n == 0 || n > STEP_CHECKS_MOST { fail StepFault { step: .Some(i), why: "expect must hold 1 to $STEP_CHECKS_MOST checks" } }
+            for k in 0..n { if list.value.at_view(k) is .Some(v) { s.after.push(step_check(Args { value: v.to_owned() }, "expect[$k]", i, STEP_EXPECT_MS)?) } }
+        }
+    }
+    if name.is_empty() {
+        if s.before.is_none() && s.after.is_empty() { fail StepFault { step: .Some(i), why: "is empty: give an action ({tool, args} or {<tool>: args}), or a check in wait_for or expect" } }
+        return s
+    }
+    s.act = .Some(step_act(name, args, wait.to_u64(), i, session, inherits)?)
+    s
+}
+
+priv fn step_check(a: Args, at: str, i: u64, wait: i64) -> StepCheck fails { StepFault } {
+    let wrong = fault(Args.parse(STEP_CHECK) ?? no_step_args(), a.value, at)
+    if !wrong.is_empty() { fail StepFault { step: .Some(i), why: wrong } }
+    let check = match ScriptCheck.of(a) { .Ok(c) => c, .Err(why) => fail StepFault { step: .Some(i), why: "$at: $why" } }
+    StepCheck { check, place: ScriptPlace.of(a), wait: (a.int("timeout_ms") ?? wait).to_u64() }
+}
+
+/// The arguments of one tool in the session of the batch.
+priv fn step_args_of(a: Args, session: str, i: Option<u64>) -> Args fails { StepFault } {
+    if a.value is .Object { keys, .. } { for k in 0..keys.len() { if keys[k].starts_with("_") { fail StepFault { step: i, why: "a member that starts with _ is reserved and cannot be set" } } } }
+    let own = session_label(a)
+    if !own.is_empty() && own != session { fail StepFault { step: i, why: "the session of the step differs from the one of the batch: all steps run in one session, so set session on run_steps itself" } }
+    if session.is_empty() { step_without(a, "session") } else { step_with(a, "session", std.json.encode<str>(session)) }
+}
+
+priv fn step_act(given: str, raw: Args, wait: u64, i: u64, session: str, inherits: bool) -> StepAct fails { StepFault } {
+    let meant = step_meaning(given, raw)
+    let tool = meant.0.clone()
+    if !STEP_TOOLS.split(", ").contains(tool) {
+        fail StepFault { step: .Some(i), why: if STEP_READS.split(", ").contains(tool) { "$tool reads, and a step acts: put the arguments of get_window_state into observe, for one read after the last step, or use wait_for or expect" } else { "${said_name(given, STEP_TOOLS.split(", "))} cannot run in a batch. The tools are $STEP_TOOLS" } }
+    }
+    let rules = step_rules(tool) ?? fail StepFault { step: .Some(i), why: "Blood Drive does not have the tool $tool yet" }
+    let args = step_args_of(meant.1, session, .Some(i))?
+    // `text` is what type_text types. It names no control.
+    let want = match ScriptWant.of(step_without(args, "text")) { .Ok(w) => w, .Err(why) => fail StepFault { step: .Some(i), why: "$tool: $why" } }
+    let place = ScriptPlace.of(args)
+    let named = args.has("app") || args.has("window")
+    for key in STEP_SELECTORS.split(", ") { args = step_without(args, key) }
+    if want.is_empty() && want.nth.is_some() { fail StepFault { step: .Some(i), why: "$tool: nth needs role or name" } }
+    if args.has("target") && (named || !want.is_empty()) { fail StepFault { step: .Some(i), why: "$tool: target names the window already, so leave out app, window, role and name, or leave out target" } }
+    if named && args.has("element_token") { fail StepFault { step: .Some(i), why: "$tool: element_token carries its window, so leave out app and window" } }
+    if !want.is_empty() {
+        if !step_takes(rules, "element_token") { fail StepFault { step: .Some(i), why: "$tool takes positions, not a role or a name" } }
+        for key in ["element_token", "x", "y"] { if args.has(key) { fail StepFault { step: .Some(i), why: "$tool: name the control by role and name, or by $key, not both" } } }
+    }
+    // Only the search can fill in the window and the control. A check of the rest needs something in their place.
+    let probe = args.clone()
+    let fills = named || !want.is_empty() || (inherits && place.is_empty() && !args.has("target") && args.text("scope") != "desktop")
+    for key in ["pid", "window_id"] { if fills && step_takes(rules, key) && !probe.has(key) { probe = step_with(probe, key, "1") } }
+    if !want.is_empty() { probe = step_with(probe, "element_token", "\"s00000001:1\"") }
+    // A tool without window_id gets the window of the step as its target.
+    if !step_takes(rules, "window_id") { for key in ["pid", "window_id"] { probe = step_without(probe, key) } }
+    if misfit(tool, probe) is .Some(no) { fail StepFault { step: .Some(i), why: no.facts().text("message") } }
+    StepAct { tool, args, place, want, wait }
+}
+
+/// The tool that a model means, with its arguments: `press` for press_key, `down` for the key down, `triple_click` for three clicks,
+/// and the names of the tools that click, hover and press_key replaced.
+priv fn step_meaning(name: str, a: Args) -> (str, Args) {
+    let low = std.text.lower(name)
+    let points = false
+    for key in ["element_token", "role", "name", "label", "x"] { points = points || a.has(key) }
+    if low == "press" && !a.has("key") && points { return ("click", a.clone()) }
+    if low == "triple_click" { return ("click", if a.has("count") { a.clone() } else { step_with(a, "count", "3") }) }
+    if low == "mouse_move" { return ("hover", a.clone()) }
+    if old_name(low, a) is .Some(new) { return new }
+    if STEP_KEYS.split(", ").contains(low) { return ("press_key", if a.has("key") { a.clone() } else { step_with(a, "key", std.json.encode<str>(low)) }) }
+    match low {
+        "press" | "key" | "keypress" | "press_key" => {
+            // A sign such as * needs shift, so it is text and no key.
+            let text = step_symbol(a.text("key"))
+            if text.is_empty() || a.texts("modifiers").len() > 0 { ("press_key", a.clone()) } else { ("type_text", step_with(step_without(step_without(a, "key"), "modifiers"), "text", std.json.encode<str>(text))) }
+        }
+        "type" => ("type_text", a.clone())
+        "set" => ("set_value", a.clone())
+        _ => (low, a.clone())
+    }
+}
+
+/// The sign that a key name stands for, when a keyboard needs shift for it.
+priv fn step_symbol(key: str) -> str {
+    let name = std.text.lower(key.trim()).replace("_", "").replace("-", "").replace(" ", "")
+    let sign = match name {
+        "asterisk" | "star" => "*", "plus" => "+", "at" => "@", "hash" | "numbersign" | "pound" => "#", "dollar" => "$$", "percent" => "%", "caret" => "^"
+        "ampersand" => "&", "exclamation" | "exclam" => "!", "question" | "questionmark" => "?", "underscore" => "_", "tilde" => "~", "colon" => ":"
+        "pipe" | "bar" => "|", "less" | "lessthan" => "<", "greater" | "greaterthan" => ">", "parenleft" | "leftparen" => "(", "parenright" | "rightparen" => ")"
+        "braceleft" => "{", "braceright" => "}", "quotedbl" | "doublequote" => "\"", _ => ""
+    }
+    if !sign.is_empty() { return sign }
+    let one = key.trim()
+    if one.len() == 1 && "*+@#$$%^&!?_~:|<>(){}\"".contains(one) { one } else { "" }
+}
+
+/// Refuses a read that this build does not have, before the first action goes out.
+priv fn step_known(tool: str, i: u64) fails { StepFault } {
+    if tool != "screenshot" && step_rules(tool).is_none() { fail StepFault { step: .Some(i), why: "Blood Drive does not have the tool $tool yet" } }
+}
+
+/// Refuses a read whose arguments its tool cannot take. Only the plan can fill in the window, so a check needs something in its place.
+priv fn step_fits(tool: str, a: Args, i: Option<u64>, lead: str) fails { StepFault } {
+    let probe = a.clone()
+    for key in ["pid", "window_id"] { if !probe.has(key) { probe = step_with(probe, key, "1") } }
+    if misfit(tool, probe) is .Some(no) { fail StepFault { step: i, why: "$lead: ${no.facts().text("message")}" } }
+}
+
+/// The arguments of a verify_state step. Between two actions it takes no picture: x and y of the agent are pixels of the last
+/// picture that it saw.
+priv fn step_proof(raw: Args, i: u64, session: str, has_window: bool, last: bool) -> Args fails { StepFault } {
+    let a = step_args_of(raw, session, .Some(i))?
+    if !has_window && !(a.has("pid") && a.has("window_id")) { fail StepFault { step: .Some(i), why: "verify_state needs pid and window_id, because no earlier step names a window" } }
+    if !last { a = step_without(a, "include_screenshot") }
+    step_fits("verify_state", a, .Some(i), "verify_state")?
+    a
+}
+
+/// The arguments of the read after the last step, with its usual values: no picture, and only what changed.
+priv fn step_look(raw: Args, session: str, has_window: bool) -> Args fails { StepFault } {
+    let a = step_args_of(raw, session, .None)?
+    if !has_window && !(a.has("pid") && a.has("window_id")) { fail StepFault { why: "observe needs pid and window_id, because no step names a window" } }
+    if !a.has("include_screenshot") { a = step_with(a, "include_screenshot", "false") }
+    let whole = raw.value.get_view("since") is .Some(v) && v.is_null()
+    if whole { a = step_without(a, "since") } else if !a.has("since") && !a.flag("full_output", false) { a = step_with(a, "since", "\"latest\"") }
+    step_fits("get_window_state", a, .None, "observe")?
+    a
+}

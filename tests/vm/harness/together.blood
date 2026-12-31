@@ -1,0 +1,2101 @@
+/// Port of tests/vm/together.py: concurrency, multi-agent, frozen app, foreground/person
+/// handoff, menu guards, second desktop, memory stability, and cold start proofs (42 checks).
+namespace vm_harness
+
+pub fn tg_donor_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Donor")),
+        ("app", json_str("donor")),
+        ("at", json_list([json_i64(200), json_i64(150)])),
+        ("flags", json_list([json_str("--hang"), json_str("45")])),
+    ])
+}
+
+pub fn tg_cover_app() -> std.json.Value {
+    json_obj([
+        ("name", json_str("Cover")),
+        ("app", json_str("cover")),
+        ("at", json_list([json_i64(180), json_i64(130)])),
+    ])
+}
+
+pub fn tg_all_check_names() -> Vec<str> {
+    [
+        "memory_stays",
+        "refused_picture",
+        "frozen_app",
+        "same_moment",
+        "person_app",
+        "late_push",
+        "push_in_action",
+        "push_in_click",
+        "quiet_reply",
+        "person_clicks_own",
+        "person_clicks_app",
+        "person_leaves_typing",
+        "person_leaves_fast_typing",
+        "person_leaves_key",
+        "person_leaves_shortcut",
+        "person_leaves_desktop",
+        "person_leaves_click",
+        "person_leaves_by_keys",
+        "person_leaves_early",
+        "person_moves_pointer",
+        "person_leaves_bring",
+        "person_leaves_menu",
+        "person_keeps_pointer",
+        "person_leaves_scroll",
+        "person_moves_in_scroll",
+        "person_leaves_closing_menu",
+        "person_leaves_before_guard",
+        "person_switches_while_typing",
+        "menu_waits_for_front",
+        "menu_cancelled_in_queue",
+        "agent_opens_from_dock",
+        "menu_agent_leaves",
+        "menu_refused_during_visit",
+        "guard_over_person",
+        "behind_then_front",
+        "push_after_front_click",
+        "dock_holds_nobody",
+        "push_in_front",
+        "second_desktop",
+        "many_connections",
+        "old_token",
+        "cold_starts",
+    ]
+}
+
+pub fn tg_scene_for(name: str) -> Vec<std.json.Value> {
+    match name {
+        "frozen_app" | "quiet_reply" | "old_token" => [tg_donor_app(), tg_cover_app()],
+        _ => [tg_cover_app()],
+    }
+}
+
+pub fn tg_repeat_str(unit: str, times: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(unit.len() * times)
+    let u = std.bytes.of_str(unit)
+    for _ in 0..times { b.push_bytes(u.view_of()) }
+    b.to_str() ?? ""
+}
+
+pub fn tg_sum_rss_mb(ps_stdout: str) -> f64 {
+    let total: i64 = 0
+    for line in splitlines(ps_stdout) {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        for part in t.split(" ") {
+            let p = part.trim()
+            if p.is_empty() { continue }
+            let parsed: Option<i64> = try std.num.parse_i64(p)
+            if parsed is .Some(v) { total += v }
+        }
+    }
+    total.to_f64() / 1024.0
+}
+
+pub fn tg_pointer_at_str(front_str: str, x: f64, y: f64) -> bool {
+    let .Ok(pos) = (try front_str.find("pointer=")) else { return false }
+    let after = front_str[pos + 8..front_str.len()]
+    let end = match try after.find(" ") {
+        .Ok(sp) => sp,
+        .Err(_) => after.len(),
+    }
+    let sub = after[0..end].clone()
+    let coords = sub.split(",")
+    if coords.len() < 2 { return false }
+    let .Ok(px) = (try std.num.parse_f64(coords[0].trim())) else { return false }
+    let .Ok(py) = (try std.num.parse_f64(coords[1].trim())) else { return false }
+    abs_f64(px - x) < 3.0 && abs_f64(py - y) < 3.0
+}
+
+pub fn tg_parse_desktops_json(doc: std.json.Value) -> Vec<i64> {
+    let root = match doc.get_view("SpacesDisplayConfiguration") {
+        .Some(v) => v.to_owned(),
+        .None => doc.clone(),
+    }
+    let mgmt = match root.get_view("Management Data") {
+        .Some(v) => v.to_owned(),
+        .None => return [],
+    }
+    let .Some(mons) = mgmt.get_view("Monitors") else { return [] }
+    let out: Vec<i64> = []
+    for screen in list_items(mons.to_owned()) {
+        if screen.get_view("Spaces") is .Some(sv) {
+            for sp in list_items(sv.to_owned()) {
+                if val_i64(sp, "type", -1) == 0 {
+                    out.push(val_i64(sp, "ManagedSpaceID", 0))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn tg_is_white(bmp: Bitmap, x: i64, y: i64) -> bool {
+    let c = bmp.at(x, y)
+    c.r > 240 && c.g > 240 && c.b > 240
+}
+
+pub fn tg_close_mark_bmp(bmp: Bitmap) -> Option<(i64, i64)> {
+    if bmp.width <= 200 || bmp.height <= 40 { return .None }
+    let spots: Vec<i64> = []
+    let x: i64 = 100
+    while x < bmp.width - 100 {
+        if !tg_is_white(bmp, x, 28)
+            && tg_is_white(bmp, x - 8, 28)
+            && tg_is_white(bmp, x + 8, 28)
+            && tg_is_white(bmp, x, 20)
+            && tg_is_white(bmp, x, 36)
+        {
+            spots.push(x)
+        }
+        x += 1
+    }
+    if spots.is_empty() { return .None }
+    .Some((spots[spots.len() / 2], 28))
+}
+
+pub fn tg_closing_menu_pauses() -> Vec<f64> {
+    let out: Vec<f64> = []
+    for n in 0..12 { out.push(0.1 + 0.08 * n.to_f64()) }
+    for n in 0..24 { out.push(0.14 + 0.006 * n.to_f64()) }
+    out
+}
+
+// ============================================================================
+// Runtime helpers for together checks
+// ============================================================================
+
+priv fn tg_merge(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let m = obj_map(base)
+    for p in extra { m.insert(p.0.clone(), p.1.clone()) }
+    obj_from_map(m)
+}
+
+priv fn tg_desktop_target() -> std.json.Value {
+    json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])
+}
+
+priv fn tg_fresh_args() -> Vec<str> needs { std.sys.Env } {
+    ["--log", case_log_path(), "--title", "Fresh"]
+}
+
+priv fn tg_new_app_path() -> str needs { std.sys.Env } {
+    std.path.join(test_apps_dir(), "Donor.app")
+}
+
+priv fn tg_str_list(items: Vec<str>) -> std.json.Value {
+    let vs: Vec<std.json.Value> = []
+    for s in items { vs.push(json_str(s)) }
+    json_list(vs)
+}
+
+priv fn tg_front() -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let st = witness_state()?
+    .Ok(val_str(st, "front"))
+}
+
+priv fn tg_front_or() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match tg_front() { .Ok(s) => s, .Err(_) => "" }
+}
+
+priv fn tg_is_front(scene: Scene, app: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pid_s = match scene.names.get_view("$app.pid") {
+        .Some(v) => py_str(v.to_owned()),
+        .None => return false,
+    }
+    tg_front_or().contains("pid=$pid_s ")
+}
+
+priv fn tg_pointer_at(x: f64, y: f64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    tg_pointer_at_str(tg_front_or(), x, y)
+}
+
+priv fn tg_of(scene: Scene, app: str) -> std.json.Value {
+    let pid = match scene.names.get_view("$app.pid") { .Some(v) => v.to_owned(), .None => json_i64(0) }
+    let wid = match scene.names.get_view("$app.window") { .Some(v) => v.to_owned(), .None => json_i64(0) }
+    json_obj([("pid", pid), ("window_id", wid)])
+}
+
+priv fn tg_fresh_token(mut a: Agent, window: std.json.Value, words: Vec<str>) -> Result<str, str> needs { std.sys.Clock } {
+    let res = a.call_timed("get_window_state", window)?
+    token_in(res.sc, words)
+}
+
+@derive(Copy)
+priv struct TgPending {
+    id: i64,
+    began: f64,
+}
+
+priv fn tg_start(mut a: Agent, tool: str, args: std.json.Value) -> Result<TgPending, str> needs { std.sys.Clock } {
+    let began = now_secs()
+    let id = a.start(tool, args)?
+    .Ok(TgPending { id: id, began: began })
+}
+
+priv fn tg_finish(mut a: Agent, p: TgPending) -> Result<CallTimed, str> needs { std.sys.Clock } {
+    let reply = a.end(p.id)?
+    let took = now_secs() - p.began
+    let sc = match reply.get_view("structuredContent") {
+        .Some(v) => v.to_owned(),
+        .None => json_empty_obj(),
+    }
+    .Ok(CallTimed {
+        sc: sc,
+        text: reply_text(reply),
+        took_secs: took,
+        is_error: val_bool(reply, "isError", false),
+        reply: reply,
+    })
+}
+
+priv fn tg_memory_mb() -> Result<f64, str> needs { std.sys.Process } {
+    let pg = run_capture("pgrep", ["-f", "blood-drive( serve)?$"], "", .None)?
+    let pids = ss_parse_pids(pg.stdout)
+    if pids.is_empty() { return .Ok(0.0) }
+    let ps = run_capture("ps", ["-o", "rss=", "-p", std.text.join(pids, ",")], "", .None)?
+    .Ok(tg_sum_rss_mb(ps.stdout))
+}
+
+/// The mouse & keyboard of the person, driven via Cua Driver with 80ms key gap.
+priv linear struct TgHand {
+    driver: Agent,
+}
+
+priv fn TgHand.open() -> Result<TgHand, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let extra = driver_extra_env()
+    extra.push(("CUA_DRIVER_KEY_GAP_MS", "80"))
+    let a = Agent.driver(cua_driver(), true, extra)?
+    if a.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))])) is .Err(e) {
+        a.kill()
+        return .Err(e)
+    }
+    .Ok(TgHand { driver: move a })
+}
+
+priv fn TgHand.click(mut h: TgHand, x: i64, y: i64) -> Result<(), str> needs { std.sys.Clock } {
+    let got = h.driver.call_timed("click", json_obj([
+        ("x", json_i64(x)),
+        ("y", json_i64(y)),
+        ("target", tg_desktop_target()),
+        ("delivery_mode", json_str("foreground")),
+        ("post_action_wait", json_str("none")),
+    ]))?
+    if got.text.contains("refus") || val_str(got.sc, "effect") == "refused" {
+        return .Err("hand click refused: ${got.text}")
+    }
+    .Ok(())
+}
+
+priv fn TgHand.switch_app(mut h: TgHand) -> Result<(), str> needs { std.sys.Clock } {
+    let _ = h.driver.call_timed("press_key", json_obj([
+        ("key", json_str("tab")),
+        ("modifiers", json_list([json_str("cmd")])),
+        ("target", tg_desktop_target()),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    .Ok(())
+}
+
+priv fn TgHand.move_to(mut h: TgHand, x: i64, y: i64) -> Result<(), str> needs { std.sys.Clock } {
+    let _ = h.driver.call_timed("hover", json_obj([
+        ("x", json_i64(x)),
+        ("y", json_i64(y)),
+        ("target", tg_desktop_target()),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    .Ok(())
+}
+
+priv fn TgHand.close(move h: TgHand) needs { std.sys.Process } {
+    let TgHand { driver } = move h
+    let _ = driver.close()
+}
+
+priv fn tg_three_apps(mut scene: Scene, mut a: Agent, page: str, flags: Vec<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    scene.start_app(json_obj([
+        ("name", json_str("Other")),
+        ("app", json_str("donor")),
+        ("at", json_list([json_i64(540), json_i64(340)])),
+        ("size", json_list([json_i64(480), json_i64(400)])),
+        ("front", json_bool(false)),
+    ]))?
+    let wflags: Vec<str> = ["--hang", "4"]
+    for f in flags { wflags.push(f.clone()) }
+    scene.start_app(json_obj([
+        ("name", json_str("Worker")),
+        ("app", json_str("donor")),
+        ("at", json_list([json_i64(200), json_i64(150)])),
+        ("page", json_str(page)),
+        ("flags", tg_str_list(wflags)),
+        ("front", json_bool(false)),
+    ]))?
+    let _ = a.call_timed("bring_to_front", tg_of(scene, "Other"))?
+    let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+    .Ok(())
+}
+
+priv fn tg_with_palette(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    tg_three_apps(mut scene, mut a, "buttons", ["--palette", "--second"])?
+    let _ = a.call_timed("get_window_state", tg_of(scene, "Worker"))?
+    .Ok(())
+}
+
+priv fn tg_other_got_keys(scene: Scene, from_idx: u64) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let lines = scene.lines()
+    let out: Vec<std.json.Value> = []
+    if from_idx >= lines.len() { return out }
+    for i in from_idx..lines.len() {
+        let l = lines[i]
+        let ev = val_str(l, "event")
+        if val_str(l, "app") == "Other" && (ev == "key_down" || ev == "key_up" || ev == "pick" || ev == "change") {
+            out.push(l.clone())
+        }
+    }
+    out
+}
+
+priv fn tg_with_person(
+    mut scene: Scene,
+    mut a: Agent,
+    page: str,
+    wait_hang: bool,
+    tool: str,
+    use_full_name_token: bool,
+    base_args: std.json.Value,
+    words: str,
+) -> Result<CallTimed, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, page, [])?
+    let worker = tg_of(scene, "Worker")
+    let tree_res = a.call_timed("get_window_state", worker)?
+    let call_args = if use_full_name_token {
+        let tok = token_in(tree_res.sc, ["(Full name)"])?
+        tg_merge(base_args, [("element_token", json_str(tok)), ("delivery_mode", json_str("foreground"))])
+    } else {
+        tg_merge(scene.fill(base_args), [("delivery_mode", json_str("foreground"))])
+    }
+    let pending = tg_start(mut a, tool, call_args)?
+    let log_p = scene.log_path.clone()
+    wait_bool("the action", 10.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        let found = false
+        if parts.len() > 1 {
+            for i in 0..(parts.len() - 1) {
+                if parse_json_strict(parts[i]) is .Ok(l) {
+                    if wait_hang {
+                        if val_str(l, "event") == "hang" { found = true; break }
+                    } else if val_str(l, "control") == "full-name" && val_str(l, "event") == "change" {
+                        found = true; break
+                    }
+                }
+            }
+        }
+        found
+    }?
+    hand.click(1000, 600)?
+    let said = tg_finish(mut a, pending)?
+    sleep_secs(1.5)
+    if !tg_is_front(scene, "Other") { return .Err("${tg_front_or()}, ${said.text}") }
+    if !tg_pointer_at(1000.0, 600.0) { return .Err(tg_front_or()) }
+    let got = tg_other_got_keys(scene, 0)
+    if !got.is_empty() { return .Err("the person's app got keys of the agent: ${json_dumps(json_list(got))}") }
+    if !said.text.contains(words) { return .Err(said.text) }
+    .Ok(said)
+}
+
+priv fn tg_came_early(said: CallTimed) -> Result<(), str> needs { std.sys.Stdio } {
+    if val_str(said.sc, "effect") != "partial" || !said.text.contains("Only the first") {
+        return .Err(said.text.clone())
+    }
+    let cnt = val_i64(reach(said.sc, "delivery"), "delivered_count", 0)
+    out_println("   the person left after $cnt characters")
+    .Ok(())
+}
+
+priv fn tg_pushes_during(
+    mut scene: Scene,
+    mut a: Agent,
+    is_click: bool,
+) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let began = now_secs()
+    scene.start_app(json_obj([
+        ("name", json_str("Pusher")),
+        ("app", json_str("donor")),
+        ("at", json_list([json_i64(220), json_i64(170)])),
+        ("flags", json_list([json_str("--push"), json_str("window"), json_str("--delay"), json_str("8")])),
+        ("front", json_bool(false)),
+    ]))?
+    let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+    if now_secs() - began >= 6.0 { return .Err("the start took too long for this test") }
+    let pusher = tg_of(scene, "Pusher")
+    let effects: Vec<str> = []
+    let did_state = false
+    while now_secs() < began + 20.0 {
+        let pushed = false
+        for l in scene.lines() { if is_truthy(reach(l, "pushes")) { pushed = true; break } }
+        if pushed { break }
+        if is_click {
+            if !did_state {
+                let _ = a.call_timed("get_window_state", pusher)?
+                did_state = true
+            }
+            let r = a.call_timed("click", tg_merge(pusher, [("x", json_i64(60)), ("y", json_i64(300))]))?
+            effects.push(val_str(r.sc, "effect"))
+        } else {
+            let _ = a.call_timed("invoke_menu", tg_merge(pusher, [("path", json_list([json_str("Page"), json_str("Text")]))]))?
+        }
+    }
+    let any_push = false
+    for l in scene.lines() { if is_truthy(reach(l, "pushes")) { any_push = true; break } }
+    if !any_push { return .Err("the app never came forward") }
+    sleep_ms(500)
+    let lw = a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?
+    let top_wid = match lw.sc.get_view("windows") {
+        .Some(wv) => {
+            let items = list_items(wv.to_owned())
+            if items.is_empty() { -1 } else { val_i64(items[0], "window_id", -1) }
+        }
+        .None => -1,
+    }
+    let cover_wid = val_i64(tg_of(scene, "Cover"), "window_id", -2)
+    let fr = tg_front_or()
+    if top_wid != cover_wid || !fr.contains("app=Cover") {
+        return .Err("top=$top_wid cover=$cover_wid front=$fr")
+    }
+    .Ok(effects)
+}
+
+// --- Background worker tasks for frozen_app / dock_holds_nobody / second_desktop ---
+
+priv fn tg_cover_move_loop(
+    cover: std.json.Value,
+    env: Vec<str>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move doing_shared: Shared<Mutex<str>>,
+    move slow_out: Shared<Mutex<Vec<(f64, str)>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_atomic(move stop_flag)
+        Shared.release_mutex(move doing_shared)
+        Shared.release_mutex(move slow_out)
+    }
+    let .Ok(b) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else { return }
+    let x: i64 = 180
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        x = 360 - x + 10
+        let args = tg_merge(cover, [
+            ("x", json_i64(x)), ("y", json_i64(130)),
+            ("width", json_i64(800)), ("height", json_i64(640)),
+        ])
+        if b.call_timed("set_window_frame", args) is .Ok(r) {
+            let phase = Shared.with_mutex(doing_shared, { mut s => s.clone() })
+            Shared.with_mutex(slow_out, { mut v => v.push((r.took_secs, phase.clone())) })
+        }
+    }
+    let _ = b.close()
+}
+
+priv fn tg_cover_click_loop(
+    cover: std.json.Value,
+    env: Vec<str>,
+    move ready_tx: std.sync.Sink<bool>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+    move waits_out: Shared<Mutex<Vec<f64>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        Shared.release_atomic(move stop_flag)
+        Shared.release_mutex(move waits_out)
+    }
+    let .Ok(b) = Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) else {
+        let _ = ready_tx.send(false)
+        return
+    }
+    let _ = b.call_timed("get_window_state", cover)
+    let _ = ready_tx.send(true)
+    let args = tg_merge(cover, [("x", json_i64(300)), ("y", json_i64(300)), ("post_action_wait", json_str("none"))])
+    while !stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) {
+        if b.call_timed("click", args) is .Ok(r) {
+            Shared.with_mutex(waits_out, { mut v => v.push(r.took_secs) })
+        }
+    }
+    let _ = b.close()
+}
+
+priv fn tg_blood_server_pid() -> Result<i32, str> needs { std.sys.Process } {
+    let out = run_capture("pgrep", ["-x", "blood-drive"], "", .None)?
+    for pid_s in ss_parse_pids(out.stdout) {
+        if run_capture("ps", ["-o", "args=", "-p", pid_s.clone()], "", .None) is .Ok(po) {
+            let cmd = po.stdout.trim()
+            if cmd == BLOOD_PROGRAM || cmd == "$BLOOD_PROGRAM serve" {
+                let p = std.num.parse_i64(pid_s) catch { std.Malformed => 0, std.Overflow => 0 }
+                if p > 0 { return .Ok(p.to_i32()) }
+            }
+        }
+    }
+    .Err("blood-drive server pid not found")
+}
+
+priv fn tg_child_pids(parent: i32) -> Set<i32> needs { std.sys.Process } {
+    let out = Set.new<i32>()
+    let .Ok(res) = run_capture("pgrep", ["-P", "$parent"], "", .None) else { return out }
+    for pid_s in ss_parse_pids(res.stdout) {
+        let parsed: Option<i64> = try std.num.parse_i64(pid_s)
+        if parsed is .Some(p) {
+            if p > 0 { let _ = out.insert(p.to_i32()) }
+        }
+    }
+    out
+}
+
+priv fn tg_desktops() -> Result<Vec<i64>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp = make_temp_dir("drive-spaces")?
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let plist_p = std.path.join(tmp, "spaces.plist")
+    let exp = run_capture("defaults", ["export", "com.apple.spaces", plist_p.clone()], "", .None)?
+    if !(exp.status is .Code { code: 0 }) { return .Err("defaults export com.apple.spaces failed: ${exp.stderr}") }
+    let plu = run_capture("plutil", ["-extract", "SpacesDisplayConfiguration", "json", "-o", "-", plist_p], "", .None)?
+    if !(plu.status is .Code { code: 0 }) { return .Err("plutil extract SpacesDisplayConfiguration failed: ${plu.stderr}") }
+    let doc = parse_json_strict(plu.stdout)?
+    .Ok(tg_parse_desktops_json(doc))
+}
+
+priv fn tg_close_mark_file(picture: str) -> Result<Option<(i64, i64)>, str> needs { std.sys.Fs, std.sys.Process } {
+    let flat = "$picture.bmp"
+    let s = run_capture("sips", ["-s", "format", "bmp", picture.clone(), "--out", flat.clone()], "", .None)?
+    if !(s.status is .Code { code: 0 }) { return .Err("sips bmp failed: ${s.stderr}") }
+    let raw = std.sys.Fs.read(flat) catch {
+        std.sys.IoError { kind, path } => return .Err("read $path failed: ${kind.message()}"),
+    }
+    let _ = try std.sys.Fs.remove(picture)
+    let _ = try std.sys.Fs.remove(flat)
+    .Ok(tg_close_mark_bmp(Bitmap.from_bytes(move raw)))
+}
+
+priv fn tg_vec_i64_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn tg_mission(mut hand: TgHand, spots: Vec<(i64, i64)>) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let o = run_capture("open", ["-a", "Mission Control"], "", .None)?
+    if !(o.status is .Code { code: 0 }) { return .Err("open Mission Control failed") }
+    sleep_ms(2000)
+    let _ = hand.driver.call_timed("hover", json_obj([
+        ("x", json_i64(512)), ("y", json_i64(12)), ("target", tg_desktop_target()),
+    ]))?
+    sleep_ms(2000)
+    for sp in spots {
+        hand.click(sp.0, sp.1)?
+        sleep_ms(2000)
+    }
+    .Ok(())
+}
+
+priv fn tg_remove_second_desktop(mut hand: TgHand) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    tg_mission(mut hand, [])?
+    let _ = hand.driver.call_timed("hover", json_obj([
+        ("x", json_i64(588)), ("y", json_i64(80)), ("target", tg_desktop_target()),
+    ]))?
+    sleep_ms(2000)
+    let picture = std.path.join(std.path.join(drive_home(), "out"), "row.png")
+    let _ = hand.driver.call_timed("get_desktop_state", json_obj([
+        ("max_image_dimension", json_i64(0)),
+        ("screenshot_out_file", json_str(picture)),
+    ]))?
+    if tg_close_mark_file(picture)? is .Some(mark) {
+        hand.click(mark.0, mark.1)?
+        sleep_ms(2000)
+    }
+    let _ = hand.driver.call_timed("press_key", json_obj([
+        ("key", json_str("escape")),
+        ("target", tg_desktop_target()),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    sleep_ms(3000)
+    .Ok(())
+}
+
+// ============================================================================
+// Extracted helpers for checks that hold linear resources (Agent / TgHand)
+// ============================================================================
+
+priv fn tg_frozen_trigger_hang(scene: Scene, donor: std.json.Value) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let c = connect_tools()?
+    defer { let _ = c.close() }
+    let tree = c.call_timed("get_window_state", donor)?
+    let tok = token_in(tree.sc, ["AXButton", "Hang"])?
+    let press = tg_start(mut c, "click", json_obj([("element_token", json_str(tok))]))?
+    let log_p = scene.log_path.clone()
+    wait_bool("freeze", 10.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        let ok = false
+        if parts.len() > 1 {
+            for i in 0..(parts.len() - 1) {
+                if parse_json_strict(parts[i]) is .Ok(l) {
+                    if val_str(l, "event") == "hang" { ok = true; break }
+                }
+            }
+        }
+        ok
+    }?
+    let _ = tg_finish(mut c, press)?
+    .Ok(())
+}
+
+priv fn tg_frozen_app_body(
+    scene: Scene,
+    mut a: Agent,
+    donor: std.json.Value,
+    doing_shared: Shared<Mutex<str>>,
+    slow_shared: Shared<Mutex<Vec<(f64, str)>>>,
+) -> Result<(CallTimed, CallTimed), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    tg_frozen_trigger_hang(scene, donor)?
+    sleep_ms(500)
+    Shared.with_mutex(slow_shared, { mut v => v.clear() })
+    Shared.with_mutex(doing_shared, { mut s => s = "invoke_menu" })
+    let said_menu = a.call_timed("invoke_menu", tg_merge(donor, [("path", json_list([json_str("File"), json_str("New Bag")]))]))?
+    Shared.with_mutex(doing_shared, { mut s => s = "set_window_frame" })
+    let _ = a.call_timed("set_window_frame", tg_merge(donor, [("x", json_i64(220)), ("y", json_i64(160)), ("width", json_i64(700)), ("height", json_i64(560))]))?
+    Shared.with_mutex(doing_shared, { mut s => s = "bring_to_front" })
+    let said_bring = a.call_timed("bring_to_front", donor)?
+    for l in scene.lines() {
+        if val_str(l, "event") == "hang_end" { return .Err("the freeze was too short for this test") }
+    }
+    .Ok((said_menu, said_bring))
+}
+
+priv fn tg_same_moment(mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let b = connect_tools()?
+    defer { let _ = b.close() }
+    for _ in 0..4 {
+        let args = json_obj([("name", json_str("TextEdit"))])
+        let pa = tg_start(mut a, "launch_app", args)?
+        let pb = tg_start(mut b, "launch_app", args)?
+        let ra = tg_finish(mut a, pa)?
+        let rb = tg_finish(mut b, pb)?
+        let pid_a = val_i64(ra.sc, "pid", -1)
+        let pid_b = val_i64(rb.sc, "pid", -2)
+        let a_began = ra.text.starts_with("Started")
+        let b_began = rb.text.starts_with("Started")
+        if pid_a != pid_b || (a_began == b_began) {
+            return .Err("a=${str_prefix(ra.text, 80)} b=${str_prefix(rb.text, 80)}")
+        }
+        if a_began {
+            let gk = b.call_timed("kill_app", json_obj([("pid", json_i64(pid_a))]))?
+            if val_str(gk.sc, "code") != "foreign_process_termination_denied" { return .Err(gk.text) }
+            let ol = a.call_timed("launch_app", args)?
+            if !ol.text.starts_with("Asked TextEdit") || !ol.text.contains("which this session started") { return .Err(ol.text) }
+            let ok = a.call_timed("kill_app", json_obj([("pid", json_i64(pid_a))]))?
+            if val_str(ok.sc, "effect") != "confirmed" { return .Err(ok.text) }
+        } else {
+            let gk = a.call_timed("kill_app", json_obj([("pid", json_i64(pid_a))]))?
+            if val_str(gk.sc, "code") != "foreign_process_termination_denied" { return .Err(gk.text) }
+            let ol = b.call_timed("launch_app", args)?
+            if !ol.text.starts_with("Asked TextEdit") || !ol.text.contains("which this session started") { return .Err(ol.text) }
+            let ok = b.call_timed("kill_app", json_obj([("pid", json_i64(pid_a))]))?
+            if val_str(ok.sc, "effect") != "confirmed" { return .Err(ok.text) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn tg_person_clicks_own(scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    let fargs = tg_fresh_args()
+    for x in ["--push", "app", "--delay", "3", "--at", "540,340", "--size", "480,400"] { fargs.push(x.clone()) }
+    let _ = a.call_timed("launch_app", json_obj([
+        ("name", json_str(tg_new_app_path())),
+        ("additional_arguments", tg_str_list(fargs)),
+    ]))?
+    let end = now_secs() + 15.0
+    let push_ms: f64 = 0.0
+    while now_secs() < end {
+        for l in scene.lines() {
+            if is_truthy(reach(l, "pushes")) { push_ms = val_f64(l, "time_ms", 0.0); break }
+        }
+        if push_ms > 0.0 { break }
+        hand.click(250, 400)?
+        sleep_ms(100)
+    }
+    sleep_ms(1000)
+    let last_click: f64 = -1.0
+    for l in scene.lines() {
+        if val_str(l, "app") == "Cover" && val_str(l, "event") == "mouse_down" {
+            let t = val_f64(l, "time_ms", 0.0)
+            if t <= push_ms && t > last_click { last_click = t }
+        }
+    }
+    if last_click < 0.0 || push_ms - last_click >= 1000.0 {
+        return .Err("no click came right before the push")
+    }
+    let fr = tg_front()?
+    if !fr.contains("app=Cover") { return .Err(fr) }
+    .Ok(())
+}
+
+priv fn tg_person_clicks_app(scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    let cover = tg_of(scene, "Cover")
+    for turn in 0..8 {
+        let fargs = tg_fresh_args()
+        for x in ["--at", "540,340", "--size", "480,400"] { fargs.push(x.clone()) }
+        let got = a.call_timed("launch_app", json_obj([
+            ("name", json_str(tg_new_app_path())),
+            ("creates_new_application_instance", json_bool(true)),
+            ("additional_arguments", tg_str_list(fargs)),
+        ]))?
+        hand.click(1000, 600)?
+        sleep_ms(1000)
+        let pid = val_i64(got.sc, "pid", -1)
+        let fr = tg_front()?
+        if !fr.contains("pid=$pid ") {
+            return .Err("start $turn: $fr, ${json_dumps(reach(got.sc, "windows"))}")
+        }
+        let _ = a.call_timed("kill_app", json_obj([("pid", json_i64(pid))]))?
+        let _ = a.call_timed("bring_to_front", cover)?
+    }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_desktop(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    scene.start_app(json_obj([
+        ("name", json_str("Other")), ("app", json_str("donor")),
+        ("at", json_list([json_i64(540), json_i64(340)])),
+        ("size", json_list([json_i64(480), json_i64(400)])),
+        ("page", json_str("text")), ("front", json_bool(false)),
+    ]))?
+    scene.start_app(json_obj([
+        ("name", json_str("Worker")), ("app", json_str("donor")),
+        ("at", json_list([json_i64(200), json_i64(150)])),
+        ("flags", json_list([json_str("--hang"), json_str("7")])),
+        ("front", json_bool(false)),
+    ]))?
+    let other_tok = tg_fresh_token(mut a, tg_of(scene, "Other"), ["(Full name)"])?
+    let _ = a.call_timed("type_text", json_obj([("element_token", json_str(other_tok)), ("text", json_str("bag"))]))?
+    let log_p = scene.log_path.clone()
+    let cases: Vec<(str, std.json.Value, str)> = [
+        ("press_key", json_obj([("key", json_str("n")), ("modifiers", json_list([json_str("cmd")]))]), "cmd+n"),
+        ("press_key", json_obj([("key", json_str("k"))]), "k"),
+        ("type_text", json_obj([("text", json_str("blood"))]), "the text"),
+    ]
+    for item in cases {
+        let (tool, cargs, what) = item.clone()
+        let worker = tg_of(scene, "Worker")
+        let _ = a.call_timed("bring_to_front", worker)?
+        let before_hangs: u64 = 0
+        let init_lines = scene.lines()
+        for l in init_lines { if val_str(l, "event") == "hang" { before_hangs += 1 } }
+        let mark = init_lines.len()
+        let _ = a.call_timed("get_window_state", worker)?
+        let click_args = scene.fill(json_obj([
+            ("pid", json_str("$$Worker.pid")), ("window_id", json_str("$$Worker.window")),
+            ("x", json_str("$$Worker.hang.x")), ("y", json_str("$$Worker.hang.y")),
+            ("post_action_wait", json_str("none")),
+        ]))
+        let _ = a.call_timed("click", click_args)?
+        let bh = before_hangs
+        wait_bool("the hang", 5.0) {
+            let raw = read_text_or(log_p, "")
+            let parts = raw.split("\n")
+            let cnt: u64 = 0
+            if parts.len() > 1 {
+                for i in 0..(parts.len() - 1) {
+                    if parse_json_strict(parts[i]) is .Ok(l) {
+                        if val_str(l, "event") == "hang" { cnt += 1 }
+                    }
+                }
+            }
+            cnt > bh
+        }?
+        let pending = tg_start(mut a, tool, tg_merge(cargs, [("target", tg_desktop_target())]))?
+        sleep_ms(700)
+        if a.has_pending() { return .Err("$tool was done before the person left") }
+        hand.click(1000, 600)?
+        let said = tg_finish(mut a, pending)?
+        wait_bool("the end of the hang", 10.0) {
+            let raw = read_text_or(log_p, "")
+            let parts = raw.split("\n")
+            let cnt: u64 = 0
+            if parts.len() > 1 {
+                for i in 0..(parts.len() - 1) {
+                    if parse_json_strict(parts[i]) is .Ok(l) {
+                        if val_str(l, "event") == "hang_end" { cnt += 1 }
+                    }
+                }
+            }
+            cnt > bh
+        }?
+        sleep_ms(1000)
+        let got = tg_other_got_keys(scene, mark)
+        if !got.is_empty() { return .Err("the person's app got $tool of the agent: ${json_dumps(json_list(got))}, ${said.text}") }
+        if !tg_is_front(scene, "Other") { return .Err(tg_front_or()) }
+        let expected_msg = "Another app came to the front before $what went out. Nothing was sent."
+        if val_str(said.sc, "code") != "foreground_unavailable" || !said.text.contains(expected_msg) {
+            return .Err(said.text)
+        }
+        if !said.text.contains("Name the window with window_id") || said.text.contains("delivery_mode") {
+            return .Err(said.text)
+        }
+    }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_by_keys(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "canvas", [])?
+    let start = scene.fill(json_obj([("x", json_str("$$Worker.canvas.x")), ("y", json_str("$$Worker.canvas.y"))]))
+    let sx = val_i64(start, "x", 0)
+    let sy = val_i64(start, "y", 0)
+    let worker = tg_of(scene, "Worker")
+    let _ = a.call_timed("get_window_state", worker)?
+    let pending = tg_start(mut a, "drag", tg_merge(worker, [
+        ("from_x", json_i64(sx)), ("from_y", json_i64(sy)),
+        ("to_x", json_i64(sx + 40)), ("to_y", json_i64(sy + 40)),
+        ("duration_ms", json_i64(3000)), ("steps", json_i64(60)),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    let log_p = scene.log_path.clone()
+    wait_bool("press", 5.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        let ok = false
+        if parts.len() > 1 {
+            for i in 0..(parts.len() - 1) {
+                if parse_json_strict(parts[i]) is .Ok(l) {
+                    if val_str(l, "app") == "Worker" && val_str(l, "event") == "mouse_down" { ok = true; break }
+                }
+            }
+        }
+        ok
+    }?
+    hand.switch_app()?
+    sleep_ms(500)
+    let fr_mid = tg_front()?
+    let chosen = match try fr_mid.find(" window=") {
+        .Ok(pos) => fr_mid[0..pos].clone(),
+        .Err(_) => fr_mid.clone(),
+    }
+    let text = tg_finish(mut a, pending)?.text
+    sleep_ms(1000)
+    out_println("   Command and Tab led to $chosen")
+    let fr_now = tg_front()?
+    if tg_is_front(scene, "Worker") || !fr_now.starts_with(chosen) { return .Err("$chosen, $fr_now, $text") }
+    if !text.contains("The person went to another app") { return .Err(text) }
+    if !tg_pointer_at(1000.0, 740.0) { return .Err("$fr_now, $text") }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_early(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_with_palette(mut scene, mut a)?
+    let pending = tg_start(mut a, "click", tg_merge(tg_of(scene, "Worker"), [
+        ("x", json_i64(400)), ("y", json_i64(300)), ("delivery_mode", json_str("foreground")),
+    ]))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("Worker in front", 3.0) { tg_front_or().contains("pid=$wpid ") }?
+    hand.click(1000, 600)?
+    let text = tg_finish(mut a, pending)?.text
+    sleep_ms(1000)
+    if !tg_is_front(scene, "Other") { return .Err("${tg_front_or()}, $text") }
+    if !text.contains("The person went to another app") || !text.contains("Nothing was sent") { return .Err(text) }
+    for l in scene.lines() {
+        if val_str(l, "app") == "Worker" && val_str(l, "event") == "mouse_down" {
+            if l.get_view("x") is .Some(xv) {
+                if !xv.is_null() { return .Err("the click went out") }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn tg_person_moves_pointer(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_with_palette(mut scene, mut a)?
+    let pending = tg_start(mut a, "click", tg_merge(tg_of(scene, "Worker"), [
+        ("x", json_i64(400)), ("y", json_i64(300)), ("delivery_mode", json_str("foreground")),
+    ]))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("Worker in front", 3.0) { tg_front_or().contains("pid=$wpid ") }?
+    hand.move_to(700, 500)?
+    if !tg_pointer_at(700.0, 500.0) { return .Err(tg_front_or()) }
+    let got = tg_finish(mut a, pending)?
+    if val_str(got.sc, "code") != "foreground_unavailable" || !tg_is_front(scene, "Cover") {
+        return .Err("${tg_front_or()}, ${got.text}")
+    }
+    if !tg_pointer_at(700.0, 500.0) { return .Err(tg_front_or()) }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_bring(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_with_palette(mut scene, mut a)?
+    let pending = tg_start(mut a, "bring_to_front", tg_of(scene, "Worker"))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("Worker in front", 3.0) { tg_front_or().contains("pid=$wpid ") }?
+    sleep_ms(500)
+    hand.click(1000, 600)?
+    let got = tg_finish(mut a, pending)?
+    out_println("   the answer came after ${sh_round2(got.took_secs)} s: ${str_suffix(got.text, 120)}")
+    let lost_cnt: u64 = 0
+    for l in scene.lines() {
+        if val_str(l, "app") == "Other" && val_str(l, "event") == "inactive" { lost_cnt += 1 }
+    }
+    sleep_ms(1000)
+    if !tg_is_front(scene, "Other") || val_bool(got.sc, "activated", true) || !got.text.contains("The person went to another app") {
+        return .Err("${tg_front_or()}, ${got.text}")
+    }
+    if lost_cnt != 1 { return .Err("the person lost the chosen app ${lost_cnt - 1} times") }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_menu(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "choices", [])?
+    let worker = tg_of(scene, "Worker")
+    let _ = a.call_timed("get_window_state", worker)?
+    let spot = scene.fill(json_obj([("x", json_str("$$Worker.rh-factor.x")), ("y", json_str("$$Worker.rh-factor.y"))]))
+    let opened = a.call_timed("click", tg_merge(worker, [
+        ("x", reach(spot, "x")), ("y", reach(spot, "y")), ("delivery_mode", json_str("foreground")),
+    ]))?
+    if !opened.text.contains("menu is open") || !tg_is_front(scene, "Worker") { return .Err(opened.text) }
+    let pending = tg_start(mut a, "drag", tg_merge(worker, [
+        ("from_x", json_i64(700)), ("from_y", json_i64(560)),
+        ("to_x", json_i64(720)), ("to_y", json_i64(560)),
+        ("duration_ms", json_i64(3000)), ("steps", json_i64(30)),
+    ]))?
+    sleep_ms(1200)
+    hand.click(1000, 600)?
+    let text = tg_finish(mut a, pending)?.text
+    sleep_ms(1000)
+    if !tg_is_front(scene, "Other") { return .Err("${tg_front_or()}, $text") }
+    if !text.contains("The person went to another app") { return .Err(text) }
+    .Ok(())
+}
+
+priv fn tg_person_keeps_pointer(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "text", [])?
+    let worker = tg_of(scene, "Worker")
+    let log_p = scene.log_path.clone()
+    let ways: Vec<(str, i64, i64, i64)> = [
+        ("a click on another app", 1000, 600, 0),
+        ("a move, and Command and Tab", 700, 500, 1),
+        ("a move alone", 760, 520, 2),
+    ]
+    for w in ways {
+        let (wname, px, py, kind) = w.clone()
+        let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+        let _ = a.call_timed("get_window_state", worker)?
+        let mark = scene.lines().len()
+        let spot = scene.fill(json_obj([("x", json_str("$$Worker.full-name.x")), ("y", json_str("$$Worker.full-name.y"))]))
+        let pending = tg_start(mut a, "type_text", tg_merge(worker, [
+            ("x", reach(spot, "x")), ("y", reach(spot, "y")),
+            ("text", json_str(tg_repeat_str("blood ", 15))),
+            ("delay_ms", json_i64(30)),
+            ("delivery_mode", json_str("foreground")),
+        ]))?
+        wait_bool("letters", 10.0) {
+            let raw = read_text_or(log_p, "")
+            let parts = raw.split("\n")
+            let ok = false
+            if parts.len() > 1 {
+                let total = parts.len() - 1
+                if mark < total {
+                    for i in mark..total {
+                        if parse_json_strict(parts[i]) is .Ok(l) {
+                            if val_str(l, "app") == "Worker" && val_str(l, "event") == "change" { ok = true; break }
+                        }
+                    }
+                }
+            }
+            ok
+        }?
+        if kind == 0 {
+            hand.click(px, py)?
+        } else if kind == 1 {
+            hand.move_to(px, py)?
+            hand.switch_app()?
+        } else {
+            hand.move_to(px, py)?
+        }
+        let text = tg_finish(mut a, pending)?.text
+        sleep_ms(500)
+        if !tg_pointer_at(px.to_f64(), py.to_f64()) { return .Err("after $wname: ${tg_front_or()}, $text") }
+        if tg_is_front(scene, "Worker") { return .Err("after $wname: ${tg_front_or()}, $text") }
+    }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_scroll(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "scroll", [])?
+    let worker = tg_of(scene, "Worker")
+    let _ = a.call_timed("get_window_state", worker)?
+    let mark = scene.lines().len()
+    let pending = tg_start(mut a, "scroll", tg_merge(worker, [
+        ("x", json_i64(300)), ("y", json_i64(300)),
+        ("direction", json_str("down")), ("amount", json_i64(50)),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    let log_p = scene.log_path.clone()
+    wait_bool("the scroll", 10.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        let ok = false
+        if parts.len() > 1 {
+            let total = parts.len() - 1
+            if mark < total {
+                for i in mark..total {
+                    if parse_json_strict(parts[i]) is .Ok(l) {
+                        if val_str(l, "app") == "Worker" && val_str(l, "event") == "scroll" { ok = true; break }
+                    }
+                }
+            }
+        }
+        ok
+    }?
+    hand.click(1000, 600)?
+    let got = tg_finish(mut a, pending)?
+    sleep_ms(500)
+    if !tg_is_front(scene, "Other") || !tg_pointer_at(1000.0, 600.0) { return .Err("${tg_front_or()}, ${got.text}") }
+    if val_str(got.sc, "effect") != "partial" || !got.text.contains("The person went to another app") { return .Err(got.text) }
+    .Ok(())
+}
+
+priv fn tg_person_moves_in_scroll(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "scroll", [])?
+    let worker = tg_of(scene, "Worker")
+    let _ = a.call_timed("get_window_state", worker)?
+    let mark = scene.lines().len()
+    let spot = scene.fill(json_obj([("x", json_str("$$Worker.tall.x")), ("y", json_str("$$Worker.tall.y"))]))
+    let pending = tg_start(mut a, "scroll", tg_merge(worker, [
+        ("x", reach(spot, "x")), ("y", reach(spot, "y")),
+        ("direction", json_str("down")), ("amount", json_i64(50)),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    let log_p = scene.log_path.clone()
+    wait_bool("the scroll", 10.0) {
+        let raw = read_text_or(log_p, "")
+        let parts = raw.split("\n")
+        let ok = false
+        if parts.len() > 1 {
+            let total = parts.len() - 1
+            if mark < total {
+                for i in mark..total {
+                    if parse_json_strict(parts[i]) is .Ok(l) {
+                        if val_str(l, "app") == "Worker" && val_str(l, "event") == "scroll" { ok = true; break }
+                    }
+                }
+            }
+        }
+        ok
+    }?
+    hand.move_to(1000, 600)?
+    let got = tg_finish(mut a, pending)?
+    sleep_ms(500)
+    if !tg_pointer_at(1000.0, 600.0) || !tg_is_front(scene, "Cover") { return .Err("${tg_front_or()}, ${got.text}") }
+    if val_str(got.sc, "effect") != "partial" || !got.text.contains("The person moved the mouse") { return .Err(got.text) }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_closing_menu(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "choices", [])?
+    let worker = tg_of(scene, "Worker")
+    let spot = scene.fill(json_obj([("x", json_str("$$Worker.rh-factor.x")), ("y", json_str("$$Worker.rh-factor.y"))]))
+    let pauses = tg_closing_menu_pauses()
+    let lost: Vec<str> = []
+    for pause in pauses {
+        let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+        let box_tok = tg_fresh_token(mut a, worker, ["AXCheckBox"])?
+        let opened = a.call_timed("click", tg_merge(worker, [
+            ("x", reach(spot, "x")), ("y", reach(spot, "y")),
+            ("delivery_mode", json_str("foreground")), ("post_action_wait", json_str("none")),
+        ]))?
+        if !opened.text.contains("menu is open") { return .Err(opened.text) }
+        let pending = tg_start(mut a, "click", json_obj([
+            ("element_token", json_str(box_tok)),
+            ("delivery_mode", json_str("foreground")),
+            ("post_action_wait", json_str("none")),
+        ]))?
+        sleep_secs(pause)
+        hand.click(1000, 640)?
+        let text = tg_finish(mut a, pending)?.text
+        sleep_ms(700)
+        if !tg_is_front(scene, "Other") {
+            lost.push("($pause, ${tg_front_or()}, ${str_suffix(text, 120)})")
+        }
+    }
+    if !lost.is_empty() {
+        return .Err("the person lost the chosen app ${lost.len()} of ${pauses.len()} times: ${std.text.join(lost, "; ")}")
+    }
+    .Ok(())
+}
+
+priv fn tg_person_leaves_before_guard(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, VmMac } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "canvas", [])?
+    let worker = tg_of(scene, "Worker")
+    let app_pid = tg_blood_server_pid()?
+    let tools: Vec<(str, std.json.Value)> = [
+        ("click", json_obj([("x", json_i64(600)), ("y", json_i64(330))])),
+        ("drag", json_obj([
+            ("from_x", json_i64(600)), ("from_y", json_i64(330)),
+            ("to_x", json_i64(640)), ("to_y", json_i64(360)),
+            ("duration_ms", json_i64(300)),
+        ])),
+    ]
+    for item in tools {
+        let (tool, more) = item.clone()
+        let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+        let _ = a.call_timed("get_window_state", worker)?
+        let mark = scene.lines().len()
+        let old = tg_child_pids(app_pid)
+        let call_args = tg_merge(worker, [("delivery_mode", json_str("foreground"))])
+        let mm = obj_map(more)
+        for k in mm.keys_view() {
+            if mm.get_view(k) is .Some(v) {
+                call_args = tg_merge(call_args, [(k.clone(), v.to_owned())])
+            }
+        }
+        let pending = tg_start(mut a, tool, call_args)?
+        let end = now_secs() + 5.0
+        let guard: Option<i32> = .None
+        while guard.is_none() && now_secs() < end {
+            for pid in tg_child_pids(app_pid).items_view() {
+                if old.contains(pid) { continue }
+                let _ = vm_kill(pid, SIGSTOP)
+                let is_guard = match run_capture("ps", ["-o", "args=", "-p", "$pid"], "", .None) {
+                    .Ok(po) => po.stdout.contains("-guard"),
+                    .Err(_) => false,
+                }
+                if is_guard {
+                    guard = .Some(pid)
+                    break
+                }
+                let _ = vm_kill(pid, SIGCONT)
+                let _ = old.insert(pid)
+            }
+        }
+        let .Some(gpid) = guard else { return .Err("$tool started no guard") }
+        let click_r = hand.click(1000, 640)
+        sleep_ms(300)
+        let _ = vm_kill(gpid, SIGCONT)
+        click_r?
+        let text = tg_finish(mut a, pending)?.text
+        sleep_ms(500)
+        let presses: Vec<str> = []
+        let all_lines = scene.lines()
+        if mark < all_lines.len() {
+            for i in mark..all_lines.len() {
+                let l = all_lines[i]
+                if val_str(l, "event") == "mouse_down" {
+                    if l.get_view("x") is .Some(xv) {
+                        if !xv.is_null() { presses.push(val_str(l, "app")) }
+                    }
+                }
+            }
+        }
+        if presses.len() != 1 || presses[0] != "Other" {
+            return .Err("$tool: [${std.text.join(presses, ", ")}], $text")
+        }
+        if !tg_is_front(scene, "Other") || !tg_pointer_at(1000.0, 640.0) {
+            return .Err("$tool: ${tg_front_or()}, $text")
+        }
+        if !text.contains("The person went to another app") || !text.contains("Nothing was sent") {
+            return .Err("$tool: $text")
+        }
+    }
+    .Ok(())
+}
+
+priv fn tg_person_switches_while_typing(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    tg_three_apps(mut scene, mut a, "text", [])?
+    let worker = tg_of(scene, "Worker")
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    let missed: Vec<str> = []
+    for turn in 0..16 {
+        let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+        let tok = tg_fresh_token(mut a, worker, ["(Full name)"])?
+        let pending = tg_start(mut a, "type_text", json_obj([
+            ("element_token", json_str(tok)),
+            ("text", json_str(tg_repeat_str("blood ", 20))),
+            ("delay_ms", json_i64(30)),
+            ("delivery_mode", json_str("foreground")),
+        ]))?
+        wait_bool("Worker in front", 5.0) { tg_front_or().contains("pid=$wpid ") }?
+        sleep_secs(0.45 + 0.013 * turn.to_f64())
+        let _ = hand.driver.call_timed("press_key", json_obj([
+            ("key", json_str("tab")),
+            ("modifiers", json_list([json_str("cmd"), json_str("shift")])),
+            ("target", tg_desktop_target()),
+            ("delivery_mode", json_str("foreground")),
+        ]))?
+        let text = tg_finish(mut a, pending)?.text
+        sleep_ms(400)
+        if !text.contains("The person went to another app") {
+            missed.push("($turn, ${tg_front_or()}, ${str_prefix(text, 90)})")
+        }
+    }
+    if !missed.is_empty() {
+        return .Err("not noticed ${missed.len()} of 16 times: ${std.text.join(missed, "; ")}")
+    }
+    .Ok(())
+}
+
+priv fn tg_menu_waits_for_front(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    let b = connect_tools()?
+    defer { let _ = b.close() }
+    tg_with_palette(mut scene, mut a)?
+    scene.start_app(json_obj([
+        ("name", json_str("Bank")), ("app", json_str("donor")),
+        ("at", json_list([json_i64(240), json_i64(170)])),
+        ("size", json_list([json_i64(600), json_i64(500)])),
+        ("front", json_bool(false)),
+    ]))?
+    let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+    let first = tg_start(mut b, "bring_to_front", tg_of(scene, "Worker"))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("Worker in front", 3.0) { tg_front_or().contains("pid=$wpid ") }?
+    let second = tg_start(mut a, "invoke_menu", tg_merge(tg_of(scene, "Bank"), [
+        ("path", json_list([json_str("Blood"), json_str("Out of Stock")])),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    sleep_ms(1000)
+    hand.click(1000, 600)?
+    let _ = tg_finish(mut b, first)?
+    let text = tg_finish(mut a, second)?.text
+    sleep_ms(700)
+    if !text.contains("disabled") || !tg_is_front(scene, "Other") { return .Err("${tg_front_or()}, $text") }
+    .Ok(())
+}
+
+priv fn tg_menu_cancelled_in_queue(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    tg_with_palette(mut scene, mut a)?
+    scene.start_app(json_obj([
+        ("name", json_str("Bank")), ("app", json_str("donor")),
+        ("at", json_list([json_i64(240), json_i64(170)])),
+        ("front", json_bool(false)),
+    ]))?
+    let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+    let b = connect_tools()?
+    defer { let _ = b.close() }
+    let c = connect_tools()?
+    defer { let _ = c.close() }
+    let first = tg_start(mut b, "bring_to_front", tg_of(scene, "Worker"))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("Worker in front", 3.0) { tg_front_or().contains("pid=$wpid ") }?
+    let mark = scene.lines().len()
+    let cancel_id = c.start("invoke_menu", tg_merge(tg_of(scene, "Bank"), [
+        ("path", json_list([json_str("Page"), json_str("Text")])),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    sleep_ms(1000)
+    c.cancel(cancel_id)?
+    sleep_ms(1000)
+    let _ = tg_finish(mut b, first)?
+    sleep_ms(3000)
+    let all_lines = scene.lines()
+    if mark < all_lines.len() {
+        for i in mark..all_lines.len() {
+            let l = all_lines[i]
+            if val_str(l, "app") == "Bank" && val_str(l, "event") == "active" {
+                return .Err("the window came forward: ${tg_front_or()}")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn tg_menu_refused_during_visit(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    tg_three_apps(mut scene, mut a, "text", [])?
+    scene.start_app(json_obj([
+        ("name", json_str("Bank")), ("app", json_str("donor")),
+        ("at", json_list([json_i64(240), json_i64(170)])),
+        ("front", json_bool(false)),
+    ]))?
+    let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+    let b = connect_tools()?
+    defer { let _ = b.close() }
+    let tok = tg_fresh_token(mut b, tg_of(scene, "Worker"), ["(Full name)"])?
+    let typing = tg_start(mut b, "type_text", json_obj([
+        ("element_token", json_str(tok)),
+        ("text", json_str(tg_repeat_str("blood ", 15))),
+        ("delay_ms", json_i64(30)),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("typing", 5.0) { tg_front_or().contains("pid=$wpid ") }?
+    let text = a.call_timed("invoke_menu", tg_merge(tg_of(scene, "Bank"), [
+        ("path", json_list([json_str("Blood"), json_str("Out of Stock")])),
+        ("delivery_mode", json_str("foreground")),
+    ]))?.text
+    let _ = tg_finish(mut b, typing)?
+    sleep_ms(500)
+    if !text.contains("disabled") || !tg_is_front(scene, "Cover") { return .Err("${tg_front_or()}, $text") }
+    .Ok(())
+}
+
+priv fn tg_guard_over_person(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    tg_three_apps(mut scene, mut a, "text", [])?
+    let b = connect_tools()?
+    defer { let _ = b.close() }
+    let cover = tg_of(scene, "Cover")
+    let _ = a.call_timed("get_window_state", cover)?
+    let tok = tg_fresh_token(mut b, tg_of(scene, "Worker"), ["(Full name)"])?
+    let typing = tg_start(mut b, "type_text", json_obj([
+        ("element_token", json_str(tok)),
+        ("text", json_str(tg_repeat_str("blood ", 15))),
+        ("delay_ms", json_i64(30)),
+        ("delivery_mode", json_str("foreground")),
+    ]))?
+    let wpid = match scene.names.get_view("Worker.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+    wait_bool("typing", 5.0) { tg_front_or().contains("pid=$wpid ") }?
+    let behind = tg_start(mut a, "press_key", tg_merge(cover, [("key", json_str("x"))]))?
+    let _ = tg_finish(mut b, typing)?
+    let text = tg_finish(mut a, behind)?.text
+    let all_cover = true
+    for _ in 0..8 {
+        sleep_ms(200)
+        if !tg_is_front(scene, "Cover") { all_cover = false }
+    }
+    if !all_cover || !tg_is_front(scene, "Cover") { return .Err("${tg_front_or()}, $text") }
+    .Ok(())
+}
+
+priv fn tg_dock_alone(cover: std.json.Value) -> Result<f64, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let b_pre = connect_tools()?
+    defer { let _ = b_pre.close() }
+    let alone: f64 = 0.0
+    let _ = b_pre.call_timed("get_window_state", cover)?
+    for _ in 0..4 {
+        let r = b_pre.call_timed("click", tg_merge(cover, [("x", json_i64(300)), ("y", json_i64(300)), ("post_action_wait", json_str("none"))]))?
+        if r.took_secs > alone { alone = r.took_secs }
+    }
+    .Ok(alone)
+}
+
+priv fn tg_second_desktop_third(
+    mut a: Agent,
+    there: std.json.Value,
+    cover: std.json.Value,
+    second: i64,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let c = connect_tools()?
+    defer { let _ = c.close() }
+    let _ = c.call_timed("get_window_state", cover)?
+    let env = env_with(driver_extra_env())
+    let ready_ch = std.sync.Channel.new<bool>(1)
+    let stop_flag = Shared.new_atomic<bool>(false)
+    let waits_shared = Shared.new_mutex<Vec<f64>>([])
+    let got2_res: Result<CallTimed, str> = .Err("not run")
+    let third_text = ""
+    scope {
+        let mate = fork {
+            tg_cover_click_loop(cover.clone(), env.clone(), ready_ch.sink(), stop_flag.share(), waits_shared.share())
+        }
+        let _ = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+        let reply_p = tg_start(mut a, "bring_to_front", there)
+        match reply_p {
+            .Err(e) => { got2_res = .Err(e) }
+            .Ok(rp) => {
+                sleep_ms(300)
+                let third_p = tg_start(mut c, "click", tg_merge(cover, [
+                    ("x", json_i64(300)), ("y", json_i64(300)), ("delivery_mode", json_str("foreground")),
+                ]))
+                got2_res = tg_finish(mut a, rp)
+                if third_p is .Ok(tp) {
+                    if tg_finish(mut c, tp) is .Ok(tr) { third_text = tr.text }
+                }
+            }
+        }
+        stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+        let () = mate.join_ok()
+    }
+    let waits = Shared.with_mutex(waits_shared, { mut v => v.clone() })
+    std.sync.Channel.release(move ready_ch)
+    Shared.release_atomic(move stop_flag)
+    Shared.release_mutex(move waits_shared)
+    let got2 = got2_res?
+    let max_w: f64 = 0.0
+    for w in waits { if w > max_w { max_w = w } }
+    out_println("   the other agent waited at most ${sh_round2(max_w)} s of ${waits.len()} clicks, and the way took ${sh_round2(got2.took_secs)} s. In front: ${str_prefix(third_text, 120)}")
+    let sp4 = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+    if !val_bool(got2.sc, "activated", false) || sp4 != second { return .Err("$sp4 ${got2.text}") }
+    if max_w >= 1.2 { return .Err("max wait $max_w >= 1.2") }
+    .Ok(())
+}
+
+priv fn tg_second_desktop_body(
+    mut scene: Scene,
+    mut a: Agent,
+    mut hand: TgHand,
+    first: i64,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    tg_mission(mut hand, [(990, 73), (588, 73)])?
+    let second = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+    if second == first { return .Err("Mission Control made no second desktop") }
+    scene.start_app(tg_merge(tg_donor_app(), [("flags", json_list([json_str("--second")]))]))?
+    tg_mission(mut hand, [(436, 73)])?
+    let cur1 = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+    if cur1 != first { return .Err("expected space $first, got $cur1") }
+    let there = tg_of(scene, "Donor")
+    let dpid = val_i64(there, "pid", 0)
+    let dwid = val_i64(there, "window_id", 0)
+    let lw1 = a.call_timed("list_windows", json_obj([("pid", json_i64(dpid))]))?.sc
+    let listed = json_empty_obj()
+    let second_id: i64 = -1
+    if lw1.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_i64(w, "window_id", -2) == dwid { listed = w.clone() }
+            if val_str(w, "title") == "Donor second" { second_id = val_i64(w, "window_id", -1) }
+        }
+    }
+    if val_bool(listed, "on_current_space", true) || !json_eq(reach(listed, "space_ids"), json_list([json_i64(second)])) {
+        return .Err(json_dumps(listed))
+    }
+    let person = tg_front()?
+    let moves: Vec<(i64, i64, i64, i64)> = [(second_id, 160, 360, 200), (dwid, 120, 700, 500)]
+    for mv in moves {
+        let (wid, mx, mw, mh) = mv
+        let moved = a.call_timed("set_window_frame", json_obj([
+            ("pid", json_i64(dpid)), ("window_id", json_i64(wid)),
+            ("x", json_i64(mx)), ("y", json_i64(90)),
+            ("width", json_i64(mw)), ("height", json_i64(mh)),
+        ]))?
+        let sp_now = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+        if val_str(moved.sc, "effect") != "confirmed" || sp_now != first || tg_front()? != person {
+            return .Err("$mx $sp_now ${tg_front_or()} ${moved.text}")
+        }
+    }
+    let got = a.call_timed("bring_to_front", there)?
+    let sp2 = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+    if !val_bool(got.sc, "activated", false) || sp2 != second || !tg_front()?.contains("pid=$dpid ") {
+        return .Err("${got.text} ${tg_front_or()}")
+    }
+    let lw2 = a.call_timed("list_windows", json_obj([("pid", json_i64(dpid))]))?.sc
+    let listed2 = json_empty_obj()
+    if lw2.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_i64(w, "window_id", -2) == dwid { listed2 = w.clone(); break }
+        }
+    }
+    let want_b = json_obj([("x", json_i64(120)), ("y", json_i64(90)), ("width", json_i64(700)), ("height", json_i64(500))])
+    if !json_eq(reach(listed2, "bounds"), want_b) { return .Err(json_dumps(listed2)) }
+
+    // Same switch while a second agent clicks behind and a third clicks in front.
+    tg_mission(mut hand, [(436, 73)])?
+    let sp3 = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+    if sp3 != first { return .Err("expected back on space $first, got $sp3") }
+    let cover = tg_of(scene, "Cover")
+    let _ = a.call_timed("bring_to_front", cover)?
+    tg_second_desktop_third(mut a, there, cover, second)
+}
+
+priv fn tg_second_desktop(mut scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let hand = TgHand.open()?
+    defer { hand.close() }
+    let first = val_i64(a.call_timed("list_windows", json_obj([("on_screen_only", json_bool(true))]))?.sc, "current_space_id", -1)
+    let old = tg_desktops()?
+    if !tg_vec_i64_eq(old, [first]) {
+        return .Err("the machine has unexpected desktops")
+    }
+    let body_res = tg_second_desktop_body(mut scene, mut a, mut hand, first)
+    for _ in 0..3 {
+        if tg_desktops() is .Ok(cur_d) {
+            if !tg_vec_i64_eq(cur_d, old) {
+                let _ = tg_remove_second_desktop(mut hand)
+            }
+        }
+    }
+    let final_d = tg_desktops()?
+    if !tg_vec_i64_eq(final_d, old) {
+        return .Err("the second desktop is still there")
+    }
+    body_res
+}
+
+priv fn tg_old_token(scene: Scene, mut a: Agent) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let old = val_str(a.call_timed("get_window_state", tg_of(scene, "Donor"))?.sc, "snapshot_id")
+    blood_driver().stop()
+    let b = connect_tools()?
+    defer { let _ = b.close() }
+    let now = val_str(b.call_timed("get_window_state", tg_of(scene, "Cover"))?.sc, "snapshot_id")
+    let got = b.call_timed("click", json_obj([("element_token", json_str("$old:0"))]))?.sc
+    if !(now > old && val_str(got, "code") == "stale_element_token") {
+        return .Err("the read before has the number $old, the one after $now, and the click says ${json_dumps(got)}")
+    }
+    .Ok(())
+}
+
+priv fn tg_cold_starts() -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let init = connect_tools()?
+    let _ = init.close()
+    for _ in 0..15 {
+        blood_driver().stop()
+        let fresh = connect_tools()?
+        fresh.close()?
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// All 42 checks from tests/vm/together.py
+// ============================================================================
+
+priv fn tg_run_one(
+    name: str,
+    mut scene: Scene,
+    mut a: Agent,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    match name {
+        "memory_stays" => {
+            let specs: Vec<(str, u64, std.json.Value)> = [
+                ("list_apps", 300, json_empty_obj()),
+                ("launch_app", 60, json_obj([("name", json_str("No Such App"))])),
+                ("list_windows", 200, json_empty_obj()),
+            ]
+            for sp in specs {
+                let (tool, times, args) = sp.clone()
+                for _ in 0..20 { let _ = a.call_timed(tool, args)? }
+                let before = tg_memory_mb()?
+                for _ in 0..times { let _ = a.call_timed(tool, args)? }
+                let grown = tg_memory_mb()? - before
+                if !(before > 5.0 && grown < 12.0) {
+                    return .Err("$times calls of $tool took $grown MB more, from $before MB")
+                }
+            }
+            .Ok(())
+        }
+        "refused_picture" => {
+            scene.start_app(json_obj([
+                ("name", json_str("Many")), ("app", json_str("donor")),
+                ("at", json_list([json_i64(200), json_i64(150)])),
+                ("page", json_str("big")),
+                ("flags", json_list([json_str("--count"), json_str("900")])),
+                ("front", json_bool(false)),
+            ]))?
+            let window = tg_merge(tg_of(scene, "Many"), [("max_elements", json_i64(1000))])
+            let r1 = a.call_timed("get_window_state", window)?
+            if val_i64(r1.sc, "element_count", 0) <= 700 { return .Err(str_prefix(r1.text, 300)) }
+            let bad = tg_merge(window, [("screenshot_out_file", json_str("/tmp/no such folder/window.png"))])
+            let r2 = a.call_timed("get_window_state", bad)?
+            out_println("   a read took ${sh_round2(r1.took_secs)} s, a refused one ${sh_round2(r2.took_secs)} s")
+            if val_str(r2.sc, "code") != "screenshot_not_saved" { return .Err(r2.text) }
+            for _ in 0..4 { let _ = a.call_timed("get_window_state", bad)? }
+            let before = tg_memory_mb()?
+            for _ in 0..40 { let _ = a.call_timed("get_window_state", bad)? }
+            let grown = tg_memory_mb()? - before
+            out_println("   40 refused reads took ${sh_round2(grown)} MB more, from ${sh_round2(before)} MB")
+            if grown >= 2.0 { return .Err("$grown MB more") }
+            let r3 = a.call_timed("get_window_state", tg_merge(window, [("screenshot_out_file", json_str("window.png"))]))?
+            out_println("   the refusal of a path from no folder took ${r3.took_secs} s")
+            if val_str(r3.sc, "code") != "invalid_arguments" || r3.took_secs >= r2.took_secs / 3.0 {
+                return .Err("${r3.took_secs} s: ${r3.text}")
+            }
+            .Ok(())
+        }
+        "frozen_app" => {
+            let donor = tg_of(scene, "Donor")
+            let cover = tg_of(scene, "Cover")
+            let env = env_with(driver_extra_env())
+            let stop_flag = Shared.new_atomic<bool>(false)
+            let doing_shared = Shared.new_mutex<str>("before")
+            let slow_shared = Shared.new_mutex<Vec<(f64, str)>>([])
+            let body_res: Result<(CallTimed, CallTimed), str> = .Err("not run")
+            scope {
+                let mate = fork {
+                    tg_cover_move_loop(cover.clone(), env.clone(), stop_flag.share(), doing_shared.share(), slow_shared.share())
+                }
+                body_res = tg_frozen_app_body(scene, mut a, donor, doing_shared, slow_shared)
+                stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = mate.join_ok()
+            }
+            let slow = Shared.with_mutex(slow_shared, { mut v => v.clone() })
+            Shared.release_atomic(move stop_flag)
+            Shared.release_mutex(move doing_shared)
+            Shared.release_mutex(move slow_shared)
+            let (said_menu, said_bring) = body_res?
+            if slow.is_empty() { return .Err("background agent completed no frame calls") }
+            let worst_s = slow[0].0
+            let worst_on = slow[0].1.clone()
+            for item in slow {
+                if item.0 > worst_s { worst_s = item.0; worst_on = item.1.clone() }
+            }
+            out_println("   the other agent waited at most ${sh_round2(worst_s)} s (during $worst_on)")
+            if worst_s >= 1.5 { return .Err("another agent waited $worst_s s while the frozen app got $worst_on") }
+            if val_str(said_menu.sc, "code") != "app_not_responding" { return .Err(said_menu.text) }
+            if val_bool(said_bring.sc, "activated", true) { return .Err(said_bring.text) }
+            .Ok(())
+        }
+        "same_moment" => tg_same_moment(mut a),
+        "person_app" => {
+            let o = run_capture("open", ["-g", "-a", "Safari"], "", .None)?
+            if !(o.status is .Code { code: 0 }) { return .Err("open Safari failed") }
+            defer { let _ = run_quiet("pkill", ["-x", "Safari"]) }
+            let pid_s = wait_until("Safari", 20.0) {
+                let .Ok(p) = run_capture("pgrep", ["-x", "Safari"], "", .None) else { return .None }
+                let t = p.stdout.trim()
+                if t.is_empty() { .None } else { .Some(t) }
+            }?
+            let pid = std.num.parse_i64(pid_s) catch { std.Malformed => 0, std.Overflow => 0 }
+            sleep_ms(2000)
+            let got = a.call_timed("launch_app", json_obj([("name", json_str("Safari"))]))?
+            if val_i64(got.sc, "pid", -1) != pid || !got.text.contains("did not start it") { return .Err(got.text) }
+            let k = a.call_timed("kill_app", json_obj([("pid", json_i64(pid))]))?
+            if val_str(k.sc, "code") != "foreign_process_termination_denied" { return .Err(k.text) }
+            let got2 = a.call_timed("launch_app", json_obj([
+                ("name", json_str("Safari")),
+                ("additional_arguments", json_list([json_str("-x"), json_str("y")])),
+            ]))?
+            if val_str(got2.sc, "code") != "APP_ALREADY_RUNNING" { return .Err(got2.text) }
+            .Ok(())
+        }
+        "late_push" => {
+            let fargs = tg_fresh_args()
+            fargs.push("--push")
+            fargs.push("app")
+            fargs.push("--delay")
+            fargs.push("9.3")
+            let _ = a.call_timed("launch_app", json_obj([
+                ("name", json_str(tg_new_app_path())),
+                ("additional_arguments", tg_str_list(fargs)),
+            ]))?
+            let log_p = scene.log_path.clone()
+            wait_bool("push", 15.0) {
+                let raw = read_text_or(log_p, "")
+                let parts = raw.split("\n")
+                let ok = false
+                if parts.len() > 1 {
+                    for i in 0..(parts.len() - 1) {
+                        if parse_json_strict(parts[i]) is .Ok(l) {
+                            if is_truthy(reach(l, "pushes")) { ok = true; break }
+                        }
+                    }
+                }
+                ok
+            }?
+            sleep_ms(1000)
+            let fr = tg_front()?
+            if !fr.contains("app=Cover") { return .Err(fr) }
+            .Ok(())
+        }
+        "push_in_action" => {
+            let _ = tg_pushes_during(mut scene, mut a, false)?
+            .Ok(())
+        }
+        "push_in_click" => {
+            let sent = tg_pushes_during(mut scene, mut a, true)?
+            if sent.is_empty() { return .Err("no clicks sent") }
+            for eff in sent {
+                if eff != "unverifiable" { return .Err("some clicks did not go out: [${std.text.join(sent, ", ")}]") }
+            }
+            .Ok(())
+        }
+        "quiet_reply" => {
+            let wbin = witness_bin()?
+            let _ = run_quiet(wbin, ["park", "1000", "740"])
+            let donor = tg_of(scene, "Donor")
+            let _ = a.call_timed("bring_to_front", donor)?
+            let _ = a.call_timed("invoke_menu", tg_merge(donor, [("path", json_list([json_str("Window"), json_str("Minimize")]))]))?
+            sleep_secs(1.5)
+            let got = a.call_timed("launch_app", json_obj([
+                ("name", json_str("TextEdit")),
+                ("urls", json_list([json_str("/etc/hosts")])),
+            ]))?
+            let _ = run_quiet("pkill", ["-x", "TextEdit"])
+            if got.text.contains("came to the front") || !val_bool(got.sc, "self_activation_suppressed", false) {
+                return .Err(got.text)
+            }
+            let fr = tg_front()?
+            if !fr.contains("app=Donor") { return .Err(fr) }
+            .Ok(())
+        }
+        "person_clicks_own" => tg_person_clicks_own(scene, mut a),
+        "person_clicks_app" => tg_person_clicks_app(scene, mut a),
+        "person_leaves_typing" => {
+            let args = json_obj([("text", json_str(tg_repeat_str("blood ", 40))), ("delay_ms", json_i64(40))])
+            let said = tg_with_person(mut scene, mut a, "text", false, "type_text", true, args, "The person went to another app")?
+            tg_came_early(said)
+        }
+        "person_leaves_fast_typing" => {
+            let args = json_obj([("text", json_str(tg_repeat_str("blood ", 1000))), ("delay_ms", json_i64(0))])
+            let said = tg_with_person(mut scene, mut a, "text", false, "type_text", true, args, "The person went to another app")?
+            tg_came_early(said)
+        }
+        "person_leaves_key" => {
+            let args = json_obj([
+                ("pid", json_str("$$Worker.pid")), ("window_id", json_str("$$Worker.window")),
+                ("x", json_str("$$Worker.hang.x")), ("y", json_str("$$Worker.hang.y")),
+                ("key", json_str("k")),
+            ])
+            let words = "Only the click at that point went out. Another app came to the front before k went out.\nNext: Read first what the click changed"
+            let said = tg_with_person(mut scene, mut a, "buttons", true, "press_key", false, args, words)?
+            if val_str(said.sc, "code") != "foreground_unavailable"
+                || !json_eq(reach(said.sc, "delivery"), json_obj([("mode", json_str("foreground"))]))
+                || std.text.ascii_lower_str(said.text).contains("nothing was sent")
+            {
+                return .Err(said.text)
+            }
+            let clicked = false
+            for l in scene.lines() {
+                if val_str(l, "app") == "Worker" && val_str(l, "event") == "mouse_down" && val_str(l, "control") == "hang" {
+                    clicked = true; break
+                }
+            }
+            if !clicked { return .Err("the click did not go out") }
+            .Ok(())
+        }
+        "person_leaves_shortcut" => {
+            let args = json_obj([
+                ("pid", json_str("$$Worker.pid")), ("window_id", json_str("$$Worker.window")),
+                ("x", json_str("$$Worker.hang.x")), ("y", json_str("$$Worker.hang.y")),
+                ("key", json_str("n")), ("modifiers", json_list([json_str("cmd")])),
+            ])
+            let words = "Only the click at that point went out. Another app came to the front before cmd+n went out."
+            let said = tg_with_person(mut scene, mut a, "buttons", true, "press_key", false, args, words)?
+            if val_str(said.sc, "code") != "foreground_unavailable" { return .Err(said.text) }
+            .Ok(())
+        }
+        "person_leaves_desktop" => tg_person_leaves_desktop(mut scene, mut a),
+        "person_leaves_click" => {
+            let args = json_obj([
+                ("pid", json_str("$$Worker.pid")), ("window_id", json_str("$$Worker.window")),
+                ("x", json_str("$$Worker.hang.x")), ("y", json_str("$$Worker.hang.y")),
+            ])
+            let _ = tg_with_person(mut scene, mut a, "buttons", true, "click", false, args, "The person went to another app")?
+            .Ok(())
+        }
+        "person_leaves_by_keys" => tg_person_leaves_by_keys(mut scene, mut a),
+        "person_leaves_early" => tg_person_leaves_early(mut scene, mut a),
+        "person_moves_pointer" => tg_person_moves_pointer(mut scene, mut a),
+        "person_leaves_bring" => tg_person_leaves_bring(mut scene, mut a),
+        "person_leaves_menu" => tg_person_leaves_menu(mut scene, mut a),
+        "person_keeps_pointer" => tg_person_keeps_pointer(mut scene, mut a),
+        "person_leaves_scroll" => tg_person_leaves_scroll(mut scene, mut a),
+        "person_moves_in_scroll" => tg_person_moves_in_scroll(mut scene, mut a),
+        "person_leaves_closing_menu" => tg_person_leaves_closing_menu(mut scene, mut a),
+        "person_leaves_before_guard" => tg_person_leaves_before_guard(mut scene, mut a),
+        "person_switches_while_typing" => tg_person_switches_while_typing(mut scene, mut a),
+        "menu_waits_for_front" => tg_menu_waits_for_front(mut scene, mut a),
+        "menu_cancelled_in_queue" => tg_menu_cancelled_in_queue(mut scene, mut a),
+        "agent_opens_from_dock" => {
+            let began = now_secs()
+            let launch = a.call_timed("launch_app", json_obj([
+                ("name", json_str(tg_new_app_path())),
+                ("additional_arguments", tg_str_list(tg_fresh_args())),
+            ]))?
+            let pid = val_i64(launch.sc, "pid", -1)
+            let _ = a.call_timed("get_desktop_state", json_obj([("max_image_dimension", json_i64(0))]))?
+            let came = false
+            let x: i64 = 905
+            while x > 740 {
+                let _ = a.call_timed("click", json_obj([
+                    ("target", tg_desktop_target()),
+                    ("x", json_i64(x)), ("y", json_i64(738)),
+                    ("delivery_mode", json_str("foreground")),
+                    ("post_action_wait", json_str("none")),
+                ]))?
+                sleep_ms(400)
+                for l in scene.lines() {
+                    if val_i64(l, "pid", -2) == pid && val_str(l, "event") == "active" { came = true; break }
+                }
+                if came { break }
+                x -= 13
+            }
+            if !came { return .Err("no click reached the icon, so this shows nothing") }
+            if now_secs() - began >= 11.0 { return .Err("the guard over the new app was over, so this shows nothing") }
+            sleep_ms(1000)
+            let fr = tg_front()?
+            if !fr.contains("pid=$pid ") { return .Err(fr) }
+            .Ok(())
+        }
+        "menu_agent_leaves" => {
+            tg_three_apps(mut scene, mut a, "choices", [])?
+            let worker = tg_of(scene, "Worker")
+            let wpid = val_i64(worker, "pid", -1)
+            let spot = scene.fill(json_obj([("x", json_str("$$Worker.rh-factor.x")), ("y", json_str("$$Worker.rh-factor.y"))]))
+            let cpid = match scene.names.get_view("Cover.pid") { .Some(v) => py_str(v.to_owned()), .None => "" }
+            let wbin = witness_bin()?
+            for mode in ["its connection closes", "Blood Drive stops"] {
+                let b = connect_tools()?
+                let st_r = b.call_timed("get_window_state", worker)
+                if st_r is .Err(e) {
+                    let _ = b.close()
+                    return .Err(e)
+                }
+                let opened_r = b.call_timed("click", tg_merge(worker, [
+                    ("x", reach(spot, "x")), ("y", reach(spot, "y")), ("delivery_mode", json_str("foreground")),
+                ]))
+                let opened = match opened_r {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        let _ = b.close()
+                        return .Err(e)
+                    }
+                }
+                if !opened.text.contains("menu is open") || !tg_is_front(scene, "Worker") {
+                    let _ = b.close()
+                    return .Err(opened.text)
+                }
+                if mode == "its connection closes" {
+                    let _ = b.close()
+                } else {
+                    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+                    b.kill()
+                }
+                wait_bool("Cover in front after $mode", 4.0) { tg_front_or().contains("pid=$cpid ") }?
+                wait_bool("closed menu after $mode", 2.0) {
+                    let .Ok(o) = run_capture(wbin, ["shown"], "", .None) else { return false }
+                    let menu_shown = false
+                    for ls in splitlines(o.stdout) {
+                        if parse_json_strict(ls) is .Ok(w) {
+                            if val_i64(w, "pid", -2) == wpid && val_i64(w, "layer", 0) == 101 {
+                                menu_shown = true; break
+                            }
+                        }
+                    }
+                    !menu_shown
+                }?
+            }
+            .Ok(())
+        }
+        "menu_refused_during_visit" => tg_menu_refused_during_visit(mut scene, mut a),
+        "guard_over_person" => tg_guard_over_person(mut scene, mut a),
+        "behind_then_front" => {
+            tg_three_apps(mut scene, mut a, "canvas", [])?
+            let worker = tg_of(scene, "Worker")
+            let pt = scene.fill(json_obj([("x", json_str("$$Worker.canvas.x")), ("y", json_str("$$Worker.canvas.y"))]))
+            let spot = tg_merge(worker, [("x", reach(pt, "x")), ("y", reach(pt, "y")), ("post_action_wait", json_str("none"))])
+            let _ = a.call_timed("get_window_state", worker)?
+            for turn in 0..30 {
+                for way in ["background", "foreground"] {
+                    let got = a.call_timed("click", tg_merge(spot, [("delivery_mode", json_str(way))]))?
+                    if val_str(got.sc, "effect") != "unverifiable" { return .Err("turn $turn, $way: ${got.text}") }
+                }
+            }
+            if !tg_is_front(scene, "Cover") { return .Err(tg_front_or()) }
+            .Ok(())
+        }
+        "push_after_front_click" => {
+            let began = now_secs()
+            scene.start_app(json_obj([
+                ("name", json_str("Pusher")), ("app", json_str("donor")),
+                ("at", json_list([json_i64(220), json_i64(170)])),
+                ("flags", json_list([json_str("--push"), json_str("app"), json_str("--delay"), json_str("8")])),
+                ("front", json_bool(false)),
+            ]))?
+            let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+            let pusher = tg_of(scene, "Pusher")
+            let spot = tg_merge(pusher, [("x", json_i64(60)), ("y", json_i64(300)), ("post_action_wait", json_str("none"))])
+            let _ = a.call_timed("get_window_state", pusher)?
+            let wait_s = began + 7.4 - now_secs()
+            if wait_s > 0.0 { sleep_secs(wait_s) }
+            let _ = a.call_timed("click", tg_merge(spot, [("delivery_mode", json_str("foreground"))]))?
+            let clicked_wall = wall_ms() / 1000.0
+            let push_wall: Option<f64> = .None
+            while now_secs() < began + 12.0 {
+                for l in scene.lines() {
+                    if is_truthy(reach(l, "pushes")) { push_wall = .Some(val_f64(l, "time_ms", 0.0) / 1000.0); break }
+                }
+                if push_wall.is_some() { break }
+                let _ = a.call_timed("click", spot)?
+            }
+            sleep_ms(500)
+            let .Some(pw) = push_wall else { return .Err("no push arrived") }
+            let delta = pw - clicked_wall
+            if !(delta > 0.0 && delta < 1.2) {
+                return .Err("the push came $delta s after the click, so this shows nothing")
+            }
+            if !tg_is_front(scene, "Cover") { return .Err(tg_front_or()) }
+            .Ok(())
+        }
+        "dock_holds_nobody" => {
+            tg_three_apps(mut scene, mut a, "buttons", [])?
+            let worker = tg_of(scene, "Worker")
+            let cover = tg_of(scene, "Cover")
+            let alone = tg_dock_alone(cover)?
+            let _ = a.call_timed("invoke_menu", tg_merge(worker, [("path", json_list([json_str("Window"), json_str("Minimize")]))]))?
+            sleep_secs(1.5)
+            let env = env_with(driver_extra_env())
+            let ready_ch = std.sync.Channel.new<bool>(1)
+            let stop_flag = Shared.new_atomic<bool>(false)
+            let waits_shared = Shared.new_mutex<Vec<f64>>([])
+            let got_res: Result<CallTimed, str> = .Err("not run")
+            scope {
+                let mate = fork {
+                    tg_cover_click_loop(cover.clone(), env.clone(), ready_ch.sink(), stop_flag.share(), waits_shared.share())
+                }
+                let _ = ready_ch.recv() catch { std.sync.ChannelClosed { .. } => false }
+                got_res = a.call_timed("bring_to_front", worker)
+                stop_flag.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                let () = mate.join_ok()
+            }
+            let waits = Shared.with_mutex(waits_shared, { mut v => v.clone() })
+            std.sync.Channel.release(move ready_ch)
+            Shared.release_atomic(move stop_flag)
+            Shared.release_mutex(move waits_shared)
+            let got = got_res?
+            let max_w: f64 = 0.0
+            for w in waits { if w > max_w { max_w = w } }
+            out_println("   a click took ${sh_round2(alone)} s alone and at most ${sh_round2(max_w)} s of ${waits.len()} beside the way out of the Dock, which took ${sh_round2(got.took_secs)} s")
+            if !val_bool(got.sc, "activated", false) { return .Err(got.text) }
+            if max_w >= alone + 0.4 { return .Err("max wait $max_w >= alone $alone + 0.4") }
+            .Ok(())
+        }
+        "push_in_front" => {
+            scene.start_app(json_obj([
+                ("name", json_str("Pusher")), ("app", json_str("donor")),
+                ("at", json_list([json_i64(220), json_i64(170)])),
+                ("flags", json_list([json_str("--push"), json_str("app"), json_str("--delay"), json_str("9")])),
+                ("front", json_bool(false)),
+            ]))?
+            scene.start_app(json_obj([
+                ("name", json_str("Worker")), ("app", json_str("donor")),
+                ("at", json_list([json_i64(200), json_i64(150)])),
+                ("page", json_str("text")), ("front", json_bool(false)),
+            ]))?
+            let _ = a.call_timed("bring_to_front", tg_of(scene, "Cover"))?
+            let tok = tg_fresh_token(mut a, tg_of(scene, "Worker"), ["(Full name)"])?
+            for l in scene.lines() {
+                if is_truthy(reach(l, "pushes")) { return .Err("the start took too long for this test") }
+            }
+            let said = a.call_timed("type_text", json_obj([
+                ("element_token", json_str(tok)),
+                ("text", json_str(tg_repeat_str("blood ", 60))),
+                ("delay_ms", json_i64(40)),
+                ("delivery_mode", json_str("foreground")),
+            ]))?
+            let pushed = false
+            for l in scene.lines() { if is_truthy(reach(l, "pushes")) { pushed = true; break } }
+            if !pushed { return .Err("the app never came forward") }
+            sleep_ms(1000)
+            let fr = tg_front()?
+            if !fr.contains("app=Cover") { return .Err("$fr, ${said.text}") }
+            if said.text.contains("The person went") { return .Err(said.text) }
+            let got_keys: Vec<str> = []
+            for l in scene.lines() {
+                if val_str(l, "app") == "Pusher" && val_str(l, "event") == "key_down" {
+                    got_keys.push(val_str(l, "key"))
+                }
+            }
+            if !got_keys.is_empty() { return .Err("the app that came forward got letters of the agent: [${std.text.join(got_keys, ", ")}]") }
+            .Ok(())
+        }
+        "second_desktop" => tg_second_desktop(mut scene, mut a),
+        "many_connections" => {
+            let agents = Vec.new_linear<Agent>()
+            let open_err: Option<str> = .None
+            for _ in 0..24 {
+                match connect_tools() {
+                    .Ok(ag) => agents.push_linear(move ag),
+                    .Err(e) => { open_err = .Some(e); break }
+                }
+            }
+            let slow_err: Option<str> = .None
+            if open_err.is_none() {
+                for i in 0..agents.len() {
+                    match agents[i].call_timed("list_windows", json_empty_obj()) {
+                        .Ok(r) => {
+                            if r.took_secs >= 5.0 { slow_err = .Some("agent $i took ${r.took_secs} s"); break }
+                        }
+                        .Err(e) => { slow_err = .Some(e); break }
+                    }
+                }
+            }
+            let began = now_secs()
+            agents.drain_with({ move ag => let _ = ag.close() })
+            let close_took = now_secs() - began
+            if open_err is .Some(e) { return .Err(e) }
+            if slow_err is .Some(e) { return .Err(e) }
+            if close_took >= 10.0 { return .Err("closing 24 agents took $close_took s") }
+            .Ok(())
+        }
+        "old_token" => tg_old_token(scene, mut a),
+        "cold_starts" => tg_cold_starts(),
+        _ => .Err("unknown together check: $name"),
+    }
+}
+
+pub fn cmd_together(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let all = tg_all_check_names()
+    let chosen = if args.is_empty() { all.clone() } else { args.clone() }
+    if stage_known(chosen, all) is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let failed: Vec<str> = []
+    for name in chosen {
+        blood_driver().stop()
+        let apps = tg_scene_for(name)
+        let scene_res = Scene.open(json_obj([("apps", json_list(apps))]), Map.new<str, std.json.Value>(), .None)
+        match scene_res {
+            .Err(e) => {
+                failed.push(name.clone())
+                out_println("FAIL  $name: $e")
+            }
+            .Ok(scene) => {
+                let res: Result<(), str> = if name == "cold_starts" {
+                    tg_cold_starts()
+                } else {
+                    match connect_tools() {
+                        .Ok(agent) => {
+                            let r = tg_run_one(name, mut scene, mut agent)
+                            let _ = agent.close()
+                            r
+                        }
+                        .Err(e) => .Err(e),
+                    }
+                }
+                scene.close()
+                blood_driver().stop()
+                match res {
+                    .Ok(()) => out_println("pass  $name"),
+                    .Err(e) => {
+                        failed.push(name.clone())
+                        out_println("FAIL  $name: ${str_prefix(e, 1500)}")
+                    }
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        out_println("all ${chosen.len()} passed")
+        0
+    } else {
+        out_println("${failed.len()} failed: ${std.text.join(failed, ", ")}")
+        1
+    }
+}

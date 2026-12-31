@@ -1,0 +1,126 @@
+namespace drive
+
+/// One agent on a socket of its own, and the seconds that the app worked for it.
+priv struct Talk { heard: str, ms: u64 }
+
+/// Sends `lines` to a real connection, waits, and then closes as `end` says: "stay", "half" (the agent still reads)
+/// or "gone". The scripts in `lines` reach no app.
+priv fn talk(lines: Vec<str>, end: str) -> Talk needs { World, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    let (agent, app_side) = std.sys.Unix.pair()?
+    let raw = std.os.into_raw(move app_side)
+    let Desk { state, locks } = Desk.new("/tmp", "/tmp")
+    let heard = std.bytes.Bytes.new()
+    let begun = std.sys.Clock.now()
+    let ms: u64 = 0
+    scope {
+        let app = fork { converse(raw, state.share(), locks.share()) }
+        for l in lines { std.sys.Net.send(agent, std.bytes.of_str("$l\n")) ?? () }
+        if end == "gone" {
+            std.sys.Clock.sleep(std.time.millis(200))
+            std.sys.Net.close_quiet(move agent)
+        } else {
+            if end == "half" { std.sys.Net.shutdown_write(agent) ?? () }
+            while true {
+                let n = std.sys.Net.recv(agent, mut heard) catch { std.sys.IoError { .. } => 0 }
+                if n == 0 || (end == "stay" && heard.view_of()[heard.len() - 1] == '\n') { break }
+            }
+            std.sys.Net.close_quiet(move agent)
+        }
+        app.join_ok()
+        ms = (std.sys.Clock.now() - begun) / 1_000_000
+    }
+    Shared.release_mutex(move state)
+    Shared.release(move locks)
+    Talk { heard: heard.to_str() ?? "", ms }
+}
+
+priv fn script_line(id: u64, script: str) -> str {
+    let o = Out.new()
+    o.object("")
+    o.put("script", script)
+    o.int("timeout_ms", 20_000)
+    o.end_object()
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"run_script\",\"arguments\":${o.done()}}}"
+}
+
+test "a script stops when its agent is gone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.os.Libc } {
+        for script in ["while (true) {}", "await drive.sleep(15000);"] {
+            // The second script waits behind the first one, and it does not start.
+            let t = talk([script_line(1, script), script_line(2, "while (true) {}")], "gone")?
+            assert t.ms < 5_000
+        }
+    } }
+}
+
+test "a cancelled request stops at once and gets no answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.os.Libc } {
+        let cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}"
+        let t = talk([script_line(1, "while (true) {}"), cancel, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}"], "stay")?
+        assert t.heard == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n"
+        assert t.ms < 5_000
+    } }
+}
+
+test "an agent that only closed its own side still gets its answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.os.Libc } {
+        let t = talk([script_line(1, "await drive.sleep(400); return 5;"), script_line(2, "return 6;")], "half")?
+        assert t.heard.lines().len() == 2
+        assert t.heard.contains("return value: 5") && t.heard.contains("return value: 6")
+    } }
+}
+
+test "a message that is no request runs no tool, and the next request works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.os.Libc } {
+        let call = "\"method\":\"tools/call\",\"params\":{\"name\":\"get_config\",\"arguments\":{\"session\":\"work\"}}"
+        let look = "{\"jsonrpc\":\"2.0\",\"id\":\"last\",\"method\":\"tools/call\",\"params\":{\"name\":\"get_session\",\"arguments\":{\"session\":\"work\"}}}"
+        // The last three are a notification, one with an id that says nothing, and a request.
+        let t = talk(["{\"jsonrpc\":\"2.0\",\"id\":false,$call}", "{\"jsonrpc\":\"2.0\",\"id\":{},$call}", "{\"jsonrpc\":\"0.1\",\"id\":7,$call}", "{\"id\":8,$call}", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":5}", "[{\"jsonrpc\":\"2.0\",\"id\":10,$call}]", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"notifications/initialized\"}", look], "half")?
+        let all = [Args.parse(line)? for line in t.heard.lines()]
+        assert [m.json("id") for m in all] == ["null", "null", "7", "8", "9", "null", "\"last\""]
+        for i in 0..6 { assert all[i].part("error").int("code") == .Some(-32600) && !all[i].has("result") }
+        assert all[6].part("result").part("structuredContent").text("code") == "session_not_started"
+    } }
+}
+
+test "a line that is no JSON gets another code than a JSON value that is no request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.os.Libc } {
+        let t = talk(["{\"hello\":\"mcp\"}", "{\"id\":1", "null", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}"], "half")?
+        let all = [Args.parse(line)? for line in t.heard.lines()]
+        assert [m.part("error").int("code") for m in all] == [.Some(-32700), .Some(-32600), .None] && all[2].has("result")
+    } }
+}
+
+test "the greeting names only a revision of MCP that Blood Drive speaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.os.Libc } {
+        let asked = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28", "banana", "2025-06-18 2025-11-25", ""]
+        let t = talk(["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$v\"}}" for v in asked], "half")?
+        let named = [Args.parse(line)?.part("result").text("protocolVersion") for line in t.heard.lines()]
+        assert named == ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2025-11-25", "2025-11-25", "2025-11-25", "2025-06-18"]
+    } }
+}
+
+test "an agent that cancels one message many times is remembered once, and its next message works" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let c = Caller { wire: d.plug(), request: "1" }
+        d.hear(c.wire, Args.parse("{\"id\":1}")?)
+        for _ in 0..50u64 { d.hear(c.wire, Args.parse("{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}")?) }
+        assert d.with { mut st => st.wires[0].cancelled.len() } == 1
+        assert !d.settle(c)
+        d.hear(c.wire, Args.parse("{\"id\":1}")?)
+        assert !d.over(c)
+    } }
+}
+
+test "when the app ends, each work stops at the next look, as if its agent cancelled it" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac } {
+        let d = Desk.new("/", "/")
+        let c = Caller { wire: d.plug(), request: "1" }
+        assert !d.over(c)
+        d.with { mut st => st.ending = true }
+        assert d.over(c)
+        d.close()
+    } }
+}

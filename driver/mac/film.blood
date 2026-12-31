@@ -1,0 +1,342 @@
+namespace drive
+
+// The video of a recording: ScreenCaptureKit gives a picture each time the main display changes, and AVFoundation writes them to
+// an MP4 file as H.264. The format, one pixel for each point and 30 pictures a second follow Cua Driver 0.85 (MIT, Copyright (c)
+// 2026 Cua AI, Inc.; platform-macos/src/video_sckit.rs). New here: the file is written in fragments, so it plays also when the
+// app ends at once, and a screen that rests still gets pictures. ScreenCaptureKit keeps the last change of a screen for itself until
+// the next one comes, so Blood Drive takes a picture of its own after each action and whenever the screen rests.
+
+shareable extern service Film {
+    fn image_of(sample: u64) -> u64 = "CMSampleBufferGetImageBuffer"
+    fn times_of(sample: u64, i: i64, mut out: FilmTimes) -> i32 = "CMSampleBufferGetSampleTimingInfo"
+    /// Only the test makes pictures of its own.
+    fn new_image(alloc: u64, width: u64, height: u64, format: u32, options: u64, mut out: u64) -> i32 = "CVPixelBufferCreate"
+    fn add(to: u64, sel: u64, image: u64, at: FilmTime) -> u8 = "objc_msgSend"
+    fn send_time(to: u64, sel: u64, at: FilmTime) = "objc_msgSend"
+    fn send_u32(to: u64, sel: u64, v: u32) = "objc_msgSend"
+    fn send_fault(to: u64, sel: u64, a: u64, b: u64, mut error: u64) -> u64 = "objc_msgSend"
+    fn send_output(to: u64, sel: u64, output: u64, kind: i64, queue: u64, mut error: u64) -> u8 = "objc_msgSend"
+    fn new_class(parent: u64, name: std.ffi.CStr, extra: u64) -> u64 = "objc_allocateClassPair"
+    fn add_method(class: u64, sel: u64, code: u64, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn adopt(class: u64, protocol: u64) -> u8 = "class_addProtocol"
+    fn protocol(name: std.ffi.CStr) -> u64 = "objc_getProtocol"
+    fn register(class: u64) = "objc_registerClassPair"
+    fn instance(class: u64, extra: u64) -> u64 = "class_createInstance"
+    fn room_of(object: u64) -> u64 = "object_getIndexedIvars"
+    fn queue(name: std.ffi.CStr, kind: u64) -> u64 = "dispatch_queue_create"
+    fn allow(path: std.ffi.CStr, mode: u16) -> i32 = "chmod"
+    @c_symbol("drive_film_frame") fn frame_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64, i64) -> ()>
+    @c_symbol("drive_film_stopped") fn stopped_fn() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> ()>
+    @c_symbol("drive_film_done") fn done_fn() -> std.ffi.CFn<fn(u64) -> ()>
+}
+
+/// CMTime.
+@derive(Copy) @repr(C)
+pub struct FilmTime { pub value: i64, pub scale: i32, pub flags: u32 = 1, pub epoch: i64 = 0 }
+
+/// CMSampleTimingInfo. `shown` is when the picture was on the screen.
+@repr(C)
+pub struct FilmTimes { pub long: FilmTime, pub shown: FilmTime, pub decoded: FilmTime }
+
+// The words of `cell`, which the thread of macOS shares with ours.
+const REEL_LOCK: u64 = 0
+const REEL_ADAPTOR: u64 = 1
+const REEL_INPUT: u64 = 2
+const REEL_LAST: u64 = 3
+/// When the last picture came, in milliseconds from the start of the recording, plus 1; 0 before the first one.
+const REEL_AT: u64 = 4
+const REEL_BORN: u64 = 5
+const REEL_FIRST: u64 = 6
+const REEL_CLOSED: u64 = 7
+/// 1 after macOS stopped the pictures, 2 after the file could not be written.
+const REEL_FAULT: u64 = 8
+/// 1 when somebody wants a picture of this moment.
+const REEL_ASKED: u64 = 9
+/// What a video of the screen has, and what it shows of it.
+const REEL_STREAM: u64 = 10
+const REEL_FILTER: u64 = 11
+const REEL_CONFIG: u64 = 12
+/// How many threads look now whether the clipboard holds a password. The video takes no picture until all of them know.
+const REEL_HELD: u64 = 13
+const REEL_WORDS: u64 = 14
+
+/// A screen that rests gives no picture. After this time Blood Drive takes one, so that the video goes on.
+const REEL_REST: u64 = 500
+/// How much of the video an app that ends at once can lose, in milliseconds, beside the last picture.
+const REEL_FRAGMENT: i64 = 500
+/// 420v, the pixel format that the encoder of the Mac takes without a conversion.
+const REEL_PIXELS: u32 = 0x34323076
+
+priv fn reel_word(cell: u64, i: u64) -> u64 needs { Mac } {
+    let v: u64 = 0
+    let _ = Mac.load(mut v, cell + i * 8, 8)
+    v
+}
+
+priv fn reel_put(cell: u64, i: u64, v: u64) needs { Mac } { let _ = Mac.store(cell + i * 8, [v], 8) }
+
+/// Milliseconds of the clock that never jumps. The video and the pointer share it.
+pub fn clock_of_film() -> u64 needs { Paint } { (Paint.clock() * 1000.0).to_u64() }
+
+/// Adds one picture for this moment. Two threads come here.
+priv fn reel_add(cell: u64, image: u64, now: u64) needs { Mac, Film } {
+    let _ = Mac.wait(reel_word(cell, REEL_LOCK), std.u64.MAX)
+    if reel_word(cell, REEL_CLOSED) == 0 {
+        let last = reel_word(cell, REEL_AT)
+        let born = reel_word(cell, REEL_BORN)
+        // The first picture stands for all the time before it.
+        let at = if last == 0 || now < born { last } else { std.num.max(now - born, last) }
+        // One that comes too late would show the past again.
+        if last > 0 && now + 1 < last + born { let _ = Mac.signal(reel_word(cell, REEL_LOCK)); return }
+        if last > 0 && reel_word(cell, REEL_HELD) != 0 { let _ = Mac.signal(reel_word(cell, REEL_LOCK)); return }
+        let input = reel_word(cell, REEL_INPUT)
+        // An encoder that is busy gets the next picture. This one stays ready for a screen that rests.
+        if Mac.send_u8(input, Mac.sel(c"isReadyForMoreMediaData")) != 0 {
+            if Film.add(reel_word(cell, REEL_ADAPTOR), Mac.sel(c"appendPixelBuffer:withPresentationTime:"), image, FilmTime { value: at.to_i64(), scale: 1000 }) == 0 { reel_put(cell, REEL_FAULT, 2) }
+            reel_put(cell, REEL_AT, at + 1)
+        }
+        let old = reel_word(cell, REEL_LAST)
+        if old != image {
+            reel_put(cell, REEL_LAST, Mac.retain(image))
+            if old != 0 { Mac.release(old) }
+        }
+        if last == 0 { let _ = Mac.signal(reel_word(cell, REEL_FIRST)) }
+    }
+    let _ = Mac.signal(reel_word(cell, REEL_LOCK))
+}
+
+@c_fn("drive_film_frame")
+fn film_frame(me: u64, _sel: u64, _stream: u64, sample: u64, kind: i64) needs { Mac, Film, Paint } {
+    // The linker of Windows wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .MacOs {
+        let cell: u64 = 0
+        let _ = Mac.load(mut cell, Film.room_of(me), 8)
+        // A sample without a picture says that nothing changed.
+        let image = Film.image_of(sample)
+        if kind == 0 && image != 0 { reel_add(cell, image, shown_at(sample)) }
+    }
+}
+
+/// When a picture was on the screen, on the clock of the video. A busy Mac gives it to us much later.
+priv fn shown_at(sample: u64) -> u64 needs { Film, Paint } {
+    let none = FilmTime { value: 0, scale: 0 }
+    let times = FilmTimes { long: none, shown: none, decoded: none }
+    let now = clock_of_film()
+    if Film.times_of(sample, 0, mut times) != 0 || times.shown.scale <= 0 || times.shown.value <= 0 { return now }
+    std.num.min((times.shown.value.to_f64() * 1000.0 / times.shown.scale.to_f64()).to_u64(), now)
+}
+
+@c_fn("drive_film_stopped")
+fn film_stopped(me: u64, _sel: u64, _stream: u64, _error: u64) needs { Mac, Film } {
+    // The linker of Windows wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .MacOs {
+        let cell: u64 = 0
+        let _ = Mac.load(mut cell, Film.room_of(me), 8)
+        if reel_word(cell, REEL_FAULT) == 0 { reel_put(cell, REEL_FAULT, 1) }
+    }
+}
+
+/// The block of `finishWritingWithCompletionHandler:` gets no argument, so `Answer` cannot serve it: it would read a value.
+@c_fn("drive_film_done")
+fn film_done(block: u64) needs { Mac } {
+    // The linker of Windows wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .MacOs {
+        let ready: u64 = 0
+        let _ = Mac.load(mut ready, block + 40, 8)
+        let _ = Mac.signal(ready)
+    }
+}
+
+priv fn film_fault(what: str, error: u64) -> NoFilm needs { Mac } {
+    let said = if error == 0 { "" } else { text_of(Mac.send(error, Mac.sel(c"localizedDescription"))).trim() }
+    NoFilm { why: if said.is_empty() { "$what." } else { "$what: $said" } }
+}
+
+/// A constant of a framework that holds a string.
+priv fn film_word(library: u64, name: std.ffi.CStr) -> u64 needs { Mac } {
+    let out: u64 = 0
+    let at = Mac.dlsym(library, name)
+    if at != 0 { let _ = Mac.load(mut out, at, 8) }
+    out
+}
+
+priv fn film_number(n: u64) -> u64 needs { Mac } { Mac.send1(Mac.class(c"NSNumber"), Mac.sel(c"numberWithUnsignedLongLong:"), n) }
+
+/// Opens the file. `born` is the moment of `film_clock` that is time 0 of the video.
+pub fn Reel.open(path: str, width: u64, height: u64, born: u64) -> Reel needs { Mac, Film } fails { NoFilm } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let library = Mac.dlopen(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 1)
+    let (tuning, ahead) = (film_word(library, c"AVVideoCompressionPropertiesKey"), film_word(library, c"AVVideoAllowFrameReorderingKey"))
+    let (codec, wide, high, h264, mp4, video) = (film_word(library, c"AVVideoCodecKey"), film_word(library, c"AVVideoWidthKey"), film_word(library, c"AVVideoHeightKey"), film_word(library, c"AVVideoCodecTypeH264"), film_word(library, c"AVFileTypeMPEG4"), film_word(library, c"AVMediaTypeVideo"))
+    if tuning == 0 || ahead == 0 || codec == 0 || wide == 0 || high == 0 || h264 == 0 || mp4 == 0 || video == 0 { fail NoFilm { why: "This macOS has no AVFoundation that Blood Drive knows." } }
+    let name = cf(path)
+    defer { Mac.release(name) }
+    let error: u64 = 0
+    let writer = Film.send_fault(Mac.send(Mac.class(c"AVAssetWriter"), Mac.sel(c"alloc")), Mac.sel(c"initWithURL:fileType:error:"), Mac.send1(Mac.class(c"NSURL"), Mac.sel(c"fileURLWithPath:"), name), mp4, mut error)
+    if writer == 0 { fail film_fault("macOS cannot make the video file", error) }
+    Film.send_time(writer, Mac.sel(c"setMovieFragmentInterval:"), FilmTime { value: REEL_FRAGMENT, scale: 1000 })
+    let how = Mac.send(Mac.class(c"NSMutableDictionary"), Mac.sel(c"dictionary"))
+    // A picture that needs a later one makes macOS stop the file with error -16341, when a fragment holds few pictures.
+    let plan = Mac.send2(Mac.class(c"NSDictionary"), Mac.sel(c"dictionaryWithObject:forKey:"), Mac.send1(Mac.class(c"NSNumber"), Mac.sel(c"numberWithBool:"), 0), ahead)
+    for (key, value) in [(tuning, plan), (codec, h264), (wide, film_number(width)), (high, film_number(height))] { let _ = Mac.send2(how, Mac.sel(c"setObject:forKey:"), value, key) }
+    let input = Mac.send2(Mac.send(Mac.class(c"AVAssetWriterInput"), Mac.sel(c"alloc")), Mac.sel(c"initWithMediaType:outputSettings:"), video, how)
+    let _ = Mac.send1(input, Mac.sel(c"setExpectsMediaDataInRealTime:"), 1)
+    let adaptor = Mac.send2(Mac.send(Mac.class(c"AVAssetWriterInputPixelBufferAdaptor"), Mac.sel(c"alloc")), Mac.sel(c"initWithAssetWriterInput:sourcePixelBufferAttributes:"), input, 0)
+    let _ = Mac.send1(writer, Mac.sel(c"addInput:"), input)
+    if Mac.send_u8(writer, Mac.sel(c"startWriting")) == 0 {
+        let no = film_fault("macOS cannot write the video", Mac.send(writer, Mac.sel(c"error")))
+        for one in [adaptor, input, writer] { Mac.release(one) }
+        fail no
+    }
+    // Only the person can read it, also in a folder that is open to all users of the Mac. macOS makes the file in `startWriting`.
+    provide { std.mem.Arena } { if (try std.ffi.CStr.from_str(path)) is .Ok(place) { let _ = Film.allow(place, 0o600) } }
+    Film.send_time(writer, Mac.sel(c"startSessionAtSourceTime:"), FilmTime { value: 0, scale: 1000 })
+    let cell = Mac.cell(REEL_WORDS, 8)
+    for (at, v) in [(REEL_LOCK, Mac.semaphore(1)), (REEL_FIRST, Mac.semaphore(0)), (REEL_ADAPTOR, adaptor), (REEL_INPUT, input), (REEL_BORN, born)] { reel_put(cell, at, v) }
+    Reel { cell, writer, width, height }
+}
+
+/// The class whose objects take the pictures. macOS keeps it until the app ends.
+priv fn film_class() -> u64 needs { Mac, Film } {
+    let known = Mac.class(c"DriveFilm")
+    if known != 0 { return known }
+    let class = Film.new_class(Mac.class(c"NSObject"), c"DriveFilm", 0)
+    // Another agent started a video in the same moment.
+    if class == 0 { return Mac.class(c"DriveFilm") }
+    let _ = Film.add_method(class, Mac.sel(c"stream:didOutputSampleBuffer:ofType:"), Film.frame_fn().raw(), c"v@:@^{opaqueCMSampleBuffer=}q")
+    let _ = Film.add_method(class, Mac.sel(c"stream:didStopWithError:"), Film.stopped_fn().raw(), c"v@:@@")
+    for name in [c"SCStreamOutput", c"SCStreamDelegate"] { let p = Film.protocol(name); if p != 0 { let _ = Film.adopt(class, p) } }
+    Film.register(class)
+    class
+}
+
+/// Starts a video of the main display, with every window and with the pointer. It waits for the first picture. After a failure, the
+/// caller removes the file.
+pub fn film_screen(path: str, born: u64) -> Reel needs { Mac, Shot, Hand, Film, Paint } fails { NoFilm } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let content = shareable_content()
+    if content == 0 { fail NoFilm { why: "macOS did not show the screen to Blood Drive. check_permissions says whether Screen Recording is on." } }
+    defer { Mac.release(content) }
+    let screen: u64 = 0
+    for one in items(Mac.send(content, Mac.sel(c"displays"))) { if Mac.send_i32(one, Mac.sel(c"displayID")).to_u32() == Mac.main_display() { screen = one } }
+    if screen == 0 { fail NoFilm { why: "macOS did not show the main display." } }
+    let r = main_screen()
+    let (width, height) = film_size(r.width, r.height)
+    let reel = Reel.open(path, width, height, born)?
+    reel.scale = width.to_f64() / r.width
+    let filter = Mac.send2(Mac.send(Mac.class(c"SCContentFilter"), Mac.sel(c"alloc")), Mac.sel(c"initWithDisplay:excludingWindows:"), screen, Mac.send(Mac.class(c"NSArray"), Mac.sel(c"array")))
+    let config = Mac.send(Mac.class(c"SCStreamConfiguration"), Mac.sel(c"new"))
+    for (key, v) in [(c"setWidth:", width), (c"setHeight:", height), (c"setShowsCursor:", 1), (c"setQueueDepth:", 6)] { let _ = Mac.send1(config, Mac.sel(key), v) }
+    Film.send_u32(config, Mac.sel(c"setPixelFormat:"), REEL_PIXELS)
+    Film.send_time(config, Mac.sel(c"setMinimumFrameInterval:"), FilmTime { value: 1, scale: 30 })
+    // Neither this object nor `cell` is ever freed: macOS can call once more after the end, and both are small.
+    let taker = Film.instance(film_class(), 8)
+    let _ = Mac.store(Film.room_of(taker), [reel.cell], 8)
+    let error: u64 = 0
+    let stream = Mac.send3(Mac.send(Mac.class(c"SCStream"), Mac.sel(c"alloc")), Mac.sel(c"initWithFilter:configuration:delegate:"), filter, config, taker)
+    let took = Film.send_output(stream, Mac.sel(c"addStreamOutput:type:sampleHandlerQueue:error:"), taker, 0, Film.queue(c"work.weship.blood-drive.film", 0), mut error)
+    for (at, v) in [(REEL_STREAM, stream), (REEL_FILTER, filter), (REEL_CONFIG, config)] { reel_put(reel.cell, at, v) }
+    reel.photo = .Some(Answer.new())
+    let why = if took == 0 { film_fault("macOS gives no pictures of the screen", error).why } else {
+        let starting = Answer.new()
+        let _ = Mac.send1(stream, Mac.sel(c"startCaptureWithCompletionHandler:"), starting.block)
+        let (came, fault) = starting.outcome(20)
+        if fault != 0 { let no = film_fault("macOS did not start the video", fault); Mac.release(fault); no.why }
+        else if !came { "macOS did not start the video in time." }
+        else if Mac.wait(reel_word(reel.cell, REEL_FIRST), Mac.after(0, 5_000_000_000)) != 0 { "macOS gave no picture of the screen." }
+        else { "" }
+    }
+    if !why.is_empty() {
+        let _ = reel.close(born, false)
+        fail NoFilm { why }
+    }
+    reel
+}
+
+/// Asks for a picture of this moment, which comes with the next `beat`.
+pub fn Reel.ask(r: Reel) needs { Mac } { reel_put(r.cell, REEL_ASKED, 1) }
+
+/// Lets the video take no picture, or take them again, beginning with one of this moment. Each thread that held it lets it go once.
+pub fn Reel.hold(r: Reel, on: bool) needs { Mac } {
+    let _ = Mac.wait(reel_word(r.cell, REEL_LOCK), std.u64.MAX)
+    let held = reel_word(r.cell, REEL_HELD)
+    reel_put(r.cell, REEL_HELD, if on { held + 1 } else { held - 1 })
+    let _ = Mac.signal(reel_word(r.cell, REEL_LOCK))
+    if !on { r.ask() }
+}
+
+/// Lets the video take no picture ever again. `close` can need 25 seconds, and the end of a hold does not open a sealed video.
+pub fn Reel.seal(r: Reel) needs { Mac } {
+    let _ = Mac.wait(reel_word(r.cell, REEL_LOCK), std.u64.MAX)
+    reel_put(r.cell, REEL_CLOSED, 1)
+    let _ = Mac.signal(reel_word(r.cell, REEL_LOCK))
+}
+
+/// Adds a picture of the screen of this moment.
+priv fn Reel.look(r: Reel) -> bool needs { Mac, Film, Paint } {
+    let photo = r.photo ?? return false
+    let _ = Mac.send3(Mac.class(c"SCScreenshotManager"), Mac.sel(c"captureSampleBufferWithFilter:configuration:completionHandler:"), reel_word(r.cell, REEL_FILTER), reel_word(r.cell, REEL_CONFIG), photo.block)
+    let sample = photo.take(1)
+    if sample == 0 { return false }
+    let image = Film.image_of(sample)
+    if image != 0 { reel_add(r.cell, image, clock_of_film()) }
+    Mac.release(sample)
+    image != 0
+}
+
+/// Takes a picture when the screen rests or when somebody asked for one. Returns what went wrong, or nothing.
+pub fn Reel.beat(r: Reel, now: u64) -> str needs { Mac, Film, Paint } {
+    let last = reel_word(r.cell, REEL_AT) + reel_word(r.cell, REEL_BORN)
+    let rests = reel_word(r.cell, REEL_AT) > 0 && now + 1 >= last + REEL_REST
+    if rests || reel_word(r.cell, REEL_ASKED) != 0 {
+        reel_put(r.cell, REEL_ASKED, 0)
+        if !r.look() && rests { r.again(now) }
+    }
+    match reel_word(r.cell, REEL_FAULT) {
+        0 => ""
+        1 => "macOS stopped the video. The person can do that in the menu bar."
+        _ => "macOS could not write more of the video."
+    }
+}
+
+priv fn Reel.again(r: Reel, now: u64) needs { Mac, Film } {
+    // The other thread can let the picture go in this moment.
+    let _ = Mac.wait(reel_word(r.cell, REEL_LOCK), std.u64.MAX)
+    let image = reel_word(r.cell, REEL_LAST)
+    if image != 0 { let _ = Mac.retain(image) }
+    let _ = Mac.signal(reel_word(r.cell, REEL_LOCK))
+    if image == 0 { return }
+    reel_add(r.cell, image, now)
+    Mac.release(image)
+}
+
+/// Ends the video at this moment and waits until the file is complete. With `look`, it ends with a picture of this moment.
+pub fn Reel.close(r: Reel, now: u64, look: bool) -> Wrapped needs { Mac, Film, Paint } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    if look { let _ = r.look() }
+    let stream = reel_word(r.cell, REEL_STREAM)
+    if stream != 0 {
+        let stopping = Answer.new()
+        let _ = Mac.send1(stream, Mac.sel(c"stopCaptureWithCompletionHandler:"), stopping.block)
+        let (_, fault) = stopping.outcome(5)
+        if fault != 0 { Mac.release(fault) }
+    }
+    r.seal()
+    let last = reel_word(r.cell, REEL_AT)
+    let born = reel_word(r.cell, REEL_BORN)
+    let ms = if last == 0 { 0u64 } else { std.num.max(now - std.num.min(now, born), last) }
+    let whole = false
+    if ms > 0 && Mac.send(r.writer, Mac.sel(c"status")) == 1 {
+        // The last picture shows until this moment.
+        Film.send_time(r.writer, Mac.sel(c"endSessionAtSourceTime:"), FilmTime { value: ms.to_i64(), scale: 1000 })
+        let _ = Mac.send(reel_word(r.cell, REEL_INPUT), Mac.sel(c"markAsFinished"))
+        let ready = Mac.semaphore(0)
+        let _ = Mac.send1(r.writer, Mac.sel(c"finishWritingWithCompletionHandler:"), plain_block(Film.done_fn().raw(), ready))
+        whole = Mac.wait(ready, Mac.after(0, 20_000_000_000)) == 0 && Mac.send(r.writer, Mac.sel(c"status")) == 2
+    } else if Mac.send(r.writer, Mac.sel(c"status")) == 1 { let _ = Mac.send(r.writer, Mac.sel(c"cancelWriting")) }
+    for one in [reel_word(r.cell, REEL_LAST), reel_word(r.cell, REEL_ADAPTOR), reel_word(r.cell, REEL_INPUT), r.writer, stream, reel_word(r.cell, REEL_FILTER), reel_word(r.cell, REEL_CONFIG)] { if one != 0 { Mac.release(one) } }
+    Wrapped { ms, whole }
+}

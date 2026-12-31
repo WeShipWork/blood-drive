@@ -1,0 +1,223 @@
+namespace drive
+
+priv fn limits(text: str) -> Limits { Limits.parse(text, "limits.json") }
+
+/// The code of the refusal of one call, or `runs`.
+priv fn gate(d: Desk, c: Caller, tool: str, json: str) -> str needs { Ground } {
+    match d.barred(tool, Args.parse(json) ?? return "broken", c) { .Some(r) => code_of(r), .None => "runs" }
+}
+
+/// The code of the refusal for a file that a tool writes, or `runs`.
+priv fn writes(d: Desk, c: Caller, path: str) -> str needs { Ground } {
+    let a = Args.parse("{\"screenshot_out_file\":${std.json.encode(path)}}") ?? return "broken"
+    match d.guards_files(a, c) { .Some(r) => code_of(r), .None => "runs" }
+}
+
+test "a list that nobody can read allows nothing" {
+    let wrong = ["", "{", "[]", "{\"version\":1}", "{\"tools\":[]}", "{\"version\":2,\"tools\":[]}", "{\"version\":1,\"tool\":[\"click\"]}", "{\"version\":1,\"tools\":\"click\"}", "{\"version\":1,\"tools\":[\"clik\"]}", "{\"version\":1,\"tools\":[],\"tools\":[\"click\"]}", "{\"version\":1,\"apps\":[\"Notes\"]}", "{\"version\":1,\"apps\":[\"Notes.app\"]}", "{\"version\":1,\"apps\":[\"\"]}", "{\"version\":1,\"apps\":null}", "{\"version\":1,\"write\":\"/tmp\"}", "{\"version\":1,\"write\":[\"Pictures\"]}", "{\"version\":1,\"write\":[\"~/Pictures\"]}"]
+    for text in wrong { assert !limits(text).broken.is_empty() && !limits(text).opens("click") }
+    assert limits("{\"version\":1,\"apps\":[\"com.apple.Notes\",\"/Applications/A B.app/\"],\"tools\":[]}").broken.is_empty()
+}
+
+test "a combined tool opens its parts, and stays open for one approved part" {
+    let one = limits("{\"version\":1,\"tools\":[\"click\"]}")
+    assert one.opens("click") && one.opens("computer") && !one.opens("type_text") && !one.opens("run_script") && !one.opens("CLICK") && !one.opens(" click")
+    let all = limits("{\"version\":1,\"tools\":[\"computer\"]}")
+    assert all.opens("type_text") && !all.opens("launch_app")
+    assert !limits("{\"version\":1,\"tools\":[]}").opens("get_session")
+}
+
+test "only the bundle id or the exact place approves an app" {
+    let list: Vec<str> = ["com.apple.TextEdit", "/Applications/Good.app", "/opt/tool"]
+    let good = [AppId { bundle: "com.apple.textedit" }, AppId { bundle: "x.y", program: "/Applications/Good.app/Contents/MacOS/Good" }, AppId { program: "/opt/tool" }]
+    let bad = [AppId {}, AppId { bundle: "com.apple.TextEdit2" }, AppId { bundle: "com.other.Good", program: "/Users/x/Good.app/Contents/MacOS/Good" }, AppId { program: "/Applications/Good.app.evil/Contents/MacOS/Good" }, AppId { program: "/opt/tool2" }]
+    for app in good { assert app.is_in(list) }
+    for app in bad { assert !app.is_in(list) }
+}
+
+test "every way to point at another app is seen" {
+    let aims = aims_in(std.json.Value.parse("{\"pid\":7,\"pid\":\"8\",\"target\":{\"window_id\":9},\"capture_id\":\"capture_1\",\"steps\":[{\"args\":{\"element_token\":\"s00000001:2\"}}],\"scope\":\" Desktop\",\"window_id\":1.5}")?)
+    for want in [Pointed.Pid(7), .Pid(8), .Window(9), .Token("s00000001:2"), .Capture("capture_1"), .Unclear("the whole desktop"), .Unclear("a window_id that is no number")] { assert aims.contains(want) }
+    // Each drag of a group names a window of its own.
+    assert aims_in(std.json.Value.parse("{\"drags\":[{\"window_id\":3},{\"window_id\":4}]}")?) == [Pointed.Window(3), .Window(4)]
+}
+
+test "an agent with a list of apps reaches only those" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let me = std.sys.Process.pid().to_i32()
+        let c = Caller { session: "@1", limits: [limits("{\"version\":1,\"apps\":[${std.json.encode(System.program(me))}]}")] }
+        assert gate(d, c, "click", "{\"pid\":$me}") == "runs"
+        assert gate(d, c, "click", "{\"pid\":1}") == "bounded_resource_outside_manifest"
+        assert gate(d, c, "click", "{\"pid\":$me,\"pid\":1}") == "bounded_resource_outside_manifest"
+        // A good pid does not cover for the window or the token of another app.
+        assert gate(d, c, "click", "{\"pid\":$me,\"window_id\":4294967298}") == "bounded_resource_outside_manifest"
+        assert gate(d, c, "click", "{\"pid\":$me,\"element_token\":\"s00000001:0\"}") == "bounded_resource_outside_manifest"
+        assert gate(d, c, "type_text", "{\"text\":\"x\"}") == "bounded_resource_outside_manifest"
+        for tool in ["get_desktop_state", "clipboard_read", "start_recording", "set_config"] { assert gate(d, c, tool, "{}") == "bounded_resource_outside_manifest" }
+        for tool in ["list_windows", "get_session", "run_steps", "computer"] { assert gate(d, c, tool, "{}") == "runs" }
+        assert gate(d, c, "launch_app", "{\"name\":\"TextEdit\"}") == "bounded_resource_outside_manifest"
+        assert gate(d, c, "launch_app", "{\"bundle_id\":\"com.apple.TextEdit\"}") == "bounded_resource_outside_manifest"
+        // An approved app starts, but not with arguments: they can name a program that the person did not approve.
+        let mine = std.json.encode(System.program(me))
+        for (more, code) in [("", "runs"), (",\"additional_arguments\":[]", "runs"), (",\"additional_arguments\":[\"-e\",\"/bin/sh\"]", "bounded_resource_outside_manifest"), (",\"webkit_inspector_port\":9231", "bounded_resource_outside_manifest")] { assert gate(d, c, "launch_app", "{\"name\":$mine$more}") == code }
+    } }
+}
+
+test "call asks the limits and the guard of files before a tool" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("blood-drive-gate")?
+        defer { dir.close() ?? () }
+        let d = Desk.new(dir.path(), dir.path())
+        defer { d.close() }
+        let none = Args.parse("{}")?
+        let few = Caller { session: "@1", limits: [limits("{\"version\":1,\"tools\":[\"get_session\"]}")] }
+        assert code_of(call("get_config", none, d, few)) == "permission_denied"
+        assert code_of(read_aside(none, d, few)) == "permission_denied"
+        let file = Args.parse("{\"pid\":1,\"window_id\":1,\"screenshot_out_file\":${std.json.encode(std.path.join(dir.path(), LIMITS_FILE))}}")?
+        assert code_of(call("get_window_state", file, d, Caller { session: "@2" })) == "path_protected"
+        // A list of apps also shortens what list_apps tells.
+        let shut = Caller { session: "@3", limits: [limits("{\"version\":1,\"apps\":[\"com.example.none\"]}")] }
+        assert Args.parse(call("list_apps", none, d, shut).data)?.part("apps").value.encode() == "[]"
+    } }
+}
+
+test "the lists of the app and of the connection both hold" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        d.with { mut st => st.limits = [limits("{\"version\":1,\"tools\":[\"get_session\",\"click\"]}")] }
+        let c = Caller { full: true, session: "@1", limits: [limits("{\"version\":1,\"tools\":[\"get_session\",\"list_windows\"]}")] }
+        assert gate(d, c, "get_session", "{}") == "runs"
+        for tool in ["click", "list_windows", "Get_Session", "nonsense"] { assert gate(d, c, tool, "{}") == "permission_denied" }
+        let seen = d.open_tools(c)
+        assert seen.len() == 1 && seen[0].contains("get_session")
+    } }
+}
+
+test "no input of a tool can write over the settings or the limits" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("blood-drive-limits")?
+        defer { dir.close() ?? () }
+        let home = dir.path()
+        let own = std.path.join(home, "Own")
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.make_dir_all(std.path.join(home, "Other"))?
+        std.sys.Fs.symlink(own, std.path.join(home, "link"))?
+        let d = Desk.new(home, own)
+        defer { d.close() }
+        // The disk of a Mac makes no difference between OWN and Own.
+        if std.os.target() is .MacOs { assert writes(d, Caller {}, "${home}/OWN/limits.json") == "path_protected" }
+        for path in ["$own/limits.json", "${home}/link/x/y.png", "${home}/Other/../Own/a.png", "~/Own/a.png"] {
+            assert writes(d, Caller {}, path) == "path_protected"
+        }
+        assert writes(d, Caller {}, "~/Other/a.png") == "runs"
+    } }
+}
+
+test "a picture never replaces a file of another kind, and an agent with a list writes only where the person allows it" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("blood-drive-write")?
+        defer { dir.close() ?? () }
+        let home = std.sys.Fs.resolve(dir.path())?
+        for name in ["Own", "Good", "Other"] { std.sys.Fs.make_dir_all(std.path.join(home, name))? }
+        std.sys.Fs.symlink("${home}/Other", "${home}/Good/link")?
+        std.sys.Fs.write("${home}/Good/list.json", std.bytes.of_str("{\"version\":1,\"tools\":[],\"write\":[\"${home}/Good\"]}"))?
+        std.sys.Fs.write("${home}/Good/old.png", [0x89, 'P', 'N', 'G', 1])?
+        std.sys.Fs.write("${home}/Good/old.jpg", [0xFF, 0xD8, 0xFF, 1])?
+        std.sys.Fs.write("${home}/Good/empty", [])?
+        let d = Desk.new(home, std.path.join(home, "Own"))
+        defer { d.close() }
+        let free = Caller { session: "@1" }
+        for path in ["${home}/Good/list.json", "~/Good/list.json"] { assert writes(d, free, path) == "path_protected" }
+        if std.os.target() is .MacOs { assert writes(d, free, "${home}/GOOD/LIST.json") == "path_protected" }
+        for path in ["${home}/Good/old.png", "${home}/Good/old.jpg", "${home}/Good/empty", "${home}/Good/new.png", "${home}/Other/new.png"] { assert writes(d, free, path) == "runs" }
+
+        let list = read_limits("${home}/Good/list.json") ?? Limits { place: "" }
+        assert list.broken.is_empty()
+        let held = Caller { session: "@2", limits: [list.clone()] }
+        for path in ["${home}/Good/new.png", "${home}/Good/old.png", "~/Good/new.png"] { assert writes(d, held, path) == "runs" }
+        for path in ["${home}/Other/new.png", "${home}/Good/../Other/new.png", "${home}/Good/link/new.png", "${home}/Goods.png", "/new.png", "Good/new.png"] { assert writes(d, held, path) == "bounded_resource_outside_manifest" }
+        for path in ["${home}/Good/list.json", "${home}/Good/none/../../Other/new.png"] { assert writes(d, held, path) == "path_protected" }
+        // A folder that a tool fills can hold a file with the name of the list.
+        assert d.guards_files(Args.parse("{\"output_dir\":\"${home}/Good\"}")?, held).is_some()
+        // A list that names no folder allows none.
+        let few = Caller { session: "@3", limits: [limits("{\"version\":1,\"tools\":[\"get_window_state\"]}")] }
+        assert writes(d, few, "${home}/Good/new.png") == "bounded_resource_outside_manifest"
+    } }
+}
+
+test "a list with a path that leads nowhere is a mistake" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("blood-drive-paths")?
+        defer { dir.close() ?? () }
+        let file = std.path.join(dir.path(), "list.json")
+        for (text, good) in [("{\"version\":1,\"apps\":[\"/no/such/App.app\"]}", false), ("{\"version\":1,\"write\":[\"/no/such/folder\"]}", false), ("{\"version\":1,\"write\":[\"/etc/hosts\"]}", false), ("{\"version\":1,\"apps\":[\"/bin/sh\"],\"write\":[\"/tmp\"]}", true)] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            let l = read_limits(file) ?? limits("")
+            assert l.broken.is_empty() == good
+        }
+    }
+}
+
+test "a list that the person saves while the app runs holds at once, and a later one takes nothing back" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("blood-drive-live")?
+        defer { dir.close() ?? () }
+        let file = std.path.join(dir.path(), LIMITS_FILE)
+        let d = Desk.new(dir.path(), dir.path())
+        defer { d.close() }
+        let c = Caller { full: true, session: "@1" }
+        assert gate(d, c, "get_config", "{}") == "runs"
+        std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,\"tools\":[\"get_sess"))?
+        assert gate(d, c, "get_session", "{}") == "permission_denied"
+        // The broken text holds only until it is corrected.
+        std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,\"tools\":[\"get_session\",\"click\"]}"))?
+        assert gate(d, c, "get_session", "{}") == "runs"
+        assert gate(d, c, "get_config", "{}") == "permission_denied"
+        assert d.open_tools(c).len() == 2
+        std.sys.Fs.write(file, std.bytes.of_str("{\"version\":1,\"tools\":[\"get_session\",\"get_config\"]}"))?
+        assert gate(d, c, "get_config", "{}") == "permission_denied"
+        assert gate(d, c, "click", "{\"pid\":1}") == "permission_denied"
+        std.sys.Fs.remove(file)?
+        assert gate(d, c, "get_session", "{}") == "runs"
+        assert gate(d, c, "get_config", "{}") == "permission_denied"
+        // A new start reads the file of today, and there is none.
+        let next = Desk.new(dir.path(), dir.path())
+        defer { next.close() }
+        assert gate(next, c, "get_config", "{}") == "runs"
+    } }
+}
+
+test "a list of apps closes the settings of all agents, unless the person names set_config" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, LandPool.Empty, System.OnMac, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        defer { d.close() }
+        let shut = Caller { full: true, session: "@1", limits: [limits("{\"version\":1,\"apps\":[\"com.apple.TextEdit\"]}")] }
+        assert gate(d, shut, "set_config", "{\"max_image_dimension\":0}") == "bounded_resource_outside_manifest"
+        assert gate(d, shut, "get_config", "{}") == "runs"
+        assert !d.open_tools(shut).any({ one => one.contains("\"name\":\"set_config\"") })
+        let open = Caller { full: true, session: "@2", limits: [limits("{\"version\":1,\"apps\":[\"com.apple.TextEdit\"],\"tools\":[\"set_config\"]}")] }
+        assert gate(d, open, "set_config", "{\"max_image_dimension\":0}") == "runs"
+        assert d.open_tools(open).len() == 1
+    } }
+}
+
+test "a list of apps for Windows takes ids and paths in any letters" {
+    let notepad = "C:\\Windows\\System32\\notepad.exe"
+    for place in [notepad.clone(), "c:\\windows\\system32\\NOTEPAD.EXE", "C:\\Windows", "\\\\?\\C:\\Windows\\System32", "C:\\"] { assert is_at_windows_path(notepad, place) }
+    for place in ["C:\\Windows\\System", "C:\\Windows\\System32\\note", "D:\\"] { assert !is_at_windows_path(notepad, place) }
+    assert (AppId { bundle: "MSEdge", program: notepad }).is_in(["C:\\WINDOWS"]) && (AppId { bundle: "MSEdge" }).is_in(["msedge"])
+    for id in ["MSEdge", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "{1AC14E77}\\A B\\a.exe"] { assert is_windows_id(id) }
+    for name in ["Microsoft Edge", "a/b"] { assert !is_windows_id(name) }
+    assert without_end("C:\\a\\") == "C:\\a" && without_end("C:\\") == "C:\\" && without_end("/") == "/" && without_end("/a/") == "/a"
+}
+
+test "a name that the system does not take is refused, and no missing folder is named" {
+    let odd = unresolved_refusal("output_dir", .Invalid)
+    assert code_of(odd) == "path_protected" && !odd.text.contains("does not exist") && odd.text.contains("output_dir holds a name")
+    let gone = unresolved_refusal("screenshot_out_file", .NotFound)
+    assert code_of(gone) == "path_protected" && gone.text.contains("screenshot_out_file leads through a folder that does not exist")
+    assert code_of(unresolved_refusal("output_dir", .NotDir)) == "path_protected"
+}

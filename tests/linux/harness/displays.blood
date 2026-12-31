@@ -1,0 +1,753 @@
+/// Virtual agent-display proofs for Linux (port of `tests/linux/guest/displays.py`).
+///
+/// Proves that the person's pointer stays out of agent displays, no display
+/// outlives Blood Drive, stops/kills clean up displays and windows, limits hold,
+/// and desktops without virtual display support refuse cleanly.
+namespace linux_harness
+
+pub const DP_ALONE: str = "1440 x 900"
+
+/// Returns all `(part, where)` jobs in canonical order.
+/// `where` is `""` for X11/labwc, or `"sway"`, `"kde"`, `"gnome"`.
+pub fn dp_all_jobs(has_kde_card: bool) -> Vec<(str, str)> {
+    let jobs: Vec<(str, str)> = []
+    for p in ["fence", "front", "edge", "killed", "all_killed", "stopped", "full", "none", "wayland"] {
+        jobs.push((p.clone(), ""))
+    }
+    for p in ["far", "front", "edge", "killed", "all_killed", "stopped", "full"] {
+        jobs.push((p.clone(), "sway"))
+    }
+    if has_kde_card {
+        for p in ["far", "front", "edge", "killed", "all_killed", "stopped", "full"] {
+            jobs.push((p.clone(), "kde"))
+        }
+    }
+    for p in ["far", "front", "killed", "all_killed", "stopped", "full", "closed"] {
+        jobs.push((p.clone(), "gnome"))
+    }
+    jobs
+}
+
+/// Filters `dp_all_jobs` by optional part or desktop names (`words`).
+pub fn dp_select_jobs(words: Vec<str>, has_kde_card: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for job in dp_all_jobs(has_kde_card) {
+        if words.is_empty() || words.contains(job.0) || (!job.1.is_empty() && words.contains(job.1)) {
+            out.push((job.0.clone(), job.1.clone()))
+        }
+    }
+    out
+}
+
+/// Resolves `(manager, server, run_before_grant)` for one `(part, where)` job.
+pub fn dp_session_kind(part: str, where: str) -> (str, str, bool) {
+    if !where.is_empty() {
+        let srv = if where == "kde" { "xorg" } else { "xvfb" }
+        let grant = part != "closed"
+        return (where.clone(), srv, grant)
+    }
+    let mgr = if part == "wayland" { "labwc" } else { "xfwm4" }
+    let srv = if part == "none" || part == "wayland" { "xvfb" } else { "xorg" }
+    (mgr, srv, false)
+}
+
+/// Parses `xrandr --verbose` stdout into `<W> x <H>` plus `" with a mode of ours"` if any Blood Drive mode exists.
+pub fn dp_parse_xrandr_screen(output: str) -> str {
+    let cur = ""
+    let pos = output.find("current ") catch { NotFound => 0u64 }
+    let has_cur = output.contains("current ")
+    if has_cur {
+        let rest = output[pos + 8u64..output.len()]
+        let end: u64 = 0
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if (b >= '0' && b <= '9') || b == ' ' || b == 'x' {
+                end += 1u64
+            } else {
+                break
+            }
+        }
+        cur = rest[0u64..end].trim()
+    }
+    let extra = if output.contains("Blood Drive") { " with a mode of ours" } else { "" }
+    "$cur$extra"
+}
+
+/// Parses `xdotool getmouselocation` stdout into `(x, y)`.
+pub fn dp_parse_xdotool_mouse(output: str) -> Option<(i64, i64)> {
+    let x_opt: Option<i64> = .None
+    let y_opt: Option<i64> = .None
+    for tok in output.split(" ") {
+        let t = tok.trim()
+        if t.starts_with("x:") && x_opt.is_none() {
+            let p: Option<i64> = try std.num.parse_i64(t[2u64..t.len()])
+            x_opt = p
+        } else if t.starts_with("y:") && y_opt.is_none() {
+            let p: Option<i64> = try std.num.parse_i64(t[2u64..t.len()])
+            y_opt = p
+        }
+    }
+    if x_opt is .Some(x) {
+        if y_opt is .Some(y) {
+            return .Some((x, y))
+        }
+    }
+    .None
+}
+
+fn dp_right_x(where: str) -> i64 {
+    if where == "sway" || where == "kde" { 1440 + 4000 } else { 1440 }
+}
+
+/// Live desktop + agent state for one `displays` test part.
+struct DpWork {
+    home: str
+    where: str
+    right: i64
+    agent: McpAgent
+    stage: Option<Scene>
+}
+
+fn DpWork.start(home: str, where: str, mut desk: Session) -> DpWork needs { HarnessSys } fails { HarnessFault } {
+    let a = McpAgent.start(mut desk, home, "Blood Drive", false)?
+    DpWork {
+        home: home.clone(),
+        where: where.clone(),
+        right: dp_right_x(where),
+        agent: a,
+        stage: .None,
+    }
+}
+
+fn DpWork.close(move w: DpWork) needs { std.sys.Process } {
+    w.agent.close()
+}
+
+fn DpWork.fresh(mut w: DpWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let next_agent = McpAgent.start(mut desk, w.home, "Blood Drive", false)?
+    let old = std.mem.replace(mut w.agent, move next_agent)
+    old.close()
+}
+
+fn DpWork.agent_pid(w: DpWork) -> i32 {
+    w.agent.child.pid().to_i32()
+}
+
+fn DpWork.hand(mut w: DpWork, tool: str, args: std.json.Value) -> (std.json.Value, bool) needs { HarnessSys } fails { HarnessFault } {
+    let reply = pf_mcp_tool(mut w.agent, tool, args)?
+    let refused = wp_json_is_error(reply)
+    let told = jc_told(reply)
+    (told, refused)
+}
+
+fn DpWork.make_display(mut w: DpWork, width: Option<i64>, height: Option<i64>) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("action", wp_j_str("create"))
+    if width is .Some(wv) { m.insert("width", wp_j_i64(wv)) }
+    if height is .Some(hv) { m.insert("height", wp_j_i64(hv)) }
+    let (made, refused) = w.hand("agent_display", jc_obj_from_map(m))?
+    if refused {
+        fail HarnessFault { code: "make_display", message: "agent_display create refused: ${jc_py_json_dumps_utf8(made)}" }
+    }
+    made
+}
+
+fn DpWork.remove_display(mut w: DpWork, display_id: std.json.Value) needs { HarnessSys } fails { HarnessFault } {
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("action", wp_j_str("remove"))
+    m.insert("display_id", display_id.clone())
+    let _ = w.hand("agent_display", jc_obj_from_map(m))?
+}
+
+fn DpWork.sh(desk: Session, prog: str, args: Vec<str>) -> str needs { std.sys.Process } fails { HarnessFault } {
+    let (_, out, _) = pf_run_cmd(prog, args, desk.env, 20u64)?
+    out
+}
+
+fn DpWork.sway_outputs(desk: Session) -> Vec<(str, i64, i64, i64, i64)> needs { std.sys.Process } fails { HarnessFault } {
+    let out = DpWork.sh(desk, "swaymsg", ["-r", "-t", "get_outputs"])?
+    let v = std.json.decode<std.json.Value>(out) catch {
+        std.json.Bad { .. } => fail HarnessFault { code: "swaymsg", message: "bad get_outputs JSON" }
+    }
+    let res: Vec<(str, i64, i64, i64, i64)> = []
+    for one in jc_list_items(v) {
+        let name = wp_json_str_field(one, "name")
+        let rect = match one.get_view("rect") { .Some(r) => r.to_owned(), .None => std.json.Value.Null }
+        res.push((
+            name,
+            wp_json_i64_field(rect, "x"),
+            wp_json_i64_field(rect, "y"),
+            wp_json_i64_field(rect, "width"),
+            wp_json_i64_field(rect, "height"),
+        ))
+    }
+    res
+}
+
+fn DpWork.kde_outputs(desk: Session) -> Vec<(str, i64, i64, i64, i64)> needs { WireSys } fails { HarnessFault } {
+    let kw = KwinClient.open(desk.env)?
+    let r = try kw.ask("return workspace.screens.map(s => [s.name, s.geometry.x, s.geometry.y, s.geometry.width, s.geometry.height]);")
+    kw.close()
+    let v = r?
+    let res: Vec<(str, i64, i64, i64, i64)> = []
+    for one in jc_list_items(v) {
+        let items = jc_list_items(one)
+        if items.len() >= 5u64 {
+            res.push((
+                items[0].as_str() ?? "",
+                lh_json_i64(items[1]),
+                lh_json_i64(items[2]),
+                lh_json_i64(items[3]),
+                lh_json_i64(items[4]),
+            ))
+        }
+    }
+    res
+}
+
+fn DpWork.screen(w: DpWork, desk: Session) -> str needs { HarnessSys } fails { HarnessFault } {
+    if w.where == "sway" {
+        let all = DpWork.sway_outputs(desk)?
+        let ws = DpWork.sh(desk, "swaymsg", ["-r", "-t", "get_workspaces"])?
+        let ours = ws.contains("Blood Drive")
+        if all.len() == 1u64 && !ours { return DP_ALONE }
+        let extra = if ours { ", with ours" } else { "" }
+        return "${all.len()} displays$extra"
+    }
+    if w.where == "kde" {
+        let all = DpWork.kde_outputs(desk)?
+        if all.len() == 1u64 { return DP_ALONE }
+        let ours = false
+        for one in all {
+            if one.0.contains("Blood Drive") { ours = true }
+        }
+        let extra = if ours { ", with ours" } else { "" }
+        return "${all.len()} displays$extra"
+    }
+    if w.where == "gnome" {
+        let sh = GnomeShell.open(desk.env)?
+        let r = try sh.ask("return Main.layoutManager.monitors.map(m => [m.width, m.height]);")
+        sh.close()
+        let all = jc_list_items(r?)
+        return if all.len() == 1u64 { DP_ALONE } else { "${all.len()} displays, with ours" }
+    }
+    let told = DpWork.sh(desk, "xrandr", ["--verbose"])?
+    dp_parse_xrandr_screen(told)
+}
+
+fn DpWork.pointer_read(w: DpWork, desk: Session) -> (i64, i64) needs { HarnessSys } fails { HarnessFault } {
+    if w.where == "sway" || w.where == "kde" {
+        let pt = land_pointer(desk.env)? ?? (0, 0)
+        let cx = if pt.0 < 1439 { pt.0 } else { 1439 }
+        return (cx, pt.1)
+    }
+    if w.where == "gnome" {
+        let sh = GnomeShell.open(desk.env)?
+        let r = try sh.pointer()
+        sh.close()
+        return r?
+    }
+    let out = DpWork.sh(desk, "xdotool", ["getmouselocation"])?
+    match dp_parse_xdotool_mouse(out) {
+        .Some(pt) => pt
+        .None => fail HarnessFault { code: "pointer", message: "could not parse xdotool output: $out" }
+    }
+}
+
+fn DpWork.pointer_move(w: DpWork, desk: Session, rel: bool, x: i64, y: i64) -> (i64, i64) needs { HarnessSys } fails { HarnessFault } {
+    if w.where == "sway" {
+        if !rel {
+            let outs = DpWork.sway_outputs(desk)?
+            let max_w: i64 = 1440
+            let max_h: i64 = 900
+            for o in outs {
+                if o.1 + o.3 > max_w { max_w = o.1 + o.3 }
+                if o.2 + o.4 > max_h { max_h = o.2 + o.4 }
+            }
+            land_park(desk.env, x, y, max_w, max_h)?
+        } else {
+            let wire = LandWire.open(desk.env)?
+            let r = try {
+                let ptr = wire.pointer_of_person()?
+                wire.send(ptr, 0u16, [
+                    WlArg.U32 { v: wl_now_ms() },
+                    WlArg.Fixed { v: x.to_f64() },
+                    WlArg.Fixed { v: y.to_f64() },
+                ], [])?
+                wire.sync()?
+            }
+            wire.close()
+            r?
+        }
+        lh_sleep_ms(100u64)
+        return w.pointer_read(desk)?
+    }
+    if w.where == "kde" {
+        let kw = KwinClient.open(desk.env)?
+        let r = if !rel {
+            try kw.move_ptr(x.to_f64(), y.to_f64())
+        } else {
+            try kw.hand_motion_rel(x.to_f64(), y.to_f64())
+        }
+        kw.close()
+        r?
+        lh_sleep_ms(100u64)
+        return w.pointer_read(desk)?
+    }
+    if w.where == "gnome" {
+        let sh = GnomeShell.open(desk.env)?
+        let r = if !rel {
+            try sh.move_ptr(x, y)
+        } else {
+            try sh.push(x, y)
+        }
+        sh.close()
+        r?
+        lh_sleep_ms(100u64)
+        return w.pointer_read(desk)?
+    }
+    if !rel {
+        let _ = DpWork.sh(desk, "xdotool", ["mousemove", "$x", "$y"])?
+    } else {
+        let _ = DpWork.sh(desk, "xdotool", ["mousemove_relative", "--", "$x", "$y"])?
+    }
+    lh_sleep_ms(100u64)
+    w.pointer_read(desk)?
+}
+
+fn DpWork.app_pid(desk: Session) -> i32 needs { std.sys.Fs } fails { HarnessFault } {
+    let p = std.path.join(desk.folder, "blood-drive/app.lock")
+    let txt = lh_read_text_lossy(p).trim()
+    let parsed: Option<i64> = try std.num.parse_i64(txt)
+    match parsed {
+        .Some(n) => n.to_i32()
+        .None => fail HarnessFault { code: "app_lock", message: "bad app.lock '$txt'" }
+    }
+}
+
+fn DpWork.scene(mut w: DpWork, mut desk: Session) -> (i64, i64) needs { HarnessSys } fails { HarnessFault } {
+    let donor_m: Map<str, std.json.Value> = Map.new()
+    donor_m.insert("name", wp_j_str("Donor"))
+    donor_m.insert("app", wp_j_str("donor"))
+    donor_m.insert("at", wp_j_list(move [wp_j_i64(200), wp_j_i64(60)]))
+    donor_m.insert("size", wp_j_list(move [wp_j_i64(640), wp_j_i64(480)]))
+    donor_m.insert("page", wp_j_str("canvas"))
+    let cover_m: Map<str, std.json.Value> = Map.new()
+    cover_m.insert("name", wp_j_str("Cover"))
+    cover_m.insert("app", wp_j_str("cover"))
+    cover_m.insert("at", wp_j_list(move [wp_j_i64(180), wp_j_i64(50)]))
+    cover_m.insert("size", wp_j_list(move [wp_j_i64(600), wp_j_i64(400)]))
+    let case_m: Map<str, std.json.Value> = Map.new()
+    case_m.insert("apps", wp_j_list(move [jc_obj_from_map(donor_m), jc_obj_from_map(cover_m)]))
+    let st = Scene.start(w.home, mut desk, jc_obj_from_map(case_m), Map.new())?
+    let pid = wp_name_i64(st, "Donor.pid")
+    let wid = wp_name_i64(st, "Donor.window")
+    w.stage = .Some(st)
+    (pid, wid)
+}
+
+fn DpWork.place(w: DpWork) -> (i64, i64) needs { WireSys, LinuxX11 } fails { HarnessFault } {
+    let st = match w.stage {
+        .Some(s) => s
+        .None => fail HarnessFault { code: "stage", message: "no stage" }
+    }
+    let wid = wp_name_i64(st, "Donor.window")
+    let state = st.state()?
+    let wins = match state.get_view("windows") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    for one in wins {
+        if wp_json_i64_field(one, "id") == wid {
+            return (wp_json_i64_field(one, "x"), wp_json_i64_field(one, "y"))
+        }
+    }
+    fail HarnessFault { code: "place", message: "Donor window not found" }
+}
+
+fn DpWork.home_xy(w: DpWork) -> (i64, i64) fails { HarnessFault } {
+    let st = match w.stage {
+        .Some(s) => s
+        .None => fail HarnessFault { code: "stage", message: "no stage" }
+    }
+    (wp_name_i64(st, "Donor.x"), wp_name_i64(st, "Donor.y"))
+}
+
+fn dp_wait_alone(w: DpWork, desk: Session, seconds: u64, what: str) needs { HarnessSys } fails { HarnessFault } {
+    let dead = lh_now_ms() + seconds * 1000u64
+    while lh_now_ms() < dead {
+        if w.screen(desk)? == DP_ALONE { return }
+        lh_sleep_ms(100u64)
+    }
+    let cur = w.screen(desk)?
+    fail HarnessFault { code: "timeout", message: "timed out waiting for $what: screen='$cur'" }
+}
+
+fn dp_far(mut w: DpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let one = w.make_display(.Some(800), .Some(700))?
+    let pt0 = w.pointer_move(desk, false, 1400, 300)?
+    if pt0.0 != 1400 || pt0.1 != 300 {
+        fail HarnessFault { code: "far", message: "expected (1400, 300), got (${pt0.0}, ${pt0.1})" }
+    }
+    let steps: Vec<i64> = [300, 1500, 1900]
+    for step in steps {
+        let pt = w.pointer_move(desk, true, step, 0)?
+        if pt.0 != 1439 || pt.1 != 300 {
+            fail HarnessFault { code: "far", message: "step $step: expected (1439, 300), got (${pt.0}, ${pt.1})" }
+        }
+    }
+    let _ = w.make_display(.Some(640), .Some(640))?
+    let one_id = match one.get_view("display_id") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    w.remove_display(one_id)?
+    let pt2 = w.pointer_move(desk, true, 1900, 0)?
+    if pt2.0 != 1439 || pt2.1 != 300 {
+        fail HarnessFault { code: "far", message: "after remove: expected (1439, 300), got (${pt2.0}, ${pt2.1})" }
+    }
+    let _ = w.hand("end_session", jc_obj_from_map(Map.new()))?
+    dp_wait_alone(w, desk, 20u64, "the end of all displays")?
+}
+
+fn dp_fence(mut w: DpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let one = w.make_display(.Some(800), .Some(700))?
+    lh_sleep_ms(300u64)
+    let p1 = w.pointer_move(desk, false, 1400, 300)?
+    if p1.0 != 1400 || p1.1 != 300 { fail HarnessFault { code: "fence", message: "p1=(${p1.0},${p1.1})" } }
+    let p2 = w.pointer_move(desk, true, 300, 0)?
+    if p2.0 != 1439 || p2.1 != 300 { fail HarnessFault { code: "fence", message: "p2=(${p2.0},${p2.1})" } }
+    let p3 = w.pointer_move(desk, true, 3000, 10)?
+    if p3.0 != 1439 { fail HarnessFault { code: "fence", message: "p3=(${p3.0},${p3.1})" } }
+    let p4 = w.pointer_move(desk, false, 1700, 300)?
+    if p4.0 != 1700 || p4.1 != 300 {
+        fail HarnessFault { code: "fence", message: "the display takes no pointer at all, so this proves nothing: (${p4.0},${p4.1})" }
+    }
+    let p5 = w.pointer_move(desk, true, -500, 0)?
+    if p5.0 != 1200 || p5.1 != 300 { fail HarnessFault { code: "fence", message: "p5=(${p5.0},${p5.1})" } }
+    let two = w.make_display(.Some(640), .Some(640))?
+    let one_id = match one.get_view("display_id") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    w.remove_display(one_id)?
+    lh_sleep_ms(300u64)
+    let _ = w.pointer_move(desk, false, 1430, 300)?
+    let p6 = w.pointer_move(desk, true, 1100, 0)?
+    if p6.0 != 1439 { fail HarnessFault { code: "fence", message: "p6=(${p6.0},${p6.1})" } }
+    let two_id = match two.get_view("display_id") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+    w.remove_display(two_id)?
+    let scr = w.screen(desk)?
+    if scr != DP_ALONE { fail HarnessFault { code: "fence", message: "screen='$scr'" } }
+}
+
+fn dp_front(mut w: DpWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let (pid, wid) = w.scene(mut desk)?
+    let _ = w.make_display(.Some(1024), .Some(768))?
+    let sf: Map<str, std.json.Value> = Map.new()
+    sf.insert("pid", wp_j_i64(pid))
+    sf.insert("window_id", wp_j_i64(wid))
+    sf.insert("x", wp_j_i64(w.right + 60))
+    sf.insert("y", wp_j_i64(100))
+    sf.insert("width", wp_j_i64(640))
+    sf.insert("height", wp_j_i64(480))
+    let _ = w.hand("set_window_frame", jc_obj_from_map(sf))?
+    let _ = w.hand("get_window_state", wp_target_json(pid, wid))?
+    let before = w.pointer_move(desk, false, 1000, 740)?
+    let st_opt = std.mem.replace(mut w.stage, .None)
+    let st = match st_opt {
+        .Some(s) => s
+        .None => fail HarnessFault { code: "front", message: "missing stage" }
+    }
+    let cx = wp_fill_f64(mut st, "$$Donor.canvas.x")
+    let cy = wp_fill_f64(mut st, "$$Donor.canvas.y")
+    w.stage = .Some(st)
+    let ck: Map<str, std.json.Value> = Map.new()
+    ck.insert("pid", wp_j_i64(pid))
+    ck.insert("window_id", wp_j_i64(wid))
+    ck.insert("x", wp_j_f64(cx))
+    ck.insert("y", wp_j_f64(cy))
+    ck.insert("delivery_mode", wp_j_str("foreground"))
+    let (got, refused) = w.hand("click", jc_obj_from_map(ck))?
+    if refused { fail HarnessFault { code: "front", message: "click refused: ${jc_py_json_dumps_utf8(got)}" } }
+    let dead = lh_now_ms() + 5000u64
+    let saw_down = false
+    while lh_now_ms() < dead {
+        if w.stage is .Some(s) {
+            for l in s.lines() {
+                if wp_json_str_field(l, "event") == "down" { saw_down = true; break }
+            }
+        }
+        if saw_down { break }
+        lh_sleep_ms(50u64)
+    }
+    if !saw_down { fail HarnessFault { code: "front", message: "timed out waiting for the click" } }
+    let after = w.pointer_read(desk)?
+    if after.0 != before.0 || after.1 != before.1 {
+        fail HarnessFault { code: "front", message: "pointer (${after.0},${after.1}) != (${before.0},${before.1})" }
+    }
+}
+
+fn dp_edge(mut w: DpWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let (pid, wid) = w.scene(mut desk)?
+    let _ = w.make_display(.Some(800), .Some(640))?
+    let sf: Map<str, std.json.Value> = Map.new()
+    sf.insert("pid", wp_j_i64(pid))
+    sf.insert("window_id", wp_j_i64(wid))
+    sf.insert("x", wp_j_i64(w.right + 60))
+    sf.insert("y", wp_j_i64(400))
+    sf.insert("width", wp_j_i64(640))
+    sf.insert("height", wp_j_i64(480))
+    let _ = w.hand("set_window_frame", jc_obj_from_map(sf))?
+    let _ = w.hand("get_window_state", wp_target_json(pid, wid))?
+    let ck: Map<str, std.json.Value> = Map.new()
+    ck.insert("pid", wp_j_i64(pid))
+    ck.insert("window_id", wp_j_i64(wid))
+    ck.insert("x", wp_j_i64(300))
+    ck.insert("y", wp_j_i64(400))
+    let (got, refused) = w.hand("click", jc_obj_from_map(ck))?
+    if !refused || wp_json_str_field(got, "code") != "outside_screen" {
+        fail HarnessFault { code: "edge", message: "expected outside_screen, got ${jc_py_json_dumps_utf8(got)}" }
+    }
+    if w.stage is .Some(s) {
+        for l in s.lines() {
+            if wp_json_str_field(l, "event") == "down" {
+                fail HarnessFault { code: "edge", message: "unexpected down event reached Donor" }
+            }
+        }
+    }
+}
+
+fn dp_killed(mut w: DpWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let _ = w.scene(mut desk)?
+    let _ = w.make_display(.Some(800), .Some(700))?
+    if w.screen(desk)? == DP_ALONE {
+        fail HarnessFault { code: "killed", message: "display did not appear" }
+    }
+    lh_kill_proc(DpWork.app_pid(desk)?, 9i32)
+    dp_wait_alone(w, desk, 8u64, "the end of the display")?
+}
+
+fn dp_all_killed(mut w: DpWork, mut desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let _ = w.make_display(.Some(800), .Some(700))?
+    let _ = w.make_display(.Some(640), .Some(640))?
+    let app = DpWork.app_pid(desk)?
+    let agent_pid = w.agent_pid()
+    if agent_pid > 0i32 { lh_kill_proc(agent_pid, 9i32) }
+    for pid in desk.running_pids {
+        if pf_pid_poll(pid).is_none() {
+            let cmd = lh_read_text_lossy("/proc/$pid/cmdline")
+            if cmd.contains("blood-drive") {
+                lh_kill_proc(pid, 9i32)
+            }
+        }
+    }
+    lh_kill_proc(app, 9i32)
+    lh_sleep_ms(1000u64)
+    let scr = w.screen(desk)?
+    if !scr.contains("ours") && w.where != "kde" && w.where != "gnome" {
+        fail HarnessFault { code: "all_killed", message: "expected 'ours' in screen before restart, got '$scr'" }
+    }
+    w.fresh(mut desk)?
+    let lm: Map<str, std.json.Value> = Map.new()
+    lm.insert("action", wp_j_str("list"))
+    let (listed, _) = w.hand("agent_display", jc_obj_from_map(lm))?
+    let displays = match listed.get_view("displays") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    if !displays.is_empty() {
+        fail HarnessFault { code: "all_killed", message: "expected 0 displays after restart, got ${displays.len()}" }
+    }
+    let after = w.screen(desk)?
+    if after != DP_ALONE {
+        fail HarnessFault { code: "all_killed", message: "screen after restart: '$after'" }
+    }
+}
+
+fn dp_stopped(mut w: DpWork, mut desk: Session, program: str) needs { HarnessSys } fails { HarnessFault } {
+    let (pid, wid) = w.scene(mut desk)?
+    let _ = w.make_display(.Some(800), .Some(700))?
+    let sf: Map<str, std.json.Value> = Map.new()
+    sf.insert("pid", wp_j_i64(pid))
+    sf.insert("window_id", wp_j_i64(wid))
+    sf.insert("x", wp_j_i64(w.right + 60))
+    sf.insert("y", wp_j_i64(60))
+    sf.insert("width", wp_j_i64(640))
+    sf.insert("height", wp_j_i64(480))
+    let _ = w.hand("set_window_frame", jc_obj_from_map(sf))?
+    let pl1 = w.place()?
+    if pl1.0 != w.right + 60 {
+        fail HarnessFault { code: "stopped", message: "expected x=${w.right + 60}, got (${pl1.0}, ${pl1.1})" }
+    }
+    let env = desk.env.clone()
+    env.insert("HOME", desk.folder.clone())
+    let _ = pf_run_ok(program, ["stop"], env, 20u64)?
+    let scr = w.screen(desk)?
+    if scr != DP_ALONE {
+        fail HarnessFault { code: "stopped", message: "screen after stop: '$scr'" }
+    }
+    let pl2 = w.place()?
+    let hm = w.home_xy()?
+    if pl2.0 != hm.0 || pl2.1 != hm.1 {
+        fail HarnessFault { code: "stopped", message: "window (${pl2.0},${pl2.1}) != home (${hm.0},${hm.1})" }
+    }
+}
+
+fn dp_full(mut w: DpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let made_ids: Vec<std.json.Value> = []
+    for _ in 0..8u64 {
+        let m = w.make_display(.Some(640), .Some(640))?
+        let id = match m.get_view("display_id") { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        made_ids.push(id)
+    }
+    let cm: Map<str, std.json.Value> = Map.new()
+    cm.insert("action", wp_j_str("create"))
+    let (extra, _) = w.hand("agent_display", jc_obj_from_map(cm))?
+    if wp_json_str_field(extra, "code") != "display_unavailable" {
+        fail HarnessFault { code: "full", message: "9th display expected display_unavailable, got ${jc_py_json_dumps_utf8(extra)}" }
+    }
+    let lm: Map<str, std.json.Value> = Map.new()
+    lm.insert("action", wp_j_str("list"))
+    let (listed, _) = w.hand("agent_display", jc_obj_from_map(lm))?
+    let displays = match listed.get_view("displays") {
+        .Some(v) => jc_list_items(v.to_owned())
+        .None => []
+    }
+    if displays.len() != 8u64 {
+        fail HarnessFault { code: "full", message: "expected 8 displays, got ${displays.len()}" }
+    }
+    w.remove_display(made_ids[3].clone())?
+    let next_m = w.make_display(.Some(640), .Some(640))?
+    let got_x = wp_json_i64_field(next_m, "x")
+    let mult: i64 = if w.where == "gnome" { 7 } else { 8 }
+    let want_x = w.right + mult * 640
+    if got_x != want_x {
+        fail HarnessFault { code: "full", message: "expected next display x=$want_x, got $got_x" }
+    }
+    let _ = w.hand("end_session", jc_obj_from_map(Map.new()))?
+    dp_wait_alone(w, desk, 20u64, "the end of all displays")?
+}
+
+fn dp_none(mut w: DpWork, desk: Session) needs { HarnessSys } fails { HarnessFault } {
+    let cm: Map<str, std.json.Value> = Map.new()
+    cm.insert("action", wp_j_str("create"))
+    let (got, refused) = w.hand("agent_display", jc_obj_from_map(cm))?
+    if !refused || wp_json_str_field(got, "code") != "display_unavailable" {
+        fail HarnessFault { code: "none", message: "expected display_unavailable, got ${jc_py_json_dumps_utf8(got)}" }
+    }
+    let scr = w.screen(desk)?
+    if scr != DP_ALONE {
+        fail HarnessFault { code: "none", message: "screen='$scr'" }
+    }
+    let dump = jc_py_json_dumps_utf8(got)
+    let cut = wp_clip_str(dump, 300u64)
+    lh_println("      $cut")
+}
+
+fn dp_wayland(mut w: DpWork) needs { HarnessSys } fails { HarnessFault } {
+    let cm: Map<str, std.json.Value> = Map.new()
+    cm.insert("action", wp_j_str("create"))
+    let (got, refused) = w.hand("agent_display", jc_obj_from_map(cm))?
+    let dump = jc_py_json_dumps_utf8(got)
+    if !refused || wp_json_str_field(got, "code") != "display_unavailable" || !dump.contains("Wayland") {
+        fail HarnessFault { code: "wayland", message: "expected display_unavailable mentioning Wayland: $dump" }
+    }
+}
+
+fn dp_closed(mut w: DpWork) needs { HarnessSys } fails { HarnessFault } {
+    let (got1, ref1) = w.hand("list_windows", jc_obj_from_map(Map.new()))?
+    let hint = wp_json_str_field(got1, "hint")
+    if ref1 || !hint.contains("permissions grant") {
+        fail HarnessFault { code: "closed", message: "expected hint with 'permissions grant': ${jc_py_json_dumps_utf8(got1)}" }
+    }
+    let cm: Map<str, std.json.Value> = Map.new()
+    cm.insert("action", wp_j_str("create"))
+    let (got2, ref2) = w.hand("agent_display", jc_obj_from_map(cm))?
+    let msg = wp_json_str_field(got2, "message")
+    if !ref2 || !msg.contains("let in") {
+        fail HarnessFault { code: "closed", message: "expected refused with 'let in': ${jc_py_json_dumps_utf8(got2)}" }
+    }
+}
+
+fn dp_run_part(part: str, mut w: DpWork, mut desk: Session, program: str) needs { HarnessSys } fails { HarnessFault } {
+    match part {
+        "far" => dp_far(mut w, desk)?
+        "fence" => dp_fence(mut w, desk)?
+        "front" => dp_front(mut w, mut desk)?
+        "edge" => dp_edge(mut w, mut desk)?
+        "killed" => dp_killed(mut w, mut desk)?
+        "all_killed" => dp_all_killed(mut w, mut desk)?
+        "stopped" => dp_stopped(mut w, mut desk, program)?
+        "full" => dp_full(mut w, desk)?
+        "none" => dp_none(mut w, desk)?
+        "wayland" => dp_wayland(mut w)?
+        "closed" => dp_closed(mut w)?
+        _ => fail HarnessFault { code: "part", message: "unknown displays part '$part'" }
+    }
+}
+
+fn dp_play(
+    home: str,
+    base_env: Map<str, str>,
+    self_exe: str,
+    program: str,
+    part: str,
+    where: str,
+) -> str needs { HarnessSys } {
+    let label_where = if where.is_empty() { "X11" } else { where }
+    let label = "$part on $label_where"
+    let began = lh_now_ms()
+    let (mgr, srv, grant) = dp_session_kind(part, where)
+    let cfg = SessionConfig {
+        manager: mgr,
+        server: srv,
+        run_before_grant: grant,
+    }
+    let desk_r = try Session.start_with_env(cfg, base_env, home, self_exe)
+    let desk = match desk_r {
+        .Ok(d) => d
+        .Err(e) => return "FAIL  $label: ${e.code}: ${e.message}"
+    }
+    let r = try {
+        pf_install_desktop_files(home, mut desk)?
+        let w = DpWork.start(home, where, mut desk)?
+        let run_r = try dp_run_part(part, mut w, mut desk, program)
+        w.close()
+        run_r?
+    }
+    pf_stop_driver(home, desk)
+    desk.close()
+    match r {
+        .Ok(_) => {
+            let secs = (lh_now_ms() - began) / 1000u64
+            "pass  $label in $secs s"
+        }
+        .Err(e) => {
+            let msg = wp_clip_str(e.message, 1500u64)
+            "FAIL  $label: ${e.code}: $msg"
+        }
+    }
+}
+
+/// CLI entrypoint for `linux-harness displays [PART..|sway|kde|gnome]`.
+pub fn cmd_displays(args: Vec<str>) -> u8 needs { HarnessSys, std.sys.Env, std.tasks.Tasks } {
+    let home = lh_drive_home()
+    let base_env = lh_env_map()
+    let self_exe = lh_self_exe()
+    let program = pf_build_blood_drive(home, base_env) catch {
+        HarnessFault { code, message } => {
+            lh_eprintln("$code: $message")
+            return 1u8
+        }
+    }
+    let has_kde = kde_card().is_some()
+    if !has_kde {
+        lh_println("not run on KDE: no virtual graphics card here (tests/linux/README.md)")
+    }
+    let jobs = dp_select_jobs(args, has_kde)
+    let final_lines = std.tasks.for_n_bounded(jobs.len(), 4u64, { idx =>
+        let (part, where) = jobs[idx].clone()
+        dp_play(home, base_env, self_exe, program, part, where)
+    })
+    let all_ok = true
+    for line in final_lines {
+        lh_println(line)
+        if !line.starts_with("pass") { all_ok = false }
+    }
+    if all_ok { 0u8 } else { 1u8 }
+}

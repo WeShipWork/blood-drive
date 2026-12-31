@@ -1,0 +1,1281 @@
+/// Port of tests/vm/show.py: films a real Claude Code agent working behind a person typing
+/// in TextEdit in one take on a macOS test machine. Supports both `--guest` (inside the VM)
+/// and host orchestration modes (using `dist/drive-tools` and self binary, never `python3`).
+namespace vm_harness
+
+pub const SH_PROMPT: str = "Dinner cost 246.80 dollars and the taxi 42.30. Add a 20 percent tip to the dinner only, then add the taxi, and split it all between 6 people. Work it out in the Calculator app by pressing its buttons, and tell me what each person pays."
+pub const SH_RESULT: str = "56.41"
+pub const SH_PAUSE_MS: i64 = 80
+pub const SH_POINTER_X: str = "900"
+pub const SH_POINTER_Y: str = "250"
+pub const SH_NOTE_X: i64 = 14
+pub const SH_NOTE_Y: i64 = 44
+pub const SH_NOTE_W: i64 = 640
+pub const SH_NOTE_H: i64 = 640
+pub const SH_BEHIND_X: i64 = 590
+pub const SH_BEHIND_Y: i64 = 296
+pub const SH_VM_FIRST: str = "blood-drive-1"
+pub const SH_VM_SECOND: str = "blood-drive-2"
+
+pub fn sh_letter_parts() -> Vec<str> {
+    [
+        "Dear Ada,\n\n",
+        "Thank you for coming to the blood drive. ",
+        "While I write this, an agent splits our dinner bill in the window behind. ",
+        "It has its own pointer, and it leaves mine alone. ",
+        "So I can go on writing, and no letter gets lost.\n\n",
+        "We filled forty bags, ten more than last year. ",
+        "The nurse told me that yours was the last one of the night. ",
+        "I hope your arm is fine again.\n\n",
+        "The van comes back in the spring. ",
+        "Please bring your brother, if he is brave enough. ",
+        "Mono will make the coffee again, and there will be cake. ",
+        "Last time the cake was gone before the first bag was full. ",
+        "This year we hide one in the cool box, behind the tea. ",
+        "Do not tell the others about it.\n\n",
+        "We also need two people who can carry chairs. ",
+        "The hall is ours from six in the evening until midnight. ",
+        "Write to me when you know which train you take. ",
+        "I will wait for you at the station with an umbrella.\n\n",
+    ]
+}
+
+pub fn sh_is_guest_mode(args: Vec<str>) -> bool {
+    args.contains("--guest")
+}
+
+pub fn sh_parse_host_machines(args: Vec<str>) -> Result<Vec<str>, str> {
+    for i in 0..args.len() {
+        if args[i] == "--on" {
+            if i + 1 >= args.len() {
+                return .Err("--on needs the name of a machine")
+            }
+            return .Ok([args[i + 1].clone()])
+        }
+    }
+    .Ok([SH_VM_FIRST, SH_VM_SECOND])
+}
+
+pub fn sh_next_take_number(entries: Vec<str>) -> u64 {
+    let best: u64 = 0
+    for name in entries {
+        if !name.starts_with("take-") { continue }
+        let tail = name[5..name.len()]
+        let parsed: Option<u64> = try std.num.parse_u64(tail)
+        if parsed is .Some(n) {
+            if n > best { best = n }
+        }
+    }
+    best + 1
+}
+
+pub fn sh_build_guest_command(hold_override: Option<str>) -> str {
+    let hold_prefix = match hold_override {
+        .Some(ov) if !ov.trim().is_empty() => ov.trim(),
+        _ => "drive/drive-tools hold",
+    }
+    "$hold_prefix ./drive-vm-harness show --guest"
+}
+
+pub fn sh_ssh_args(key: str) -> Vec<str> {
+    [
+        "-i", key.clone(),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=15",
+    ]
+}
+
+pub fn sh_mcp_config_json(ssh_args: Vec<str>, host: str) -> str {
+    let remote = "${std.os.shell_quote(BLOOD_PROGRAM)} mcp"
+    let arg_vals: Vec<std.json.Value> = []
+    for a in ssh_args { arg_vals.push(json_str(a)) }
+    arg_vals.push(json_str(host))
+    arg_vals.push(json_str(remote))
+    let doc = json_obj([
+        ("mcpServers", json_obj([
+            ("blood-drive", json_obj([
+                ("command", json_str("ssh")),
+                ("args", json_list(arg_vals)),
+            ])),
+        ])),
+    ])
+    json_dumps_compact(doc)
+}
+
+pub fn sh_round2(x: f64) -> f64 {
+    std.f64.round_ties_even(x * 100.0) / 100.0
+}
+
+pub fn sh_strip_bidi(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 0x200E || cp == 0x200F || (cp >= 0x2066 && cp <= 0x2069) {
+            continue
+        }
+        if cp < 128 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 2048 {
+            out.push_byte((192 | (cp >> 6)).to_u8())
+            out.push_byte((128 | (cp & 63)).to_u8())
+        } else if cp < 65536 {
+            out.push_byte((224 | (cp >> 12)).to_u8())
+            out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            out.push_byte((128 | (cp & 63)).to_u8())
+        } else {
+            out.push_byte((240 | (cp >> 18)).to_u8())
+            out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+            out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            out.push_byte((128 | (cp & 63)).to_u8())
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn sh_parse_lume_facts(stdout: str) -> Option<std.json.Value> {
+    let json_text = match try stdout.find("[\n") {
+        .Ok(pos) => stdout[pos..stdout.len()].clone(),
+        .Err(_) => {
+            let trimmed = stdout.trim()
+            if trimmed.starts_with("[") { trimmed } else { return .None }
+        }
+    }
+    let parsed = std.json.Value.parse(json_text) catch { std.json.Bad { .. } => return .None }
+    let items = list_items(parsed)
+    if items.is_empty() { return .None }
+    .Some(items[0].clone())
+}
+
+pub fn sh_transcript(events: Vec<(f64, std.json.Value)>, start: f64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for item in events {
+        let (at, event) = item.clone()
+        let second = sh_round2(at - start)
+        let ev_type = val_str(event, "type")
+        let subtype = val_str(event, "subtype")
+        if subtype == "init" {
+            out.push(json_obj([
+                ("at", json_f64(second)),
+                ("model", reach(event, "model")),
+                ("claude_code", reach(event, "claude_code_version")),
+                ("tools", reach(event, "tools")),
+            ]))
+        } else if ev_type == "assistant" || ev_type == "user" {
+            let content = reach(event, "message.content")
+            if content.is_array() {
+                for part in list_items(content) {
+                    let pt = val_str(part, "type")
+                    if pt == "text" {
+                        out.push(json_obj([("at", json_f64(second)), ("says", reach(part, "text"))]))
+                    } else if pt == "tool_use" {
+                        out.push(json_obj([
+                            ("at", json_f64(second)),
+                            ("calls", reach(part, "name")),
+                            ("with", reach(part, "input")),
+                        ]))
+                    } else if pt == "tool_result" {
+                        let raw_c = reach(part, "content")
+                        let parts: Vec<std.json.Value> = if raw_c.is_array() {
+                            list_items(raw_c)
+                        } else {
+                            [json_obj([("type", json_str("text")), ("text", json_str(py_str(raw_c)))])]
+                        }
+                        let gets: Vec<std.json.Value> = []
+                        for p in parts {
+                            let piece = match p.get_view("text") {
+                                .Some(tv) => tv.as_str() ?? "(${val_str(p, "type")})",
+                                .None => "(${val_str(p, "type")})",
+                            }
+                            gets.push(json_str(piece))
+                        }
+                        out.push(json_obj([("at", json_f64(second)), ("gets", json_list(gets))]))
+                    }
+                }
+            }
+        } else if ev_type == "result" {
+            out.push(json_obj([
+                ("at", json_f64(second)),
+                ("ends", reach(event, "subtype")),
+                ("answer", reach(event, "result")),
+                ("turns", reach(event, "num_turns")),
+            ]))
+        }
+    }
+    out
+}
+
+pub fn sh_prove(facts: std.json.Value, steps: Vec<std.json.Value>) -> Vec<(str, bool, std.json.Value)> {
+    let letters_sent = list_items(reach(facts, "letters_sent"))
+    let sent = ""
+    for part in letters_sent { sent.push(val_str(part, "text")) }
+    let letter_file = val_str(facts, "letter_file")
+    let c1_ok = letter_file == sent
+    let c1_ev = json_str("${tt_char_len(sent)} sent, ${tt_char_len(letter_file)} in the file")
+
+    let watched = list_items(reach(facts, "watched"))
+    let front_set = Set.new<str>()
+    for w in watched { let _ = front_set.insert(val_str(w, "saw")) }
+    let fronts_sorted = set_to_sorted_vec(front_set)
+    let front_before = val_str(facts, "front_before")
+    let front_after = val_str(facts, "front_after")
+    let c2_ok = fronts_sorted.len() == 1 && fronts_sorted[0] == front_before && front_before == front_after
+    let front_vals: Vec<std.json.Value> = []
+    for f in fronts_sorted { front_vals.push(json_str(f)) }
+    let c2_ev = json_list(front_vals)
+
+    let agent_done = val_f64(facts, "agent_done_at", 0.0)
+    let last_until = if letters_sent.is_empty() { 0.0 } else { val_f64(letters_sent[letters_sent.len() - 1], "until", 0.0) }
+    let c3_ok = !letters_sent.is_empty() && last_until >= agent_done
+    let c3_ev = json_str("the last part ended at $last_until s, the agent at $agent_done s")
+
+    let display = sh_strip_bidi(val_str(facts, "calculator_shows"))
+    let calc_lines: Vec<std.json.Value> = []
+    for line in splitlines(display) {
+        if line.contains(SH_RESULT) && calc_lines.len() < 3 {
+            calc_lines.push(json_str(line.trim()))
+        }
+    }
+    let c4_ok = display.contains(SH_RESULT)
+    let c4_ev = json_list(calc_lines)
+
+    let calls: Vec<str> = []
+    let call_vals: Vec<std.json.Value> = []
+    let all_blood = true
+    for s in steps {
+        if s.get_view("calls") is .Some(cv) {
+            let cname = cv.as_str() ?? ""
+            calls.push(cname.clone())
+            call_vals.push(json_str(cname))
+            if !cname.starts_with("mcp__blood-drive__") { all_blood = false }
+        }
+    }
+    let c5_ok = !calls.is_empty() && all_blood
+    let c5_ev = json_list(call_vals)
+
+    let has_answer = false
+    let first_answer = std.json.Value.Null
+    let got_first = false
+    for s in steps {
+        if s.get_view("answer") is .Some(av) {
+            let a_val = av.to_owned()
+            if !got_first { first_answer = a_val.clone(); got_first = true }
+            if a_val.as_str() is .Some(as_s) {
+                if as_s.contains(SH_RESULT) { has_answer = true }
+            }
+        }
+    }
+    let c6_ok = has_answer
+    let c6_ev = first_answer
+
+    [
+        ("every letter is in the file, in order", c1_ok, c1_ev),
+        ("front app, front window and pointer never changed", c2_ok, c2_ev),
+        ("the person typed until the agent was done", c3_ok, c3_ev),
+        ("Calculator shows the result", c4_ok, c4_ev),
+        ("the agent used only Blood Drive", c5_ok, c5_ev),
+        ("the agent gave the result", c6_ok, c6_ev),
+    ]
+}
+
+// ============================================================================
+// Guest mode (--guest, inside the macOS test machine)
+// ============================================================================
+
+priv fn sh_guest_window(app: str) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Ok(st) = witness_state() else { return .None }
+    let .Some(wv) = st.get_view("windows") else { return .None }
+    for w in list_items(wv.to_owned()) {
+        if val_str(w, "app") == app && val_bool(w, "shown", false) && val_f64(w, "height", 0.0) > 100.0 {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+priv fn sh_guest_watch_task(
+    wbin: str,
+    move out_lines: Shared<Mutex<Vec<(f64, str)>>>,
+    move stop_flag: Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_mutex(move out_lines)
+        Shared.release_atomic(move stop_flag)
+    }
+    let cmd = std.sys.command(wbin)
+    cmd.args = ["watch"]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => move c,
+        .Err(_) => return,
+    }
+    let buf = std.bytes.Bytes.new()
+    let pending: Vec<str> = []
+    loop {
+        if stop_flag.with({ f => f.load(std.sync.Ordering.Relaxed) }) { break }
+        let res: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, 50_000_000)
+        match res {
+            .Ok(0) => {
+                extract_lines(mut buf, mut pending)
+                for line in pending {
+                    let t = line.trim()
+                    if !t.is_empty() {
+                        Shared.with_mutex(out_lines, { mut v => v.push((now_secs(), t.clone())) })
+                    }
+                }
+                pending.clear()
+                break
+            }
+            .Ok(_) => {
+                extract_lines(mut buf, mut pending)
+                for line in pending {
+                    let t = line.trim()
+                    if !t.is_empty() {
+                        Shared.with_mutex(out_lines, { mut v => v.push((now_secs(), t.clone())) })
+                    }
+                }
+                pending.clear()
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { break }
+            }
+        }
+    }
+    child.abort()
+}
+
+priv fn sh_guest_person_task(
+    done_path: str,
+    env: Vec<str>,
+    move ready_tx: std.sync.Sink<Result<(), str>>,
+    move start_sig: Shared<Mutex<Option<Option<f64>>>>,
+    move letters_out: Shared<Mutex<Vec<std.json.Value>>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move ready_tx)
+        Shared.release_mutex(move start_sig)
+        Shared.release_mutex(move letters_out)
+    }
+    let agent = match Agent.connect([CUA_PROGRAM, "mcp", "--legacy-mcp"], "Cua Driver", .Some(env.clone())) {
+        .Ok(a) => move a,
+        .Err(e) => {
+            let _ = ready_tx.send(.Err(e))
+            return
+        }
+    }
+    let ok_cursor = false
+    let deadline = now_secs() + 20.0
+    while now_secs() < deadline {
+        if agent.call_timed("set_agent_cursor", json_obj([("enabled", json_bool(false))])) is .Ok(r) {
+            if !r.text.contains("permissions_pending") {
+                ok_cursor = true
+                break
+            }
+        }
+        sleep_ms(100)
+    }
+    if !ok_cursor {
+        let _ = agent.close()
+        let _ = ready_tx.send(.Err("Cua Driver person agent cursor setup timed out"))
+        return
+    }
+    let _ = ready_tx.send(.Ok(()))
+    let start_opt: Option<f64> = .None
+    loop {
+        let got = Shared.with_mutex(start_sig, { mut v => v })
+        if got is .Some(inner) {
+            start_opt = inner
+            break
+        }
+        sleep_ms(10)
+    }
+    if start_opt is .Some(start_t) {
+        for part in sh_letter_parts() {
+            if std.sys.Fs.exists(done_path) ?? false { break }
+            let began = now_secs()
+            let said_r = agent.call_timed("type_text", json_obj([
+                ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+                ("delivery_mode", json_str("foreground")),
+                ("text", json_str(part)),
+                ("delay_ms", json_i64(SH_PAUSE_MS)),
+            ]))
+            let eff = match said_r {
+                .Ok(r) => reach(r.sc, "effect"),
+                .Err(_) => std.json.Value.Null,
+            }
+            let entry = json_obj([
+                ("at", json_f64(sh_round2(began - start_t))),
+                ("until", json_f64(sh_round2(now_secs() - start_t))),
+                ("text", json_str(part)),
+                ("effect", eff),
+            ])
+            Shared.with_mutex(letters_out, { mut v => v.push(entry.clone()) })
+        }
+    }
+    let _ = agent.close()
+}
+
+priv fn sh_guest_write_facts(out_dir: str, facts: Map<str, std.json.Value>) needs { std.sys.Fs } {
+    let raw = json_dumps_utf8(obj_from_map(facts))
+    let opts = std.json.PrettyOptions { indent: 1, max_output: 0, escape_non_ascii: false }
+    let pretty = std.json.format_pretty_with(raw, opts) catch { std.json.Bad { .. } => raw }
+    let _ = write_text_file(std.path.join(out_dir, "facts.json"), pretty)
+}
+
+priv fn sh_guest_cleanup(out_dir: str, facts: Map<str, std.json.Value>, kept: str, has_calc_plist: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    sh_guest_write_facts(out_dir, facts)
+    let _ = run_quiet("pkill", ["-9", "-x", "Calculator"])
+    let _ = run_quiet("pkill", ["-9", "-x", "TextEdit"])
+    if has_calc_plist {
+        let _ = run_quiet("defaults", ["import", "com.apple.calculator", std.path.join(kept, "calculator.plist")])
+    } else {
+        let _ = run_quiet("defaults", ["delete", "com.apple.calculator"])
+    }
+    blood_driver().stop()
+    cua_driver().stop()
+    let _ = try std.sys.Fs.remove_tree(kept)
+}
+
+priv fn sh_guest_body(
+    mut eye: Agent,
+    mut hand: Agent,
+    out_dir: str,
+    go_path: str,
+    done_path: str,
+    letter_path: str,
+    mut facts: Map<str, std.json.Value>,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    // Wait for Cua Driver permissions on both eye and hand.
+    wait_bool("Cua Driver eye", 20.0) {
+        match eye.call_timed("set_agent_cursor", json_obj([("enabled", json_bool(false))])) {
+            .Ok(r) => !r.text.contains("permissions_pending"),
+            .Err(_) => false,
+        }
+    }?
+    wait_bool("Cua Driver hand", 20.0) {
+        match hand.call_timed("set_agent_cursor", json_obj([("enabled", json_bool(false))])) {
+            .Ok(r) => !r.text.contains("permissions_pending"),
+            .Err(_) => false,
+        }
+    }?
+
+    let _ = run_quiet("pkill", ["-x", "universalAccessAuthWarn"])
+    let init_st = witness_state()?
+    if init_st.get_view("windows") is .Some(wv) {
+        for w in list_items(wv.to_owned()) {
+            if val_str(w, "app") == "Finder" && val_bool(w, "shown", false) && val_f64(w, "height", 0.0) > 100.0 {
+                let _ = hand.call_timed("press_key", json_obj([
+                    ("pid", json_i64(val_i64(w, "pid", 0))),
+                    ("window_id", json_i64(val_i64(w, "id", 0))),
+                    ("key", json_str("w")),
+                    ("modifiers", json_list([json_str("cmd")])),
+                ]))
+            }
+        }
+    }
+
+    // Place Calculator so it opens where it was put (up to 4 turns).
+    let calc_placed = false
+    for _ in 0..4 {
+        let open_c = run_capture("open", ["-g", "-a", "Calculator"], "", .None)?
+        if !(open_c.status is .Code { code: 0 }) { return .Err("open Calculator failed") }
+        let _ = wait_until("Calculator", 20.0) { sh_guest_window("Calculator") }?
+        sleep_ms(1000)
+        let .Some(behind) = sh_guest_window("Calculator") else { return .Err("Calculator disappeared") }
+        let placed = abs_f64(val_f64(behind, "x", 0.0) - SH_BEHIND_X.to_f64()) < 3.0
+            && abs_f64(val_f64(behind, "y", 0.0) - SH_BEHIND_Y.to_f64()) < 3.0
+        if !placed {
+            let _ = hand.call_timed("set_window_frame", json_obj([
+                ("pid", json_i64(val_i64(behind, "pid", 0))),
+                ("window_id", json_i64(val_i64(behind, "id", 0))),
+                ("x", json_i64(SH_BEHIND_X)),
+                ("y", json_i64(SH_BEHIND_Y)),
+                ("width", reach(behind, "width")),
+                ("height", reach(behind, "height")),
+            ]))?
+            sleep_ms(1000)
+        }
+        let _ = hand.call_timed("press_key", json_obj([
+            ("pid", json_i64(val_i64(behind, "pid", 0))),
+            ("window_id", json_i64(val_i64(behind, "id", 0))),
+            ("key", json_str("q")),
+            ("modifiers", json_list([json_str("cmd")])),
+        ]))?
+        wait_bool("end of Calculator", 20.0) { run_quiet("pgrep", ["-x", "Calculator"]) != 0 }?
+        if placed { calc_placed = true; break }
+    }
+    if !calc_placed {
+        return .Err("Calculator does not open where it was put, so the letter would hide it")
+    }
+
+    // Launch TextEdit with explicit settings.
+    let te_args: Vec<str> = [
+        "-a", "TextEdit", letter_path.clone(), "--args",
+        "-ApplePersistenceIgnoreState", "YES",
+        "-NSFixedPitchFont", "Helvetica",
+        "-NSFixedPitchFontSize", "19",
+        "-NSAutomaticSpellingCorrectionEnabled", "NO",
+        "-NSAutomaticCapitalizationEnabled", "NO",
+        "-NSAutomaticPeriodSubstitutionEnabled", "NO",
+        "-NSAutomaticTextCompletionEnabled", "NO",
+        "-NSAutomaticInlinePredictionEnabled", "NO",
+        "-CheckSpellingWhileTyping", "NO",
+    ]
+    let open_te = run_capture("open", te_args, "", .None)?
+    if !(open_te.status is .Code { code: 0 }) { return .Err("open TextEdit failed") }
+    let note = wait_until("TextEdit", 20.0) { sh_guest_window("TextEdit") }?
+    sleep_ms(1000)
+    let note_pid = val_i64(note, "pid", 0)
+    let note_wid = val_i64(note, "id", 0)
+    let _ = hand.call_timed("set_window_frame", json_obj([
+        ("pid", json_i64(note_pid)),
+        ("window_id", json_i64(note_wid)),
+        ("x", json_i64(SH_NOTE_X)),
+        ("y", json_i64(SH_NOTE_Y)),
+        ("width", json_i64(SH_NOTE_W)),
+        ("height", json_i64(SH_NOTE_H)),
+    ]))?
+    let wbin = witness_bin()?
+    let park_out = run_capture(wbin, ["park", SH_POINTER_X, SH_POINTER_Y], "", .None)?
+    if !(park_out.status is .Code { code: 0 }) { return .Err("witness park failed") }
+    sleep_ms(1000)
+
+    let front_needle = "pid=$note_pid window=$note_wid "
+    wait_bool("TextEdit in front", 20.0) {
+        match witness_state() {
+            .Ok(st) => val_str(st, "front").contains(front_needle),
+            .Err(_) => false,
+        }
+    }?
+    facts.insert("front_before", json_str(val_str(witness_state()?, "front")))
+
+    // Pre-connect person typing agent before filming so there is zero latency.
+    let person_env = env_with(driver_extra_env())
+    let person_ready = std.sync.Channel.new<Result<(), str>>(1)
+    let person_start = Shared.new_mutex<Option<Option<f64>>>(.None)
+    let letters_shared = Shared.new_mutex<Vec<std.json.Value>>([])
+    let watched_shared = Shared.new_mutex<Vec<(f64, str)>>([])
+    let watch_stop = Shared.new_atomic<bool>(false)
+    let start_t: f64 = 0.0
+    let scope_err: Option<str> = .None
+
+    scope {
+        let p_task = fork {
+            sh_guest_person_task(
+                done_path.clone(),
+                person_env.clone(),
+                person_ready.sink(),
+                person_start.share(),
+                letters_shared.share(),
+            )
+        }
+        let pr = person_ready.recv() catch { std.sync.ChannelClosed { .. } => .Err("person channel closed") }
+        if pr is .Err(pe) {
+            Shared.with_mutex(person_start, { mut v => v = .Some(.None) })
+            let () = p_task.join_ok()
+            scope_err = .Some(pe)
+        } else {
+            out_println("ready")
+            let go_wait = wait_bool("agent", 90.0) { std.sys.Fs.exists(go_path) ?? false }
+            if go_wait is .Err(ge) {
+                Shared.with_mutex(person_start, { mut v => v = .Some(.None) })
+                let () = p_task.join_ok()
+                scope_err = .Some(ge)
+            } else {
+                let w_task = fork {
+                    sh_guest_watch_task(wbin.clone(), watched_shared.share(), watch_stop.share())
+                }
+                let rec_res = eye.call_timed("start_recording", json_obj([
+                    ("output_dir", json_str(std.path.join(out_dir, "tape"))),
+                    ("record_video", json_bool(true)),
+                    ("include_accessibility_tree", json_bool(false)),
+                ]))
+                match rec_res {
+                    .Err(re) => {
+                        Shared.with_mutex(person_start, { mut v => v = .Some(.None) })
+                        watch_stop.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                        let () = p_task.join_ok()
+                        let () = w_task.join_ok()
+                        scope_err = .Some(re)
+                    }
+                    .Ok(said) => {
+                        if !val_bool(said.sc, "video_active", false) {
+                            Shared.with_mutex(person_start, { mut v => v = .Some(.None) })
+                            watch_stop.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                            let () = p_task.join_ok()
+                            let () = w_task.join_ok()
+                            scope_err = .Some("video_active false: ${said.text}")
+                        } else {
+                            start_t = now_secs()
+                            out_println("filming")
+                            sleep_secs(1.5)
+                            Shared.with_mutex(person_start, { mut v => v = .Some(.Some(start_t)) })
+                            let done_wait = wait_bool("end of the agent", 150.0) { std.sys.Fs.exists(done_path) ?? false }
+                            facts.insert("agent_done_at", json_f64(sh_round2(now_secs() - start_t)))
+                            let () = p_task.join_ok()
+                            sleep_secs(3.0)
+                            facts.insert("filmed_for", json_f64(sh_round2(now_secs() - start_t)))
+                            let _ = eye.call_timed("stop_recording", json_empty_obj())
+                            watch_stop.with({ f => f.store(true, std.sync.Ordering.Relaxed) })
+                            let () = w_task.join_ok()
+                            if done_wait is .Err(de) { scope_err = .Some(de) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sent_list = Shared.with_mutex(letters_shared, { mut v => v.clone() })
+    facts.insert("letters_sent", json_list(sent_list))
+    let raw_watched = Shared.with_mutex(watched_shared, { mut v => v.clone() })
+    let w_vals: Vec<std.json.Value> = []
+    for item in raw_watched {
+        w_vals.push(json_obj([
+            ("at", json_f64(sh_round2(item.0 - start_t))),
+            ("saw", json_str(item.1)),
+        ]))
+    }
+    facts.insert("watched", json_list(w_vals))
+    std.sync.Channel.release(move person_ready)
+    Shared.release_mutex(move person_start)
+    Shared.release_mutex(move letters_shared)
+    Shared.release_mutex(move watched_shared)
+    Shared.release_atomic(move watch_stop)
+    if scope_err is .Some(se) { return .Err(se) }
+
+    facts.insert("front_after", json_str(val_str(witness_state()?, "front")))
+    let te_state = eye.call_timed("get_window_state", json_obj([
+        ("pid", json_i64(note_pid)),
+        ("window_id", json_i64(note_wid)),
+        ("include_screenshot", json_bool(false)),
+        ("include_accessibility_tree", json_bool(true)),
+    ]))?
+    facts.insert("textedit_shows", json_str(val_str(te_state.sc, "tree_markdown")))
+    let calc_tree = match sh_guest_window("Calculator") {
+        .Some(cw) => {
+            let cs = eye.call_timed("get_window_state", json_obj([
+                ("pid", json_i64(val_i64(cw, "pid", 0))),
+                ("window_id", json_i64(val_i64(cw, "id", 0))),
+                ("include_screenshot", json_bool(false)),
+            ]))?
+            val_str(cs.sc, "tree_markdown")
+        }
+        .None => "",
+    }
+    facts.insert("calculator_shows", json_str(calc_tree))
+    // Save the letter via Cmd+S so TextEdit writes it to disk.
+    let _ = hand.call_timed("press_key", json_obj([
+        ("target", json_obj([("kind", json_str("desktop")), ("display_id", json_str("primary"))])),
+        ("delivery_mode", json_str("foreground")),
+        ("key", json_str("s")),
+        ("modifiers", json_list([json_str("cmd")])),
+    ]))?
+    sleep_secs(1.5)
+    facts.insert("letter_file", json_str(read_text_or(letter_path, "")))
+    .Ok(())
+}
+
+priv fn sh_guest() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let hw = match run_capture("sysctl", ["-n", "hw.model"], "", .None) {
+        .Ok(o) => o.stdout,
+        .Err(_) => "",
+    }
+    if !hw.starts_with("VirtualMac") {
+        err_println("refused: this films only in a virtual machine")
+        return 1
+    }
+    let here = drive_home()
+    let out_dir = std.path.join(here, "out")
+    let go_path = std.path.join(out_dir, "go")
+    let done_path = std.path.join(out_dir, "done")
+    let letter_path = std.path.join(out_dir, "Letter to Ada.txt")
+    let _ = try std.sys.Fs.make_dir_all(out_dir)
+    if write_text_file(letter_path, "") is .Err(e) { err_println(e); return 1 }
+    let kept = match make_temp_dir("drive-show") {
+        .Ok(d) => d,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let calc_plist = std.path.join(kept, "calculator.plist")
+    let has_calc_plist = run_quiet("defaults", ["export", "com.apple.calculator", calc_plist]) == 0
+    blood_driver().stop()
+    cua_driver().stop()
+
+    let macos_ver = match run_capture("sw_vers", ["-productVersion"], "", .None) {
+        .Ok(o) => o.stdout.trim(),
+        .Err(_) => "",
+    }
+    let facts = Map.new<str, std.json.Value>()
+    facts.insert("letters_sent", json_list([]))
+    facts.insert("macos", json_str(macos_ver))
+
+    let eye = match connect_cua_tools() {
+        .Ok(a) => move a,
+        .Err(e) => {
+            err_println(e)
+            sh_guest_cleanup(out_dir, facts, kept, has_calc_plist)
+            return 1
+        }
+    }
+    let hand = match connect_cua_tools() {
+        .Ok(a) => move a,
+        .Err(e) => {
+            let _ = eye.close()
+            err_println(e)
+            sh_guest_cleanup(out_dir, facts, kept, has_calc_plist)
+            return 1
+        }
+    }
+
+    let body_res = sh_guest_body(mut eye, mut hand, out_dir, go_path, done_path, letter_path, mut facts)
+    let _ = eye.close()
+    let _ = hand.close()
+    sh_guest_cleanup(out_dir, facts, kept, has_calc_plist)
+    if body_res is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    0
+}
+
+// ============================================================================
+// Host mode (on the developer Mac, orchestrating the VM & Claude Code)
+// ============================================================================
+
+priv fn sh_repo_root() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("contract/tools") ?? false {
+        return std.sys.Fs.resolve(".") ?? "."
+    }
+    if std.sys.Fs.exists("../contract/tools") ?? false {
+        return std.sys.Fs.resolve("..") ?? ".."
+    }
+    std.sys.Fs.resolve(".") ?? "."
+}
+
+priv fn sh_shared_dir(root: str) -> Result<str, str> needs { std.sys.Process } {
+    let out = run_capture("git", ["-C", root.clone(), "rev-parse", "--path-format=absolute", "--git-common-dir"], "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("git rev-parse --git-common-dir failed: ${out.stderr.trim()}")
+    }
+    .Ok(std.path.join(out.stdout.trim(), "drive-vm"))
+}
+
+priv fn sh_lume_facts(name: str) -> Option<std.json.Value> needs { std.sys.Process } {
+    let .Ok(out) = run_capture("lume", ["get", name.clone(), "--format", "json"], "", .None) else { return .None }
+    if !(out.status is .Code { code: 0 }) { return .None }
+    sh_parse_lume_facts(out.stdout)
+}
+
+priv fn sh_host_ssh_touch(key: str, host: str, name: str) needs { std.sys.Process } {
+    let args = sh_ssh_args(key)
+    args.push(host.clone())
+    args.push("touch drive/out/$name")
+    let _ = run_capture("ssh", args, "", .None)
+}
+
+priv fn sh_host_rsync(key: str, source: str, target: str, extra: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let ssh_words: Vec<str> = ["ssh"]
+    for a in sh_ssh_args(key) { ssh_words.push(a.clone()) }
+    let quoted: Vec<str> = []
+    for w in ssh_words { quoted.push(std.os.shell_quote(w)) }
+    let shell = std.text.join(quoted, " ")
+    let args: Vec<str> = ["-a"]
+    for opt in extra { args.push(opt.clone()) }
+    args.push("-e")
+    args.push(shell)
+    args.push(source.clone())
+    args.push(target.clone())
+    let out = run_capture("rsync", args, "", .None)?
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("could not copy $source: ${out.stderr}")
+    }
+    .Ok(())
+}
+
+priv fn sh_host_agent_task(
+    key: str,
+    host: str,
+    move trigger_sig: Shared<Mutex<Option<bool>>>,
+    move events_out: Shared<Mutex<Vec<(f64, std.json.Value)>>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer {
+        Shared.release_mutex(move trigger_sig)
+        Shared.release_mutex(move events_out)
+    }
+    let go = false
+    loop {
+        let got = Shared.with_mutex(trigger_sig, { mut v => v })
+        if got is .Some(b) {
+            go = b
+            break
+        }
+        sleep_ms(10)
+    }
+    if !go { return }
+    let .Ok(room) = make_temp_dir("drive-show-agent") else {
+        sh_host_ssh_touch(key, host, "done")
+        return
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(room) }
+    let servers = std.path.join(room, "mcp.json")
+    if write_text_file(servers, sh_mcp_config_json(sh_ssh_args(key), host)) is .Err(_) {
+        sh_host_ssh_touch(key, host, "done")
+        return
+    }
+    let cmd = std.sys.command("claude")
+    cmd.args = [
+        "-p", SH_PROMPT,
+        "--mcp-config", servers,
+        "--strict-mcp-config",
+        "--tools", "",
+        "--allowedTools", "mcp__blood-drive",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--no-session-persistence",
+    ]
+    cmd.cwd = room.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            sh_host_ssh_touch(key, host, "done")
+            return
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let pending: Vec<str> = []
+    let deadline = now_ns() + 140_000_000_000
+    let timed_out = false
+    loop {
+        let now = now_ns()
+        if now >= deadline { timed_out = true; break }
+        let rem = deadline - now
+        let step = if rem > 250_000_000 { 250_000_000 } else { rem }
+        let res: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut buf, step)
+        match res {
+            .Ok(0) => {
+                extract_lines(mut buf, mut pending)
+                for line in pending {
+                    if parse_json_strict(line) is .Ok(ev) {
+                        Shared.with_mutex(events_out, { mut v => v.push((now_secs(), ev.clone())) })
+                        if val_str(ev, "type") == "system" && val_str(ev, "subtype") == "init" {
+                            sh_host_ssh_touch(key, host, "go")
+                        }
+                    }
+                }
+                pending.clear()
+                break
+            }
+            .Ok(_) => {
+                extract_lines(mut buf, mut pending)
+                for line in pending {
+                    if parse_json_strict(line) is .Ok(ev) {
+                        Shared.with_mutex(events_out, { mut v => v.push((now_secs(), ev.clone())) })
+                        if val_str(ev, "type") == "system" && val_str(ev, "subtype") == "init" {
+                            sh_host_ssh_touch(key, host, "go")
+                        }
+                    }
+                }
+                pending.clear()
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { break }
+            }
+        }
+    }
+    if timed_out {
+        child.abort()
+    } else {
+        let _ = try child.wait()
+    }
+    sh_host_ssh_touch(key, host, "done")
+}
+
+priv fn sh_small(film: str, folder: str, result_at: f64) -> Result<(), str> needs { std.sys.Process } {
+    let mp4 = std.path.join(folder, "show-small.mp4")
+    let webp = std.path.join(folder, "show-small.webp")
+    let still = std.path.join(folder, "still.png")
+    let r1 = run_capture("ffmpeg", [
+        "-y", "-loglevel", "error", "-i", film.clone(), "-an",
+        "-c:v", "libx264", "-preset", "veryslow", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        mp4,
+    ], "", .None)?
+    if !(r1.status is .Code { code: 0 }) { return .Err("ffmpeg show-small.mp4 failed: ${r1.stderr}") }
+    let r2 = run_capture("ffmpeg", [
+        "-y", "-loglevel", "error", "-i", film.clone(),
+        "-vf", "fps=12", "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", "70", "-loop", "0",
+        webp,
+    ], "", .None)?
+    if !(r2.status is .Code { code: 0 }) { return .Err("ffmpeg show-small.webp failed: ${r2.stderr}") }
+    let r3 = run_capture("ffmpeg", [
+        "-y", "-loglevel", "error", "-ss", "$result_at", "-i", film.clone(),
+        "-frames:v", "1", "-update", "1",
+        still,
+    ], "", .None)?
+    if !(r3.status is .Code { code: 0 }) { return .Err("ffmpeg still.png failed: ${r3.stderr}") }
+    .Ok(())
+}
+
+priv fn sh_host_wait_vm_ready(shared: str, key: str, name: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let running = match sh_lume_facts(name) {
+        .Some(f) => val_str(f, "status") == "running",
+        .None => false,
+    }
+    let log_path = std.path.join(shared, "$name.log")
+    if !running {
+        err_println("starting $name")
+        let cmd = std.sys.command("lume")
+        cmd.args = ["run", name.clone(), "--no-display", "--vnc", "disabled", "--audio-device", "null-output"]
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .File { path: log_path.clone(), append: false },
+            stderr: .File { path: log_path.clone(), append: false },
+            own_group: true,
+            reset_sigpipe: false,
+            detached: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { kind, .. } => return .Err("failed starting lume run $name: ${kind.message()}"),
+        }
+        match child.detach() {
+            .Ok(_) => ()
+            .Err(de) => {
+                let std.sys.IoDetachError { child: c, .. } = move de
+                c.abort()
+                return .Err("failed detaching lume run $name")
+            }
+        }
+    }
+    let deadline = now_secs() + 240.0
+    while now_secs() < deadline {
+        if sh_lume_facts(name) is .Some(f) {
+            let ip = val_str(f, "ipAddress")
+            if !ip.is_empty() {
+                let host = "lume@$ip"
+                let s_args = sh_ssh_args(key)
+                s_args.push(host.clone())
+                s_args.push("pgrep -x Dock && pgrep -x Finder")
+                if run_capture("ssh", s_args, "", .None) is .Ok(o) {
+                    if o.status is .Code { code: 0 } {
+                        return .Ok(host)
+                    }
+                }
+            }
+        }
+        sleep_ms(2000)
+    }
+    .Err("$name did not start. Its log is $log_path")
+}
+
+priv fn sh_host_send(root: str, key: str, host: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    sh_host_rsync(key, "${std.path.join(root, "tests/vm")}/", "$host:drive/vm/", ["--delete", "--exclude", "__pycache__"])?
+    sh_host_rsync(key, "${std.path.join(root, "contract")}/", "$host:drive/contract/", ["--delete", "--exclude", "__pycache__"])?
+    sh_host_rsync(key, "${std.path.join(root, "driver/app")}/", "$host:drive/pack/", ["--delete"])?
+    sh_host_rsync(key, std.path.join(root, "docs/releasing.md"), "$host:drive/releasing.md", [])?
+    let app = std.path.join(root, "dist/Blood Drive.app")
+    if !(std.sys.Fs.exists(app) ?? false) {
+        return .Err("There is no app yet: run ./drive app first.")
+    }
+    sh_host_rsync(key, "$app/", "$host:drive/app/", ["--delete"])?
+    let apps = std.path.join(root, "dist/test-apps")
+    if std.sys.Fs.exists(apps) ?? false {
+        sh_host_rsync(key, "$apps/", "$host:drive/test-apps/", ["--delete", "--exclude", "downloads"])?
+    }
+    let vision = std.path.join(root, "dist/vision")
+    if std.sys.Fs.exists(vision) ?? false {
+        sh_host_rsync(key, "$vision/", "$host:drive/vision/", ["--delete", "--delete-excluded", "--exclude", "*-linux-*"])?
+    }
+    let tools_bin = std.path.join(root, "dist/drive-tools")
+    if std.sys.Fs.exists(tools_bin) ?? false {
+        sh_host_rsync(key, tools_bin, "$host:drive/drive-tools", [])?
+    }
+    let self_bin = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => std.path.join(root, "dist/drive-vm-harness"),
+    }
+    if std.sys.Fs.exists(self_bin) ?? false {
+        sh_host_rsync(key, self_bin, "$host:drive/drive-vm-harness", [])?
+    }
+    .Ok(())
+}
+
+priv fn sh_acquire_vm_lock(
+    shared: str,
+    there: Vec<str>,
+    holder_text: str,
+) -> (str, std.sys.Fs.Lock) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let told_wait = false
+    loop {
+        for n in there {
+            let lock_path = std.path.join(shared, "$n.lock")
+            let maybe = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if move maybe is .Some(g) {
+                let _ = write_text_file(lock_path, holder_text)
+                err_println("using $n")
+                return (n.clone(), move g)
+            }
+        }
+        if !told_wait {
+            err_println("waiting for a free test machine...")
+            told_wait = true
+        }
+        sleep_ms(1000)
+    }
+}
+
+priv fn sh_host(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let root = sh_repo_root()
+    let app_path = std.path.join(root, "dist/Blood Drive.app")
+    if !(std.sys.Fs.exists(app_path) ?? false) {
+        err_println("There is no app yet: run ./drive app first.")
+        return 1
+    }
+    if run_quiet("which", ["claude"]) != 0 {
+        err_println("This needs Claude Code: the command `claude` is not there.")
+        return 1
+    }
+    let names = match sh_parse_host_machines(args) {
+        .Ok(n) => n,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let shows_dir = std.path.join(root, "dist/show")
+    let _ = try std.sys.Fs.make_dir_all(shows_dir)
+    let existing: Vec<str> = []
+    for e in (std.sys.Fs.list(shows_dir) ?? []) { existing.push(e.name.clone()) }
+    let take_n = sh_next_take_number(existing)
+    let folder = std.path.join(shows_dir, "take-$take_n")
+
+    let shared = match sh_shared_dir(root) {
+        .Ok(s) => s,
+        .Err(e) => { err_println(e); return 1 }
+    }
+    let _ = try std.sys.Fs.make_dir_all(shared)
+    let key = std.path.join(shared, "key")
+    if !(std.sys.Fs.exists(key) ?? false) {
+        let kg = run_capture("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "blood-drive-tests", "-f", key.clone()], "", .None)
+        if kg is .Err(e) { err_println(e); return 1 }
+    }
+    let there: Vec<str> = []
+    for n in names {
+        if sh_lume_facts(n).is_some() { there.push(n.clone()) }
+    }
+    if there.is_empty() {
+        err_println("There is no machine ${std.text.join(names, " or ")}. ./drive vm list shows the machines, and ./drive vm new makes the second one.")
+        return 1
+    }
+
+    // Acquire exclusive lock on the first free VM (same protocol as dist/drive-tools vm).
+    let holder_text = "${std.sys.Process.pid()} $root show"
+    let (chosen_name, lock_guard) = sh_acquire_vm_lock(shared, there, holder_text)
+
+    let began = now_secs()
+    let host = match sh_host_wait_vm_ready(shared, key, chosen_name) {
+        .Ok(h) => h,
+        .Err(e) => {
+            lock_guard.release()
+            err_println(e)
+            return 1
+        }
+    }
+    if sh_host_send(root, key, host) is .Err(e) {
+        lock_guard.release()
+        err_println(e)
+        return 1
+    }
+
+    let guest_cmd = sh_build_guest_command(std.sys.Env.var("DRIVE_GUEST_HOLD"))
+    let ssh_cmd = std.sys.command("ssh")
+    let s_args = sh_ssh_args(key)
+    s_args.push(host.clone())
+    s_args.push(guest_cmd)
+    ssh_cmd.args = s_args
+    let s_opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let work = match (try std.sys.spawn_io(ssh_cmd, s_opts)) {
+        .Ok(c) => move c,
+        .Err(e) => {
+            lock_guard.release()
+            err_println("failed starting guest show: ${e.kind.message()}")
+            return 1
+        }
+    }
+
+    let trigger_sig = Shared.new_mutex<Option<bool>>(.None)
+    let events_shared = Shared.new_mutex<Vec<(f64, std.json.Value)>>([])
+    let start_opt: Option<f64> = .None
+    let triggered = false
+    let guest_code: u8 = 1
+
+    scope {
+        let agent_task = fork {
+            sh_host_agent_task(key.clone(), host.clone(), trigger_sig.share(), events_shared.share())
+        }
+        let buf = std.bytes.Bytes.new()
+        let pending: Vec<str> = []
+        loop {
+            let r: Result<u64, std.sys.IoError> = try work.read_stdout_within(mut buf, 200_000_000)
+            match r {
+                .Ok(0) => {
+                    extract_lines(mut buf, mut pending)
+                    for line in pending {
+                        out_println(line)
+                        if line == "ready" && !triggered {
+                            triggered = true
+                            Shared.with_mutex(trigger_sig, { mut v => v = .Some(true) })
+                        } else if line == "filming" {
+                            start_opt = .Some(now_secs())
+                        }
+                    }
+                    pending.clear()
+                    break
+                }
+                .Ok(_) => {
+                    extract_lines(mut buf, mut pending)
+                    for line in pending {
+                        out_println(line)
+                        if line == "ready" && !triggered {
+                            triggered = true
+                            Shared.with_mutex(trigger_sig, { mut v => v = .Some(true) })
+                        } else if line == "filming" {
+                            start_opt = .Some(now_secs())
+                        }
+                    }
+                    pending.clear()
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) { break }
+                }
+            }
+        }
+        if !triggered { Shared.with_mutex(trigger_sig, { mut v => v = .Some(false) }) }
+        guest_code = match (try work.wait()) {
+            .Ok(ex) => exit_code(ex),
+            .Err(_) => 1,
+        }
+        let () = agent_task.join_ok()
+    }
+
+    let events = Shared.with_mutex(events_shared, { mut v => v.clone() })
+    Shared.release_mutex(move trigger_sig)
+    Shared.release_mutex(move events_shared)
+
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    let copy_res = sh_host_rsync(key, "$host:drive/out/", "$folder/", [])
+    let elapsed_s = std.f64.round_ties_even(now_secs() - began).to_i64()
+    out_println("$folder, $elapsed_s s in $chosen_name")
+    // Release VM lock — post-processing needs no machine.
+    lock_guard.release()
+
+    if copy_res is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let .Some(start_t) = start_opt else {
+        err_println("The take failed in the machine: read the lines above.")
+        return 1
+    }
+    if guest_code != 0 {
+        err_println("The take failed in the machine: read the lines above.")
+        return 1
+    }
+
+    let facts_raw = read_text_or(std.path.join(folder, "facts.json"), "{}")
+    let facts = match parse_json_strict(facts_raw) {
+        .Ok(v) => v,
+        .Err(e) => { err_println("invalid facts.json: $e"); return 1 }
+    }
+    let steps = sh_transcript(events, start_t)
+
+    let git_commit = match run_capture("git", ["-C", root.clone(), "rev-parse", "HEAD"], "", .None) {
+        .Ok(o) => o.stdout.trim(),
+        .Err(_) => "",
+    }
+    let git_status = match run_capture("git", ["-C", root.clone(), "status", "--porcelain"], "", .None) {
+        .Ok(o) => splitlines(o.stdout),
+        .Err(_) => [],
+    }
+    let changed_vals: Vec<std.json.Value> = []
+    for l in git_status {
+        if !l.is_empty() { changed_vals.push(json_str(l)) }
+    }
+    let version = tt_plist_short_version(std.path.join(app_path, "Contents/Info.plist"))
+    let checks_list = sh_prove(facts, steps)
+    let checks_pairs: Vec<(str, std.json.Value)> = []
+    let all_good = true
+    for item in checks_list {
+        let (what, good, ev) = item.clone()
+        if !good { all_good = false }
+        checks_pairs.push((what, json_list([json_bool(good), ev])))
+    }
+    let proof = json_obj([
+        ("checks", json_obj(checks_pairs)),
+        ("prompt", json_str(SH_PROMPT)),
+        ("commit", json_str(git_commit)),
+        ("changed_files", json_list(changed_vals)),
+        ("blood_drive", json_str(version)),
+        ("macos", reach(facts, "macos")),
+        ("cua_driver", json_str(WORLD_CUA_VERSION)),
+        ("pause_between_letters_ms", json_i64(SH_PAUSE_MS)),
+        ("steps", json_list(steps)),
+    ])
+    let proof_raw = json_dumps_utf8(proof)
+    let pretty_opts = std.json.PrettyOptions { indent: 1, max_output: 0, escape_non_ascii: false }
+    let proof_pretty = std.json.format_pretty_with(proof_raw, pretty_opts) catch { std.json.Bad { .. } => proof_raw }
+    let redacted = proof_pretty.replace(home_dir(), "~")
+    let _ = write_text_file(std.path.join(folder, "proof.json"), redacted)
+
+    let tape_mp4 = std.path.join(std.path.join(folder, "tape"), "recording.mp4")
+    let film = std.path.join(folder, "show.mp4")
+    if std.sys.Fs.exists(tape_mp4) ?? false {
+        let _ = run_quiet("mv", [tape_mp4, film.clone()])
+    }
+    let max_gets_at: f64 = 0.0
+    for s in steps {
+        if s.get_view("gets").is_some() {
+            let at_v = val_f64(s, "at", 0.0)
+            if at_v > max_gets_at { max_gets_at = at_v }
+        }
+    }
+    if sh_small(film, folder, max_gets_at) is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    for item in checks_list {
+        let (what, good, ev) = item.clone()
+        let prefix = if good { "pass " } else { "FAIL " }
+        out_println("$prefix $what: ${json_dumps_utf8(ev)}")
+    }
+    if all_good { 0 } else { 1 }
+}
+
+pub fn cmd_show(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    if sh_is_guest_mode(args) {
+        sh_guest()
+    } else {
+        sh_host(args)
+    }
+}

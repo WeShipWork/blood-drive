@@ -1,0 +1,169 @@
+namespace drive
+
+// A button that stays down in a window between two calls of `click`. The app gets the press in the background, as it gets a click
+// there, so the pointer of the person stays. Nothing moves while the button is down: `drag` is the way to move with it.
+//
+// A button that stays down is a debt. It comes up with the second call, with the end of the session (`Desk.let_go`), and before every
+// action that would be wrong with it (`Desk.let_held_go`). When Blood Drive itself is killed, a second small program lets it go, as
+// for a drag (`drag_guard.blood`). That a held button belongs to one window and one button, and that the end of a session lets it
+// go, follows Cua Driver 0.90 (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/driver.rs).
+
+/// A button that a session keeps down. `inside` is the point of the press, from the top left corner of the window. `guard` is the
+/// program that lets the button go when Blood Drive is gone. `let_go` says why the button came up before the session asked: the
+/// record stays until then, so that the session hears it.
+pub struct HeldButton { pub session: str, pub pid: i32, pub window: u32, pub button: Button, pub inside: Point, pub guard: i32, pub let_go: str = "" }
+
+pub fn Button.word(b: Button) -> str { match b { .Left => "left", .Right => "right", .Middle => "middle" } }
+
+/// `click` with `hold` on macOS: presses a button and keeps it down, or lets it go.
+pub fn hold_on_mac(a: Args, d: Desk, c: Caller, button: Button, down: bool) -> Reply needs { Ground } {
+    let t = aim(a, d, c) catch { Refused { reply } => return reply }
+    defer { t.close() }
+    let w = d.watch(a, c, t.pid)
+    let done = (if down { press_and_hold(d, t, button)? } else { let_up(d, t, button)? }) catch { Refused { reply } => return reply }
+    done.aimed(t, a)
+    d.report(w, move done)
+}
+
+priv fn press_and_hold(d: Desk, t: Aim, button: Button) -> Done needs { Ground } fails { Refused } {
+    let calls = Calls.need("Use drag for a press that lasts: it keeps the button down within one call.")?
+    let w = t.here()?
+    if d.with({ mut st => st.held.find({ h => h.session == t.session && h.let_go.is_empty() }) }) is .Some(h) {
+        fail Refused { reply: refuse("invalid_arguments", "This session keeps the ${h.button.word()} button down in window ${h.window} already.", "Let it go first: click with hold \"up\" in that window.") }
+    }
+    let kit = toolkit(t.pid)
+    if kit == .LibreOffice || kit == .Tk { fail Refused { reply: refuse("background_unavailable", "${w.app} takes a press only from the pointer of the person, so nothing was sent.", "Use an element_token, keys or the menu bar.") } }
+    no_menu_at(w, t.at, button, 0, "at that point")?
+    d.lead(t, .Click, RING_MS, CLICK_LEAD)
+    // The guard watches before the button goes down, as for a drag.
+    let guard = start_hold_guard(w.id, button, t.at) ?? fail Refused { reply: no_guard() }
+    let sent = d.deliver(t, .Behind, true) { button_down(calls, w, t.inside(), button, kit) } catch { Refused { reply } => { end_hold_guard(guard); fail Refused { reply } } }
+    if !sent.answer {
+        end_hold_guard(guard)
+        fail Refused { reply: refuse("background_unavailable", "macOS did not accept window ${w.id} as a target.", "Read the window again, or use an element_token.") }
+    }
+    // What the session did not ask about is over with its next press. Two presses of one session at the same time both come here,
+    // and then the older one comes up: a session keeps one button down.
+    let older = d.with { mut st =>
+        let down = [h.clone() for h in st.held if h.session == t.session && h.let_go.is_empty()]
+        st.held.retain({ h => h.session != t.session })
+        st.held.push(HeldButton { session: t.session.clone(), pid: t.pid, window: w.id, button, inside: t.inside(), guard })
+        down
+    }
+    for h in older { release_held(h) }
+    Done { effect: .Unverifiable, route: .Events, summary: "Pressed the ${button.word()} button on ${t.who()}, and it stays down", hint: "Let it go with click and hold \"up\" in the same window, with the same button. It also comes up with the end of this session, before another click, drag, hover or scroll at a point of this app, and before each action with the pointer of the person." }
+}
+
+priv fn let_up(d: Desk, t: Aim, button: Button) -> Done needs { Ground } fails { Refused } {
+    let w = t.here()?
+    // A session has one record at most: its next press drops what it did not ask about.
+    let taken: Option<HeldButton> = d.with { mut st =>
+        let one = st.held.find({ h => h.session == t.session && h.window == w.id && h.button == button })
+        if one.is_some() { st.held.retain({ h => h.session != t.session }) }
+        one
+    }
+    let h: HeldButton = taken ?? fail Refused { reply: refuse("invalid_arguments", "This session keeps no ${button.word()} button down in window ${w.id}.", "Press it first with hold \"down\", or name the window and the button of that press.") }
+    if !h.let_go.is_empty() { return Done { effect: .Unverifiable, route: .Events, nobody: true, summary: "The ${button.word()} button in window ${w.id} was up already: ${h.let_go}", hint: "Read the window to see what the press did." } }
+    let back = h.clone()
+    let calls = Calls.need("End the session to let the button go.") catch { Refused { reply } => { d.with { mut st => st.held.push(back.clone()) }; fail Refused { reply } } }
+    let _ = d.deliver(t, .Behind, true) { button_up(calls, w, t.inside(), button, toolkit(w.pid)) } catch { Refused { reply } => { d.with { mut st => st.held.push(back.clone()) }; fail Refused { reply } } }
+    end_hold_guard(h.guard)
+    Done { effect: .Unverifiable, route: .Events, summary: "Let the ${button.word()} button go on ${t.who()}", hint: "Read what changed before you click again, because a second click can undo the first." }
+}
+
+/// The first half of a click at a point of the window. False means that macOS did not accept the window as active, and nothing went out.
+priv fn button_down(c: Calls, w: Window, at: Point, button: Button, kit: Toolkit) -> bool needs { Mac, Sky, std.sys.Clock } {
+    if !wake(c, w.id) { return false }
+    let source = Sky.source(1)
+    if source == 0 { return false }
+    defer { Mac.release(source) }
+    Sky.suppress(source, 0.0)
+    get_ready(c, source, w, at, kit)
+    touch(c, source, w, Touch { stroke: .Down, button, at, phase: 3, clicks: 1, timed: kit == .Gtk, wait_ms: 28 })
+    true
+}
+
+/// The second half.
+priv fn button_up(c: Calls, w: Window, at: Point, button: Button, kit: Toolkit) -> bool needs { Mac, Sky, std.sys.Clock } {
+    let source = Sky.source(1)
+    if source == 0 { return false }
+    defer { Mac.release(source) }
+    Sky.suppress(source, 0.0)
+    touch(c, source, w, Touch { stroke: .Up, button, at, phase: 3, clicks: 1, timed: kit == .Gtk, wait_ms: 1 })
+    true
+}
+
+/// Lets a button go where it went down, without a call that asks for it. A window that is gone has no button down.
+priv fn release_held(h: HeldButton) needs { Ground } {
+    if Calls.find() is .Some(calls) { if window(h.window) is .Some(w) { let _ = button_up(calls, w, h.inside, h.button, toolkit(w.pid)) } }
+    end_hold_guard(h.guard)
+}
+
+/// Whether an action for the app `pid` would be wrong while this button is down. `spot` is true for an action at a point.
+pub fn HeldButton.in_the_way(h: HeldButton, pid: i32, way: Way, spot: bool) -> bool { h.let_go.is_empty() && (way != .Behind || (spot && h.pid == pid)) }
+
+/// Lets the held buttons go that the next action would be wrong with: a click, a drag, a hover or a scroll at a point of the same
+/// app, which the app would take for a part of the press, and each action that brings a window to the front or uses the pointer of
+/// the person, whose own button would end the press at another place. Keys and the actions of controls go on with the button down.
+pub fn Desk.let_held_go(d: Desk, t: Aim, way: Way, spot: bool) needs { Ground } {
+    let why = if way == .Behind { "another action at a point of the app came first." } else { "an action with the pointer of the person, or one in front, came first." }
+    let gone = d.with { mut st =>
+        let out: Vec<HeldButton> = []
+        for h in mut st.held { if h.in_the_way(t.pid, way, spot) { out.push(h.clone()); h.let_go = why.clone() } }
+        out
+    }
+    for h in gone { release_held(h) }
+}
+
+/// Lets go what a session keeps down, because the session ends. It waits for no turn: a release is one event.
+pub fn Desk.let_held_go_of(d: Desk, session: str) needs { Ground } {
+    let gone = d.with { mut st =>
+        let out = [h.clone() for h in st.held if h.session == session && h.let_go.is_empty()]
+        st.held.retain({ h => h.session != session })
+        out
+    }
+    for h in gone { release_held(h) }
+}
+
+/// Starts the program that lets a held button go when Blood Drive ends without doing so, and waits until it watches. Returns its
+/// process number, or nothing when macOS did not start it.
+priv fn start_hold_guard(window: u32, button: Button, at: Point) -> Option<i32> needs { Mac, std.sys.Process } {
+    let work = std.sys.command(program_of(Mac.pid()))
+    work.args = ["hold-guard", "$window", "${button.number()}", "${at.x}", "${at.y}"]
+    let how = std.sys.SpawnOptions.piped()
+    how.stderr = .Null
+    // The guard has to live longer than Blood Drive.
+    how.detached = true
+    let child = std.sys.spawn_io(work, how) catch { std.sys.IoError { .. } => return .None }
+    let sign = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut sign, DRAG_GUARD_NS) catch { std.sys.IoError { .. } => 0 }
+    if n == 0 { child.abort(); return .None }
+    match child.detach() {
+        .Ok { value } => if value == 0 { .None } else { .Some(value.to_i32()) }
+        .Err { error } => { let std.sys.IoDetachError { child: left, .. } = move error; left.abort(); .None }
+    }
+}
+
+/// The button is up, so nobody has to watch any more. The guard ignores the signals that end an app, so only this one ends it.
+priv fn end_hold_guard(pid: i32) needs { Keeper } {
+    if pid <= 1 { return }
+    let _ = Keeper.end(pid, 9)
+    let how: i32 = 0
+    let _ = Keeper.reap(pid, mut how, 0)
+}
+
+/// The hidden command `hold-guard WINDOW BUTTON X Y`: waits until Blood Drive is gone, and lets the button go then. Blood Drive ends
+/// this program itself as soon as the button is up.
+pub fn keep_button_guard(args: Vec<str>) needs { Native, std.sys.Stdio, std.sys.Clock } {
+    if args.len() < 5 { return }
+    let id = (std.num.parse_u64(args[1]) ?? 0).to_u32()
+    let button = button_of(args[2]) ?? return
+    let at = Point { x: std.num.parse_f64(args[3]) ?? return, y: std.num.parse_f64(args[4]) ?? return }
+    let app = Keeper.parent()
+    // An app that is gone already pressed nothing.
+    if id == 0 || app <= 1 { return }
+    begin_guard()
+    std.sys.Stdio.write_out(std.bytes.of_str("$DRAG_BYE\n")) ?? ()
+    while Keeper.parent() == app { std.sys.Clock.sleep(std.time.millis(100)) }
+    release_behind(id, button, at)
+}

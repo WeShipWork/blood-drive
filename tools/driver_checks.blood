@@ -1,0 +1,1070 @@
+/// Pure-Blood port of tests/server.py (11 tests), tests/foreign.py, and tests/where.py.
+namespace tools
+
+priv const DC_PING: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+
+priv fn dc_repo_root() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("driver/package.blood") ?? false) {
+        return std.sys.Fs.resolve(".") ?? "."
+    }
+    if (std.sys.Fs.exists("../driver/package.blood") ?? false) {
+        return std.sys.Fs.resolve("..") ?? ".."
+    }
+    std.sys.Fs.resolve(".") ?? "."
+}
+
+// =========================================================================
+// 1. Foreign symbol check (replaces tests/foreign.py)
+// =========================================================================
+
+priv fn dc_collect_blood_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        if e.kind == .Dir {
+            dc_collect_blood_files(full, mut out)?
+        } else if e.kind == .File && e.name.ends_with(".blood") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn dc_extern_names(driver_dir: str, subdir: str) -> Set<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, regex.Refused } {
+    let files: Vec<str> = []
+    dc_collect_blood_files(std.path.join(driver_dir, subdir), mut files)?
+    let re = regex.Matcher.compile("\\bfn [^\\n]*= \"(\\w+)\"", regex.CompileOptions {})?
+    let names: Set<str> = Set.new()
+    for f in files {
+        let txt = std.sys.Fs.read_text(f)?
+        for cap in re.captures_all(txt) {
+            let n = cap.text(txt, 1) ?? ""
+            if !n.is_empty() { let _ = names.insert(n) }
+        }
+    }
+    names
+}
+
+priv fn dc_strip_hash_suffix(sym: str) -> str {
+    // Mirrors re.sub(r"([$_][0-9a-f]{20,})+$", "", inside)
+    let bytes = std.bytes.of_str(sym)
+    let end = bytes.len()
+    let final_end = loop (cur_end: u64 = end) {
+        let scan = cur_end
+        while scan > 0 {
+            let b = bytes[scan - 1]
+            let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+            if hex { scan -= 1 } else { break }
+        }
+        let hex_len = cur_end - scan
+        if hex_len >= 20 && scan > 0 && (bytes[scan - 1] == '$' || bytes[scan - 1] == '_') {
+            continue(scan - 1)
+        }
+        break cur_end
+    }
+    sym[0..final_end].clone()
+}
+
+priv fn dc_scan_ir_calls(text: str, wanted: Set<str>, mut found: Map<str, Set<str>>) fails { regex.Refused } {
+    let call_re = regex.Matcher.compile("@\"?(\\w+)", regex.CompileOptions {})?
+    let inside = ""
+    for line in text.lines() {
+        if line.starts_with("define") {
+            let after_at = match try line.find("@") {
+                .Ok(at) => line[at + 1..line.len()].clone(),
+                .Err(_) => "",
+            }
+            let name_part = match try after_at.find("(") {
+                .Ok(lp) => after_at[0..lp].clone(),
+                .Err(_) => after_at,
+            }
+            inside = name_part.replace("\"", "")
+        } else if inside.contains("blood_drive_drive.")
+            && !line.starts_with("declare")
+            && !line.starts_with("@")
+            && !line.starts_with("}")
+        {
+            for cap in call_re.captures_all(line) {
+                let sym = cap.text(line, 1) ?? ""
+                if !wanted.contains(sym) { continue }
+                let cleaned = dc_strip_hash_suffix(inside)
+                let marker = "blood_drive_drive."
+                let where_fn = match try cleaned.find(marker) {
+                    .Ok(at) => cleaned[at + marker.len()..cleaned.len()].clone(),
+                    .Err(_) => cleaned,
+                }
+                let set = found.lookup(sym) ?? Set.new()
+                let _ = set.insert(where_fn)
+                found.insert(sym, set)
+            }
+        }
+    }
+}
+
+/// Checks that Linux LLVM IR does not reference macOS-only FFI symbols (replaces tests/foreign.py).
+pub fn run_foreign_check() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    dc_run_foreign_inner()
+}
+
+priv fn dc_run_foreign_inner() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let driver = std.path.join(dc_repo_root(), "driver")
+    let mac = dc_extern_names(driver, "mac") catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot scan driver/mac"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid utf-8 in driver/mac"); return 1 }
+        regex.Refused { .. } => { std.sys.Stdio.eprintln("regex failed"); return 1 }
+    }
+    let linux = dc_extern_names(driver, "linux") catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot scan driver/linux"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid utf-8 in driver/linux"); return 1 }
+        regex.Refused { .. } => { std.sys.Stdio.eprintln("regex failed"); return 1 }
+    }
+    let base = dc_extern_names(driver, "base") catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot scan driver/base"); return 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid utf-8 in driver/base"); return 1 }
+        regex.Refused { .. } => { std.sys.Stdio.eprintln("regex failed"); return 1 }
+    }
+    let wanted: Set<str> = Set.new()
+    for n in mac.items_view() {
+        if n == "socket" || linux.contains(n) || base.contains(n) { continue }
+        let _ = wanted.insert(n.clone())
+    }
+    if wanted.len() <= 100u64 {
+        std.sys.Stdio.eprintln("driver/mac binds almost nothing (${wanted.len()}), so this test looks at the wrong place")
+        return 1
+    }
+
+    let tmp = std.r#test.TempDir.new_in("/tmp", "foreign-") catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot create temp dir"); return 1 }
+    }
+    defer { tmp.close_quiet() }
+    let out_ll = std.path.join(tmp.path(), "linux.ll")
+
+    let cmd = std.sys.command("blood")
+    cmd.args.push("build")
+    cmd.args.push("drive.main")
+    cmd.args.push("--target")
+    cmd.args.push("linux-x64")
+    cmd.args.push("--emit")
+    cmd.args.push("ir")
+    cmd.args.push("-o")
+    cmd.args.push(out_ll.clone())
+    cmd.cwd = driver
+    let made = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("failed running blood build"); return 1 }
+    }
+    if !(made.status is .Code { code: 0 }) {
+        std.sys.Stdio.eprintln("${made.stdout}${made.stderr}")
+        return 1
+    }
+
+    let parts: Vec<str> = []
+    let st = std.sys.Fs.stat(out_ll) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("missing emitted IR at $out_ll"); return 1 }
+    }
+    if st.kind == .Dir {
+        let entries = std.sys.Fs.list(out_ll) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot list $out_ll"); return 1 }
+        }
+        for e in entries {
+            if e.kind == .File { parts.push(std.path.join(out_ll, e.name)) }
+        }
+        parts.sort()
+    } else {
+        parts.push(out_ll)
+    }
+
+    let found: Map<str, Set<str>> = Map.new()
+    for part in parts {
+        let txt = std.sys.Fs.read_text(part) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read $part"); return 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid utf-8 in $part"); return 1 }
+        }
+        dc_scan_ir_calls(txt, wanted, mut found) catch {
+            regex.Refused { .. } => { std.sys.Stdio.eprintln("regex failed"); return 1 }
+        }
+    }
+
+    let found_names: Vec<str> = []
+    for k in found.keys_view() { found_names.push(k.clone()) }
+    found_names.sort()
+    for name in found_names {
+        let where_set = found.lookup(name) ?? Set.new()
+        let where_list: Vec<str> = []
+        for w in where_set.items_view() { where_list.push(w.clone()) }
+        where_list.sort()
+        println_out("Linux has no $name, and ${std.text.join(where_list, ", ")} calls it")
+    }
+    println_out("${wanted.len()} calls of macOS alone, ${found_names.len()} of them in the program for Linux")
+    if found_names.is_empty() { 0u8 } else { 1u8 }
+}
+
+// =========================================================================
+// 2. Repo status / worktrees / VM locks / Linux cases (replaces tests/where.py)
+// =========================================================================
+
+priv struct DcWorktree {
+    path: str
+    branch: str
+}
+
+priv fn dc_git_out(at: str, words: [str]) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args.push("-C")
+    cmd.args.push(at.clone())
+    for w in words { cmd.args.push(w.clone()) }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .Err("failed running git"),
+    }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("git failed: ${out.stderr}")
+    }
+    .Ok(out.stdout.trim())
+}
+
+priv fn dc_parse_worktrees(porcelain: str) -> Vec<DcWorktree> {
+    let out: Vec<DcWorktree> = []
+    let cur_path = ""
+    let saw_head = false
+    for line in porcelain.lines() {
+        if line.starts_with("worktree ") {
+            cur_path = line[9..line.len()].clone()
+            saw_head = false
+        } else if line.starts_with("HEAD ") {
+            saw_head = true
+        } else if saw_head && line.starts_with("branch refs/heads/") && !cur_path.is_empty() {
+            let branch = line[18..line.len()].clone()
+            out.push(DcWorktree { path: cur_path.clone(), branch })
+            cur_path = ""
+            saw_head = false
+        }
+    }
+    out
+}
+
+priv fn dc_basename(p: str) -> str {
+    let trimmed = if p.ends_with("/") && p.len() > 1 { p[0..p.len() - 1].clone() } else { p.clone() }
+    let last_slash: Option<u64> = .None
+    let bytes = std.bytes.of_str(trimmed)
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(at) => trimmed[at + 1..trimmed.len()].clone(),
+        .None => trimmed,
+    }
+}
+
+priv fn dc_lock_holder(lock_path: str) -> str needs { std.sys.Fs } {
+    let attempt = std.sys.Fs.try_lock_path(lock_path, .Shared) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    match move attempt {
+        .Some(lk) => {
+            lk.release()
+            ""
+        }
+        .None => {
+            let raw = std.sys.Fs.read_text(lock_path) ?? return ": "
+            let sp1 = match try raw.find(" ") {
+                .Ok(at) => at,
+                .Err(_) => return ": ",
+            }
+            let rest = raw[sp1 + 1..raw.len()].clone()
+            let (folder, words) = match try rest.find(" ") {
+                .Ok(sp2) => (rest[0..sp2].clone(), rest[sp2 + 1..rest.len()].clone()),
+                .Err(_) => (rest, ""),
+            }
+            "${dc_basename(folder)}: ${words.trim()}"
+        }
+    }
+}
+
+priv fn dc_line_count(s: str) -> u64 {
+    if s.is_empty() { return 0 }
+    s.lines().len()
+}
+
+/// Prints repository status, worktrees, VM locks, and open Linux desktop cases (replaces tests/where.py).
+pub fn run_where() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let root = dc_repo_root()
+    let wt_raw = match dc_git_out(root, ["worktree", "list", "--porcelain"]) {
+        .Ok(s) => s,
+        .Err(why) => { std.sys.Stdio.eprintln(why); return 1 }
+    }
+    let copies = dc_parse_worktrees(wt_raw)
+    if copies.is_empty() {
+        std.sys.Stdio.eprintln("no git worktrees found")
+        return 1
+    }
+    let home = copies[0].path.clone()
+    let trunk = copies[0].branch.clone()
+    let head_log = dc_git_out(home, ["log", "-1", "--format=%h %s, %cr"]).ok() ?? ""
+    println_out("Main checkout, $trunk: $head_log")
+    let status_main = dc_git_out(home, ["status", "--short"]).ok() ?? ""
+    let changed = dc_line_count(status_main)
+    let unpushed = dc_git_out(home, ["rev-list", "--count", "origin/main..HEAD"]).ok() ?? "0"
+    println_out("  $changed changed files, $unpushed commits not pushed\n\nOpen work copies")
+
+    let i: u64 = 1
+    while i < copies.len() {
+        let folder = copies[i].path.clone()
+        let branch = copies[i].branch.clone()
+        let ahead_str = dc_git_out(root, ["rev-list", "--count", "$trunk..$branch"]).ok() ?? "0"
+        let ahead = std.num.parse_u64(ahead_str) catch { std.Malformed { .. } => 0u64, std.Overflow => 0u64 }
+        let st_str = dc_git_out(folder, ["status", "--short"]).ok() ?? ""
+        let ch_count = dc_line_count(st_str)
+        if ahead > 0 || ch_count > 0 {
+            let my_rev = dc_git_out(root, ["rev-parse", branch.clone()]).ok() ?? ""
+            let inside: Vec<str> = []
+            let j: u64 = 1
+            while j < copies.len() {
+                let other = copies[j].branch.clone()
+                if other != branch {
+                    let other_rev = dc_git_out(root, ["rev-parse", other.clone()]).ok() ?? ""
+                    if other_rev != my_rev {
+                        let rem_str = dc_git_out(root, ["rev-list", "--count", "$other..$branch"]).ok() ?? "1"
+                        let rem = std.num.parse_u64(rem_str) catch { std.Malformed { .. } => 1u64, std.Overflow => 1u64 }
+                        if rem == 0 { inside.push(other) }
+                    }
+                }
+                j += 1
+            }
+            let in_note = if inside.is_empty() { "" } else { ", all in ${std.text.join(inside, " and ")}" }
+            let last_log = dc_git_out(root, ["log", "-1", "--format=%s, %cr", branch.clone()]).ok() ?? ""
+            println_out("  $branch: $ahead commits not in $trunk, $ch_count changed files$in_note\n    last: $last_log")
+        }
+        i += 1
+    }
+
+    println_out("\nTest machines in use")
+    let vm_dir = std.path.join(home, ".git/drive-vm")
+    let lock_lines: Vec<str> = []
+    if std.sys.Fs.exists(vm_dir) ?? false {
+        let entries = std.sys.Fs.list(vm_dir) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            if !e.name.ends_with(".lock") { continue }
+            let who = dc_lock_holder(std.path.join(vm_dir, e.name))
+            if !who.is_empty() {
+                let stem = e.name[0..e.name.len() - 5].clone()
+                lock_lines.push("  $stem, $who")
+            }
+        }
+    }
+    if lock_lines.is_empty() {
+        println_out("  none")
+    } else {
+        for l in lock_lines { println_out(l) }
+    }
+
+    println_out("\nLinux desktops with open cases, by checkout")
+    for wt in copies {
+        let desk_path = std.path.join(wt.path, "tests/linux/desktops.json")
+        if !(std.sys.Fs.exists(desk_path) ?? false) { continue }
+        let raw = std.sys.Fs.read_text(desk_path) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        let doc = std.json.Value.parse(raw) catch { std.json.Bad { .. } => continue }
+        match doc {
+            .Object { keys: dkeys, values: dvals } => {
+                for di in 0..dkeys.len() {
+                    let desk = dkeys[di].clone()
+                    match dvals[di] {
+                        .Object { keys: kkeys, values: kvals } => {
+                            for ki in 0..kkeys.len() {
+                                let kind = kkeys[ki].clone()
+                                let one = kvals[ki]
+                                let failed = one.get("failed") catch { NotFound => continue }
+                                if failed.is_array() && failed.len() > 0 {
+                                    let date = (one.get("date") catch { NotFound => .Null }).as_str() ?? ""
+                                    let fnames: Vec<str> = []
+                                    for fi in 0..failed.len() {
+                                        let item = (failed.at(fi) catch { NotFound => .Null }).as_str() ?? ""
+                                        if !item.is_empty() { fnames.push(item) }
+                                    }
+                                    println_out("  ${wt.branch}, $desk with apps of $kind, $date: ${std.text.join(fnames, ", ")}")
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    println_out("\nThe order of the work stands in docs/linux.md and docs/windows.md. ./drive progress counts the tools.")
+    0
+}
+
+// =========================================================================
+// 3. Server integration tests (replaces all 11 tests in tests/server.py)
+// =========================================================================
+
+priv struct DcCmdResult {
+    code: u8
+    stdout: str
+    stderr: str
+}
+
+priv fn dc_env_with(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let m: Map<str, str> = Map.new()
+    for pair in std.sys.Env.vars() {
+        m.insert(pair.0.clone(), pair.1.clone())
+    }
+    for pair in overrides {
+        m.insert(pair.0.clone(), pair.1.clone())
+    }
+    let out: Vec<str> = []
+    for k in m.keys_view() {
+        let v = m.lookup(k) ?? ""
+        out.push("$k=$v")
+    }
+    out
+}
+
+priv fn dc_chmod(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("chmod")
+    cmd.args.push(mode.clone())
+    cmd.args.push(path.clone())
+    let _ = std.sys.Process.run_status(cmd)?
+}
+
+priv fn dc_start_server(program: str, home: str, files: u64, extra_env: Vec<(str, str)>) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let overrides: Vec<(str, str)> = [("BLOOD_DRIVE_HOME", home.clone())]
+    for pair in extra_env { overrides.push((pair.0.clone(), pair.1.clone())) }
+    let cmd = if files != 256u64 {
+        let c = std.sys.command("sh")
+        c.args.push("-c")
+        c.args.push("ulimit -n $files && exec \"$$1\" serve")
+        c.args.push("--")
+        c.args.push(program.clone())
+        c
+    } else {
+        let c = std.sys.command(program)
+        c.args.push("serve")
+        c
+    }
+    cmd.env = .Some(dc_env_with(overrides))
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn dc_kill_all(move apps: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    for app in move apps {
+        app.abort()
+    }
+}
+
+priv fn dc_drain_stderr(mut app: std.sys.IoChild) -> str {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = app.read_stderr_within(mut buf, 50_000_000u64) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn dc_dial(home: str) -> Option<std.os.Fd> needs { std.sys.Unix } {
+    let sock = std.path.join(home, "drive.sock")
+    let fd = std.sys.Unix.connect(sock) catch { std.sys.IoError { .. } => return .None }
+    .Some(move fd)
+}
+
+priv fn dc_read_line_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let buf = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        let nready = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now)) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if nready == 0 { return .None }
+        let got = std.sys.Net.recv(fd, mut buf) catch { std.sys.IoError { .. } => return .None }
+        if got == 0 {
+            let s = buf.to_str() ?? ""
+            return if s.is_empty() { .None } else { .Some(s) }
+        }
+        let s = buf.to_str() ?? ""
+        if s.contains("\n") {
+            let nl = s.find("\n") catch { NotFound => s.len() }
+            return .Some(s[0..nl].clone())
+        }
+    }
+}
+
+priv fn dc_read_all_timeout(fd: std.os.Fd, timeout_ns: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return "" }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    let buf = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let nready = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now)) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if nready == 0 { break }
+        let got = std.sys.Net.recv(fd, mut buf) catch { std.sys.IoError { .. } => break }
+        if got == 0 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn dc_answers(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Net.send(fd, std.bytes.of_str(DC_PING).view_of()) catch { std.sys.IoError { .. } => return false }
+    let line = dc_read_line_timeout(fd, 1_000_000_000u64) ?? return false
+    let val = std.json.Value.parse(line) catch { std.json.Bad { .. } => return false }
+    let res = val.get("result") catch { NotFound => return false }
+    res.is_object() && res.len() == 0u64
+}
+
+priv fn dc_comes(home: str, seconds: u64) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if dc_dial(home) is .Some(agent) {
+            let ok = dc_answers(agent)
+            std.sys.Net.close_quiet(move agent)
+            if ok { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn dc_run_it(program: str, home: str, words: [str], stdin_text: str) -> DcCmdResult needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.env = .Some(dc_env_with([("BLOOD_DRIVE_HOME", home.clone())]))
+    cmd.timeout_ns = 30_000_000_000u64
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    if !stdin_text.is_empty() {
+        child.write_all(std.bytes.of_str(stdin_text).view_of()) ?? ()
+    }
+    child.close_stdin()
+    let out = child.close()?
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+    DcCmdResult { code, stdout: out.stdout, stderr: out.stderr }
+}
+
+priv fn dc_run_with_silent_listener(
+    listener: std.os.Fd,
+    program: str,
+    home: str,
+    words: [str],
+    stdin_text: str,
+    mut calls: Vec<str>,
+) -> DcCmdResult needs { std.sys.Process, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for w in words { cmd.args.push(w.clone()) }
+    cmd.env = .Some(dc_env_with([("BLOOD_DRIVE_HOME", home.clone())]))
+    cmd.timeout_ns = 30_000_000_000u64
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+
+    let child = std.sys.spawn_io(cmd, opts)?
+    if !stdin_text.is_empty() {
+        child.write_all(std.bytes.of_str(stdin_text).view_of()) ?? ()
+    }
+    child.close_stdin()
+    let events: Vec<std.sys.PollEvent> = []
+    let stdout_buf = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    let exit_opt: Option<std.sys.Exit> = .None
+    let deadline = std.sys.Clock.now() + 30_000_000_000u64
+
+    while std.sys.Clock.now() < deadline {
+        let _ = child.read_stdout_within(mut stdout_buf, 0u64) ?? 0u64
+        let _ = child.read_stderr_within(mut stderr_buf, 0u64) ?? 0u64
+        let nready = std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000u64)) catch { std.sys.IoError { .. } => 0u64 }
+        if nready > 0 {
+            if (try std.sys.Unix.accept(listener)) is .Ok(agent) {
+                let buf = std.bytes.Bytes.new()
+                let ap = std.sys.Poll.open() catch {
+                    std.sys.IoError { .. } => { std.sys.Net.close_quiet(move agent); continue }
+                }
+                let _ = std.sys.Poll.register_fd(mut ap, agent.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable)) ?? ()
+                let aevents: Vec<std.sys.PollEvent> = []
+                let adl = std.sys.Clock.now() + 1_000_000_000u64
+                loop {
+                    let now = std.sys.Clock.now()
+                    if now >= adl { break }
+                    let nr = std.sys.Poll.wait(mut ap, mut aevents, .Some(adl - now)) catch { std.sys.IoError { .. } => 0u64 }
+                    if nr == 0 { break }
+                    let got = std.sys.Net.recv(agent, mut buf) catch { std.sys.IoError { .. } => 0u64 }
+                    if got == 0 { break }
+                    let s = buf.to_str() ?? ""
+                    let nls: u64 = 0
+                    for b in std.bytes.of_str(s) { if b == '\n' { nls += 1 } }
+                    if nls >= 2 { break }
+                }
+                std.sys.Poll.close(mut ap) ?? ()
+                std.sys.Net.close_quiet(move agent)
+                calls.push(buf.to_str() ?? "")
+            }
+        }
+        let w = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if w.is_some() {
+            exit_opt = w
+            break
+        }
+    }
+    let out = child.close()?
+    let final_status = exit_opt ?? out.status
+    let code: u8 = match final_status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+    stdout_buf.push_str(out.stdout)
+    stderr_buf.push_str(out.stderr)
+    DcCmdResult { code, stdout: stdout_buf.to_str() ?? "", stderr: stderr_buf.to_str() ?? "" }
+}
+
+priv fn dc_make_home() -> std.r#test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.new_in("/tmp", "bd-")?
+}
+
+// --- The 11 server tests ---
+
+priv fn dc_srv_01_too_many_open_files(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let app = dc_start_server(program, home, 64u64, []) catch { std.sys.IoError { .. } => return .Err("start failed") }
+    defer { app.abort() }
+    if !dc_comes(home, 15u64) { return .Err("server did not come up") }
+
+    let agents: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let failed_msg = ""
+    loop {
+        if agents.len() >= 64u64 {
+            failed_msg = "the app never ran out of files, so this proves nothing"
+            break
+        }
+        match dc_dial(home) {
+            .Some(fd) => {
+                let ok = dc_answers(fd)
+                agents.push_linear(move fd)
+                if !ok { break }
+            }
+            .None => break,
+        }
+    }
+    for fd in move agents { std.sys.Net.close_quiet(move fd) }
+    if !failed_msg.is_empty() { return .Err(failed_msg) }
+    if !dc_comes(home, 15u64) { return .Err("the app takes no agent any more") }
+    .Ok(())
+}
+
+priv fn dc_srv_02_concurrent_start(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+
+    for _ in 0..5u64 {
+        let apps: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+        for _ in 0..6u64 {
+            let a = dc_start_server(program, home, 256u64, []) catch {
+                std.sys.IoError { .. } => { dc_kill_all(move apps); return .Err("spawn failed") }
+            }
+            apps.push_linear(move a)
+        }
+        if !dc_comes(home, 15u64) {
+            dc_kill_all(move apps)
+            return .Err("none of the 6 servers came up")
+        }
+        let alive_flags: Vec<bool> = Vec.filled(6u64, true)
+        let end = std.sys.Clock.now() + 10_000_000_000u64
+        while std.sys.Clock.now() < end {
+            let alive_count: u64 = 0
+            for idx in 0..6u64 {
+                if alive_flags[idx] {
+                    let exited = (apps[idx].try_wait() catch { std.sys.IoError { .. } => .None }).is_some()
+                    if exited { alive_flags[idx] = false } else { alive_count += 1 }
+                }
+            }
+            if alive_count <= 1u64 { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        let final_alive: u64 = 0
+        for idx in 0..6u64 { if alive_flags[idx] { final_alive += 1 } }
+        if final_alive != 1u64 {
+            dc_kill_all(move apps)
+            return .Err("every app but one must end (alive=$final_alive)")
+        }
+        if !dc_comes(home, 15u64) {
+            dc_kill_all(move apps)
+            return .Err("the app that stayed lost its socket")
+        }
+        let err_msg = ""
+        let idx: u64 = 0
+        for app in move apps {
+            if !alive_flags[idx] {
+                let stderr_txt = dc_drain_stderr(mut app)
+                app.abort()
+                if !stderr_txt.contains("Blood Drive runs already") {
+                    err_msg = "dead peer stderr did not say Blood Drive runs already: $stderr_txt"
+                }
+            } else {
+                app.abort()
+            }
+            idx += 1
+        }
+        if !err_msg.is_empty() { return .Err(err_msg) }
+    }
+    .Ok(())
+}
+
+priv fn dc_srv_03_single_blood_thread(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let app = dc_start_server(program, home, 256u64, [("BLOOD_THREADS", "1")]) catch {
+        std.sys.IoError { .. } => return .Err("start failed"),
+    }
+    defer { app.abort() }
+
+    let end = std.sys.Clock.now() + 5_000_000_000u64
+    let ok = false
+    while std.sys.Clock.now() < end {
+        if dc_dial(home) is .Some(agent) {
+            ok = dc_answers(agent)
+            std.sys.Net.close_quiet(move agent)
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if !ok { return .Err("the first agent waited longer than a second") }
+    .Ok(())
+}
+
+priv fn dc_srv_04_no_socket_yet_keeps_place(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let app = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("start failed") }
+    defer { app.abort() }
+    if !dc_comes(home, 15u64) { return .Err("server did not start") }
+
+    let sock = std.path.join(home, "drive.sock")
+    std.sys.Fs.remove(sock) catch { std.sys.IoError { .. } => return .Err("remove drive.sock failed") }
+
+    let other = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("second start failed") }
+    let status = other.wait_within(10_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+    let stderr_txt = dc_drain_stderr(mut other)
+    other.abort()
+
+    let is_one = match status {
+        .Some(.Code { code: 1 }) => true,
+        _ => false,
+    }
+    if !is_one { return .Err("second start did not exit 1") }
+    if !stderr_txt.contains("Blood Drive runs already") {
+        return .Err("expected Blood Drive runs already, got: $stderr_txt")
+    }
+    if std.sys.Fs.exists(sock) ?? false { return .Err("drive.sock should not exist") }
+    .Ok(())
+}
+
+priv fn dc_srv_05_unterminated_line(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let app = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("start failed") }
+    defer { app.abort() }
+    if !dc_comes(home, 15u64) { return .Err("server did not start") }
+
+    let bad = dc_dial(home) ?? return .Err("dial failed")
+    let chunk: Vec<u8> = Vec.filled(1_000_000u64, 'x')
+    for _ in 0..80u64 {
+        let sent = try std.sys.Net.send(bad, chunk.view_of())
+        if sent.is_err() { break }
+    }
+    let reply = dc_read_all_timeout(bad, 10_000_000_000u64)
+    std.sys.Net.close_quiet(move bad)
+
+    let nl = reply.find("\n") catch { NotFound => return .Err("missing newline in reply: $reply") }
+    let first_line = reply[0..nl].clone()
+    let rest = reply[nl + 1..reply.len()].clone()
+    let reason = std.json.Value.parse(first_line) catch { std.json.Bad { .. } => return .Err("invalid JSON: $first_line") }
+    let id_val = reason.get("id") catch { NotFound => return .Err("missing id") }
+    let err_obj = reason.get("error") catch { NotFound => return .Err("missing error") }
+    let err_code = (err_obj.get("code") catch { NotFound => .Null }).as_i64() ?? 0
+    let err_msg = (err_obj.get("message") catch { NotFound => .Null }).as_str() ?? ""
+    if !id_val.is_null() || err_code != -32600 || !rest.is_empty() || !err_msg.contains("64 MB") {
+        return .Err("unexpected error payload: $first_line (rest='$rest')")
+    }
+    if !dc_comes(home, 15u64) { return .Err("server stopped serving other agents") }
+    .Ok(())
+}
+
+priv fn dc_srv_06_message_too_long_both_commands(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let app = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("start failed") }
+    defer { app.abort() }
+    if !dc_comes(home, 15u64) { return .Err("server did not start") }
+
+    let x70m_bytes = Vec.filled(70_000_000u64, 'x')
+    let x70m = std.text.from_utf8(x70m_bytes) catch { std.Malformed { .. } => return .Err("utf8 failed") }
+
+    let call_in = std.bytes.Bytes.with_capacity(70_000_032u64)
+    call_in.push_str("{\"topic\":\"")
+    call_in.push_str(x70m)
+    call_in.push_str("\"}")
+    let call_payload = call_in.to_str() catch { std.Malformed { .. } => return .Err("utf8 failed") }
+    let d1 = dc_run_it(program, home, ["call", "get_guide", "-"], call_payload) catch {
+        std.sys.IoError { .. } => return .Err("call failed"),
+    }
+    if d1.code != 1u8 || !d1.stdout.is_empty() || !d1.stderr.contains("64 MB") {
+        return .Err("call too-long mismatch: code=${d1.code} stderr=${d1.stderr}")
+    }
+
+    let mcp_in = std.bytes.Bytes.with_capacity(70_000_096u64)
+    mcp_in.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"a\":\"")
+    mcp_in.push_str(x70m)
+    mcp_in.push_str("\"}}\n")
+    let mcp_payload = mcp_in.to_str() catch { std.Malformed { .. } => return .Err("utf8 failed") }
+    let d2 = dc_run_it(program, home, ["mcp"], mcp_payload) catch {
+        std.sys.IoError { .. } => return .Err("mcp failed"),
+    }
+    let j2 = std.json.Value.parse(d2.stdout) catch { std.json.Bad { .. } => return .Err("mcp stdout not JSON: ${d2.stdout}") }
+    let ecode = ((j2.get("error") catch { NotFound => .Null }).get("code") catch { NotFound => .Null }).as_i64() ?? 0
+    if ecode != -32600 || !d2.stderr.contains("closed the connection") {
+        return .Err("mcp too-long mismatch: code=$ecode stderr=${d2.stderr}")
+    }
+    if !dc_comes(home, 15u64) { return .Err("the app must go on for the other agents") }
+    .Ok(())
+}
+
+priv fn dc_srv_07_app_leaves_without_answer(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let sock = std.path.join(home, "drive.sock")
+    let listener = std.sys.Unix.listen(sock, 16) catch { std.sys.IoError { .. } => return .Err("unix listen failed") }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let recorded: Vec<str> = []
+    let res = dc_run_with_silent_listener(listener, program, home, ["call", "get_guide"], "", mut recorded) catch {
+        std.sys.IoError { .. } => return .Err("call get_guide failed to run"),
+    }
+    if res.code != 1u8 || !res.stdout.is_empty() || res.stderr != "Blood Drive closed the connection before it answered.\n" {
+        return .Err("unexpected result: code=${res.code} out=${res.stdout} err=${res.stderr}")
+    }
+    if recorded.is_empty() || !recorded[0].contains("get_guide") {
+        return .Err("fake listener did not receive get_guide")
+    }
+    .Ok(())
+}
+
+priv fn dc_srv_08_world_writable_folder(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    dc_chmod(home, "777") catch { std.sys.IoError { .. } => return .Err("chmod 777 failed") }
+
+    let app1 = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("start failed") }
+    let st1 = app1.wait_within(10_000_000_000u64) catch { std.sys.IoError { .. } => .None }
+    let err1 = dc_drain_stderr(mut app1)
+    app1.abort()
+    let is_one = match st1 { .Some(.Code { code: 1 }) => true, _ => false }
+    let want_chmod = "chmod 700 \"$home\""
+    if !is_one || !err1.contains(want_chmod) {
+        return .Err("world-writable serve should exit 1 with $want_chmod, got: $err1")
+    }
+    let dir_list = std.sys.Fs.list(home) catch { std.sys.IoError { .. } => return .Err("list failed") }
+    if !dir_list.is_empty() { return .Err("world-writable home should stay empty") }
+
+    let done = dc_run_it(program, home, ["call", "get_guide"], "") catch { std.sys.IoError { .. } => return .Err("call failed") }
+    if done.code != 1u8 || !done.stderr.contains(want_chmod) {
+        return .Err("world-writable call should exit 1 with $want_chmod, got: ${done.stderr}")
+    }
+
+    dc_chmod(home, "755") catch { std.sys.IoError { .. } => return .Err("chmod 755 failed") }
+    let app2 = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("start2 failed") }
+    defer { app2.abort() }
+    if !dc_comes(home, 15u64) { return .Err("server did not start after chmod 755") }
+    .Ok(())
+}
+
+priv fn dc_srv_09_no_command_speaks_in_writable_folder(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    dc_chmod(home, "777") catch { std.sys.IoError { .. } => return .Err("chmod 777 failed") }
+
+    let sock = std.path.join(home, "drive.sock")
+    let listener = std.sys.Unix.listen(sock, 16) catch { std.sys.IoError { .. } => return .Err("unix listen failed") }
+    defer { std.sys.Net.close_quiet(move listener) }
+    let recorded: Vec<str> = []
+    let want_chmod = "chmod 700 \"$home\""
+    let cmd_sets: Vec<Vec<str>> = [["call", "type_text", "-"], ["mcp"], ["serve"]]
+    for words in cmd_sets {
+        let r = dc_run_with_silent_listener(listener, program, home, words.view_of(), "{\"pid\":1,\"text\":\"hunter2\"}\n", mut recorded) catch {
+            std.sys.IoError { .. } => return .Err("failed spawning command"),
+        }
+        if r.code != 1u8 || !r.stdout.is_empty() || !r.stderr.contains(want_chmod) {
+            return .Err("command did not refuse writable folder: code=${r.code} out=${r.stdout} err=${r.stderr}")
+        }
+    }
+    if !recorded.is_empty() { return .Err("command spoke to listener in world-writable folder") }
+    .Ok(())
+}
+
+priv fn dc_srv_10_next_step_fits_reason(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let file = std.path.join(td.path(), "file")
+    std.sys.Fs.write(file, []) catch { std.sys.IoError { .. } => return .Err("write file failed") }
+    let root_home = if std.os.target() is .MacOs { "/private/var/root" } else { "/root" }
+    let cases: Vec<(str, str)> = [(file, "is no folder"), (root_home, "belongs to another user")]
+    for pair in cases {
+        let (place, reason) = pair
+        let d = dc_run_it(program, place, ["serve"], "") catch { std.sys.IoError { .. } => return .Err("serve failed") }
+        if d.code != 1u8
+            || !d.stderr.contains(reason)
+            || !d.stderr.contains("Move it away, then try again.")
+            || d.stderr.contains("chmod")
+        {
+            return .Err("bad message for $place: ${d.stderr}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn dc_srv_11_arguments_from_stdin(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let app = dc_start_server(program, home, 256u64, []) catch { std.sys.IoError { .. } => return .Err("start failed") }
+    defer { app.abort() }
+    if !dc_comes(home, 15u64) { return .Err("server did not start") }
+
+    let d1 = dc_run_it(program, home, ["call", "get_guide", "-"], "{\"topic\":\n\"overview\"}\n") catch {
+        std.sys.IoError { .. } => return .Err("call 1 failed"),
+    }
+    if d1.code != 0u8 { return .Err("call 1 exited ${d1.code}: ${d1.stderr}") }
+    let j1 = std.json.Value.parse(d1.stdout) catch { std.json.Bad { .. } => return .Err("call 1 invalid JSON: ${d1.stdout}") }
+    if (j1.get("topic") catch { NotFound => .Null }).as_str() != .Some("overview") {
+        return .Err("call 1 wrong topic: ${d1.stdout}")
+    }
+
+    let d2 = dc_run_it(program, home, ["call", "get_guide", "-"], "") catch {
+        std.sys.IoError { .. } => return .Err("call 2 failed"),
+    }
+    if d2.code != 2u8 || d2.stderr != "The arguments are not JSON.\n" {
+        return .Err("call 2 mismatch: code=${d2.code} err=${d2.stderr}")
+    }
+    .Ok(())
+}
+
+priv fn dc_report_srv(name: str, res: Result<(), str>, mut failed: u64) needs { std.sys.Stdio } {
+    match res {
+        .Ok(_) => println_out("ok: $name"),
+        .Err(why) => {
+            std.sys.Stdio.eprintln("FAIL: $name: $why")
+            failed += 1
+        }
+    }
+}
+
+/// Runs all 11 real-process server tests against dist/blood-drive (replaces tests/server.py).
+pub fn run_server_tests() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let program = std.path.join(dc_repo_root(), "dist/blood-drive")
+    if !(std.sys.Fs.exists(program) ?? false) {
+        std.sys.Stdio.eprintln("missing $program — run ./drive build first")
+        return 1
+    }
+    let failed: u64 = 0
+    dc_report_srv("the_app_takes_agents_again_after_it_had_too_many_open_files", dc_srv_01_too_many_open_files(program), mut failed)
+    dc_report_srv("of_apps_that_start_at_the_same_moment_one_stays_and_serves_everybody", dc_srv_02_concurrent_start(program), mut failed)
+    dc_report_srv("an_agent_gets_its_answer_while_threads_wait_in_macos", dc_srv_03_single_blood_thread(program), mut failed)
+    dc_report_srv("an_app_that_has_no_socket_yet_keeps_its_place", dc_srv_04_no_socket_yet_keeps_place(program), mut failed)
+    dc_report_srv("a_line_that_never_ends_costs_its_own_agent_the_connection_and_nobody_else", dc_srv_05_unterminated_line(program), mut failed)
+    dc_report_srv("a_message_that_is_too_long_gets_its_reason_through_both_commands", dc_srv_06_message_too_long_both_commands(program), mut failed)
+    dc_report_srv("a_command_says_so_when_the_app_leaves_without_an_answer", dc_srv_07_app_leaves_without_answer(program), mut failed)
+    dc_report_srv("an_app_whose_folder_others_can_write_does_not_start_and_says_why", dc_srv_08_world_writable_folder(program), mut failed)
+    dc_report_srv("no_command_speaks_to_a_program_that_listens_in_a_folder_others_can_write", dc_srv_09_no_command_speaks_in_writable_folder(program), mut failed)
+    dc_report_srv("the_next_step_fits_the_reason_why_a_folder_is_refused", dc_srv_10_next_step_fits_reason(program), mut failed)
+    dc_report_srv("a_command_takes_its_arguments_from_standard_input", dc_srv_11_arguments_from_stdin(program), mut failed)
+    if failed > 0 { 1u8 } else { 0u8 }
+}
+
+// =========================================================================
+// Unit tests for driver_checks helpers
+// =========================================================================
+
+test "dc: foreign IR scanner detects leaked macOS calls and strips symbol hashes" {
+    assert dc_strip_hash_suffix("blood_drive_drive.foo_bar$0123456789abcdef01234567") == "blood_drive_drive.foo_bar"
+    let wanted: Set<str> = Set.new()
+    let _ = wanted.insert("CGWindowListCopyWindowInfo")
+    let ir = """
+declare ptr @CGWindowListCopyWindowInfo(i32, i32)
+define void @"blood_drive_drive.linux_bad$0123456789abcdef01234567"() {
+  %1 = call ptr @CGWindowListCopyWindowInfo(i32 0, i32 0)
+  ret void
+}
+"""
+    let found: Map<str, Set<str>> = Map.new()
+    dc_scan_ir_calls(ir, wanted, mut found)?
+    assert found.contains("CGWindowListCopyWindowInfo")
+    let callers = found.get("CGWindowListCopyWindowInfo")?
+    assert callers.contains("linux_bad")
+}
+
+test "dc: worktree porcelain parser extracts paths and branches" {
+    let sample = """
+worktree /repo/main
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /repo/wt1
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat-a
+"""
+    let wts = dc_parse_worktrees(sample)
+    assert wts.len() == 2u64
+    assert wts[0].path == "/repo/main" && wts[0].branch == "main"
+    assert wts[1].path == "/repo/wt1" && wts[1].branch == "feat-a"
+}

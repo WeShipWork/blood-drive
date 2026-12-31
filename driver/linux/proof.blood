@@ -1,0 +1,307 @@
+namespace drive
+
+const PROOF_HELP: str = """
+linux-proof: the first pieces of Blood Drive on Linux, for tests/linux
+
+  linux-proof on                              turns accessibility on for apps that start after this
+  linux-proof windows                         each window, from the back to the front
+  linux-proof picture WINDOW FILE             a PNG of a window, also of its covered parts
+  linux-proof read WINDOW                     the elements of a window
+  linux-proof press WINDOW ID                 runs the first action of an element
+  linux-proof write WINDOW ID TEXT            replaces the text of an element
+  linux-proof insert WINDOW ID TEXT           puts text at the caret of an element
+  linux-proof click WINDOW X Y [BUTTON [N]]   clicks N times at a point of the window
+  linux-proof front WINDOW X Y                clicks at a point of the window with the pointer of the person
+  linux-proof drag WINDOW X Y X Y             presses at the first point, goes to the second one and lets go
+  linux-proof type WINDOW TEXT                types with the keyboard of the agent
+  linux-proof key WINDOW NAME                 presses a key, also with modifiers: control+a
+  linux-proof room                            puts right what a killed program left, and takes the pointer of the agent away
+                                              when an app cannot live with it
+  linux-proof cost WINDOW                     how long each of these takes
+
+WINDOW is a number or a title. For read, press, write and insert it can be pid:NUMBER or pid:NUMBER:TITLE, for an app that the X server does not know. ID is the id or the name of an element.
+
+"pair_stays" in an answer means that an app does not read its events. Until it does, the server keeps the keys of a person who types into Chromium, and a process stays behind that ends this.
+"""
+
+/// Runs one command, writes its answer as a line of JSON, and gives the exit status.
+///
+/// A command that uses the pointer of the agent runs in a process of its own, as it will in the app of Blood Drive, and this one
+/// watches it as `blood-drive mcp` will: when that process is killed in the middle, this one puts things right.
+pub fn proof_answer(args: Vec<str>) -> u8 needs { Wires, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    if args.is_empty() { std.sys.Stdio.eprintln(PROOF_HELP); return 2 }
+    match args[0] {
+        "click" | "front" | "drag" | "type" | "key" | "room" | "cost" => proof_watch(args)
+        "here" => proof_here(args.slice(1, args.len()))
+        _ => proof_here(args)
+    }
+}
+
+priv fn proof_tell(answer: Result<str, WireFault>) -> u8 needs { std.sys.Stdio } {
+    let (line, status) = match answer {
+        .Ok { value } => (value.clone(), 0u8)
+        .Err { error } => {
+            let o = Out.new()
+            o.object("")
+            o.put("code", error.code)
+            o.put("message", error.message)
+            o.end_object()
+            (o.done(), 1u8)
+        }
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? ()
+    status
+}
+
+/// Runs a command in this process. The answer goes out first. When a pair could not go, this then waits until it can.
+priv fn proof_here(args: Vec<str>) -> u8 needs { Wires, std.sys.Env, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "on" || (args.len() > 1 && args[1].starts_with("pid:")) { return proof_tell(try { proof_without_x(args)? }) }
+    let x = XWire.open(LinuxSeat.here()) catch { WireFault { code, message } => return proof_tell(.Err(WireFault { code, message })) }
+    defer { x.close() }
+    let status = proof_tell(try { proof_run(mut x, args)? })
+    while !(x.tend() catch { WireFault { .. } => true }) { std.sys.Clock.sleep(std.time.millis(100)) }
+    status
+}
+
+priv fn proof_is_line(b: [u8]) -> bool { b.len() > 0 && b[b.len() - 1] == 10 }
+
+priv fn proof_kind(k: std.sys.IoKind) -> str { match k { .TimedOut => "it took too long", .Other { code } => "error $code", _ => "the pipe is gone" } }
+
+/// The name with which this program was started, from its command line and the number of its arguments. `/proc/self/exe` is the emulator
+/// when a program for x86_64 runs on another processor, and an emulator also puts words of its own before the name.
+pub fn proof_name(line: str, args: u64) -> str {
+    let words = line.split("\0")
+    // The line ends with a zero, so the last word is empty.
+    if words.len() >= args + 2 { words[words.len() - args - 2].clone() } else { "/proc/self/exe" }
+}
+
+/// Runs a command in a process of its own, hands its answer on, and leaves the process behind when it still has to wait.
+priv fn proof_watch(args: Vec<str>) -> u8 needs { Wires, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let line = std.sys.Fs.read_text("/proc/self/cmdline") ?? ""
+    let work = std.sys.command(proof_name(line, args.len()))
+    work.args = ["here"]
+    for a in args { work.args.push(a.clone()) }
+    let child = std.sys.spawn_io(work, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true, detached: true }) catch { std.sys.IoError { .. } => return proof_tell(.Err(WireFault { code: "not_started", message: "Cannot start this program a second time." })) }
+    let said = std.bytes.Bytes.new()
+    let why = ""
+    while !proof_is_line(said) {
+        let n = child.read_stdout_within(mut said, 60_000_000_000) catch { std.sys.IoError { kind, .. } => { why = "The read failed: ${proof_kind(kind)}."; 0 } }
+        if n == 0 { break }
+    }
+    if proof_is_line(said) {
+        std.sys.Stdio.write_out(said) ?? ()
+        let bad = said.view_of().starts_with(std.bytes.of_str("{\"code\""))
+        let ended = child.wait_within(20_000_000) catch { std.sys.IoError { .. } => .None }
+        if ended.is_some() { let _ = child.wait() catch { std.sys.IoError { .. } => .Unknown } } else {
+            match child.detach() {
+                .Ok { .. } => {}
+                .Err { error } => { let std.sys.IoDetachError { child: still, .. } = move error; still.abort() }
+            }
+        }
+        return if bad { 1 } else { 0 }
+    }
+    let words = std.bytes.Bytes.new()
+    let _ = child.read_stderr_within(mut words, 200_000_000) catch { std.sys.IoError { .. } => 0 }
+    if words.len() > 0 { why.push(" It said: ${x_text(words)}") }
+    let ended = child.wait_within(200_000_000) catch { std.sys.IoError { .. } => .None }
+    match ended {
+        .Some(.Signal { number }) => why.push(" Signal $number ended it.")
+        .Some(.Code { code }) => why.push(" Its status was $code.")
+        _ => ()
+    }
+    child.abort()
+    let _ = proof_tell(.Err(WireFault { code: "driver_ended", message: "The program ended in the middle of the action. Look at the window before you act again. ${why.trim()}" }))
+    let x = XWire.open(LinuxSeat.here()) catch { WireFault { .. } => return 1 }
+    defer { x.close() }
+    let _ = x.make_room() catch { WireFault { .. } => false }
+    while !(x.tend() catch { WireFault { .. } => true }) { std.sys.Clock.sleep(std.time.millis(100)) }
+    1
+}
+
+priv fn proof_word(args: Vec<str>, i: u64) -> str fails { WireFault } {
+    if i < args.len() { return args[i].clone() }
+    fail WireFault { code: "missing_argument", message: PROOF_HELP.clone() }
+}
+
+priv fn proof_number(args: Vec<str>, i: u64, otherwise: i64) -> i64 fails { WireFault } {
+    if i >= args.len() { return otherwise }
+    let n = std.num.parse_i64(args[i]) catch { std.Malformed { .. } | std.Overflow { .. } => fail WireFault { code: "invalid_argument", message: "\"${args[i]}\" is no number." } }
+    if n < -32768 || n > 32767 { fail WireFault { code: "invalid_argument", message: "$n is too large for a point." } }
+    n
+}
+
+priv fn proof_without_x(args: Vec<str>) -> str needs { Wires, std.sys.Env } fails { WireFault } {
+    if args.is_empty() || args.len() == 1 && args[0] != "on" { fail WireFault { code: "missing_argument", message: PROOF_HELP.clone() } }
+    if args[0] == "on" {
+        let bus = a11y_open(LinuxSeat.here())?
+        bus.close()
+        return "{\"effect\": \"${if a11y_is_on(LinuxSeat.here())? { "confirmed" } else { "suspected_noop" }}\"}"
+    }
+    let named = args[1][4..].clone()
+    let end = named.find(":") catch { std.NotFound { .. } => named.len() }
+    let pid = std.num.parse_i64(named[0..end].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => fail WireFault { code: "invalid_argument", message: "\"${args[1]}\" names no process." } }
+    let title = if end < named.len() { named[end + 1..].clone() } else { "" }
+    let o = Out.new()
+    o.object("")
+    proof_element(mut o, args, XWindow { id: 0, top: 0, path: [], title, class: "", instance: "", pid, x: 0, y: 0, width: 0, height: 0, inset_x: 0, inset_y: 0, full_width: 0, full_height: 0, edges: [], desktop: 0, shown: true, states: [], kinds: [] })?
+    o.end_object()
+    o.done()
+}
+
+priv fn proof_run(mut x: XWire, args: Vec<str>) -> str needs { Wires, std.sys.Env } fails { WireFault } {
+    if args[0] == "room" {
+        let may = x.make_room()?
+        return "{\"pair_may_stay\": $may${if x.owes { ", \"pair_stays\": true" } else { "" }}}"
+    }
+    let all = x.windows()?
+    if args[0] == "windows" { return proof_windows(all, x.front()?) }
+    let wanted = proof_word(args, 1)?
+    let found: Vec<XWindow> = []
+    for w in all { if "${w.id}" == wanted || w.title == wanted { found.push(w.clone()) } }
+    if found.is_empty() { fail WireFault { code: "window_not_found", message: "No window has the number or the title \"$wanted\"." } }
+    if found.len() > 1 { fail WireFault { code: "ambiguous_window", message: "${found.len()} windows have the title \"$wanted\". Give the number." } }
+    let w = found[0].clone()
+    let o = Out.new()
+    o.object("")
+    match args[0] {
+        "picture" => {
+            let p = x.picture(w, 150)?
+            let file = p.png()
+            o.int("bytes", file.len().to_i64())
+            let place = proof_word(args, 2)?
+            std.sys.Fs.write(place, file) catch { std.sys.IoError { path, .. } => fail WireFault { code: "not_written", message: "Cannot write $path." } }
+            o.int("width", p.width.to_i64())
+            o.int("height", p.height.to_i64())
+        }
+        "click" => {
+            x.click(w, proof_number(args, 2, 0)?, proof_number(args, 3, 0)?, proof_number(args, 4, 1)?.to_u8(), proof_number(args, 5, 1)?.to_u64(), [])?
+            o.put("effect", "unverifiable")
+        }
+        "front" => {
+            x.click_as_person(w.x + proof_number(args, 2, 0)?, w.y + proof_number(args, 3, 0)?, 1, 1, [])?
+            o.put("effect", "unverifiable")
+        }
+        "drag" => {
+            let out = XHauled {}
+            x.haul(w, XHaul { from: (proof_number(args, 2, 0)?, proof_number(args, 3, 0)?), to: (proof_number(args, 4, 0)?, proof_number(args, 5, 0)?) }, mut out) { _i => std.sys.Clock.sleep(std.time.millis(15)); false }?
+            o.put("effect", "unverifiable")
+            o.flag("dropped", out.lifted)
+        }
+        "key" => {
+            x.press_keys(w, proof_word(args, 2)?)?
+            o.put("effect", "unverifiable")
+        }
+        "type" => {
+            x.type_text(w, [x_sign(c) for c in proof_word(args, 2)?.chars()], 0)?
+            o.put("effect", "unverifiable")
+        }
+        "read" | "press" | "write" | "insert" => {
+            if w.shown { let _ = x.keep_drawn(w)? }
+            proof_element(mut o, args, w)?
+        }
+        "cost" => proof_cost(mut x, mut o, w)?
+        _ => fail WireFault { code: "unknown_command", message: PROOF_HELP.clone() }
+    }
+    if x.owes { o.flag("pair_stays", true) }
+    o.end_object()
+    o.done()
+}
+
+/// Reads the elements of a window, or presses or writes one of them.
+priv fn proof_element(mut o: Out, args: Vec<str>, w: XWindow) needs { Wires, std.sys.Env } fails { WireFault } {
+    let bus = a11y_open(LinuxSeat.here())?
+    defer { bus.close() }
+    let top = bus.window_node(w)?
+    let nodes = bus.read_window(top, w, A11yWish { most: 6000 }, 1000)?.nodes
+    if args[0] == "read" { proof_nodes(mut o, nodes) } else {
+        let id = proof_word(args, 2)?
+        // A label and its field can have one name. Only one of them can do what we want.
+        let face = if args[0] == "press" { "Action" } else { "EditableText" }
+        // The label inside a button of GTK 4 has the name of the button and actions of its own, such as "copy".
+        let able = nodes.filter { n => n.faces.contains(face) && (face != "Action" || n.role != "label") }
+        let hits = able.filter { n => n.id == id }
+        if hits.is_empty() { hits = able.filter { n => n.name == id } }
+        if hits.is_empty() && face == "EditableText" && nodes.any({ n => n.id == id || n.name == id }) { fail WireFault { code: "not_writable", message: "Accessibility cannot change the text of \"$id\". No field of Chromium lets it. On X11, click into the field and type." } }
+        if hits.len() != 1 { fail WireFault { code: if hits.is_empty() { "element_not_found" } else { "ambiguous_element" }, message: "${hits.len()} elements have the id or the name \"$id\"." } }
+        if args[0] == "press" { o.put("effect", if bus.act(hits[0], 0)? { "unverifiable" } else { "refused" }); return }
+        let did = if args[0] == "insert" { bus.insert_text(hits[0], proof_word(args, 3)?, .None)? } else { A11yInsert { before: "", now: bus.write_text(hits[0], proof_word(args, 3)?)?, wanted: args[3].clone() } }
+        // A field can take the text and change it, such as one for numbers.
+        o.put("effect", if did.now == did.wanted { "confirmed" } else if args[0] == "insert" && did.now != did.before { "unverifiable" } else { "suspected_noop" })
+        o.put("value", did.now)
+    }
+}
+
+priv fn proof_windows(all: Vec<XWindow>, front: u32) -> str {
+    let o = Out.new()
+    o.object("")
+    o.list("windows")
+    for w in all {
+        o.object("")
+        o.int("window_id", w.id.to_i64())
+        o.int("pid", w.pid)
+        o.put("title", w.title)
+        o.put("app", w.class)
+        o.int("x", w.x)
+        o.int("y", w.y)
+        o.int("width", w.width)
+        o.int("height", w.height)
+        o.int("desktop", w.desktop)
+        o.flag("shown", w.shown)
+        o.flag("front", w.id == front)
+        o.list("states")
+        for s in w.states { o.put("", s) }
+        o.end_list()
+        o.end_object()
+    }
+    o.end_list()
+    o.end_object()
+    o.done()
+}
+
+priv fn proof_nodes(mut o: Out, nodes: Vec<A11yNode>) {
+    o.int("count", nodes.len().to_i64())
+    o.list("elements")
+    for n in nodes {
+        o.object("")
+        o.int("depth", n.depth.to_i64())
+        o.put("role", n.role)
+        o.put("name", n.name)
+        if !n.id.is_empty() { o.put("id", n.id) }
+        if n.place.len() == 4 { o.list("place"); for v in n.place { o.int("", v) }; o.end_list() }
+        for (key, words) in [("states", n.states.clone()), ("actions", n.actions.clone()), ("interfaces", n.faces.clone())] { if !words.is_empty() { o.list(key); for s in words { o.put("", s) }; o.end_list() } }
+        o.end_object()
+    }
+    o.end_list()
+}
+
+/// The middle of nine tries, in microseconds.
+priv fn proof_cost(mut x: XWire, mut o: Out, w: XWindow) needs { Wires, std.sys.Env } fails { WireFault } {
+    let bus = a11y_open(LinuxSeat.here())?
+    defer { bus.close() }
+    let top = bus.window_node(w)?
+    let _ = x.picture(w, 150)?
+    for name in ["open", "open_bus", "windows", "picture", "png", "read", "pair", "holes"] {
+        let times: Vec<u64> = []
+        for _ in 0..9u64 {
+            let before = std.sys.Clock.now()
+            match name {
+                "open" => { let one = XWire.open(LinuxSeat.here())?; one.close() }
+                "open_bus" => { let one = a11y_open(LinuxSeat.here())?; one.close() }
+                "windows" => { let _ = x.windows()? }
+                "picture" => { let _ = x.picture(w, 0)? }
+                "png" => { let p = x.picture(w, 0)?; before = std.sys.Clock.now(); let _ = p.png() }
+                "pair" => x.with_hands({ mut _x, _h => .Ok(()) })?
+                // How long other programs wait while the way to a covered point is free.
+                "holes" => {
+                    let took: u64 = 0
+                    x.with_hands({ mut x, h => try { let from = std.sys.Clock.now(); x.try_way(h, w)?; took = std.sys.Clock.now() - from } })?
+                    before = std.sys.Clock.now() - took
+                }
+                _ => { let _ = bus.read_tree(top, A11yWish { most: 6000 })? }
+            }
+            times.push((std.sys.Clock.now() - before) / 1000)
+        }
+        times.sort()
+        o.int("${name}_us", times[4].to_i64())
+    }
+}

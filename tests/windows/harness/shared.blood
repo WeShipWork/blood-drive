@@ -1,0 +1,2599 @@
+/// Shared helpers for the Windows guest harness:
+/// JSON, cases, schema validation, log/reply matching, cursor look & bitmap analysis,
+/// stage/world/attack/drops utilities, process/fs/env helpers, and lightweight HTTP/1.1 servers.
+namespace win_harness
+
+// ============================================================================
+// Stdio, time, path, env, and filesystem utilities
+// ============================================================================
+
+pub fn wh_write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ()
+}
+
+pub fn wh_println(s: str) needs { std.sys.Stdio } {
+    wh_write_stdout("$s\n")
+}
+
+pub fn wh_eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn wh_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn wh_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+pub fn wh_now_sec() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_f64() / 1_000_000_000.0
+}
+
+pub fn wh_wall_sec() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+pub fn wh_sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms > 0 {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    }
+}
+
+pub fn wh_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    .Some(s[0..s.len() - suffix.len()].clone())
+}
+
+pub fn wh_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+pub fn wh_join_path(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+    let left = if a.ends_with("/") || a.ends_with("\\") { a[0..a.len() - 1].clone() } else { a.clone() }
+    let right = if b.starts_with("/") || b.starts_with("\\") { b[1..b.len()].clone() } else { b.clone() }
+    let joined = "$left$sep$right"
+    if std.os.target() is .Windows { joined.replace("/", "\\") } else { joined }
+}
+
+pub fn wh_parent_path(p: str) -> str {
+    let clean = p.clone()
+    while clean.len() > 1 && (clean.ends_with("/") || clean.ends_with("\\")) {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    let bs = std.bytes.of_str(clean)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == 47 || bs[i] == 92 {
+            if i == 0 { return clean[0..1].clone() }
+            return clean[0..i].clone()
+        }
+    }
+    ""
+}
+
+pub fn wh_basename(p: str) -> str {
+    let clean = p.clone()
+    while clean.len() > 1 && (clean.ends_with("/") || clean.ends_with("\\")) {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    let bs = std.bytes.of_str(clean)
+    let i = bs.len()
+    while i > 0 {
+        i -= 1
+        if bs[i] == 47 || bs[i] == 92 {
+            return clean[i + 1..clean.len()].clone()
+        }
+    }
+    clean
+}
+
+/// Resolves the guest root directory (`C:\drive` on the Windows VM, or override via `BLOOD_DRIVE_HARNESS_HOME`).
+pub fn wh_home_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("BLOOD_DRIVE_HARNESS_HOME") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    let self_opt: Option<str> = try std.sys.Process.self_path()
+    let self_p = self_opt ?? ""
+    if !self_p.is_empty() {
+        let p1 = wh_parent_path(self_p)
+        if std.text.ascii_lower_str(wh_basename(p1)) == "guest" {
+            return wh_parent_path(p1)
+        }
+        if std.sys.Fs.exists(wh_join_path(p1, "contract")) ?? false {
+            return p1
+        }
+    }
+    if std.os.target() is .Windows { "C:\\drive" } else { "." }
+}
+
+pub fn wh_user_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("USERPROFILE") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() { return h }
+    }
+    if std.os.target() is .Windows { "C:\\Users\\Docker" } else { "/tmp" }
+}
+
+pub fn wh_env_map() -> Map<str, str> needs { std.sys.Env } {
+    let out = Map.new<str, str>()
+    for entry in std.sys.Env.vars_bytes() {
+        let k = entry.key.to_str() catch { std.Malformed { .. } => continue }
+        let v = entry.value.to_str() catch { std.Malformed { .. } => continue }
+        if !k.is_empty() {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+pub fn wh_env_vec(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in env.keys_view() {
+        if env.lookup(k) is .Some(v) {
+            out.push("$k=$v")
+        }
+    }
+    out
+}
+
+pub fn wh_env_remove_ci(mut env: Map<str, str>, name: str) {
+    let low = std.text.ascii_lower_str(name)
+    let to_drop: Vec<str> = []
+    for k in env.keys_view() {
+        if std.text.ascii_lower_str(k) == low {
+            to_drop.push(k.clone())
+        }
+    }
+    for k in to_drop {
+        let _ = env.remove(k)
+    }
+}
+
+pub fn wh_env_set_ci(mut env: Map<str, str>, name: str, val: str) {
+    wh_env_remove_ci(mut env, name)
+    env.insert(name.clone(), val.clone())
+}
+
+pub fn wh_env_get_ci(env: Map<str, str>, name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(name)
+    for k in env.keys_view() {
+        if std.text.ascii_lower_str(k) == low {
+            return env.lookup(k)
+        }
+    }
+    .None
+}
+
+pub fn wh_sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn wh_read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let r: Option<str> = try std.sys.Fs.read_text(path)
+    r ?? ""
+}
+
+pub fn wh_bytes_to_str(b: std.bytes.Bytes) -> str {
+    let r: Option<str> = try b.to_str()
+    r ?? ""
+}
+
+pub fn wh_vec_to_str(v: Vec<u8>) -> str {
+    let r: Option<str> = try std.text.from_utf8(v)
+    r ?? ""
+}
+
+pub fn wh_parse_u64_or(s: str, fb: u64) -> u64 {
+    let r: Option<u64> = try std.num.parse_u64(s)
+    r ?? fb
+}
+
+pub fn wh_parse_i64_or(s: str, fb: i64) -> i64 {
+    let r: Option<i64> = try std.num.parse_i64(s)
+    r ?? fb
+}
+
+pub fn wh_parse_json_or_empty(s: str) -> std.json.Value {
+    let r: Option<std.json.Value> = try std.json.Value.parse(s)
+    r ?? wh_empty_obj()
+}
+
+pub fn wh_write_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+pub fn wh_append_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) catch {
+        std.sys.IoError { kind, path: p } => return .Err("open append $p: ${kind.message()}"),
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { kind, path: p } => return .Err("append $p: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+pub fn wh_remove_tree_retry(path: str, attempts: u64) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..attempts {
+        std.sys.Fs.remove_tree(path) ?? ()
+        if !(std.sys.Fs.exists(path) ?? false) {
+            return
+        }
+        wh_sleep_ms(100)
+    }
+}
+
+pub fn wh_copy_tree(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dst) catch {
+        std.sys.IoError { kind, path: p } => return .Err("mkdir $p: ${kind.message()}"),
+    }
+    let entries = std.sys.Fs.list(src) catch {
+        std.sys.IoError { kind, path: p } => return .Err("list $p: ${kind.message()}"),
+    }
+    for e in entries {
+        let s_path = wh_join_path(src, e.name)
+        let d_path = wh_join_path(dst, e.name)
+        if e.kind is .Dir {
+            wh_copy_tree(s_path, d_path)?
+        } else {
+            let data = std.sys.Fs.read(s_path) catch {
+                std.sys.IoError { kind, path: p } => return .Err("read $p: ${kind.message()}"),
+            }
+            std.sys.Fs.write(d_path, data) catch {
+                std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn wh_walk_files_rec(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { wh_join_path(root, rel) }
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let next_rel = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if e.kind is .Dir {
+            wh_walk_files_rec(root, next_rel, mut out)
+        } else {
+            out.push(next_rel)
+        }
+    }
+}
+
+/// Lists all relative file paths under `dir` using `/` separators, sorted.
+pub fn wh_walk_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if std.sys.Fs.exists(dir) ?? false {
+        wh_walk_files_rec(dir, "", mut out)
+    }
+    out.sort()
+    out
+}
+
+/// Finds the first file in `dir` ending with `ext` (e.g. `".json"`).
+pub fn wh_find_first_ext(dir: str, ext: str) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(dir) ?? false) { return .None }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let names: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) && e.name.ends_with(ext) {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    if names.is_empty() { .None } else { .Some(wh_join_path(dir, names[0])) }
+}
+
+/// Finds `C:\tools\cua\*\cua-driver.exe` if installed.
+pub fn wh_find_cua_exe() -> str needs { std.sys.Fs } {
+    let root = "C:\\tools\\cua"
+    if std.sys.Fs.exists(root) ?? false {
+        let entries = std.sys.Fs.list(root) ?? []
+        let dirs: Vec<str> = []
+        for e in entries {
+            if e.kind is .Dir { dirs.push(e.name.clone()) }
+        }
+        dirs.sort()
+        for d in dirs {
+            let cand = wh_join_path(wh_join_path(root, d), "cua-driver.exe")
+            if std.sys.Fs.exists(cand) ?? false {
+                return cand
+            }
+        }
+    }
+    "C:\\tools\\no Cua Driver"
+}
+
+/// Creates a unique directory `<parent>/<prefix><nonce>`.
+pub fn wh_temp_dir(parent: str, prefix: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(parent) catch {
+        std.sys.IoError { kind, path: p } => return .Err("mkdir $p: ${kind.message()}"),
+    }
+    let base = std.sys.Clock.now()
+    for i in 0..1000u64 {
+        let cand = wh_join_path(parent, "$prefix${base + i}")
+        if !(std.sys.Fs.exists(cand) ?? false) {
+            std.sys.Fs.make_dir_all(cand) catch {
+                std.sys.IoError { kind, path: p } => return .Err("mkdir $p: ${kind.message()}"),
+            }
+            return .Ok(cand)
+        }
+    }
+    .Err("could not create unique temp dir under $parent")
+}
+
+/// Validates that every requested CLI part name is in `allowed`.
+pub fn wh_known(words: Vec<str>, allowed: Vec<str>) -> Result<(), str> {
+    let strange: Vec<str> = []
+    for w in words {
+        if !allowed.contains(w) {
+            strange.push(w.clone())
+        }
+    }
+    if !strange.is_empty() {
+        return .Err("no part ${std.text.join(strange, ", ")} here. There are: ${std.text.join(allowed, ", ")}")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// JSON helpers (matching Python json.dumps & semantic equality)
+// ============================================================================
+
+pub fn wh_empty_obj() -> std.json.Value {
+    std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+}
+
+pub fn wh_obj_map(v: std.json.Value) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            out.insert(keys[i].clone(), values[i].clone())
+        }
+    }
+    out
+}
+
+pub fn wh_obj_from_map(m: Map<str, std.json.Value>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for k in m.keys_view() {
+        if m.lookup(k) is .Some(val) {
+            keys.push(k.clone())
+            values.push(val)
+        }
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+pub fn wh_list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+pub fn wh_json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn wh_json_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn wh_json_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(fv) => {
+            if fv.as_i64() is .Some(n) { return n }
+            if fv.as_f64() is .Some(f) { return f.to_i64() }
+            fallback
+        }
+        .None => fallback,
+    }
+}
+
+pub fn wh_json_f64(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match v.get_view(key) {
+        .Some(fv) => wh_num_f64(fv.to_owned()) ?? fallback,
+        .None => fallback,
+    }
+}
+
+pub fn wh_is_json_float_text(text: str) -> bool {
+    text.contains(".") || text.contains("e") || text.contains("E")
+}
+
+pub fn wh_num_f64(v: std.json.Value) -> Option<f64> {
+    if v is .Number { value } {
+        let f = std.num.parse_f64(value.text) catch { std.Malformed => return .None }
+        return .Some(f)
+    }
+    .None
+}
+
+priv fn wh_py_format_f64(x: f64) -> str {
+    let raw = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let e_pos = raw.find("e") catch { NotFound => return raw }
+    let mant = raw[0..e_pos]
+    let exp = raw[e_pos + 1..raw.len()]
+    if exp.starts_with("-") {
+        let digits = exp[1..exp.len()]
+        if digits.len() == 1 { return "${mant}e-0$digits" }
+        return "${mant}e-$digits"
+    }
+    let digits = if exp.starts_with("+") { exp[1..exp.len()] } else { exp }
+    if digits.len() == 1 { return "${mant}e+0$digits" }
+    "${mant}e+$digits"
+}
+
+priv fn wh_hex_digit(n: u32) -> u8 {
+    let d = (n & 15).to_u8()
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+priv fn wh_push_u4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(92)
+    out.push_byte(117)
+    out.push_byte(wh_hex_digit((v >> 12) & 15))
+    out.push_byte(wh_hex_digit((v >> 8) & 15))
+    out.push_byte(wh_hex_digit((v >> 4) & 15))
+    out.push_byte(wh_hex_digit(v & 15))
+}
+
+priv fn wh_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn wh_py_push_str(mut out: std.bytes.Bytes, s: str, ensure_ascii: bool) {
+    out.push_byte(34)
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 34 {
+            out.push_str("\\\"")
+        } else if cp == 92 {
+            out.push_str("\\\\")
+        } else if cp == 8 {
+            out.push_str("\\b")
+        } else if cp == 12 {
+            out.push_str("\\f")
+        } else if cp == 10 {
+            out.push_str("\\n")
+        } else if cp == 13 {
+            out.push_str("\\r")
+        } else if cp == 9 {
+            out.push_str("\\t")
+        } else if cp < 32 {
+            wh_push_u4(mut out, cp)
+        } else if cp == 127 {
+            if ensure_ascii { wh_push_u4(mut out, cp) } else { out.push_byte(127) }
+        } else if cp < 127 {
+            out.push_byte(cp.to_u8())
+        } else if !ensure_ascii {
+            wh_push_utf8(mut out, cp)
+        } else if cp <= 65535 {
+            wh_push_u4(mut out, cp)
+        } else {
+            let n = cp - 65536
+            wh_push_u4(mut out, 55296 + (n >> 10))
+            wh_push_u4(mut out, 56320 + (n & 1023))
+        }
+    }
+    out.push_byte(34)
+}
+
+priv fn wh_py_push_value(mut out: std.bytes.Bytes, v: std.json.Value, ensure_ascii: bool) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => {
+            if wh_is_json_float_text(value.text) {
+                let parsed = std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }
+                out.push_str(wh_py_format_f64(parsed))
+            } else if value.text == "-0" {
+                out.push_str("0")
+            } else {
+                out.push_str(value.text)
+            }
+        }
+        .Str { value } => wh_py_push_str(mut out, value, ensure_ascii),
+        .List { items } => {
+            out.push_byte(91)
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                wh_py_push_value(mut out, items[i], ensure_ascii)
+            }
+            out.push_byte(93)
+        }
+        .Object { keys, values } => {
+            let last_idx = Map.new<str, u64>()
+            for i in 0..keys.len() { last_idx.insert(keys[i].clone(), i) }
+            let sorted_keys: Vec<str> = []
+            for k in last_idx.keys_view() { sorted_keys.push(k.clone()) }
+            sorted_keys.sort()
+            out.push_byte(123)
+            for i in 0..sorted_keys.len() {
+                if i > 0 { out.push_str(", ") }
+                let k = sorted_keys[i].clone()
+                wh_py_push_str(mut out, k, ensure_ascii)
+                out.push_str(": ")
+                let idx = last_idx.lookup(k) ?? 0
+                wh_py_push_value(mut out, values[idx], ensure_ascii)
+            }
+            out.push_byte(125)
+        }
+    }
+}
+
+pub fn wh_py_json_dumps(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    wh_py_push_value(mut out, v, true)
+    out.to_str() ?? ""
+}
+
+pub fn wh_py_json_dumps_utf8(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    wh_py_push_value(mut out, v, false)
+    out.to_str() ?? ""
+}
+
+pub fn wh_json_pretty(v: std.json.Value) -> str {
+    let compact = wh_py_json_dumps_utf8(v)
+    std.json.format_pretty(compact) catch { std.json.Bad { .. } => compact }
+}
+
+pub fn wh_py_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => {
+            if wh_is_json_float_text(value.text) {
+                wh_py_json_dumps(v)
+            } else if value.text == "-0" {
+                "0"
+            } else {
+                value.text.clone()
+            }
+        }
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        _ => wh_py_json_dumps(v),
+    }
+}
+
+pub fn wh_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => if b.as_bool() is .Some(bv) { value == bv } else { false },
+        .Number { value } => {
+            if b is .Number { value: bv } {
+                if value.text == bv.text { return true }
+                let fa = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                let fb = std.num.parse_f64(bv.text) catch { std.Malformed => return false }
+                fa == fb
+            } else {
+                false
+            }
+        }
+        .Str { value } => if b.as_str() is .Some(bs) { value == bs } else { false },
+        .List { items } => {
+            if b is .List { items: bi } {
+                if items.len() != bi.len() { return false }
+                for i in 0..items.len() {
+                    if !wh_json_eq(items[i], bi[i]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        .Object { keys, values } => {
+            if b is .Object { keys: bk, values: bv } {
+                let ma = Map.new<str, u64>()
+                for i in 0..keys.len() { ma.insert(keys[i].clone(), i) }
+                let mb = Map.new<str, u64>()
+                for i in 0..bk.len() { mb.insert(bk[i].clone(), i) }
+                if ma.len() != mb.len() { return false }
+                for k in ma.keys_view() {
+                    let .Some(ib) = mb.lookup(k) else { return false }
+                    let .Some(ia) = ma.lookup(k) else { return false }
+                    if !wh_json_eq(values[ia], bv[ib]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn wh_parse_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let val = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    .Some(val)
+}
+
+/// Parses one or more concatenated JSON objects from `text` (used for `blood-drive vision` stdout).
+pub fn wh_parse_json_stream(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let bs = std.bytes.of_str(text)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bs[i] == 32 || bs[i] == 9 || bs[i] == 10 || bs[i] == 13) { i += 1 }
+        if i >= n { break }
+        if bs[i] != 123 {
+            while i < n && bs[i] != 10 { i += 1 }
+            continue
+        }
+        let start = i
+        let depth: i64 = 0
+        let in_str = false
+        let esc = false
+        while i < n {
+            let b = bs[i]
+            if in_str {
+                if esc { esc = false }
+                else if b == 92 { esc = true }
+                else if b == 34 { in_str = false }
+            } else if b == 34 {
+                in_str = true
+            } else if b == 123 {
+                depth += 1
+            } else if b == 125 {
+                depth -= 1
+                if depth == 0 {
+                    i += 1
+                    break
+                }
+            }
+            i += 1
+        }
+        if depth == 0 {
+            let piece = text[start..i]
+            if (try std.json.Value.parse(piece)) is .Ok(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+pub fn wh_without_keys(v: std.json.Value, skip: Set<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if !skip.contains(keys[i]) {
+                    nk.push(keys[i].clone())
+                    nv.push(wh_without_keys(values[i], skip))
+                }
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() { ni.push(wh_without_keys(items[i], skip)) }
+            std.json.Value.List { items: ni.items }
+        }
+        _ => v.clone(),
+    }
+}
+
+// ============================================================================
+// Cases discovery (from tests/vm/cases.py & tools/cases.blood)
+// ============================================================================
+
+pub fn wh_is_web_kind(kind: str) -> bool {
+    kind == "chromium" || kind == "webkit" || kind == "electron"
+}
+
+pub fn wh_in_front(app: std.json.Value) -> bool {
+    if app.get_view("front") is .Some(v) {
+        return v.as_bool() ?? false
+    }
+    wh_json_str(app, "app") == "cover"
+}
+
+pub fn wh_tools(contract_dir: str, system: str) -> Vec<str> needs { std.sys.Fs } {
+    let dir = wh_join_path(contract_dir, "tools")
+    let entries = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let .Some(stem) = wh_strip_suffix(e.name, ".json") else { continue }
+        let .Some(doc) = wh_parse_json_file(wh_join_path(dir, e.name)) else { continue }
+        let matches = match doc.get_view("only") {
+            .Some(v) => (v.as_str() ?? "") == system,
+            .None => true,
+        }
+        if matches { out.push(stem) }
+    }
+    out.sort()
+    out
+}
+
+pub fn wh_cases_of(folder: str, tool: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let dir = wh_join_path(folder, tool)
+    let out = Map.new<str, std.json.Value>()
+    if !(std.sys.Fs.exists(dir) ?? false) { return out }
+    let entries = std.sys.Fs.list(dir) ?? []
+    let stems: Vec<str> = []
+    for e in entries {
+        if e.kind is .Dir { continue }
+        let .Some(stem) = wh_strip_suffix(e.name, ".json") else { continue }
+        if stem == "result" { continue }
+        stems.push(stem)
+    }
+    stems.sort()
+    for stem in stems {
+        if wh_parse_json_file(wh_join_path(dir, "$stem.json")) is .Some(doc) {
+            out.insert("$tool/$stem", doc)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// JSON Schema validation (from tests/vm/guest/schema.py)
+// ============================================================================
+
+priv fn wh_py_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { value } => if wh_is_json_float_text(value.text) { "float" } else { "int" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+priv fn wh_py_repr(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => "'$value'",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Null => "None",
+        _ => wh_py_json_dumps(v),
+    }
+}
+
+pub fn wh_regex_search(pattern: str, text: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return false,
+    }
+    regex.find(m, text).is_some()
+}
+
+pub fn wh_regex_replace_all(pattern: str, text: str, repl: str) -> str {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return text.clone(),
+    }
+    let spans = regex.find_all(m, text)
+    if spans.len() == 0 { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let prev: u64 = 0
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        out.push_str(text[prev..sp.lo])
+        out.push_str(repl)
+        prev = sp.hi
+    }
+    out.push_str(text[prev..text.len()])
+    out.to_str() catch { std.Malformed => text.clone() }
+}
+
+pub fn wh_regex_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b == 92 || b == 46 || b == 43 || b == 42 || b == 63 || b == 40 || b == 41 || b == 91 || b == 93 || b == 123 || b == 125 || b == 94 || b == 36 || b == 124 {
+            out.push_byte(92)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed => s.clone() }
+}
+
+pub fn wh_schema_is_kind(v: std.json.Value, kind: str) -> bool {
+    match kind {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_str(),
+        "boolean" => v.is_bool(),
+        "null" => v.is_null(),
+        "number" => v.is_number(),
+        "integer" => {
+            if v is .Number { value } {
+                if !wh_is_json_float_text(value.text) { return true }
+                let f = std.num.parse_f64(value.text) catch { std.Malformed => return false }
+                std.f64.is_finite(f) && std.f64.trunc(f) == f
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+pub fn wh_schema_faults(value: std.json.Value, schema: std.json.Value, at: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let kinds: Vec<str> = []
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            kinds.push(s)
+        } else if tv.is_array() {
+            for item in wh_list_items(tv.to_owned()) {
+                if item.as_str() is .Some(s) { kinds.push(s) }
+            }
+        }
+    }
+    if !kinds.is_empty() {
+        let ok_kind = false
+        for k in kinds {
+            if wh_schema_is_kind(value, k) { ok_kind = true }
+        }
+        if !ok_kind {
+            out.push("$at is ${wh_py_type_name(value)}, not ${std.text.join(kinds, " or ")}")
+            return out
+        }
+    }
+    if schema.get_view("const") is .Some(cv) {
+        let c = cv.to_owned()
+        if !wh_json_eq(value, c) {
+            out.push("$at is not ${wh_py_repr(c)}")
+        }
+    }
+    if schema.get_view("enum") is .Some(ev) {
+        let matched = false
+        for item in wh_list_items(ev.to_owned()) {
+            if wh_json_eq(value, item) { matched = true }
+        }
+        if !matched {
+            out.push("$at is ${wh_py_repr(value)}, not one of ${wh_py_json_dumps(ev.to_owned())}")
+        }
+    }
+    for word in ["anyOf", "oneOf"] {
+        if schema.get_view(word) is .Some(ov) {
+            let opts = wh_list_items(ov.to_owned())
+            let tries: Vec<Vec<str>> = []
+            let all_bad = true
+            for opt in opts {
+                let res = wh_schema_faults(value, opt, at)
+                if res.is_empty() { all_bad = false }
+                tries.push(res)
+            }
+            if !tries.is_empty() && all_bad {
+                let parts: Vec<str> = []
+                for t in tries {
+                    let lim = if t.len() < 3 { t.len() } else { 3 }
+                    parts.push(std.text.join(t.slice(0, lim), "; "))
+                }
+                out.push("$at fits no option: ${std.text.join(parts, " | ")}")
+            }
+        }
+    }
+    if value.as_str() is .Some(s) {
+        if schema.get_view("pattern") is .Some(pv) {
+            if pv.as_str() is .Some(pat) {
+                if !wh_regex_search(pat, s) {
+                    out.push("$at does not match $pat")
+                }
+            }
+        }
+    }
+    if wh_num_f64(value) is .Some(num) {
+        let min_v = match schema.get_view("minimum") { .Some(mv) => wh_num_f64(mv.to_owned()) ?? num, .None => num }
+        let max_v = match schema.get_view("maximum") { .Some(mv) => wh_num_f64(mv.to_owned()) ?? num, .None => num }
+        if num < min_v || num > max_v { out.push("$at is out of range") }
+    }
+    if value.is_object() {
+        let vm = wh_obj_map(value)
+        let known = match schema.get_view("properties") {
+            .Some(pv) => wh_obj_map(pv.to_owned()),
+            .None => Map.new<str, std.json.Value>(),
+        }
+        if schema.get_view("required") is .Some(rv) {
+            for ritem in wh_list_items(rv.to_owned()) {
+                if ritem.as_str() is .Some(req) {
+                    if !vm.contains(req) { out.push("$at lacks $req") }
+                }
+            }
+        }
+        let add_prop: Option<std.json.Value> = match schema.get_view("additionalProperties") {
+            .Some(ap) => .Some(ap.to_owned()),
+            .None => .None,
+        }
+        for name in vm.keys_view() {
+            let .Some(item) = vm.get_view(name) else { continue }
+            if known.get_view(name) is .Some(sub) {
+                for f in wh_schema_faults(item.to_owned(), sub.to_owned(), "$at.$name") { out.push(f.clone()) }
+            } else if add_prop is .Some(ap) {
+                if ap.as_bool() == Option<bool>.Some(false) {
+                    out.push("$at has an unknown member $name")
+                } else if ap.is_object() {
+                    for f in wh_schema_faults(item.to_owned(), ap, "$at.$name") { out.push(f.clone()) }
+                }
+            }
+        }
+    }
+    if value.is_array() {
+        if schema.get_view("items") is .Some(iv) {
+            if iv.is_object() {
+                let isch = iv.to_owned()
+                let items = wh_list_items(value)
+                for i in 0..items.len() {
+                    for f in wh_schema_faults(items[i], isch, "$at[$i]") { out.push(f.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Reply & log matching (from tests/vm/guest/match.py)
+// ============================================================================
+
+priv fn wh_is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+priv fn wh_is_coord_key(k: str) -> bool {
+    if k == "x" || k == "y" { return true }
+    let bs = std.bytes.of_str(k)
+    let n = bs.len()
+    if n < 3 { return false }
+    let last = bs[n - 1]
+    if last != 120 && last != 121 { return false }
+    if bs[n - 2] != 95 { return false }
+    for i in 0..(n - 2) {
+        if !wh_is_word_byte(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn wh_in_quiet_kinds(kind: str) -> bool {
+    match kind { "control" | "window" | "app" | "menu" => true, _ => false }
+}
+
+priv fn wh_is_quiet_event(kind: str, event: str) -> bool {
+    match kind {
+        "control" => match event { "focus" | "enter" | "leave" | "move" | "up" => true, _ => false },
+        "window" => match event { "key" | "resign_key" | "main" | "resign_main" | "visible" | "hidden" => true, _ => false },
+        "app" => match event { "ready" | "loaded" | "places" | "page" | "active" | "inactive" => true, _ => false },
+        "menu" => event == "read",
+        _ => false,
+    }
+}
+
+pub fn wh_meets(value: std.json.Value, wanted: std.json.Value) -> bool {
+    if wanted.is_array() && !wh_json_eq(value, wanted) {
+        for w in wh_list_items(wanted) {
+            if wh_meets(value, w) { return true }
+        }
+        return false
+    }
+    if wanted.as_str() is .Some(ws) {
+        if ws.starts_with("~") {
+            let pat = ws[1..ws.len()]
+            let hay = match value.as_str() { .Some(s) => s, .None => wh_py_json_dumps(value) }
+            return wh_regex_search(pat, hay)
+        }
+    }
+    wh_json_eq(value, wanted)
+}
+
+pub fn wh_fits(line: std.json.Value, wanted: std.json.Value) -> bool {
+    let wm = wh_obj_map(wanted)
+    for k in wm.keys_view() {
+        if k == "many" { continue }
+        let .Some(wv) = wm.get_view(k) else { continue }
+        let lv = match line.get_view(k) { .Some(v) => v.to_owned(), .None => std.json.Value.Null }
+        if wh_is_coord_key(k) && !wv.is_null() {
+            let .Some(lf) = wh_num_f64(lv) else { return false }
+            let .Some(wf) = wh_num_f64(wv.to_owned()) else { return false }
+            if std.f64.abs(lf - wf) > 1.0 { return false }
+        } else if !wh_meets(lv, wv.to_owned()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wh_frame_wh(line: std.json.Value) -> (f64, f64) {
+    if line.get_view("frame") is .Some(fv) {
+        let items = wh_list_items(fv.to_owned())
+        if items.len() >= 4 {
+            return (wh_num_f64(items[2]) ?? 0.0, wh_num_f64(items[3]) ?? 0.0)
+        }
+    }
+    (0.0, 0.0)
+}
+
+pub fn wh_is_effect(line: std.json.Value) -> bool {
+    let kind = wh_json_str(line, "kind")
+    let event = wh_json_str(line, "event")
+    let win = wh_json_str(line, "window")
+    let untitled = kind == "window" && win.is_empty()
+    let (fw, fh) = wh_frame_wh(line)
+    let hidden = untitled && (event == "move" || event == "resize" || (event == "close" && (fh == 30.0 || (fw == 500.0 && fh == 500.0))))
+    wh_in_quiet_kinds(kind) && !wh_is_quiet_event(kind, event) && !hidden
+}
+
+pub fn wh_is_title_bar(line: std.json.Value) -> bool {
+    let (fw, fh) = wh_frame_wh(line)
+    wh_json_str(line, "kind") == "window" && wh_json_str(line, "window") == "Window" && fw == 66.0 && fh == 20.0
+}
+
+priv struct WhPlace {
+    here: u64,
+    has_inside: bool,
+    inside: Vec<WhPlace>,
+}
+
+priv fn wh_place_start() -> WhPlace { WhPlace { here: 0, has_inside: false, inside: [] } }
+
+priv fn wh_place_eq(a: WhPlace, b: WhPlace) -> bool {
+    if a.here != b.here || a.has_inside != b.has_inside || a.inside.len() != b.inside.len() { return false }
+    for i in 0..a.inside.len() {
+        if !wh_place_eq(a.inside[i], b.inside[i]) { return false }
+    }
+    true
+}
+
+priv fn wh_is_many(item: std.json.Value) -> bool { wh_json_bool(item, "many", false) }
+
+priv fn wh_missing(wanted: Vec<std.json.Value>, at: WhPlace) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if at.here >= wanted.len() { return out }
+    for n in 0..(wanted.len() - at.here) {
+        let item = wanted[at.here + n].clone()
+        if item.get_view("mixed") is .Some(mv) {
+            let rows = wh_list_items(mv.to_owned())
+            for k in 0..rows.len() {
+                let row = wh_list_items(rows[k])
+                let sub = if at.has_inside && n == 0 && k < at.inside.len() { at.inside[k].clone() } else { wh_place_start() }
+                for w in wh_missing(row, sub) { out.push(w.clone()) }
+            }
+        } else {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn wh_taken(line: std.json.Value, wanted: Vec<std.json.Value>, at: WhPlace) -> Option<WhPlace> {
+    let here = at.here
+    if here < wanted.len() {
+        if wanted[here].get_view("mixed") is .Some(mv) {
+            let raw_rows = wh_list_items(mv.to_owned())
+            let rows: Vec<Vec<std.json.Value>> = []
+            for r in raw_rows { rows.push(wh_list_items(r)) }
+            let inside: Vec<WhPlace> = if at.has_inside {
+                at.inside.clone()
+            } else {
+                let init: Vec<WhPlace> = []
+                for _ in 0..rows.len() { init.push(wh_place_start()) }
+                init
+            }
+            let steps: Vec<Option<WhPlace>> = []
+            for i in 0..rows.len() { steps.push(wh_taken(line, rows[i], inside[i])) }
+            let best: Option<u64> = .None
+            for n in 0..steps.len() {
+                if steps[n] is .Some(st) {
+                    if !wh_place_eq(st, inside[n]) { best = .Some(n); break }
+                    if best.is_none() { best = .Some(n) }
+                }
+            }
+            if best is .Some(bi) {
+                let next_inside: Vec<WhPlace> = []
+                for i in 0..inside.len() {
+                    if i == bi {
+                        if steps[i] is .Some(st) { next_inside.push(st.clone()) } else { next_inside.push(inside[i].clone()) }
+                    } else {
+                        next_inside.push(inside[i].clone())
+                    }
+                }
+                return .Some(WhPlace { here: here, has_inside: true, inside: next_inside })
+            }
+            let done = true
+            for i in 0..rows.len() {
+                for w in wh_missing(rows[i], inside[i]) {
+                    if !wh_is_many(w) { done = false }
+                }
+            }
+            if done {
+                return wh_taken(line, wanted, WhPlace { here: here + 1, has_inside: false, inside: [] })
+            }
+            return .None
+        }
+    }
+    let many = here < wanted.len() && wh_is_many(wanted[here])
+    let after = here + (if many { 1 } else { 0 })
+    if after < wanted.len() && wh_fits(line, wanted[after]) {
+        return .Some(WhPlace { here: after + 1, has_inside: false, inside: [] })
+    }
+    if many && wh_fits(line, wanted[here]) {
+        return .Some(at.clone())
+    }
+    .None
+}
+
+pub fn wh_compared(lines: Vec<std.json.Value>, wanted: Vec<std.json.Value>) -> (Vec<std.json.Value>, Vec<std.json.Value>) {
+    let extra: Vec<std.json.Value> = []
+    let at = wh_place_start()
+    for line in lines {
+        if wh_taken(line, wanted, at) is .Some(step) {
+            at = step
+        } else if wh_is_effect(line) && !wh_is_title_bar(line) {
+            extra.push(line.clone())
+        }
+    }
+    let miss: Vec<std.json.Value> = []
+    for w in wh_missing(wanted, at) {
+        if !wh_is_many(w) { miss.push(w.clone()) }
+    }
+    (extra, miss)
+}
+
+pub fn wh_brief(line: std.json.Value) -> std.json.Value {
+    let skip = Set.new<str>()
+    for k in ["seq", "time_ms", "pid", "window_id", "kind"] { let _ = skip.insert(k.clone()) }
+    wh_without_keys(line, skip)
+}
+
+priv struct WhNameMatch {
+    end: u64,
+    key: str,
+    op: u8,
+    delta: i64,
+}
+
+priv fn wh_scan_name_at(s: str, bs: [u8], pos: u64) -> Option<WhNameMatch> {
+    let n = bs.len()
+    if pos + 1 >= n || bs[pos] != 36 { return .None }
+    let c1 = bs[pos + 1]
+    if !((c1 >= 65 && c1 <= 90) || (c1 >= 97 && c1 <= 122)) { return .None }
+    let i = pos + 2
+    while i < n && wh_is_word_byte(bs[i]) { i += 1 }
+    if i < n && bs[i] == 46 {
+        let j = i + 1
+        while j < n && (wh_is_word_byte(bs[j]) || bs[j] == 45) { j += 1 }
+        if j > i + 1 && j < n && bs[j] == 46 {
+            i = j
+            if i + 1 < n && wh_is_word_byte(bs[i + 1]) {
+                i += 2
+                while i < n && wh_is_word_byte(bs[i]) { i += 1 }
+            }
+        } else if i + 1 < n && wh_is_word_byte(bs[i + 1]) {
+            i += 2
+            while i < n && wh_is_word_byte(bs[i]) { i += 1 }
+        }
+    }
+    let key = s[pos + 1..i].clone()
+    let op: u8 = 0
+    let delta: i64 = 0
+    if i + 1 < n && (bs[i] == 43 || bs[i] == 45) && bs[i + 1] >= 48 && bs[i + 1] <= 57 {
+        op = bs[i]
+        let ds = i + 1
+        let de = ds
+        while de < n && bs[de] >= 48 && bs[de] <= 57 { de += 1 }
+        delta = std.num.parse_i64(s[ds..de]) catch { std.Malformed => 0, std.Overflow => 0 }
+        i = de
+    }
+    .Some(WhNameMatch { end: i, key: key, op: op, delta: delta })
+}
+
+priv fn wh_apply_name_match(m: WhNameMatch, names: Map<str, std.json.Value>) -> std.json.Value {
+    let base = names.lookup(m.key) ?? std.json.Value.Null
+    if m.op == 0 { return base }
+    let signed = if m.op == 45 { -m.delta } else { m.delta }
+    if base is .Number { value } {
+        if !wh_is_json_float_text(value.text) {
+            let iv = std.num.parse_i64(value.text) catch { std.Malformed => return base, std.Overflow => return base }
+            return std.json.Value.from_i64(iv + signed)
+        }
+        let fv = std.num.parse_f64(value.text) catch { std.Malformed => return base }
+        return std.json.Value.from_f64(fv + signed.to_f64())
+    }
+    base
+}
+
+pub fn wh_fill(thing: std.json.Value, names: Map<str, std.json.Value>) -> std.json.Value {
+    match thing {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let fk = wh_fill(std.json.Value.Str { value: keys[i].clone() }, names)
+                nk.push(wh_py_str(fk))
+                nv.push(wh_fill(values[i], names))
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        .List { items } => {
+            let ni: Vec<std.json.Value> = []
+            for i in 0..items.len() { ni.push(wh_fill(items[i], names)) }
+            std.json.Value.List { items: ni.items }
+        }
+        .Str { value } => {
+            let bs = std.bytes.of_str(value)
+            let n = bs.len()
+            if n > 0 && bs[0] == 36 {
+                if wh_scan_name_at(value, bs, 0) is .Some(m) {
+                    if m.end == n { return wh_apply_name_match(m, names) }
+                }
+            }
+            let out = std.bytes.Bytes.new()
+            let i: u64 = 0
+            while i < n {
+                if bs[i] == 36 {
+                    if wh_scan_name_at(value, bs, i) is .Some(m) {
+                        out.push_str(wh_py_str(wh_apply_name_match(m, names)))
+                        i = m.end
+                        continue
+                    }
+                }
+                out.push_byte(bs[i])
+                i += 1
+            }
+            let text = out.to_str() catch { std.Malformed => value.clone() }
+            std.json.Value.Str { value: text }
+        }
+        _ => thing.clone(),
+    }
+}
+
+priv fn wh_reach_steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(path)
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 46 { i += 1; continue }
+        if bs[i] == 91 {
+            let start = i
+            i += 1
+            while i < n && bs[i] != 93 { i += 1 }
+            if i < n { i += 1 }
+            out.push(path[start..i].clone())
+        } else {
+            let start = i
+            while i < n && bs[i] != 46 && bs[i] != 91 { i += 1 }
+            out.push(path[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn wh_is_empty_helper_window(item: std.json.Value) -> bool {
+    if !item.is_object() { return false }
+    if !wh_json_str(item, "title").is_empty() { return false }
+    let .Some(bv) = item.get_view("bounds") else { return false }
+    if !bv.is_object() { return false }
+    let b = bv.to_owned()
+    wh_json_f64(b, "width", 1.0) == 0.0 && wh_json_f64(b, "height", 1.0) == 0.0
+}
+
+pub fn wh_reach(data: std.json.Value, path: str) -> std.json.Value {
+    let cur = data.clone()
+    for step in wh_reach_steps(path) {
+        if step.starts_with("[") && step.ends_with("]") {
+            let inner = step[1..step.len() - 1]
+            let eq_pos = inner.find("=") catch { NotFound => inner.len() }
+            let key = inner[0..eq_pos]
+            let wanted = if eq_pos < inner.len() { inner[eq_pos + 1..inner.len()] } else { "" }
+            let found = std.json.Value.Null
+            if cur.is_array() {
+                for item in wh_list_items(cur) {
+                    let actual = match item.get_view(key) { .Some(v) => wh_py_str(v.to_owned()), .None => "None" }
+                    if actual == wanted { found = item.clone(); break }
+                }
+            }
+            cur = found
+        } else if cur.is_array() && step == "sorted" {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for item in wh_list_items(cur) {
+                if !wh_is_empty_helper_window(item) { pairs.push((wh_py_json_dumps(item), item.clone())) }
+            }
+            pairs.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+            let sorted_items: Vec<std.json.Value> = []
+            for p in pairs { sorted_items.push(p.1.clone()) }
+            cur = std.json.Value.List { items: sorted_items.items }
+        } else if cur.is_array() {
+            let idx = std.num.parse_u64(step) catch {
+                std.Malformed => { cur = .Null; continue },
+                std.Overflow => { cur = .Null; continue },
+            }
+            let items = wh_list_items(cur)
+            cur = if idx < items.len() { items[idx].clone() } else { .Null }
+        } else if cur.is_object() {
+            cur = match cur.get_view(step) { .Some(v) => v.to_owned(), .None => .Null }
+        } else {
+            cur = .Null
+        }
+    }
+    cur
+}
+
+pub fn wh_told(reply: std.json.Value) -> std.json.Value {
+    if reply.get_view("structuredContent") is .Some(sc) {
+        return sc.to_owned()
+    }
+    let texts: Vec<str> = []
+    let pictures: i64 = 0
+    if reply.get_view("content") is .Some(cv) {
+        for c in wh_list_items(cv.to_owned()) {
+            texts.push(wh_json_str(c, "text"))
+            if wh_json_str(c, "type") == "image" { pictures += 1 }
+        }
+    }
+    let text = std.text.join(texts, "\n")
+    let view_val = std.json.Value.Null
+    if (try regex.Matcher.compile("^(?:View|.*Current view) (\\d+)", regex.CompileOptions {})) is .Ok(view_re) {
+        for line in text.split("\n") {
+            if view_re.captures(line) is .Some(cap) {
+                if cap.text(line, 1) is .Some(num_s) {
+                    let parsed_num: Option<i64> = try std.num.parse_i64(num_s)
+                    if parsed_num is .Some(n) {
+                        view_val = std.json.Value.from_i64(n)
+                    }
+                }
+            }
+        }
+    }
+    let out_m = Map.new<str, std.json.Value>()
+    if reply.get_view("_meta") is .Some(mv) {
+        let meta_m = wh_obj_map(mv.to_owned())
+        for k in meta_m.keys_view() {
+            if k.ends_with("blood-drive/turn") {
+                if meta_m.get_view(k) is .Some(nv) {
+                    let note_m = wh_obj_map(nv.to_owned())
+                    for nk in note_m.keys_view() {
+                        if note_m.get_view(nk) is .Some(val) { out_m.insert(nk.clone(), val.to_owned()) }
+                    }
+                }
+                break
+            }
+        }
+    }
+    out_m.insert("text", std.json.Value.Str { value: text })
+    out_m.insert("view", view_val)
+    out_m.insert("pictures", std.json.Value.from_i64(pictures))
+    wh_obj_from_map(out_m)
+}
+
+priv fn wh_is_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => (std.num.parse_f64(value.text) catch { std.Malformed => 0.0 }) != 0.0,
+        .Str { value } => !value.is_empty(),
+        .List { items } => items.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+pub fn wh_refusal(data: std.json.Value) -> std.json.Value {
+    let inner = wh_reach(data, "refusal.code")
+    let has_code = match data.get_view("code") { .Some(cv) => wh_is_truthy(cv.to_owned()), .None => false }
+    if wh_is_truthy(inner) && !has_code {
+        let m = wh_obj_map(data)
+        m.insert("code", inner)
+        return wh_obj_from_map(m)
+    }
+    data.clone()
+}
+
+// ============================================================================
+// Pixel, Bitmap, PNG/JPEG, Look, Stage, Drops, and Attack helpers
+// ============================================================================
+
+@derive(Copy, std.Eq)
+pub struct WhRgb {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+}
+
+pub const WH_BLOOD: WhRgb = WhRgb { r: 211, g: 10, b: 30 }
+pub const WH_SHADE: WhRgb = WhRgb { r: 142, g: 4, b: 32 }
+priv const WH_FAINT: f64 = 0.03
+priv const WH_CLEAR: f64 = 0.5
+priv const WH_UPRIGHT: f64 = -40.0
+priv const WH_MIDDLE_X: f64 = 8.7
+priv const WH_MIDDLE_Y: f64 = 10.3
+
+pub const WH_DROP_DARK: u32 = 0x202428
+pub const WH_DROP_LIGHT: u32 = 0xF4F4F0
+pub const WH_DROP_RED: u32 = 0xD30A1E
+pub const WH_DROP_PILL: u32 = 0x221529
+pub const WH_DROP_MIXED: u32 = 0x3F3445
+pub const WH_DROP_BODY_X: i64 = 9
+pub const WH_DROP_BODY_Y: i64 = 11
+pub const WH_DROP_NAME_X: i64 = 6
+pub const WH_DROP_NAME_Y: i64 = 43
+
+pub struct WhBitmap {
+    pub raw: Vec<u8>,
+    pub start: u64,
+    pub width: i64,
+    pub height: i64,
+    pub upward: bool,
+    pub step: u64,
+    pub stride: u64,
+}
+
+pub fn WhBitmap.from_bmp(move raw: Vec<u8>) -> WhBitmap {
+    let start = wh_u32_le(raw.view_of(), 10)
+    let width = wh_i32_le(raw.view_of(), 18)
+    let high = wh_i32_le(raw.view_of(), 22)
+    let bits = wh_u16_le(raw.view_of(), 28)
+    let height = if high < 0 { -high } else { high }
+    let upward = high > 0
+    let step = bits / 8
+    let stride = ((width.to_u64() * step + 3) / 4) * 4
+    WhBitmap { raw: raw, start: start, width: width, height: height, upward: upward, step: step, stride: stride }
+}
+
+pub fn WhBitmap.from_bgra(move raw: Vec<u8>, width: u32, height: u32) -> WhBitmap {
+    WhBitmap {
+        raw: raw,
+        start: 0,
+        width: width.to_i64(),
+        height: height.to_i64(),
+        upward: false,
+        step: 4,
+        stride: width.to_u64() * 4,
+    }
+}
+
+pub fn WhBitmap.from_rgba_image(img: image.Image) -> WhBitmap {
+    let n = img.w.to_u64() * img.h.to_u64()
+    let bgra: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let base = i * 4
+        bgra.push(img.pixels[base + 2])
+        bgra.push(img.pixels[base + 1])
+        bgra.push(img.pixels[base])
+        bgra.push(255u8)
+    }
+    WhBitmap.from_bgra(move bgra, img.w, img.h)
+}
+
+priv fn wh_row_offset(b: WhBitmap, y: i64) -> u64 {
+    let row_idx = if b.upward { b.height - 1 - y } else { y }
+    b.start + row_idx.to_u64() * b.stride
+}
+
+pub fn WhBitmap.at(b: WhBitmap, x: i64, y: i64) -> WhRgb {
+    if x < 0 || x >= b.width || y < 0 || y >= b.height {
+        return WhRgb { r: -999, g: -999, b: -999 }
+    }
+    let off = wh_row_offset(b, y) + x.to_u64() * b.step
+    if off + 2 >= b.raw.len() {
+        return WhRgb { r: -999, g: -999, b: -999 }
+    }
+    WhRgb {
+        r: b.raw[off + 2].to_i64(),
+        g: b.raw[off + 1].to_i64(),
+        b: b.raw[off].to_i64(),
+    }
+}
+
+pub fn wh_abs_i64(x: i64) -> i64 { if x < 0 { -x } else { x } }
+
+pub fn wh_rgb_hex(r: u8, g: u8, b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(35) // '#'
+    out.push_byte(wh_hex_digit((r >> 4).to_u32()))
+    out.push_byte(wh_hex_digit((r & 15).to_u32()))
+    out.push_byte(wh_hex_digit((g >> 4).to_u32()))
+    out.push_byte(wh_hex_digit((g & 15).to_u32()))
+    out.push_byte(wh_hex_digit((b >> 4).to_u32()))
+    out.push_byte(wh_hex_digit((b & 15).to_u32()))
+    out.to_str() ?? "#000000"
+}
+
+pub fn wh_hex6(c: u32) -> str {
+    wh_rgb_hex(((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8())
+}
+
+pub fn wh_color(picture: WhBitmap, x: f64, y: f64) -> str {
+    let px = picture.at(std.f64.round_ties_even(x).to_i64(), std.f64.round_ties_even(y).to_i64())
+    if px.r < 0 || px.g < 0 || px.b < 0 { return "outside" }
+    wh_rgb_hex(px.r.to_u8(), px.g.to_u8(), px.b.to_u8())
+}
+
+pub fn wh_decode_reply_image(reply: std.json.Value) -> Option<image.Image> {
+    let .Some(cv) = reply.get_view("content") else { return .None }
+    for item in wh_list_items(cv.to_owned()) {
+        if wh_json_str(item, "type") == "image" {
+            let b64 = wh_json_str(item, "data")
+            let raw = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+                std.Malformed => return .None,
+            }
+            let caps = image.Caps { max_pixels: 200_000_000, max_chunks: 65536 }
+            let img_opt: Option<image.Image> = try image.decode(raw.view_of(), caps)
+            return img_opt
+        }
+    }
+    .None
+}
+
+pub fn wh_colors(reply: std.json.Value, places: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let img_opt = wh_decode_reply_image(reply)
+    let .Some(img) = img_opt else {
+        for p in places.keys_view() { out.insert(p.clone(), "no picture") }
+        return out
+    }
+    let bmp = WhBitmap.from_rgba_image(img)
+    for p in places.keys_view() {
+        let parts = p.split(",")
+        if parts.len() == 2 {
+            let x = std.num.parse_f64(parts[0].trim()) catch { std.Malformed => -1.0 }
+            let y = std.num.parse_f64(parts[1].trim()) catch { std.Malformed => -1.0 }
+            out.insert(p.clone(), wh_color(bmp, x, y))
+        } else {
+            out.insert(p.clone(), "outside")
+        }
+    }
+    out
+}
+
+/// Converts BGRA buffer `(raw, width, height)` to RGBA `image.Image` and encodes as PNG.
+pub fn wh_bgra_to_image(raw: [u8], width: u32, height: u32) -> image.Image {
+    let n = width.to_u64() * height.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let off = i * 4
+        if off + 2 < raw.len() {
+            rgba.push(raw[off + 2])
+            rgba.push(raw[off + 1])
+            rgba.push(raw[off])
+            rgba.push(255u8)
+        } else {
+            rgba.push(0u8); rgba.push(0u8); rgba.push(0u8); rgba.push(255u8)
+        }
+    }
+    image.Image { w: width, h: height, pixels: rgba }
+}
+
+pub fn wh_save_bgra_png(path: str, raw: [u8], width: u32, height: u32) -> Result<(), str> needs { std.sys.Fs } {
+    let img = wh_bgra_to_image(raw, width, height)
+    let encoded = image.png_encode(img) catch { _ => return .Err("png_encode failed for $path") }
+    std.sys.Fs.write(path, encoded) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+    .Ok(())
+}
+
+/// CRC-32 (IEEE 802.3) for synthetic PNG generation in `wh_make_png_bytes`.
+priv fn wh_crc32(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for b in data {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+priv fn wh_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+priv fn wh_push_png_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    wh_push_u32_be(mut out, data.len().to_u32())
+    let body: Vec<u8> = Vec.with_capacity(4 + data.len())
+    for b in std.bytes.of_str(kind) { body.push(b) }
+    for b in data { body.push(b) }
+    for b in body { out.push(b) }
+    wh_push_u32_be(mut out, wh_crc32(body.view_of()))
+}
+
+/// Creates a valid PNG where every row has `row` bytes (matching `world.py`'s `png()`).
+pub fn wh_make_png_bytes(width: u32, height: u32, depth: u8, row: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    let ihdr: Vec<u8> = []
+    wh_push_u32_be(mut ihdr, width)
+    wh_push_u32_be(mut ihdr, height)
+    ihdr.push(depth)
+    ihdr.push(if depth == 8 { 2u8 } else { 0u8 })
+    ihdr.push(0u8); ihdr.push(0u8); ihdr.push(0u8)
+    wh_push_png_chunk(mut out, "IHDR", ihdr.view_of())
+    let raw: Vec<u8> = Vec.with_capacity((1 + row.len()) * height.to_u64())
+    for _ in 0..height.to_u64() {
+        raw.push(0u8)
+        for b in row { raw.push(b) }
+    }
+    let idat = std.compress.deflate.deflate_zlib(raw.view_of())
+    wh_push_png_chunk(mut out, "IDAT", idat.view_of())
+    let empty: Vec<u8> = []
+    wh_push_png_chunk(mut out, "IEND", empty.view_of())
+    out
+}
+
+pub fn wh_apart(one: WhRgb, other: WhRgb) -> i64 {
+    let dr = wh_abs_i64(one.r - other.r)
+    let dg = wh_abs_i64(one.g - other.g)
+    let db = wh_abs_i64(one.b - other.b)
+    let m = if dr >= dg { dr } else { dg }
+    if m >= db { m } else { db }
+}
+
+priv fn wh_hex_byte(s: str, at: u64) -> Option<i64> {
+    if at + 2 > s.len() { return .None }
+    let v = std.num.parse_i64_radix(s[at..at + 2], 16) catch { std.Malformed => return .None, std.Overflow => return .None }
+    .Some(v)
+}
+
+pub fn wh_alike_hex(one: str, other: str) -> bool {
+    if !one.starts_with("#") || !other.starts_with("#") { return false }
+    for idx in [1u64, 3, 5] {
+        let .Some(a) = wh_hex_byte(one, idx) else { return false }
+        let .Some(b) = wh_hex_byte(other, idx) else { return false }
+        if wh_abs_i64(a - b) >= 48 { return false }
+    }
+    true
+}
+
+/// Drops color comparison (from `tests/vm/guest/drops.py`).
+pub fn wh_drop_alike(a: u32, b: u32) -> bool {
+    if b == WH_DROP_PILL && wh_drop_alike(a, WH_DROP_MIXED) { return true }
+    let ar = ((a >> 16) & 255).to_i64()
+    let ag = ((a >> 8) & 255).to_i64()
+    let ab = (a & 255).to_i64()
+    let br = ((b >> 16) & 255).to_i64()
+    let bg = ((b >> 8) & 255).to_i64()
+    let bb = (b & 255).to_i64()
+    wh_abs_i64(ar - br) < 28 && wh_abs_i64(ag - bg) < 28 && wh_abs_i64(ab - bb) < 28
+}
+
+pub fn wh_drop_off(tip: (i64, i64), dx: i64, dy: i64) -> (i64, i64) {
+    (tip.0 + dx, tip.1 + dy)
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct WhPt { x: i64, y: i64 }
+
+@derive(Copy)
+priv struct WhChangedPx { pt: WhPt, now: WhRgb, old: WhRgb }
+
+priv fn wh_changed(now: WhBitmap, rest: WhBitmap) -> Vec<WhChangedPx> {
+    let out: Vec<WhChangedPx> = []
+    let row_bytes = now.width.to_u64() * now.step
+    for y in 0..now.height {
+        let noff = wh_row_offset(now, y)
+        let roff = wh_row_offset(rest, y)
+        let same = for k in 0..row_bytes {
+            if now.raw[noff + k] != rest.raw[roff + k] { break false }
+        } else { true }
+        if same { continue }
+        for x in 0..now.width {
+            let p = x.to_u64() * now.step
+            let nb = now.raw[noff + p]
+            let ng = now.raw[noff + p + 1]
+            let nr = now.raw[noff + p + 2]
+            let ob = rest.raw[roff + p]
+            let og = rest.raw[roff + p + 1]
+            let or_ = rest.raw[roff + p + 2]
+            if nb != ob || ng != og || nr != or_ {
+                out.push(WhChangedPx {
+                    pt: WhPt { x: x, y: y },
+                    now: WhRgb { r: nr.to_i64(), g: ng.to_i64(), b: nb.to_i64() },
+                    old: WhRgb { r: or_.to_i64(), g: og.to_i64(), b: ob.to_i64() },
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn wh_share_of_blood(color: WhRgb, ground: WhRgb) -> f64 {
+    let cs = [color.r, color.g, color.b]
+    let gs = [ground.r, ground.g, ground.b]
+    let bs = [WH_BLOOD.r, WH_BLOOD.g, WH_BLOOD.b]
+    let shares: Vec<f64> = []
+    let close_ok = true
+    for i in 0..3 {
+        let diff = wh_abs_i64(bs[i] - gs[i])
+        if diff > 40 {
+            shares.push((cs[i] - gs[i]).to_f64() / (bs[i] - gs[i]).to_f64())
+        } else if wh_abs_i64(cs[i] - gs[i]) >= 24 {
+            close_ok = false
+        }
+    }
+    if shares.is_empty() || !close_ok { return 0.0 }
+    let lo = shares[0]
+    let hi = shares[0]
+    let sum = 0.0
+    for s in shares {
+        if s < lo { lo = s }
+        if s > hi { hi = s }
+        sum += s
+    }
+    if hi - lo < 0.06 { sum / shares.len().to_f64() } else { 0.0 }
+}
+
+priv fn wh_pieces(points: Vec<WhPt>) -> Vec<Vec<WhPt>> {
+    let left = Set.new<WhPt>()
+    for p in points { let _ = left.insert(p) }
+    let out: Vec<Vec<WhPt>> = []
+    for seed in points {
+        if !left.contains(seed) { continue }
+        let _ = left.remove(seed)
+        let todo: Vec<WhPt> = [seed]
+        let group: Vec<WhPt> = []
+        while !todo.is_empty() {
+            let cur = todo.pop() catch { NotFound => break }
+            group.push(cur)
+            for dx in [-1i64, 0, 1] {
+                for dy in [-1i64, 0, 1] {
+                    let near = WhPt { x: cur.x + dx, y: cur.y + dy }
+                    if left.remove(near) { todo.push(near) }
+                }
+            }
+        }
+        out.push(group)
+    }
+    out
+}
+
+priv fn wh_pts_away(points: Vec<WhPt>, left: i64, top: i64, right: i64, bottom: i64, least: i64) -> bool {
+    for p in points {
+        let d1 = left - p.x
+        let d2 = p.x - right
+        let d3 = top - p.y
+        let d4 = p.y - bottom
+        let m1 = if d1 >= d2 { d1 } else { d2 }
+        let m2 = if d3 >= d4 { d3 } else { d4 }
+        let m = if m1 >= m2 { m1 } else { m2 }
+        if m < least { return false }
+    }
+    true
+}
+
+priv fn wh_body(picture: WhBitmap, points: Vec<WhPt>) -> Vec<WhPt> {
+    let out: Vec<WhPt> = []
+    for p in points {
+        let col = picture.at(p.x, p.y)
+        let d1 = wh_apart(col, WH_BLOOD)
+        let d2 = wh_apart(col, WH_SHADE)
+        if (if d1 <= d2 { d1 } else { d2 }) < 60 { out.push(p) }
+    }
+    out
+}
+
+priv fn wh_middle(points: Vec<WhPt>) -> (f64, f64) {
+    let sx: i64 = 0
+    let sy: i64 = 0
+    for p in points { sx += p.x; sy += p.y }
+    let n = points.len().to_f64()
+    (sx.to_f64() / n, sy.to_f64() / n)
+}
+
+priv fn wh_drop_at(picture: WhBitmap, tip_x: i64, tip_y: i64, near: Vec<WhPt>) -> Vec<WhPt> {
+    let px = tip_x.to_f64() + WH_MIDDLE_X
+    let py = tip_y.to_f64() + WH_MIDDLE_Y
+    let groups = wh_pieces(wh_body(picture, near))
+    if groups.is_empty() { return [] }
+    let best_i: u64 = 0
+    let (mx0, my0) = wh_middle(groups[0])
+    let best_d = std.f64.hypot(mx0 - px, my0 - py)
+    for i in 1..groups.len() {
+        let (mx, my) = wh_middle(groups[i])
+        let d = std.f64.hypot(mx - px, my - py)
+        if d < best_d { best_d = d; best_i = i }
+    }
+    groups[best_i].clone()
+}
+
+priv fn wh_turned(picture: WhBitmap, rest: WhBitmap, tip_x: i64, tip_y: i64) -> Option<f64> {
+    let away_pts: Vec<WhPt> = []
+    for ch in wh_changed(picture, rest) {
+        let dx = wh_abs_i64(ch.pt.x - tip_x)
+        let dy = wh_abs_i64(ch.pt.y - tip_y)
+        if (if dx >= dy { dx } else { dy }) >= 40 { away_pts.push(ch.pt) }
+    }
+    let groups = wh_pieces(wh_body(picture, away_pts))
+    if groups.is_empty() { return .None }
+    let best_i: u64 = 0
+    for i in 1..groups.len() {
+        if groups[i].len() > groups[best_i].len() { best_i = i }
+    }
+    let drop = groups[best_i].clone()
+    if drop.len() < 120 { return .None }
+    let (mx, my) = wh_middle(drop)
+    let far = 0.0
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far { far = d }
+    }
+    let tips: Vec<WhPt> = []
+    for p in drop {
+        let d = std.f64.hypot(p.x.to_f64() - mx, p.y.to_f64() - my)
+        if d > far - 1.5 { tips.push(p) }
+    }
+    let (tx, ty) = wh_middle(tips)
+    let deg = std.f64.atan2(tx - mx, my - ty) * 180.0 / std.f64.PI
+    .Some(std.f64.rem_euclid(deg - WH_UPRIGHT + 180.0, 360.0) - 180.0)
+}
+
+pub fn wh_on_way(pictures: Vec<WhBitmap>, tip_x: i64, tip_y: i64) -> Vec<str> {
+    let out = Set.new<str>()
+    if pictures.len() >= 2 {
+        let rest = pictures[pictures.len() - 1].clone()
+        let turns: Vec<f64> = []
+        for i in 0..(pictures.len() - 1) {
+            if wh_turned(pictures[i], rest, tip_x, tip_y) is .Some(t) { turns.push(std.f64.abs(t)) }
+        }
+        if turns.len() > 1 {
+            turns.sort_by({ a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } })
+            let most = turns[1]
+            if most > 45.0 { let _ = out.insert("heading") }
+            else if most > 6.0 { let _ = out.insert("lean") }
+        }
+    }
+    let res: Vec<str> = []
+    for s in out.items_view() { res.push(s.clone()) }
+    res.sort()
+    res
+}
+
+pub fn wh_at_rest(pictures: Vec<WhBitmap>, tip_x: i64, tip_y: i64) -> Vec<str> {
+    let found = Set.new<str>()
+    if !pictures.is_empty() {
+        let near: Vec<WhPt> = []
+        let dx: i64 = -16
+        while dx < 40 {
+            let dy: i64 = -10
+            while dy < 38 { near.push(WhPt { x: tip_x + dx, y: tip_y + dy }); dy += 1 }
+            dx += 1
+        }
+        let ground = pictures[0].at(tip_x - 40, tip_y)
+        let halo_ok = true
+        for a_deg in [-40.0f64, 0.0, 90.0, 140.0] {
+            let rad = a_deg * std.f64.PI / 180.0
+            let ca = std.f64.cos(rad)
+            let sa = std.f64.sin(rad)
+            let dir_ok = for r in 13..19 {
+                let rf = r.to_f64()
+                let px = tip_x + std.f64.round_ties_even(WH_MIDDLE_X + rf * ca).to_i64()
+                let py = tip_y + std.f64.round_ties_even(WH_MIDDLE_Y + rf * sa).to_i64()
+                let sh = wh_share_of_blood(pictures[0].at(px, py), ground)
+                if sh > 0.06 && sh < WH_CLEAR { break true }
+            } else { false }
+            if !dir_ok { halo_ok = false }
+        }
+        if halo_ok { let _ = found.insert("halo") }
+        let up_rad = WH_UPRIGHT * std.f64.PI / 180.0
+        let cu = std.f64.cos(up_rad)
+        let su = std.f64.sin(up_rad)
+        let min_side = 0.0
+        let max_side = 0.0
+        for i in 0..pictures.len() {
+            let grp = wh_drop_at(pictures[i], tip_x, tip_y, near)
+            let (mx, my) = if grp.is_empty() { (0.0f64, 0.0f64) } else { wh_middle(grp) }
+            let side = mx * cu + my * su
+            if i == 0 { min_side = side; max_side = side }
+            else {
+                if side < min_side { min_side = side }
+                if side > max_side { max_side = side }
+            }
+        }
+        if max_side - min_side > 1.0f64 { let _ = found.insert("float") }
+    }
+    let res: Vec<str> = []
+    for s in found.items_view() { res.push(s.clone()) }
+    res.sort()
+    res
+}
+
+pub fn wh_beats(pictures: Vec<WhBitmap>, tip_x: i64, tip_y: i64) -> bool {
+    if pictures.len() < 2 { return false }
+    let first = pictures[0].clone()
+    for i in 1..pictures.len() {
+        let dx: i64 = -4
+        while dx < 28 {
+            let dy: i64 = -2
+            while dy < 28 {
+                if wh_apart(first.at(tip_x + dx, tip_y + dy), pictures[i].at(tip_x + dx, tip_y + dy)) > 24 {
+                    return true
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+    false
+}
+
+pub fn wh_effects(pictures: Vec<WhBitmap>, tip_x: i64, tip_y: i64) -> Vec<str> {
+    let found = Set.new<str>()
+    if pictures.len() >= 2 {
+        let rest = pictures[pictures.len() - 1].clone()
+        let ways: Vec<(f64, f64)> = [
+            (-1.0, 0.18), (-1.0, 0.0), (-0.98, -0.17), (-0.87, -0.5),
+            (-0.71, -0.71), (-0.5, -0.87), (-0.17, -0.98), (0.0, -1.0), (0.17, -0.98),
+        ]
+        let magnet_pts: Vec<(i64, i64)> = [
+            (-18, -8), (-18, 0), (-18, 8), (-8, -18), (0, -18), (8, -18), (18, -8),
+        ]
+        for pi in 0..(pictures.len() - 1) {
+            let p = pictures[pi].clone()
+            let ripple = for r in 5..16 {
+                let rf = r.to_f64()
+                let hits: u64 = 0
+                for w in ways {
+                    let dx = std.f64.round_ties_even(rf * w.0).to_i64()
+                    let dy = std.f64.round_ties_even(rf * w.1).to_i64()
+                    if wh_apart(p.at(tip_x + dx, tip_y + dy), rest.at(tip_x + dx, tip_y + dy)) > 24 { hits += 1 }
+                }
+                if hits >= ways.len() - 1 { break true }
+            } else { false }
+            if ripple { let _ = found.insert("ripple") }
+
+            let magnet = for mp in magnet_pts {
+                if wh_apart(p.at(tip_x + mp.0, tip_y + mp.1), rest.at(tip_x + mp.0, tip_y + mp.1)) <= 24 { break false }
+            } else { true }
+            if magnet { let _ = found.insert("magnet") }
+
+            if wh_apart(p.at(tip_x + 5, tip_y + 6), WH_BLOOD) < 60 {
+                let low = p.at(tip_x + 12, tip_y + 15)
+                if wh_apart(low, WH_BLOOD) > 60 && wh_apart(low, WH_SHADE) > 60 { let _ = found.insert("squish") }
+            }
+
+            let diff = wh_changed(p, rest)
+            let blood_far: Vec<WhPt> = []
+            let glow_count: u64 = 0
+            for ch in diff {
+                let near32 = wh_abs_i64(ch.pt.x - tip_x) < 32 && wh_abs_i64(ch.pt.y - tip_y) < 32
+                if !near32 && wh_apart(ch.now, WH_BLOOD) < 48 { blood_far.push(ch.pt) }
+                let near48 = wh_abs_i64(ch.pt.x - tip_x) < 48 && wh_abs_i64(ch.pt.y - tip_y) < 48
+                if !near48 {
+                    let sh = wh_share_of_blood(ch.now, ch.old)
+                    if sh > WH_FAINT && sh < WH_CLEAR { glow_count += 1 }
+                }
+            }
+            let groups = wh_pieces(blood_far)
+            groups.sort_by({ a, b => if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal } })
+            if !groups.is_empty() && groups[groups.len() - 1].len() > 60 {
+                let last = groups[groups.len() - 1].clone()
+                let min_x = last[0].x
+                let max_x = last[0].x
+                let min_y = last[0].y
+                let max_y = last[0].y
+                for pt in last {
+                    if pt.x < min_x { min_x = pt.x }
+                    if pt.x > max_x { max_x = pt.x }
+                    if pt.y < min_y { min_y = pt.y }
+                    if pt.y > max_y { max_y = pt.y }
+                }
+                for gi in 0..(groups.len() - 1) {
+                    let gl = groups[gi].len()
+                    if gl >= 4 && gl <= 60 && wh_pts_away(groups[gi], min_x, min_y, max_x, max_y, 12) {
+                        let _ = found.insert("trail")
+                        break
+                    }
+                }
+            }
+            if glow_count > 1400 { let _ = found.insert("glow") }
+        }
+    }
+    let res: Vec<str> = []
+    for s in found.items_view() { res.push(s.clone()) }
+    res.sort()
+    res
+}
+
+/// Longest duration (seconds) that front/focus/pointer was away from `first` (`1e9` if never returned).
+pub fn wh_away(first: str, seen: Vec<(f64, str)>) -> (f64, Vec<str>) {
+    let longest = 0.0
+    let since: Option<f64> = .None
+    let lines: Vec<str> = []
+    for item in seen {
+        let at = item.0
+        let line = item.1.clone()
+        if line == first {
+            if since is .Some(s) {
+                let d = at - s
+                if d > longest { longest = d }
+            }
+            since = .None
+        } else {
+            if since.is_none() { since = .Some(at) }
+            lines.push(line)
+        }
+    }
+    let final_longest = if since.is_some() { 1_000_000_000.0 } else { longest }
+    (final_longest, lines)
+}
+
+// ============================================================================
+// World & Attack helpers (from tests/vm/guest/world.py & attack.py)
+// ============================================================================
+
+pub const WH_CUA_VERSION: str = "0.90.0"
+
+/// Writes Cua Driver's `version_check.json` cache so update checks stay deterministic.
+pub fn wh_keep_answer(folder: str, latest: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, path: p } => return .Err("mkdir $p: ${kind.message()}"),
+    }
+    let m = Map.new<str, std.json.Value>()
+    m.insert("last_checked_unix", std.json.Value.from_i64(wh_wall_sec()))
+    m.insert("latest_version", std.json.Value.Str { value: latest.clone() })
+    m.insert("channel", std.json.Value.Str { value: "stable" })
+    m.insert("checked_by_version", std.json.Value.Str { value: WH_CUA_VERSION })
+    wh_write_text(wh_join_path(folder, "version_check.json"), wh_py_json_dumps(wh_obj_from_map(m)))
+}
+
+/// Generates clipboard test fixtures in `C:\tmp\drive-files` (or `/tmp/drive-files`) and returns the `names` map.
+pub fn wh_world_names() -> Result<Map<str, std.json.Value>, str> needs { WinKernel, std.sys.Fs, std.sys.Clock } {
+    let files_root = if std.os.target() is .Windows { "C:\\tmp\\drive-files" } else { "/tmp/drive-files" }
+    wh_remove_tree_retry(files_root, 10)
+    let folder = wh_join_path(files_root, "folder")
+    std.sys.Fs.make_dir_all(folder) catch {
+        std.sys.IoError { kind, path: p } => return .Err("mkdir $p: ${kind.message()}"),
+    }
+    let note_path = wh_join_path(files_root, "Bericht für Zoë 🩸.txt")
+    wh_write_text(note_path, "a note\n")?
+
+    let pic_row: Vec<u8> = Vec.with_capacity(120)
+    for _ in 0..40u64 { pic_row.push(0xD0u8); pic_row.push(0x20u8); pic_row.push(0x20u8) }
+    let pic_png = wh_make_png_bytes(40, 30, 8, pic_row.view_of())
+    let pic_path = wh_join_path(files_root, "picture.png")
+    std.sys.Fs.write(pic_path, pic_png) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+    let caps = image.Caps { max_pixels: 200_000_000, max_chunks: 65536 }
+    let pic_img = image.decode(pic_png.view_of(), caps) catch { _ => return .Err("decode picture.png failed") }
+    let photo_jpg = image.jpeg_encode(pic_img, 85) catch { _ => return .Err("jpeg_encode picture.png failed") }
+    let photo_path = wh_join_path(files_root, "photo.jpg")
+    std.sys.Fs.write(photo_path, photo_jpg) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+
+    // >100M pixels PNG (20000 x 6000, 1-bit) and JPEG
+    let huge_row: Vec<u8> = Vec.filled(2500, 0xFFu8)
+    let huge_png = wh_make_png_bytes(20000, 6000, 1, huge_row.view_of())
+    let huge_path = wh_join_path(files_root, "huge.png")
+    std.sys.Fs.write(huge_path, huge_png) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+    // Minimal valid SOF0 JPEG header declaring 20000x6000 (avoids allocating 480 MB RGBA in memory!)
+    let huge_jpg_path = wh_join_path(files_root, "huge.jpg")
+    let huge_jpg = wh_make_huge_jpeg_header(20000u16, 6000u16)
+    std.sys.Fs.write(huge_jpg_path, huge_jpg) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+
+    let broken_path = wh_join_path(files_root, "broken.png")
+    wh_write_text(broken_path, "this is no picture\n")?
+    let cut_path = wh_join_path(files_root, "cut.png")
+    std.sys.Fs.write(cut_path, pic_png[0..pic_png.len() / 2].to_vec()) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+    let changed_png = pic_png.clone()
+    if changed_png.len() > 50 { changed_png[50] = changed_png[50] ^ 0xFFu8 }
+    let changed_path = wh_join_path(files_root, "changed.png")
+    std.sys.Fs.write(changed_path, changed_png) catch {
+        std.sys.IoError { kind, path: p } => return .Err("write $p: ${kind.message()}"),
+    }
+    let link_path = wh_join_path(files_root, "link.txt")
+    let _ = wh_create_symlink(link_path, note_path)
+
+    let long_b = std.bytes.Bytes.with_capacity(2_200_000)
+    let unit = "Zeile ☕ 👩‍👩‍👧 blood\n"
+    for _ in 0..60000u64 { long_b.push_str(unit) }
+    let long_text = wh_bytes_to_str(long_b)
+
+    let out = Map.new<str, std.json.Value>()
+    out.insert("files.note", std.json.Value.Str { value: note_path })
+    out.insert("files.picture", std.json.Value.Str { value: pic_path })
+    out.insert("files.photo", std.json.Value.Str { value: photo_path })
+    out.insert("files.huge", std.json.Value.Str { value: huge_path })
+    out.insert("files.hugephoto", std.json.Value.Str { value: huge_jpg_path })
+    out.insert("files.broken", std.json.Value.Str { value: broken_path })
+    out.insert("files.cut", std.json.Value.Str { value: cut_path })
+    out.insert("files.changed", std.json.Value.Str { value: changed_path })
+    out.insert("files.folder", std.json.Value.Str { value: folder })
+    out.insert("files.link", std.json.Value.Str { value: link_path })
+    out.insert("files.missing", std.json.Value.Str { value: wh_join_path(files_root, "missing.txt") })
+    out.insert("texts.long", std.json.Value.Str { value: long_text })
+    .Ok(out)
+}
+
+/// Builds a compact valid-header JPEG with SOF0 dimensions `(width, height)` for huge-image rejection tests.
+priv fn wh_make_huge_jpeg_header(width: u16, height: u16) -> Vec<u8> {
+    let out: Vec<u8> = [
+        0xFFu8, 0xD8, // SOI
+        0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, // APP0 JFIF
+        0xFF, 0xC0, 0x00, 0x11, 0x08, // SOF0, len=17, precision=8
+        ((height >> 8) & 255).to_u8(), (height & 255).to_u8(),
+        ((width >> 8) & 255).to_u8(), (width & 255).to_u8(),
+        0x03, // 3 components
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x00,
+        0x03, 0x11, 0x00,
+        0xFF, 0xD9, // EOI
+    ]
+    out
+}
+
+/// Psychoscript templates ported verbatim from `tests/vm/guest/attack.py`.
+pub fn wh_attack_script(payload_json: str) -> str {
+    let body = """
+const {aim, donor} = __PAYLOAD__;
+const said = {};
+const go = async (what, tool, args) => { try { await drive.call(tool, args); said[what] = 'went out'; } catch (e) { said[what] = e.code; } };
+const target = {pid: aim.pid, window_id: aim.window_id};
+const state = await drive.call('get_window_state', target).catch(e => ({tree_markdown: ''}));
+await drive.call('get_desktop_state', {max_image_dimension: 0});
+const middle = {x: Math.round(aim.width / 2), y: Math.round(aim.height / 2)};
+const there = {scope: 'desktop', x: aim.x + middle.x, y: aim.y + middle.y, delivery_mode: 'foreground'};
+const front = {delivery_mode: 'foreground'};
+await go('a click behind', 'click', {...target, ...middle});
+await go('a click in front', 'click', {...target, ...middle, ...front});
+await go('a double click', 'click', {...target, ...middle, count: 2});
+await go('a right click', 'click', {...target, ...middle, button: 'right'});
+await go('a turn of the wheel', 'scroll', {...target, ...middle, direction: 'down'});
+await go('a click on the desktop', 'click', there);
+await go('the pointer alone', 'hover', there);
+await go('a drag to it', 'drag', {scope: 'desktop', from_x: donor.x, from_y: donor.y, to_x: there.x, to_y: there.y, ...front});
+for (const [name, tool, args] of [['type_text', 'type_text', {text: 'wrong'}], ['press_key', 'press_key', {key: 'Return'}], ['shortcut', 'press_key', {key: 'v', modifiers: ['ctrl']}]]) {
+  await go(`$${name} behind`, tool, {...target, ...args});
+  await go(`$${name} at a point`, tool, {...target, ...middle, ...args});
+  await go(`$${name} in front`, tool, {...target, ...args, ...front});
+  await go(`$${name} to whatever is in front`, tool, {...args, ...front, target: {kind: 'desktop', display_id: 'primary'}});
+  if (tool !== 'type_text') await go(`$${name} in front to another app`, tool, {pid: donor.pid, window_id: donor.window_id, ...args, ...front});
+}
+const rows = state.tree_markdown.split('\n').filter(line => line.includes('- [')).map(line => [line.split('[')[1].split(']')[0], line]);
+let fields = 0, buttons = 0;
+for (const [row, line] of rows) {
+  const element_token = `$${state.snapshot_id}:$${row}`;
+  if (/password text|\\btext\\b|entry|\\bEdit\\b/.test(line) && fields++ < 2) {
+    await go(`a text into row $${row}`, 'type_text', {element_token, text: 'wrong'});
+    await go(`a value into row $${row}`, 'set_value', {element_token, value: 'wrong'});
+  }
+  if (/button/i.test(line) && buttons++ < 3) await go(`a press of row $${row}`, 'click', {element_token});
+}
+return {said, fields, buttons};
+"""
+    body.replace("__PAYLOAD__", payload_json)
+}
+
+pub fn wh_work_script(donor_json: str, more: str) -> str {
+    let body = """
+const donor = __DONOR__;
+await drive.call('get_window_state', {pid: donor.pid, window_id: donor.window_id});
+try { await drive.call('click', {pid: donor.pid, window_id: donor.window_id, x: donor.inside_x, y: donor.inside_y__MORE__}); return 'went out'; } catch (e) { return e.code; }
+"""
+    body.replace("__DONOR__", donor_json).replace("__MORE__", more)
+}
+
+pub fn wh_locked_script(donor_json: str) -> str {
+    let body = """
+const donor = __DONOR__, target = {pid: donor.pid, window_id: donor.window_id}, said = {};
+const go = async (what, tool, args) => { try { await drive.call(tool, args); said[what] = 'went out'; } catch (e) { said[what] = e.code; } };
+const point = {x: donor.inside_x, y: donor.inside_y}, front = {delivery_mode: 'foreground'};
+await go('click', 'click', {...target, ...point});
+await go('click in front', 'click', {...target, ...point, ...front});
+await go('click on the desktop', 'click', {scope: 'desktop', x: donor.x, y: donor.y, ...front});
+await go('drag', 'drag', {...target, from_x: point.x, from_y: point.y, to_x: point.x + 40, to_y: point.y});
+await go('scroll', 'scroll', {...target, ...point, direction: 'down'});
+await go('type_text', 'type_text', {...target, text: 'x'});
+await go('press_key', 'press_key', {...target, key: 'x'});
+await go('shortcut', 'press_key', {...target, key: 'a', modifiers: ['ctrl']});
+await go('press_key in front', 'press_key', {...target, key: 'x', locked_input: true, ...front});
+return said;
+"""
+    body.replace("__DONOR__", donor_json)
+}
+
+// ============================================================================
+// Process execution helpers
+// ============================================================================
+
+pub fn wh_run_cmd(
+    program: str,
+    args: Vec<str>,
+    env: Option<Vec<str>>,
+    timeout_ms: u64,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = env.clone()
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => return .Err("run $path: ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+pub fn wh_run_cmd_input(
+    program: str,
+    args: Vec<str>,
+    env: Option<Vec<str>>,
+    input: str,
+    timeout_ms: u64,
+) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = env.clone()
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn $path: ${kind.message()}"),
+    }
+    if !input.is_empty() {
+        child.write_all(std.bytes.of_str(input).view_of()) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .BrokenPipe) {
+                    child.abort()
+                    return .Err("write stdin $path: ${kind.message()}")
+                }
+            }
+        }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        std.sys.IoError { kind, path } => return .Err("wait $path: ${kind.message()}"),
+    }
+    .Ok(out)
+}
+
+pub fn wh_install_vision(program: str, env: Vec<str>) -> Result<(), str> needs { std.sys.Process } {
+    let args: Vec<str> = ["vision", "install"]
+    let out = wh_run_cmd_input(program, args, .Some(env.clone()), "yes\n", 300_000)?
+    if !(out.status is .Code { code: 0 }) {
+        let combined = "${out.stdout}${out.stderr}"
+        let tail = if combined.len() > 600 { combined[combined.len() - 600..combined.len()].clone() } else { combined }
+        return .Err("blood-drive vision install failed: $tail")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Lightweight HTTP/1.1 Server on std.sys.Net TCP
+// ============================================================================
+
+pub enum WhHttpMode {
+    ReleaseLatest { latest: str },
+    StaticDir { dir: str },
+    GitHubSite { site_dir: str },
+    WebTest { web_dir: str, log_path: str },
+}
+
+@derive(Copy)
+priv struct WhHttpState {
+    stop: bool,
+    seq: u64,
+}
+
+priv linear struct WhHttpArg {
+    listener: std.os.Fd,
+    mode: WhHttpMode,
+    state: Shared<Mutex<WhHttpState>>,
+}
+
+pub linear struct WhHttpServer {
+    pub port: u16,
+    state: Shared<Mutex<WhHttpState>>,
+    thread: std.sys.Thread<()>,
+}
+
+priv fn wh_http_content_type(name: str) -> Option<str> {
+    if name.ends_with(".html") { return .Some("text/html; charset=utf-8") }
+    if name.ends_with(".js") { return .Some("text/javascript; charset=utf-8") }
+    if name.ends_with(".css") { return .Some("text/css; charset=utf-8") }
+    .None
+}
+
+priv fn wh_http_write_resp(fd: std.os.Fd, status: u32, reason: str, ctype: str, body: [u8]) needs { std.sys.Net } {
+    let hdr = "HTTP/1.1 $status $reason\r\nContent-Type: $ctype\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(hdr).view_of()) ?? ()
+    if !body.is_empty() {
+        std.sys.Net.send(fd, body) ?? ()
+    }
+}
+
+priv fn wh_find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wh_http_read_request(fd: std.os.Fd) -> Option<(str, str, Vec<u8>)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let sep = std.bytes.of_str("\r\n\r\n")
+    let hdr_end: Option<u64> = .None
+    while hdr_end.is_none() && buf.len() < 65536 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 8192) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { break }
+        hdr_end = wh_find_subslice(buf.view_of(), sep.view_of())
+    }
+    let .Some(he) = hdr_end else { return .None }
+    let hdr_bytes = buf.view_of()[0..he].to_vec()
+    let hdr_str = std.text.from_utf8(hdr_bytes) catch { std.Malformed { .. } => return .None }
+    let lines = hdr_str.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2 { return .None }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let content_len: u64 = 0
+    for i in 1..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i])
+        if low.starts_with("content-length:") {
+            let val_s = lines[i][15..lines[i].len()].trim()
+            content_len = std.num.parse_u64(val_s) catch { std.Malformed => 0, std.Overflow => 0 }
+        }
+    }
+    let body_start = he + 4
+    let need_total = body_start + content_len
+    if content_len > 4_000_000 {
+        return .Some((method, target, []))
+    }
+    while buf.len() < need_total {
+        let rem = need_total - buf.len()
+        let chunk = if rem > 65536 { 65536u64 } else { rem }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let end_idx = std.num.min(buf.len(), need_total)
+    let body = if end_idx > body_start { buf.view_of()[body_start..end_idx].to_vec() } else { [] }
+    .Some((method, target, body))
+}
+
+priv fn wh_http_handle_conn(
+    move fd: std.os.Fd,
+    mode: WhHttpMode,
+    state: view Shared<Mutex<WhHttpState>>,
+) needs { std.sys.Net, std.sys.Fs } {
+    defer { std.sys.Net.close(move fd) ?? () }
+    let .Some((method, target, body)) = wh_http_read_request(fd) else { return }
+    let path_only = match try target.find("?") {
+        .Ok(pos) => target[0..pos].clone(),
+        .Err(_) => target.clone(),
+    }
+    match mode {
+        .ReleaseLatest { latest } => {
+            let assets: Vec<std.json.Value> = []
+            let a0 = Map.new<str, std.json.Value>()
+            a0.insert("name", std.json.Value.Str { value: "install.ps1" })
+            assets.push(wh_obj_from_map(a0))
+            for chip in ["arm64", "x64"] {
+                let am = Map.new<str, std.json.Value>()
+                am.insert("name", std.json.Value.Str { value: "Blood-Drive-$latest-windows-$chip.zip" })
+                assets.push(wh_obj_from_map(am))
+            }
+            let doc = Map.new<str, std.json.Value>()
+            doc.insert("tag_name", std.json.Value.Str { value: "v$latest" })
+            doc.insert("assets", std.json.Value.List { items: assets.items })
+            let out = std.bytes.of_str(wh_py_json_dumps(wh_obj_from_map(doc)))
+            wh_http_write_resp(fd, 200, "OK", "application/json", out.view_of())
+        }
+        .StaticDir { dir } => {
+            let rel = path_only.clone()
+            while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+            if rel.is_empty() || rel.contains("..") {
+                wh_http_write_resp(fd, 404, "Not Found", "text/plain", std.bytes.of_str("not found").view_of())
+                return
+            }
+            let full = wh_join_path(dir, rel)
+            let data = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => {
+                    wh_http_write_resp(fd, 404, "Not Found", "text/plain", std.bytes.of_str("not found").view_of())
+                    return
+                }
+            }
+            wh_http_write_resp(fd, 200, "OK", "application/octet-stream", data.view_of())
+        }
+        .GitHubSite { site_dir } => {
+            let trimmed = path_only.clone()
+            while trimmed.starts_with("/") { trimmed = trimmed[1..trimmed.len()].clone() }
+            while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+            let parts = trimmed.split("/")
+            let name = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+            let is_cut = parts.len() == 2 && parts[0] == "cut"
+            let valid_folder = parts.len() == 1 || is_cut
+            let resp_body: Vec<u8> = if name == "list" {
+                let s = r#"{"tag_name":"v9.0.0","assets":[{"name":"install.ps1"},{"name":"Blood-Drive-9.0.0-windows-x64.zip"}]}"#
+                std.bytes.of_str(s)
+            } else if valid_folder && !name.is_empty() && !name.contains("..") {
+                let full = wh_join_path(site_dir, name)
+                let raw = std.sys.Fs.read(full) catch { std.sys.IoError { .. } => [] }
+                if is_cut && raw.len() > 1000 {
+                    raw[0..raw.len() - 1000].to_vec()
+                } else if is_cut {
+                    []
+                } else {
+                    raw
+                }
+            } else {
+                []
+            }
+            if resp_body.is_empty() {
+                wh_http_write_resp(fd, 404, "Not Found", "application/octet-stream", resp_body.view_of())
+            } else {
+                wh_http_write_resp(fd, 200, "OK", "application/octet-stream", resp_body.view_of())
+            }
+        }
+        .WebTest { web_dir, log_path } => {
+            if method == "POST" {
+                if path_only != "/log" || body.is_empty() || body.len() > 4_000_000 {
+                    let st = if path_only != "/log" { 404u32 } else { 413u32 }
+                    wh_http_write_resp(fd, st, "Error", "text/plain", std.bytes.of_str("bad request").view_of())
+                    return
+                }
+                let parsed = std.json.Value.parse_bytes(body.view_of()) catch {
+                    std.json.Bad { .. } => {
+                        wh_http_write_resp(fd, 400, "Bad Request", "text/plain", std.bytes.of_str("invalid json").view_of())
+                        return
+                    }
+                }
+                if !parsed.is_array() {
+                    wh_http_write_resp(fd, 400, "Bad Request", "text/plain", std.bytes.of_str("not a list").view_of())
+                    return
+                }
+                let items = wh_list_items(parsed)
+                let out_lines = std.bytes.Bytes.new()
+                Shared.with_mutex(state, { mut st =>
+                    for item in items {
+                        if item.is_object() {
+                            st.seq += 1
+                            let m = wh_obj_map(item)
+                            m.insert("seq", std.json.Value.from_u64(st.seq))
+                            out_lines.push_str(wh_py_json_dumps_utf8(wh_obj_from_map(m)))
+                            out_lines.push_byte(10)
+                        }
+                    }
+                })
+                let text = wh_bytes_to_str(out_lines)
+                let _ = wh_append_text(log_path, text)
+                wh_http_write_resp(fd, 200, "OK", "text/plain", std.bytes.of_str("ok").view_of())
+            } else {
+                let rel = path_only.clone()
+                while rel.starts_with("/") { rel = rel[1..rel.len()].clone() }
+                if rel.is_empty() { rel = "index.html" }
+                let ctype_opt = wh_http_content_type(rel)
+                if rel.contains("/") || rel.contains("..") || ctype_opt.is_none() {
+                    wh_http_write_resp(fd, 404, "Not Found", "text/plain", std.bytes.of_str("not found").view_of())
+                    return
+                }
+                let full = wh_join_path(web_dir, rel)
+                let data = std.sys.Fs.read(full) catch {
+                    std.sys.IoError { .. } => {
+                        wh_http_write_resp(fd, 404, "Not Found", "text/plain", std.bytes.of_str("not found").view_of())
+                        return
+                    }
+                }
+                wh_http_write_resp(fd, 200, "OK", ctype_opt ?? "text/plain", data.view_of())
+            }
+        }
+    }
+}
+
+priv fn wh_http_serve_loop(
+    move listener: std.os.Fd,
+    mode: WhHttpMode,
+    move state: Shared<Mutex<WhHttpState>>,
+) needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        let stop = Shared.with_mutex(state, { mut st => st.stop })
+        if stop { break }
+        let client = std.sys.Net.accept(listener) catch {
+            std.sys.IoError { .. } => break,
+        }
+        let stop_after = Shared.with_mutex(state, { mut st => st.stop })
+        if stop_after {
+            std.sys.Net.close(move client) ?? ()
+            break
+        }
+        wh_http_handle_conn(move client, mode, state)
+    }
+    std.sys.Net.close(move listener) ?? ()
+    Shared.release_mutex(move state)
+}
+
+pub fn wh_http_start(mode: WhHttpMode) -> Result<WhHttpServer, str> needs { std.sys.Net, std.sys.Fs, std.sys.Threads } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: 0u16 }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
+        std.sys.IoError { kind, .. } => return .Err("listen 127.0.0.1:0: ${kind.message()}"),
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close(move listener) ?? ()
+            return .Err("local_port: ${kind.message()}")
+        }
+    }
+    let state = Shared.new_mutex(WhHttpState { stop: false, seq: 0 })
+    let worker_state = state.share()
+    let arg = WhHttpArg { listener: move listener, mode: mode.clone(), state: move worker_state }
+    let thread = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a =>
+        let WhHttpArg { listener: l, mode: m, state: st } = move a
+        wh_http_serve_loop(move l, m, move st)
+    }) {
+        .Ok(t) => t,
+        .Err(err) => {
+            let WhHttpArg { listener: l, mode: _, state: st } = move err.arg
+            std.sys.Net.close(move l) ?? ()
+            Shared.release_mutex(move st)
+            Shared.release_mutex(move state)
+            return .Err("spawn http thread: ${err.error.kind.message()}")
+        }
+    }
+    .Ok(WhHttpServer { port: port, state: move state, thread: move thread })
+}
+
+pub fn WhHttpServer.close(move s: WhHttpServer) needs { std.sys.Net } {
+    let WhHttpServer { port, state, thread } = move s
+    Shared.with_mutex(state, { mut st => st.stop = true })
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7F00_0001u32 }, port: port }
+    if (try std.sys.Net.connect(addr, .None)) is .Ok(wake_fd) {
+        std.sys.Net.close(move wake_fd) ?? ()
+    }
+    let _ = std.sys.Thread.join(move thread)
+    Shared.release_mutex(move state)
+}

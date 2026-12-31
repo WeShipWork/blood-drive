@@ -1,0 +1,269 @@
+namespace drive
+
+// How an action leaves Blood Drive on Linux. Each click and key runs inside `Desk.act_on`, which lets one action run at a time and
+// looks once more whether the target is there. In the background the agent has a pointer and a keyboard of its own (x11_pair.blood),
+// so the person's window, pointer and focus stay. In the foreground, and on the desktop, the person's own pointer does the work.
+
+/// Runs one input action on a target. `spot` is true when the action goes to the point `t.at` and not to a control.
+pub fn Desk.act_on(d: Desk, seat: LinuxSeat, t: Aim, way: Way, spot: bool, f: (mut XWire) -> Result<bool, WireFault>) -> Sent<bool> needs { System, Wires } fails { Refused } { d.act_on_all(seat, [t.clone()], way, spot, f)? }
+
+/// The same for one action with several targets, which works only `Behind`. Each target passes each check before `f` sends anything.
+pub fn Desk.act_on_all(d: Desk, seat: LinuxSeat, all: Vec<Aim>, way: Way, spot: bool, f: (mut XWire) -> Result<bool, WireFault>) -> Sent<bool> needs { System, Wires } fails { Refused } {
+    let t = all[0].clone()
+    let place = d.locks.with { l => l.hands.enter() }
+    defer { d.locks.with { l => l.hands.leave(place) } }
+    // Everything here can change while an action waits for its turn.
+    if d.over(t.call) { fail Refused { reply: no_longer_wanted() } }
+    for one in all {
+        if one.unreachable() is .Some(no) { fail Refused { reply: no } }
+        if spot { if one.window is .Some(w) { same_place(w)? } }
+    }
+    let x = XWire.open(seat) catch { why => fail why.refused() }
+    defer {
+        // An app that does not read its events keeps the agent's keyboard here. The thread `keep_room` takes it away later.
+        if x.owes { d.with { mut st => st.owes_room = true } }
+        x.close()
+    }
+    // The pointer can take seconds when it opens for the first time, so it opens while nothing is changed yet, and before the look at the prompts.
+    if spot && way != .Behind { x.ready_pointer() catch { why => fail why.refused() } }
+    for one in all { if (x.prompt_refusal(seat, way, if spot { .Some(one.at) } else { .None }, one.keys) catch { why => fail why.refused() }) is .Some(no) { fail Refused { reply: no } } }
+    let turns = [d.begin_turn(one) for one in all]
+    defer { d.end_turns(turns) }
+    if way != .Behind { return d.act_in_front(mut x, t, way, turns[0], f)? }
+    for one in all {
+        d.stay(mut x, one.pid) ?? ()
+        d.wake_page(mut x, one.id, one.pid)
+    }
+    for one in all { one.spend(d)? }
+    let answer = f(mut x)
+    d.settle_menu(mut x, turns[0])
+    match answer { .Ok(value) => Sent { answer: value }, .Err(why) => fail why.refused() }
+}
+
+priv fn Desk.end_turns(d: Desk, turns: Vec<u64>) needs { std.sys.Clock } { for turn in turns { d.end_turn(turn) } }
+
+/// How long two clicks at one place must lie apart, so that they stay two. X tells an app no number of clicks, so each toolkit counts
+/// those that come close together: GTK and Qt within 400 ms, Chromium within 500.
+const APART_NS: u64 = 520_000_000
+
+/// Waits until a click at this place starts a new count.
+pub fn Desk.apart(d: Desk, window: u32, at: Point, button: u8) needs { std.sys.Clock } {
+    let last = d.with({ mut st => st.clicked }) ?? return
+    if last.0 != window || last.2 != button || (last.1.x - at.x).abs() > 8.0 || (last.1.y - at.y).abs() > 8.0 { return }
+    let now = std.sys.Clock.now()
+    if now < last.3 + APART_NS { std.sys.Clock.sleep(std.time.nanos(last.3 + APART_NS - now)) }
+}
+
+/// Refuses a point when its window moved after the agent aimed, or when it shows nowhere.
+pub fn same_place(w: Window) needs { System } fails { Refused } {
+    let now = System.window(w.id) ?? return
+    if now.frame != w.frame { fail Refused { reply: refuse("px_frame_mismatch", "Window ${w.id} moved or changed its size just now. Nothing was sent.", "Read the window again, and take x and y from the new picture.") } }
+    if !now.visible { fail Refused { reply: refuse("window_minimized", "Window ${w.id} of ${w.app} is minimized or on another desktop, so a click by position reaches nothing. Nothing was sent.", "Use an element_token from get_window_state, or show the window first.").because("minimized_or_hidden_window") } }
+}
+
+/// The same with the person's own pointer. The window comes to the front, and the person gets their window and pointer back.
+priv fn Desk.act_in_front(d: Desk, mut x: XWire, t: Aim, way: Way, turn: u64, f: (mut XWire) -> Result<bool, WireFault>) -> Sent<bool> needs { System, Wires } fails { Refused } {
+    let holds = x.person_holds() catch { why => fail why.refused() }
+    if holds { fail Refused { reply: refuse("user_busy", "The person holds a button of the mouse down just now. Nothing was sent.", "Try again in a moment.").because("pointer_in_use") } }
+    // Keys for an app behind the lock screen go out in the background alone.
+    if t.locked { fail Refused { reply: locked_refusal() } }
+    if (x.taken_refusal(t) catch { why => fail why.refused() }) is .Some(no) { fail Refused { reply: no } }
+    let before = d.front_of_person(mut x) catch { why => fail why.refused() }
+    // The app may come to the front now, so nothing takes it away.
+    d.free_front(mut x)
+    let from = x.person_pointer() catch { why => fail why.refused() }
+    if way == .InFront {
+        let w = t.here()?
+        let guess: Option<XWindow> = if before != w.id && !w.placed { .Some(x.window_at(w.id) catch { why => fail why.refused() }) } else { .None }
+        // Another action that looks for its own effect meanwhile must not report this change of the front.
+        d.put_front(turn, w.pid)
+        let came = before == w.id || (x.bring(w.id, 1000) catch { why => fail why.refused() })
+        if before == w.id { x.wait_for_order(w.id) catch { why => fail why.refused() } }
+        if !came { fail Refused { reply: refuse("foreground_unavailable", "Window ${w.id} of ${w.app} did not come to the front, so nothing was sent.", "Call list_windows to see whether the window is still there. A dialog of the app can hold it back.") } }
+        if guess is .Some(one) { if one.twin && !(x.is_same_twin(one) ?? false) {
+            if before != 0 { let _ = x.bring(before, 1000) ?? false }
+            fail Refused { reply: refuse("ambiguous_window", "${w.app} has two windows with the title \"${w.title}\", and this Wayland desktop does not tell which of them holds this element. Nothing was sent.", "Bring the window to the front with bring_to_front if the person agrees, and read it again there. Then it is known.") }
+        } }
+    } else if way == .Pointer {
+        if stranger_on_linux(t.at) is .Some(w) { fail Refused { reply: stranger_refusal(t.at, w) } }
+    }
+    t.spend(d)?
+    let answer = f(mut x)
+    // The app reads the last event before the front goes to another window.
+    if t.id != 0 { let _ = x.answers(t.id, 500) ?? true }
+    // On COSMIC the pointer of the person opens only for an action that needs it, and otherwise it never moved.
+    if !t.stays && (!x.is_cosmic() || x.points) {
+        let _ = x.move_person(from.x.to_i64(), from.y.to_i64()) ?? ()
+        // An app of X11 hears that the pointer left only from the X server.
+        if t.id != 0 && !is_land(t.id) { let _ = x.tell_place(from.x.to_i64(), from.y.to_i64()) ?? () }
+    }
+    let sent = match answer { .Ok(value) => Sent { answer: value }, .Err(why) => { if way == .InFront && before != t.id && before != 0 { let _ = x.bring(before, 1000) ?? false }; fail why.refused() } }
+    if way != .InFront || before == t.id || before == 0 { return sent }
+    // The front goes back when the menu closes that this action opened.
+    let menus = x.opened_menus(t)
+    if !menus.is_empty() {
+        let back = Before { pid: 0, window: before }
+        d.with { mut st => st.owed = .Some(Owed { before: back, pid: t.pid, menus: menus.clone(), session: t.session.clone() }) }
+        sent.kept_front = true
+        return sent
+    }
+    sent.lost_front = !(x.bring(before, 1000) ?? false)
+    sent
+}
+
+/// The menus of an app that are open just after an action. An app can answer first and show its menu a moment later, and a menu closes
+/// again when its window loses the front.
+priv fn XWire.opened_menus(mut x: XWire, t: Aim) -> Vec<u32> needs { Wires } {
+    let until = std.sys.Clock.now() + MENU_COMES_NS
+    loop {
+        let open = x.menus_of(t.pid, t.id)
+        if !open.is_empty() || std.sys.Clock.now() > until { return open }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
+const MENU_COMES_NS: u64 = 150_000_000
+
+/// Gives the front back to the person's window when the menu is closed that kept it away.
+priv fn Desk.settle_menu(d: Desk, mut x: XWire, turn: u64) needs { Wires } {
+    let owed = d.with({ mut st => st.owed.clone() }) ?? return
+    let until = std.sys.Clock.now() + 500_000_000
+    while x.menus_of(owed.pid, 0).any({ m => owed.menus.contains(m) }) {
+        if std.sys.Clock.now() > until { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    d.with { mut st => st.owed = .None }
+    // When the person went to another window meanwhile, that one stays.
+    let front = x.front() ?? return
+    let all = x.windows() ?? return
+    let now = all.find_index({ w => w.id == front }) ?? return
+    if all[now].pid != owed.pid.to_i64() { return }
+    if all.find_index({ w => w.id == owed.before.window }) is .Some(at) { d.put_front(turn, all[at].pid.to_i32()) }
+    let _ = x.bring(owed.before.window, 1000) ?? false
+}
+
+/// The window under a point of the screen when it belongs to an app that is not in front.
+pub fn stranger_on_linux(at: Point) -> Option<Window> needs { System } {
+    let front = System.front()
+    let all = System.windows() catch { Refused { .. } => return .None }
+    // Nobody knows what lies under or beside a front window without a place.
+    if all.any({ w => w.pid == front && !w.placed }) { return .None }
+    for w in all {
+        if !w.visible || !w.placed || !w.frame.has(at) || w.layer < 0 { continue }
+        return if w.layer == 0 && w.pid != front { .Some(w.clone()) } else { .None }
+    }
+    .None
+}
+
+/// Takes the agent's keyboard away that an action had to leave, as soon as the app reads its events again.
+pub fn keep_room(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { System, Wires } {
+    let seat = System.seat()
+    let d = Desk { state: move state, locks: move locks }
+    while !d.with({ mut st => st.ending }) {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if !d.with({ mut st => st.owes_room }) { continue }
+        let x = XWire.open(seat) catch { WireFault { .. } => continue }
+        let clear = x.make_room() catch { WireFault { .. } => false }
+        while x.owes && !(x.tend() ?? true) { std.sys.Clock.sleep(std.time.millis(100)) }
+        if clear || !x.owes { d.with { mut st => st.owes_room = false } }
+        x.close()
+    }
+    d.close()
+}
+
+/// The controls of AT-SPI behind a row, and what stands in the way of an action on it.
+pub fn LinuxHeld.node(h: LinuxHeld, el: u64) -> Option<HeldControl> { h.all.get_cloned(el) }
+
+pub fn held_control(held: Shared<Mutex<LinuxHeld>>, el: u64) -> Option<HeldControl> { Shared.with_mutex(held, { mut h => h.node(el) }) }
+
+/// Asks one thing about a control, on a connection of its own.
+pub fn ask_control(seat: LinuxSeat, f: (mut BusWire) -> Result<bool, WireFault>) -> bool needs { Wires } fails { WireFault } {
+    let bus = a11y_open(seat)?
+    let r = f(mut bus)
+    bus.close()
+    r?
+}
+
+/// The same control as it is now, or none when it is gone.
+pub fn control_now(seat: LinuxSeat, one: HeldControl) -> Option<A11yNode> needs { Wires } fails { WireFault } {
+    let bus = a11y_open(seat)?
+    let now = try { bus.look_again(one.node)? }
+    bus.close()
+    now?
+}
+
+/// Where a control lies on the screen now.
+pub fn place_on_linux(seat: LinuxSeat, held: Shared<Mutex<LinuxHeld>>, el: u64) -> Rect needs { Wires } {
+    let one = held_control(held, el) ?? return Rect.zero()
+    let now = (control_now(seat, one) ?? .None) ?? return Rect.zero()
+    if now.place.len() != 4 || !now.states.contains("showing") { return Rect.zero() }
+    let x = XWire.open(seat) catch { WireFault { .. } => return Rect.zero() }
+    defer { x.close() }
+    let all = x.windows() catch { WireFault { .. } => return Rect.zero() }
+    let at = all.find_index({ w => w.id == one.window }) ?? return Rect.zero()
+    if !all[at].placed { return Rect.zero() }
+    Rect { x: (all[at].x + now.place[0]).to_f64(), y: (all[at].y + now.place[1]).to_f64(), width: now.place[2].to_f64(), height: now.place[3].to_f64() }
+}
+
+/// Compares a control with its row. A field has its name from a label beside it, so an empty name of its own says nothing.
+pub fn changed_on_linux(seat: LinuxSeat, held: Shared<Mutex<LinuxHeld>>, row: Row, pid: i32) -> Option<Moved> needs { Wires } {
+    let one = held_control(held, row.el) ?? return .Some(row_gone(row))
+    let now = (control_now(seat, one) catch { why => return .Some(if is_shut(why.code) { cannot_check(row, pid) } else { row_gone(row) }) }) ?? return .Some(row_gone(row))
+    if !now.states.contains("showing") && one.node.states.contains("showing") { return .Some(row_gone(row)) }
+    let same = now.role == one.node.role && now.name == one.node.name
+    row_moved(row, if now.role == one.node.role { row.role } else { now.role }, if same { row.name } else { now.name.trim() }, now.name.trim().is_empty())
+}
+
+/// Why an action cannot reach its target although the window answers: the control is gone or is another one, or a dialog of the app
+/// holds the window. Clicks and keys for such a window are lost without a word.
+pub fn obstacle_on_linux(seat: LinuxSeat, held: Shared<Mutex<LinuxHeld>>, t: Aim, w: Window) -> Option<Reply> needs { Wires } {
+    if prompt_in_way(seat, t, w) is .Some(no) { return .Some(no) }
+    let again = "Read the window again and use a new token."
+    if t.row is .Some(row) {
+        let who = "${row.role} \"${row.name}\""
+        let one = held_control(held, row.el) ?? return .Some(refuse("stale_element_token", "$who is gone. Nothing was sent.", again))
+        let now = (control_now(seat, one) ?? .None) ?? return .Some(refuse("stale_element_token", "$who is gone. Nothing was sent.", again))
+        // A list uses the same element again for another row when it scrolls. A field has its name from a label beside it, so its own is empty.
+        if now.role != one.node.role || (!now.name.trim().is_empty() && now.name.trim() != one.node.name.trim()) { return .Some(refuse("stale_element_token", "$who is another control now. Nothing was sent.", again)) }
+    }
+    if t.menus { return .None }
+    let x = XWire.open(seat) catch { WireFault { .. } => return .None }
+    defer { x.close() }
+    let all = x.windows() catch { WireFault { .. } => return .None }
+    let at = all.find_index({ o => o.id != w.id && o.shown && o.over == w.id && o.states.contains("modal") }) ?? modal_on_land(seat, all, w.id) ?? return .None
+    let what = if t.row is .Some(row) { "the window of ${row.role} \"${row.name}\"" } else { "window ${w.id} of ${w.app}" }
+    .Some(refuse("target_occluded", "An open dialog blocks $what. Nothing was sent.", "Read window ${all[at].id}, and answer the dialog first.").because("behind_dialog").with("sheet_window_id", "${all[at].id}"))
+}
+
+/// The open dialog of an app of Wayland that holds the window `id`. Sway does not tell which window a dialog belongs to, but
+/// accessibility says which one is modal, and such a dialog holds all windows of its app.
+priv fn modal_on_land(seat: LinuxSeat, all: Vec<XWindow>, id: u32) -> Option<u64> needs { Wires } {
+    if !is_land(id) { return .None }
+    let at = all.find_index({ w => w.id == id }) ?? return .None
+    let others = [i for i in 0..all.len() if i != at && all[i].pid == all[at].pid && all[i].shown]
+    if others.is_empty() { return .None }
+    let bus = a11y_open(seat) catch { WireFault { .. } => return .None }
+    let found: Option<u64> = .None
+    for i in others {
+        let one = bus.window_node(all[i]) catch { WireFault { .. } => continue }
+        let said = bus.ask(one, "$A11Y.Accessible", "GetState", []) catch { WireFault { .. } => continue }
+        if !said.is_empty() && a11y_states(said[0].list()).contains("modal") { found = .Some(i); break }
+    }
+    bus.close()
+    found
+}
+
+/// The control with the keyboard in an app, for the caller to let go, or 0. The app 0 is the one in front.
+pub fn focused_on_linux(seat: LinuxSeat, held: Shared<Mutex<LinuxHeld>>, pid: i32) -> u64 needs { Wires } {
+    let x = XWire.open(seat) catch { WireFault { .. } => return 0 }
+    let (all, front) = (x.windows() ?? [], x.front() ?? 0u32)
+    x.close()
+    // The list goes from back to front. Of an app behind the front it is the window that lies highest.
+    let mine = all.filter({ w => if pid == 0 { w.id == front } else { w.pid.to_i32() == pid && w.is_visible() } })
+    if mine.is_empty() { return 0 }
+    let w = mine[mine.find_index({ one => one.id == front }) ?? mine.len() - 1].clone()
+    let bus = a11y_open(seat) catch { WireFault { .. } => return 0 }
+    let field = bus.keyed_in(w, "") ?? LinuxField { blind: true }
+    bus.close()
+    match field.node { .Some(n) => Shared.with_mutex(held, { mut h => h.take(n, w.id) }), .None => 0 }
+}

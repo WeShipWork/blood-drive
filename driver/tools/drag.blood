@@ -1,0 +1,73 @@
+namespace drive
+
+/// The points of `path`, as pixels of the picture, or nothing without a path. The rule that a path stands in the place of the four
+/// numbers follows Cua Driver 0.90 (MIT, Copyright (c) 2026 Cua AI, Inc.; cua-driver-core/src/wire/input.rs).
+priv fn drag_path(a: Args) -> Vec<Point> fails { Refused } {
+    if !a.has("path") { return [] }
+    for key in ["from_x", "from_y", "to_x", "to_y"] { if a.has(key) { fail Refused { reply: refuse("invalid_arguments", "path names every point of the drag, so $key has no place beside it.", "Send path alone, or from_x, from_y, to_x and to_y without path.") } } }
+    let out: Vec<Point> = []
+    for one in a.items("path") {
+        let pair = Args { value: std.json.Value.parse("{\"at\":${one.value.encode()}}") ?? .Null }.items("at")
+        let (x, y) = if pair.len() == 2 { (number_in(pair[0].value), number_in(pair[1].value)) } else { (Option<f64>.None, Option<f64>.None) }
+        match (x, y) { (.Some(x), .Some(y)) => out.push(Point { x, y }), _ => fail Refused { reply: refuse("invalid_arguments", "Each point of path is a list of two numbers, x and y.", "Send path as [[x, y], [x, y]], with two points or more.") } }
+    }
+    if out.len() < 2 { fail Refused { reply: refuse("invalid_arguments", "path needs two points or more.", "Send path as [[x, y], [x, y]].") } }
+    out
+}
+
+/// The arguments with the first and the last point of a path in the place of the four numbers.
+priv fn with_path_ends(a: Args, path: Vec<Point>) -> Args {
+    let all: Vec<str> = []
+    if a.value is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != "path" { all.push("${std.json.encode(keys[i])}:${values[i].encode()}") } } }
+    let (first, last) = (path[0], path[path.len() - 1])
+    for (key, n) in [("from_x", first.x), ("from_y", first.y), ("to_x", last.x), ("to_y", last.y)] { all.push("\"$key\":${std.json.Value.from_f64(n).encode()}") }
+    Args { value: std.json.Value.parse("{${std.text.join(all, ",")}}") ?? a.value.clone() }
+}
+
+/// Where each point of a path lies on the screen. `t` is the first one, and its picture places the others.
+priv fn path_on_screen(a: Args, t: Aim, path: Vec<Point>) -> Vec<Point> fails { Refused } {
+    let sight = t.sight ?? fail Refused { reply: refuse("screenshot_context_missing", "The points of path are pixels of a picture, and this call names none.", "Read the window with get_window_state, or the screen with get_desktop_state, then send the drag.") }
+    let space = space_of(a)?
+    let first = sight.point_of(path[0].x, path[0].y, space)
+    let out: Vec<Point> = []
+    for i in 0..path.len() {
+        let p = path[i]
+        if !sight.shows(p.x, p.y, space) { fail Refused { reply: refuse("invalid_arguments", "Point ${i + 1} of path, (${number(p.x)}, ${number(p.y)}), lies outside the picture.", "Take each point of path from the last picture.").because("point_outside_window") } }
+        let at = sight.point_of(p.x, p.y, space)
+        out.push(Point { x: t.at.x + at.x - first.x, y: t.at.y + at.y - first.y })
+    }
+    out
+}
+
+/// Presses a button at one point, moves to another one and lets go there: in a covered window, in the foreground, or on the desktop.
+/// With `path` it goes through each point of the list on its way.
+pub fn drag(a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let path = drag_path(a) catch { Refused { reply } => return reply }
+    if path.is_empty() { return drag_along(a, d, c, path) }
+    drag_along(with_path_ends(a, path), d, c, path)
+}
+
+/// The drag between the two points of `a`, through the points of `path` when it has some.
+priv fn drag_along(a: Args, d: Desk, c: Caller, path: Vec<Point>) -> Reply needs { World } {
+    let keys = modifiers_of(a) catch { Refused { reply } => return reply }
+    let button: Button = match a.text("button") { "right" => .Right, "middle" => .Middle, _ => .Left }
+    let t = aim_point(a, d, c, ("from_x", "from_y")) catch { Refused { reply } => return reply }
+    let end = aim_point(a, d, c, ("to_x", "to_y")) catch { Refused { reply } => return reply }
+    let steps = std.num.clamp(a.int("steps") ?? 20, 1, 200)
+    let ms = std.num.clamp(a.int("duration_ms") ?? 500, 0, 10_000)
+    let h = Haul { from: t.at, to: end.at, button, keys, steps: steps.to_u64(), ms: ms.to_u64() }
+    if !path.is_empty() {
+        let places = path_on_screen(a, t, path) catch { Refused { reply } => return reply }
+        h = Haul { button, keys, ms: ms.to_u64(), ..Haul.through(places, steps.to_u64()) }
+    }
+    if t.window is .Some(one) { if end.window is .Some(other) { if one.frame != other.frame { return refuse("px_frame_mismatch", "Window ${one.id} moved or changed its size just now. Nothing was sent.", "Read the window again, and take the points from the new picture.") } } }
+    if h.from == h.to && h.via.is_empty() { return refuse("invalid_arguments", "The drag starts and ends at the same point.", "Use click for a press at one point.") }
+    let way = way_of(a, t)
+    // The names of the inputs with the pixels, for the marks beside the cursor.
+    t.marks = [m for m in t.marks if m != .Desktop]
+    t.marks.push(if t.desktop { .Desktop } else { .Pixel })
+    let w = d.watch(a, c, t.pid)
+    let done = (match std.os.target() { .MacOs => haul_on_mac(d, c, t, way, h)?, .Windows => haul_on_windows(d, c, t, way, h)?, _ => haul_on_linux(d, c, t, way, h)? }) catch { Refused { reply } => return reply }
+    done.aimed(t, a)
+    d.report(w, move done)
+}

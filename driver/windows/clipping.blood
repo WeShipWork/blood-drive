@@ -1,0 +1,222 @@
+namespace drive
+
+// The clipboard of Windows. It holds one content in several forms, and one program at a time has it open. A form with a name of its own is
+// registered, and the older ones have only a number.
+
+/// How long to wait while another program has the clipboard open.
+const CLIP_BUSY_NS: u64 = 1_000_000_000
+
+const CF_UNICODE: u32 = 13
+const CF_FILES: u32 = 15
+const CF_DIB: u32 = 8
+
+/// The marks of a secret. Password managers put the first two there, and the last two say whether the history and the cloud may keep it.
+const HIDE_MARK: str = "ExcludeClipboardContentFromMonitorProcessing"
+const OLD_HIDE_MARK: str = "Clipboard Viewer Ignore"
+const HISTORY_MARK: str = "CanIncludeInClipboardHistory"
+const CLOUD_MARK: str = "CanUploadToCloudClipboard"
+
+/// The names of the forms without a name of their own.
+const OLD_FORMS: Vec<(u32, str)> = [(1, "CF_TEXT"), (2, "CF_BITMAP"), (3, "CF_METAFILEPICT"), (4, "CF_SYLK"), (5, "CF_DIF"), (6, "CF_TIFF"), (7, "CF_OEMTEXT"), (8, "CF_DIB"), (9, "CF_PALETTE"), (10, "CF_PENDATA"), (11, "CF_RIFF"), (12, "CF_WAVE"), (13, "CF_UNICODETEXT"), (14, "CF_ENHMETAFILE"), (15, "CF_HDROP"), (16, "CF_LOCALE"), (17, "CF_DIBV5")]
+
+/// Opens the clipboard. Another program can have it for a moment.
+priv fn take_clip() -> bool needs { Win, std.sys.Clock } { comes_true(CLIP_BUSY_NS, 10) { Win.open_clip(0) != 0 } }
+
+/// The forms that the open clipboard has now, in the order in which they went in.
+priv fn clip_forms() -> Vec<u32> needs { Win } {
+    let out: Vec<u32> = []
+    let at: u32 = 0
+    for _ in 0..500u64 {
+        at = Win.next_form(at)
+        if at == 0 { break }
+        out.push(at)
+    }
+    out
+}
+
+priv fn form_words(form: u32) -> str needs { Win } {
+    if OLD_FORMS.find({ one => one.0 == form }) is .Some(one) { return one.1.clone() }
+    let out: Vec<u16> = Vec.filled(256, 0u16)
+    let n = Win.form_name(form, mut out, 256)
+    if n <= 0 { "$form" } else { narrow(out, n.to_i64()) }
+}
+
+/// The bytes of one form of the open clipboard. Nothing when it is not there, or when it is no block of memory.
+priv fn clip_bytes(form: u32) -> Option<Vec<u8>> needs { Win, WinCore } {
+    // These hold an object of the drawing part of Windows and no bytes.
+    if form == 2 || form == 3 || form == 9 || form == 14 { return .None }
+    let h = Win.clip_data(form)
+    if h == 0 { return .None }
+    let n = WinCore.block_len(h)
+    let at = WinCore.block_at(h)
+    if at == 0 { return .None }
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = WinCore.bytes(mut out, at, n)
+    let _ = WinCore.block_done(h)
+    .Some(out)
+}
+
+/// Puts one form on the open clipboard, which then owns the memory.
+priv fn put_form(form: u32, bytes: [u8]) -> bool needs { Win, WinCore } {
+    // GMEM_MOVEABLE
+    let h = WinCore.block(2, std.num.max(bytes.len(), 1))
+    if h == 0 { return false }
+    let at = WinCore.block_at(h)
+    if at == 0 { let _ = WinCore.drop_block(h); return false }
+    let _ = WinCore.fill(at, bytes, bytes.len())
+    let _ = WinCore.block_done(h)
+    if Win.put_clip(form, h) != 0 { return true }
+    let _ = WinCore.drop_block(h)
+    false
+}
+
+/// Whether the forms carry the mark of a secret. The mark for the history counts when it says no.
+pub fn hides(names: Vec<str>, history: Option<Vec<u8>>) -> bool {
+    if names.any({ n => n == HIDE_MARK || n == OLD_HIDE_MARK }) { return true }
+    match history { .Some(b) => b.len() >= 4 && bytes_number(b, 0, 4) == 0, .None => false }
+}
+
+/// The text of the form `CF_UNICODETEXT`, with the line ends that agents use.
+pub fn text_of_form(raw: [u8]) -> str { narrow_to_end([bytes_number(raw, i * 2, 2).to_u16() for i in 0..raw.len() / 2]).replace("\r\n", "\n") }
+
+/// A text as that form. Each line ends with two signs on Windows, and a field of the older kind shows no break without both.
+pub fn form_of_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for u in wide(text.replace("\r\n", "\n").replace("\n", "\r\n")) { out.push((u & 255).to_u8()); out.push((u >> 8).to_u8()) }
+    out
+}
+
+/// Reads the clipboard. Nothing when another program does not close it.
+pub fn clip_of_windows(want: bool) -> Option<Clip> needs { Panes, std.sys.Clock } {
+    // An app can promise a content and make it only when somebody asks. The question then waits for that app, and Windows has no limit for
+    // it.
+    let owner = Win.clip_owner()
+    let late = owner != 0 && !pane_answers(owner, 2000)
+    if !take_clip() { return .None }
+    defer { let _ = Win.close_clip() }
+    let forms = clip_forms()
+    let out = Clip { types: [form_words(f) for f in forms] }
+    let history: Option<Vec<u8>> = .None
+    for i in 0..forms.len() { if out.types[i] == HISTORY_MARK && !late { history = clip_bytes(forms[i]) } }
+    out.secret = hides(out.types, history)
+    if !want || out.secret || !forms.contains(CF_UNICODE) { return .Some(out) }
+    if late { out.late = true; return .Some(out) }
+    out.text = match clip_bytes(CF_UNICODE) { .Some(raw) => .Some(text_of_form(raw)), .None => .None }
+    out.late = out.text.is_none()
+    .Some(out)
+}
+
+/// Whether the mark of a password manager is there now. Nobody opens the clipboard for this, so it is in the way of no other program.
+pub fn clip_marked() -> bool needs { Win } { Win.has_form(Win.form_of(wide(HIDE_MARK))) != 0 || Win.has_form(Win.form_of(wide(OLD_HIDE_MARK))) != 0 }
+
+/// Watches the clipboard for all recordings until the app ends, because a person can paste a password without any call. It sleeps while
+/// nobody records.
+pub fn watch_clips_on_windows(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    let bell = System.new_bell()
+    d.with { mut st => st.tapes.clip_bell = bell }
+    while true {
+        if d.with({ mut st => st.tapes.live.is_empty() }) { System.sleep_on(bell, 3_600_000); continue }
+        let _ = d.watch_clip()
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    d.close()
+}
+
+/// Whether the clipboard holds a secret. True also when nobody can read it.
+pub fn windows_clip_hides() -> bool needs { Panes, std.sys.Clock } { match clip_of_windows(false) { .Some(clip) => clip.secret, .None => true } }
+
+/// Puts something on the clipboard and reads it back. Call it inside `d.copying`.
+pub fn clip_to_windows(what: Copied) -> Written needs { Panes, std.sys.Clock, std.sys.Fs } {
+    let forms: Vec<(u32, Vec<u8>)> = []
+    match what {
+        .Text { text } => forms.push((CF_UNICODE, form_of_text(text)))
+        .File { path } => {
+            forms.push((CF_FILES, form_of_files([path.clone()])))
+            // A paste makes a copy and does not move the file.
+            forms.push((Win.form_of(wide("Preferred DropEffect")), [1, 0, 0, 0]))
+        }
+        .Image { path } => {
+            let (kind, bytes) = picture_form(path) ?? return .Unreadable
+            let plain = if kind == "image/png" { bitmap_of(bytes) } else { Option<Vec<u8>>.None }
+            forms.push((Win.form_of(wide(if kind == "image/png" { "PNG" } else { "JFIF" })), move bytes))
+            // Older programs take a picture without a form of a file alone.
+            if plain is .Some(b) { forms.push((CF_DIB, b.clone())) }
+        }
+    }
+    if !give_clip(forms) { return .Lost }
+    if !take_clip() { return .Lost }
+    defer { let _ = Win.close_clip() }
+    let types = [form_words(f) for f in clip_forms()]
+    // Windows can give more memory than somebody asked for, so the start of the block counts.
+    match clip_bytes(forms[0].0) { .Some(back) => if back.len() >= forms[0].1.len() && std.bytes.starts_with(back, forms[0].1) { .Types { types } } else { .Lost }, .None => .Lost }
+}
+
+/// Replaces the whole content of the clipboard.
+priv fn give_clip(forms: Vec<(u32, Vec<u8>)>) -> bool needs { Win, WinCore, std.sys.Clock } {
+    if !take_clip() { return false }
+    defer { let _ = Win.close_clip() }
+    if Win.empty_clip() == 0 { return false }
+    let good = true
+    for one in forms { if one.0 == 0 || !put_form(one.0, one.1) { good = false } }
+    good
+}
+
+/// Lends the clipboard to an action that pastes, and then gives the content of the person back. Call it inside `d.copying`. The text
+/// carries the marks of a secret, so that no history keeps it. False when the text did not go in. When the content of the person is one
+/// that this program cannot copy, or its app does not give it, nothing is lent.
+pub fn lend_clip(text: str, act: () -> bool) -> bool needs { Panes, std.sys.Clock } {
+    let owner = Win.clip_owner()
+    if owner != 0 && !pane_answers(owner, 500) { return false }
+    let kept: Vec<(u32, Vec<u8>)> = []
+    {
+        if !take_clip() { return false }
+        defer { let _ = Win.close_clip() }
+        let forms = clip_forms()
+        for f in forms { if clip_bytes(f) is .Some(b) { kept.push((f, b.clone())) } }
+        if kept.is_empty() && !forms.is_empty() { return false }
+    }
+    let marked: Vec<(u32, Vec<u8>)> = [(CF_UNICODE, form_of_text(text))]
+    for name in [HIDE_MARK, HISTORY_MARK, CLOUD_MARK] { marked.push((Win.form_of(wide(name)), [0, 0, 0, 0])) }
+    let lent = give_clip(marked)
+    let mine = Win.clip_count()
+    let good = lent && act()
+    // When the person copied something meanwhile, that stays.
+    if Win.clip_count() == mine { let _ = give_clip(kept) }
+    good
+}
+
+/// The struct DROPFILES with full paths behind it: how far the paths are, a point, two words, and each path with a 0. One more 0 ends it.
+pub fn form_of_files(paths: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(20, 0u8)
+    out[0] = 20
+    // The paths are in UTF-16.
+    out[16] = 1
+    for p in paths { for u in wide(p.replace("/", "\\")) { out.push((u & 255).to_u8()); out.push((u >> 8).to_u8()) } }
+    out.push(0)
+    out.push(0)
+    out
+}
+
+/// A picture as `CF_DIB`: a head of 40 bytes, and then the rows from the lowest to the highest with four bytes for each pixel. This form
+/// knows no transparent pixel, so white lies below those. Nothing for a picture that is too large to unpack.
+priv fn bitmap_of(png: [u8]) -> Option<Vec<u8>> {
+    let p = image.decode(png, image.Caps { max_pixels: 400_000_000 }) catch { image.Error.PixelLimit { .. } | image.Error.Malformed | image.Error.Unsupported => return .None }
+    .Some(bitmap_bytes(p.w.to_u64(), p.h.to_u64(), p.pixels))
+}
+
+/// The same from the pixels: red, green, blue and how solid each one is.
+pub fn bitmap_bytes(w: u64, h: u64, pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(40, 0u8)
+    for (at, n, size) in [(0u64, 40u64, 4u64), (4, w, 4), (8, h, 4), (12, 1, 2), (14, 32, 2), (20, w * h * 4, 4)] { put_number(mut out, at, n, size) }
+    for row in 0..h {
+        let from = (h - 1 - row) * w * 4
+        for x in 0..w {
+            let at = from + x * 4
+            let solid = pixels[at + 3].to_u64()
+            for c in [2u64, 1, 0] { out.push(((pixels[at + c].to_u64() * solid + 255 * (255 - solid) + 127) / 255).to_u8()) }
+            out.push(255)
+        }
+    }
+    out
+}

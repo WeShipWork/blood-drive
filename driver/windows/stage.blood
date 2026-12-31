@@ -1,0 +1,308 @@
+namespace drive
+
+// Draws the cursors on Windows, with the pictures of cursor_sketch.blood. A thread of its own does it, because a window belongs to the thread
+// that made it, and so no action waits for a picture.
+//
+// Each cursor has one window (glass.blood). It covers the whole way of a move, so the drop flies inside of it. It lies directly above the
+// target window: a window that covers the target covers the cursor too. The thread sleeps until a cursor changes, Windows tells about
+// another window or the next picture is due. While no cursor shows it has no window, hears nothing, and sleeps without an end.
+
+/// The message by which `windows_stirs` tells the thread that a window changed: the first one that is free for a program (WM_APP).
+const WIN_STIRS: u32 = 0x8000
+/// Below this a wait uses the exact timer. The usual clock of Windows can be 15 milliseconds late.
+const WIN_EXACT_NS: u64 = 100_000_000
+
+/// The fonts of Windows for the name under a cursor. The first one with all letters draws it: Latin, Greek and Cyrillic, then Chinese and
+/// Japanese, Korean, the scripts of India, Thai, the scripts of Africa, and signs.
+const WIN_FONTS: Vec<str> = ["segoeui.ttf", "msyh.ttc", "malgun.ttf", "Nirmala.ttf", "Nirmala.ttc", "LeelawUI.ttf", "ebrima.ttf", "seguisym.ttf"]
+
+priv struct WinView { session: str, glass: WinGlass = WinGlass {}, sketch: Sketch, pill_of: str = "", over: u64 = 0, version: u64 = 0, moves: u64 = 0, due: u64 = 0 }
+
+/// `quiet` is true while somebody takes a picture of the screen. `hooks` bring the news about windows, and `watched` are the processes of
+/// the targets.
+priv struct WinStage { art: Art, timer: u64, crowd: bool = false, quiet: bool = false, views: Vec<WinView> = [], displays: Vec<WinDisplay> = [], hooks: Vec<u64> = [], watched: Vec<i32> = [], look_at: u64 = 0 }
+
+/// The thread. The app runs it until it ends.
+pub fn keep_stage_on_windows(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { World } {
+    let d = Desk { state: move state, locks: move locks }
+    let bell = System.new_bell()
+    let art = try Art.read(DROP)
+    if bell != 0 && art is .Ok(drop) && name_win_glass() {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION and TIMER_ALL_ACCESS. Without this timer the waits are less exact.
+        let s = WinStage { art: drop.clone(), timer: WinCore.timer(0, 0, 2, 0x1F_0003) }
+        // From here on a tool waits a moment for its cursor.
+        d.with { mut st => st.bell = bell }
+        while !d.with({ mut st => st.ending }) {
+            if d.shows_cursor_on_windows() { let ns = s.step(d); s.rest(bell, ns); continue }
+            s.clear(d)
+            let now = std.sys.Clock.now()
+            d.with { mut st => st.hushed = st.hush > 0 || st.hush_until > now }
+            let _ = WinCore.wait(bell, 0xFFFF_FFFF)
+        }
+        s.clear(d)
+        if s.timer != 0 { let _ = WinCore.close(s.timer) }
+    }
+    d.close()
+}
+
+/// Whether any cursor has to be on the screen now.
+priv fn Desk.shows_cursor_on_windows(d: Desk) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    d.with({ mut st => st.cursors.clone() }).any({ c => !(c.scene(now).look is .Hidden) })
+}
+
+/// Windows calls this for each event that the stage hears, while the thread of the stage looks for messages. Parts of a window, the text
+/// cursor and the pointer move all the time and do not count.
+@c_fn("drive_stir")
+fn windows_stirs(_hook: u64, _event: u32, w: u64, thing: i32, part: i32, _thread: u32, _ms: u32) needs { Win, WinCore } {
+    // The linker of macOS wants each call that stands outside of this choice, although nobody ever comes here.
+    if std.os.target() is .Windows {
+        // OBJID_WINDOW, and a window without WS_CHILD.
+        if w == 0 || thing != 0 || part != 0 || Win.long(w, -16) & 0x4000_0000 != 0 { return }
+        let _ = Win.post_thread(WinCore.thread(), WIN_STIRS, 0, 0)
+    }
+}
+
+/// Asks for the news about the targets: their place, and whether they show. Of all windows it hears which one comes to the front, and when
+/// their order changes. An app with the rights of an administrator tells nothing, so the stage also looks by itself.
+priv fn WinStage.listen(mut s: WinStage, cursors: Vec<Cursor>) needs { Win } {
+    let pids: Vec<i32> = []
+    for c in cursors { if c.window != 0 { let pid = pane_pid(c.window.to_u64()); if pid != 0 && !pids.contains(pid) { pids.push(pid) } } }
+    if !s.hooks.is_empty() && pids == s.watched { return }
+    s.stop_listening()
+    // EVENT_SYSTEM_FOREGROUND and EVENT_OBJECT_REORDER
+    let wanted: Vec<(u32, u32, i32)> = [(0x3, 0x3, 0), (0x8004, 0x8004, 0)]
+    // Minimized and back, the end of a window and whether it shows, its place, and whether Windows hides it.
+    for pid in pids { for (first, last) in [(0x16u32, 0x17u32), (0x8001, 0x8003), (0x800B, 0x800B), (0x8017, 0x8018)] { wanted.push((first, last, pid)) } }
+    // WINEVENT_OUTOFCONTEXT and WINEVENT_SKIPOWNPROCESS
+    for one in wanted { let h = Win.hear(one.0, one.1, 0, Win.stir_fn().raw(), one.2.to_u32(), 0, 2); if h != 0 { s.hooks.push(h) } }
+    s.watched = move pids
+}
+
+priv fn WinStage.stop_listening(mut s: WinStage) needs { Win } {
+    for h in s.hooks { let _ = Win.stop_hearing(h) }
+    s.hooks = []
+    s.watched = []
+}
+
+/// Takes all messages of this thread. True when a window changed.
+priv fn messages_stir() -> bool needs { Win } {
+    let stirred = false
+    // The struct MSG: the window, the message, two numbers, and the time and the place.
+    let one: Vec<u64> = Vec.filled(6, 0u64)
+    for _ in 0..10_000u64 {
+        // PM_REMOVE
+        if Win.peek(mut one, 0, 0, 0, 1) == 0 { break }
+        if one[0] == 0 && one[1] & 0xFFFF_FFFF == WIN_STIRS.to_u64() { stirred = true } else { let _ = Win.hand_on(one) }
+    }
+    stirred
+}
+
+/// Sleeps until the bell rings, a message comes or the time is over.
+priv fn WinStage.rest(s: WinStage, bell: u64, ns: u64) needs { Win, WinCore } {
+    if ns == 0 { return }
+    let exact = s.timer != 0 && ns < WIN_EXACT_NS && WinCore.put_timer(s.timer, [timer_due(ns)], 0, 0, 0, 0) != 0
+    let all: Vec<u64> = [bell, s.timer]
+    // With the timer the time in milliseconds only makes sure. QS_ALLINPUT, and MWMO_INPUTAVAILABLE for what came before.
+    let _ = Win.wait_any(if exact { 2 } else { 1 }, all, wait_ms(ns) + if exact { 20 } else { 0 }, 0x4FF, 4)
+}
+
+/// A time from now as the timer of Windows counts it, and as whole milliseconds that never end too early.
+pub fn timer_due(ns: u64) -> i64 { 0 - std.num.max(ns / 100, 1).to_i64() }
+pub fn wait_ms(ns: u64) -> u32 { std.num.min(ns / 1_000_000 + 1, 600_000).to_u32() }
+
+/// Takes all cursors off the screen and lets go of what they need.
+priv fn WinStage.clear(mut s: WinStage, d: Desk) needs { Win, WinCore } {
+    while !s.views.is_empty() { s.drop_view(d, 0) }
+    s.stop_listening()
+    let _ = messages_stir()
+    s.crowd = false
+    s.quiet = false
+    s.look_at = 0
+}
+
+priv fn WinStage.drop_view(mut s: WinStage, d: Desk, i: u64) needs { Win, WinCore } {
+    s.views[i].glass.close()
+    let _ = d.note_glass(s.views[i].session, 0)
+    let _ = s.views.remove(i) ?? return
+}
+
+/// Writes down which window draws a cursor, for whoever takes a picture of the screen. True when somebody does that now.
+priv fn Desk.note_glass(d: Desk, session: str, id: u64) -> bool { d.with { mut st => { for c in mut st.cursors { if c.session == session { c.overlay = id.to_u32() } }; st.hush > 0 } } }
+
+/// Keeps the cursors out of the pictures while somebody takes one, and gives the time when that ends. The person sees them all the time.
+priv fn WinStage.keep_quiet(mut s: WinStage, d: Desk, now: u64) -> u64 needs { Win } {
+    let (quiet, until) = d.with { mut st =>
+        let quiet = st.hush > 0 || st.hush_until > now
+        // Under the same lock as the wish for a picture, so the next one waits again.
+        if !quiet { st.hushed = false; st.hush_until = 0 }
+        (quiet, if st.hush_until > now { st.hush_until } else { NEVER })
+    }
+    if quiet != s.quiet {
+        s.quiet = quiet
+        for v in mut s.views { v.glass.hide_from_pictures(quiet); if quiet && !v.glass.veiled { v.leave(d) } }
+        // The first picture of the screen can have begun before, so the second one is the first without the cursors (Cua Driver, MIT, Copyright (c) 2025 Cua AI, Inc.; overlay.rs).
+        if quiet { let _ = Win.next_picture(); let _ = Win.next_picture() }
+    }
+    if quiet { d.with { mut st => st.hushed = true } }
+    until
+}
+
+/// Shows what changed, and gives the time until the next picture in nanoseconds.
+priv fn WinStage.step(mut s: WinStage, d: Desk) -> u64 needs { World } {
+    let now = std.sys.Clock.now()
+    let stirred = messages_stir() || now >= s.look_at
+    if stirred { s.look_at = now + STAGE_LOOK_NS }
+    let due = s.keep_quiet(d, now)
+    let (cursors, badges, looks) = d.with { mut st => (st.cursors.clone(), st.badges, st.cursor_looks) }
+    let at: u64 = 0
+    while at < s.views.len() {
+        let name = s.views[at].session.clone()
+        if !cursors.any({ c => c.session == name && !(c.scene(now).look is .Hidden) }) { s.drop_view(d, at); continue }
+        // Another program can close every window by a message.
+        if s.views[at].glass.id != 0 && Win.lives(s.views[at].glass.id) == 0 { s.views[at].leave(d); s.views[at].glass.close() }
+        at += 1
+    }
+    if stirred { s.displays = windows_displays(); s.listen(cursors) }
+    let here: Vec<i32> = [0, 0]
+    let pointer: Option<Point> = if badges != .Off && Win.pointer(mut here) != 0 { .Some(Point { x: here[0].to_f64(), y: here[1].to_f64() }) } else { .None }
+    for one in cursors {
+        if one.scene(now).look is .Hidden { continue }
+        let c = one.clone()
+        let i = match s.views.find_index({ v => v.session == c.session }) {
+            .Some(i) => i
+            .None => {
+                s.views.push(WinView { session: c.session.clone(), sketch: Sketch { art: s.art.clone(), cursor: c.clone(), looks, company: Company { crowd: s.crowd, badges } } })
+                s.views.len() - 1
+            }
+        }
+        let changed = c.version != s.views[i].version
+        // It can have another target now.
+        if changed { s.listen(cursors) }
+        if (changed || stirred) && !s.views[i].follow(d, mut c, s.displays) { s.views[i].leave(d); continue }
+        // A target that moved took the cursor along.
+        let fresh = changed || c.version != one.version
+        if fresh && !s.dress(d, i, c, looks) { s.views[i].leave(d); continue }
+        if fresh || stirred { s.order(i, c.window.to_u64()) }
+        let under = match pointer { .Some(p) => c.is_below(now, p, s.views[i].sketch.size), .None => false }
+        let company = Company { crowd: s.crowd, badges }
+        if fresh || now >= s.views[i].due || under != s.views[i].sketch.under || company.crowd != s.views[i].sketch.company.crowd {
+            s.views[i].sketch.under = under
+            s.views[i].sketch.company = company
+            let _ = s.views[i].glass.show(s.views[i].sketch.at(now))
+            s.views[i].version = c.version
+            s.views[i].due = s.views[i].sketch.next(now)
+        }
+        if !s.views[i].glass.open { s.views[i].enter(d, s.quiet) }
+        due = std.num.min(due, s.views[i].due)
+    }
+    // The names of all cursors change when a second one comes on the screen or the last but one leaves it.
+    let crowd = s.views.filter({ v => v.glass.open }).len() > 1
+    if crowd != s.crowd { s.crowd = crowd; due = 0 }
+    let (then, next) = (std.sys.Clock.now(), std.num.min(due, s.look_at))
+    if next > then { next - then } else { 0 }
+}
+
+/// Whether the person sees the target of a cursor, or could if nothing lay over it. A target that moved takes the cursor along, here and in
+/// the memory.
+priv fn WinView.follow(mut v: WinView, d: Desk, mut c: Cursor, displays: Vec<WinDisplay>) -> bool needs { Win } {
+    let w = c.window.to_u64()
+    if w == 0 { return true }
+    if Win.lives(w) == 0 || Win.seen(w) == 0 || Win.is_small(w) != 0 || is_cloaked(w) { return false }
+    let corner = pane_frame(w).corner()
+    let by = Point { x: corner.x - c.corner.x, y: corner.y - c.corner.y }
+    let screens = [one.frame for one in displays]
+    if !c.follow(corner, screens) { return true }
+    let session = c.session.clone()
+    d.with { mut st => for one in mut st.cursors { if one.session == session && one.window.to_u64() == w { let _ = one.follow(corner, screens) } } }
+    v.glass.move_by(by)
+    true
+}
+
+/// Takes over a changed cursor. A move that leaves the window gets a new one, because a window that grows would flicker. False when Windows
+/// gives no window.
+priv fn WinStage.dress(mut s: WinStage, d: Desk, i: u64, c: Cursor, looks: CursorLooks) -> bool needs { World } {
+    let (words, size) = (tag_text(name_shown(c.session)), scale_there(s.displays, c.screen))
+    if s.views[i].pill_of != "$size $words" {
+        s.views[i].sketch.size = size
+        s.views[i].sketch.name = win_pill(words, size)
+        s.views[i].pill_of = "$size $words"
+    }
+    let way = s.views[i].sketch.way.next(s.art, c, looks)
+    s.views[i].sketch.way = way
+    s.views[i].sketch.cursor = c.clone()
+    s.views[i].sketch.looks = looks
+    let (room, old, moves) = (s.views[i].sketch.room(), s.views[i].glass.room, s.views[i].moves)
+    s.views[i].moves = c.moves
+    let large = old.width * old.height > 4.0 * room.width * room.height
+    if s.views[i].glass.id != 0 && old.holds(room) && !(large && c.moves != moves) { return true }
+    let new = new_win_glass(room.whole()) ?? return false
+    new.hide_from_pictures(s.quiet)
+    // The new window shows the drop before the old one goes.
+    let gone = std.mem.replace(mut s.views[i].glass, move new)
+    if gone.open {
+        let mine = s.glasses()
+        mine.push(gone.id)
+        let target = c.window.to_u64()
+        if target != 0 { s.views[i].glass.lie_over(target, mine) } else { s.views[i].glass.come_forward(false) }
+        let _ = s.views[i].glass.show(s.views[i].sketch.at(std.sys.Clock.now()))
+        s.views[i].enter(d, s.quiet)
+    }
+    gone.close()
+    true
+}
+
+priv fn WinStage.glasses(s: WinStage) -> Vec<u64> { [v.glass.id for v in s.views if v.glass.id != 0] }
+
+/// Puts a cursor directly above its target. One without a target comes before all windows once, as on the other systems.
+priv fn WinStage.order(mut s: WinStage, i: u64, target: u64) needs { Win } {
+    if target != 0 { s.views[i].glass.lie_over(target, s.glasses()) } else if !s.views[i].glass.open || s.views[i].over != 0 { s.views[i].glass.come_forward(false) }
+    s.views[i].over = target
+}
+
+/// Shows the window of a cursor. When somebody takes a picture just now, the picture does not get it. The next step then sees to the rest.
+priv fn WinView.enter(mut v: WinView, d: Desk, quiet: bool) needs { Win } {
+    if d.note_glass(v.session, v.glass.id) || quiet {
+        v.glass.hide_from_pictures(true)
+        if !v.glass.veiled { v.leave(d); return }
+    }
+    v.glass.appear(true)
+}
+
+/// Takes a cursor off the screen for now. The next look finds out whether it can come back.
+priv fn WinView.leave(mut v: WinView, d: Desk) needs { Win } {
+    if v.glass.id != 0 { v.glass.appear(false) }
+    let _ = d.note_glass(v.session, 0)
+    v.version = 0
+}
+
+/// Whether a point lies on the drop, for a drop with this many pixels in a point.
+priv fn Cursor.is_below(c: Cursor, now: u64, p: Point, size: f64) -> bool {
+    let tip = c.tip(now) ?? return false
+    on_drop(c, now, Point { x: tip.x + (p.x - tip.x) / size, y: tip.y + (p.y - tip.y) / size })
+}
+
+/// How large a drop is on the display with this frame, or on the nearest one.
+pub fn scale_there(displays: Vec<WinDisplay>, screen: Rect) -> f64 {
+    let middle = Point { x: screen.x + screen.width / 2.0, y: screen.y + screen.height / 2.0 }
+    let frame = nearest_screen([one.frame for one in displays], middle)
+    match displays.find({ one => one.frame == frame }) { .Some(one) => std.f64.clamp(one.scale, 1.0, 4.0), .None => 1.0 }
+}
+
+/// The name of a session as a picture. It stays with the cursor, and the font does not, because some of these files have 20 megabytes.
+priv fn win_pill(words: str, size: f64) -> Option<Canvas> needs { WinCore, std.sys.Fs } {
+    let folder = fonts_beside(windows_own_program("")) ?? return .None
+    for file in WIN_FONTS {
+        let f = Face.read(std.sys.Fs.read("$folder\\$file") ?? continue, 0) ?? continue
+        if f.pill(words, size) is .Some(k) { return .Some(move k) }
+    }
+    .None
+}
+
+/// The folder of the fonts. It lies beside the folder with the programs of Windows.
+pub fn fonts_beside(system: str) -> Option<str> {
+    let end = system.trim()
+    while end.ends_with("\\") { end = end[0..end.len() - 1].clone() }
+    if end.is_empty() { return .None }
+    .Some("${std.path.parent_in(.Windows, end) ?? return .None}\\Fonts")
+}

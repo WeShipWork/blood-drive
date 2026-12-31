@@ -1,0 +1,91 @@
+namespace vision
+
+/// The file of `weights.py` with these steps and numbers.
+priv fn net_file(steps: str, ends: str, numbers: [f32]) -> std.bytes.Bytes {
+    let card = "{\"ends\":$ends,\"numbers\":${numbers.len()},\"steps\":[$steps]}"
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(card.len().to_u32())
+    b.push_str(card)
+    for n in numbers { b.push_u16_le(n.to_f16().to_bits()) }
+    b
+}
+
+/// Numbers without a pattern, all of them exact in 16 bits.
+priv fn some_numbers(count: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let s = seed
+    for _ in 0..count { s = (s * 1103515245 + 12345) % 2147483648; out.push(((s / 65536 % 65).to_i64() - 32).to_f32() / 64.0) }
+    out
+}
+
+priv fn a_picture(channels: u64, high: u64, wide: u64) -> Grid {
+    let g = Grid.new((channels + 7) / 8, high, wide)
+    let all = some_numbers(channels * high * wide, 7)
+    for c in 0..channels { for y in 0..high { for x in 0..wide { g.all[((c / 8 * high + y) * wide + x) * 8 + c % 8] = all[(c * high + y) * wide + x] } } }
+    g
+}
+
+priv fn code_of_net(file: [u8]) -> str {
+    let _ = Net.read(file) catch { Problem { code, .. } => return code }
+    "none"
+}
+
+test "a layer gives what the plain sum gives, for each size of its square, step and number of channels" {
+    provide { std.tasks.PoolTasks } {
+        for (of, to, side, stride, high, wide) in [(3u64, 5u64, 3u64, 1u64, 8u64, 13u64), (12, 17, 3, 2, 12, 18), (24, 8, 1, 1, 5, 7), (9, 16, 5, 1, 8, 6), (40, 24, 3, 1, 16, 9)] {
+            let w = some_numbers(to * of * side * side + to, 3)
+            let file = net_file("{\"op\":\"conv\",\"in\":[0],\"out\":1,\"to\":$to,\"of\":$of,\"high\":$side,\"wide\":$side,\"down\":$stride,\"across\":$stride,\"act\":\"none\",\"at\":0}", "[[1]]", w)
+            let from = a_picture(of, high, wide)
+            let out = Net.read(file.view_of())?.run(a_picture(of, high, wide))
+            let edge = side / 2
+            assert out[0].high == (high + 2 * edge - side) / stride + 1 && out[0].wide == (wide + 2 * edge - side) / stride + 1
+            for o in 0..to { for y in 0..out[0].high { for x in 0..out[0].wide {
+                let sum = w[to * of * side * side + o]
+                for i in 0..of { for ky in 0..side { for kx in 0..side {
+                    let (py, px) = (y * stride + ky, x * stride + kx)
+                    if py >= edge && px >= edge && py - edge < high && px - edge < wide { sum += w[((o * of + i) * side + ky) * side + kx] * from.at(i, py - edge, px - edge) }
+                } } }
+                assert std.f32.abs(out[0].at(o, y, x) - sum) < 0.0001
+            } } }
+        }
+    }
+}
+
+test "the steps without weights: neighbors, largest number, twice, join and add" {
+    provide { std.tasks.PoolTasks } {
+        let steps = "{\"op\":\"focus\",\"in\":[0],\"out\":1},{\"op\":\"most\",\"in\":[1],\"out\":2,\"high\":5,\"wide\":5},{\"op\":\"twice\",\"in\":[1],\"out\":3,\"times\":2},{\"op\":\"join\",\"in\":[1,2],\"out\":4},{\"op\":\"add\",\"in\":[1,2],\"out\":5}"
+        let file = net_file(steps, "[[1,2],[3,4,5]]", [])
+        let p = a_picture(3, 12, 14)
+        let out = Net.read(file.view_of())?.run(a_picture(3, 12, 14))
+        for c in 0..12u64 { for y in 0..6u64 { for x in 0..7u64 {
+            // The order of the four neighbors is the one of the model: left top, left bottom, right top, right bottom.
+            assert out[0].at(c, y, x) == p.at(c % 3, y * 2 + c / 3 % 2, x * 2 + c / 6)
+            let best = out[0].at(c, y, x)
+            for ny in 0..6u64 { for nx in 0..7u64 { if ny <= y + 2 && y <= ny + 2 && nx <= x + 2 && x <= nx + 2 { best = std.num.max(best, out[0].at(c, ny, nx)) } } }
+            assert out[1].at(c, y, x) == best
+            assert out[2].at(c, y * 2, x * 2) == out[0].at(c, y, x) && out[2].at(c, y * 2 + 1, x * 2 + 1) == out[0].at(c, y, x)
+            assert out[3].at(c, y, x) == out[0].at(c, y, x) && out[3].at(16 + c, y, x) == best
+            assert out[4].at(c, y, x) == out[0].at(c, y, x) + best
+        } } }
+    }
+}
+
+test "the logistic function follows its formula from far below zero to far above" {
+    for i in 0..400u64 {
+        let x = i.to_f64() / 10.0 - 20.0
+        for fused in [true, false] { assert std.f64.abs(std.simd.f32x8.lane(logistic(std.simd.f32x8.splat(x.to_f32()), fused), 0).to_f64() - 1.0 / (1.0 + std.f64.exp(-x))) < 0.00001 }
+    }
+}
+
+test "a broken file of a model is refused" {
+    let one = "{\"op\":\"conv\",\"in\":[0],\"out\":1,\"to\":1,\"of\":1,\"high\":1,\"wide\":1,\"down\":1,\"across\":1,\"act\":\"none\",\"at\":0}"
+    assert code_of_net(net_file(one, "[1]", [1.0, 0.0]).view_of()) == "none"
+    assert code_of_net([]) == "artifact_invalid"
+    assert code_of_net([200, 0, 0, 0, '{']) == "artifact_invalid"
+    assert code_of_net(net_file(one, "[1]", [1.0]).view_of()) == "artifact_invalid"
+    assert code_of_net(net_file(one, "[2]", [1.0, 0.0]).view_of()) == "artifact_invalid"
+    assert code_of_net(net_file(one, "[]", [1.0, 0.0]).view_of()) == "artifact_invalid"
+    assert code_of_net(net_file(one.replace("[0]", "[1]"), "[1]", [1.0, 0.0]).view_of()) == "artifact_invalid"
+    assert code_of_net(net_file(one.replace("\"at\":0", "\"at\":1"), "[1]", [1.0, 0.0]).view_of()) == "artifact_invalid"
+    assert code_of_net(net_file(one.replace("conv", "sort"), "[1]", [1.0, 0.0]).view_of()) == "artifact_invalid"
+}

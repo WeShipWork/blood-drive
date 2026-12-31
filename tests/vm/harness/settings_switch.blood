@@ -1,0 +1,167 @@
+/// Port of tests/vm/settings_switch.py: proves that the real switches in System Settings
+/// reach the running Blood Drive app when permissions toggle off and on again.
+namespace vm_harness
+
+pub fn ss_perm_triplet(now: std.json.Value) -> std.json.Value {
+    json_list([
+        json_bool(val_bool(now, "accessibility", false)),
+        json_bool(val_bool(now, "screen_recording", false)),
+        json_bool(val_bool(now, "reopen_needed", false)),
+    ])
+}
+
+pub fn ss_pick_finder_window(list_windows_json: std.json.Value) -> Option<(i64, i64)> {
+    let .Some(wv) = list_windows_json.get_view("windows") else { return .None }
+    for w in list_items(wv.to_owned()) {
+        if val_str(w, "app_name") == "Finder" && val_f64(reach(w, "bounds"), "height", 9999.0) < 760.0 {
+            return .Some((val_i64(w, "pid", 0), val_i64(w, "window_id", 0)))
+        }
+    }
+    .None
+}
+
+pub fn ss_parse_pids(stdout: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in splitlines(stdout) {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        for part in t.split(" ") {
+            let p = part.trim()
+            if !p.is_empty() { out.push(p) }
+        }
+    }
+    out
+}
+
+pub fn ss_no_picture_still_reads(seen: std.json.Value) -> bool {
+    let no_shot = match seen.get_view("screenshot_width") {
+        .Some(v) => v.is_null(),
+        .None => true,
+    }
+    no_shot && val_i64(seen, "element_count", 0) > 20
+}
+
+priv fn ss_blood(tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Process } {
+    let out = run_capture(BLOOD_PROGRAM, ["call", tool.clone(), json_dumps_compact(args)], "", .None)?
+    parse_json_strict(out.stdout)
+}
+
+priv fn ss_state() -> Result<std.json.Value, str> needs { std.sys.Process } {
+    let now = ss_blood("check_permissions", json_empty_obj())?
+    .Ok(ss_perm_triplet(now))
+}
+
+priv fn ss_finder() -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Clock } {
+    let _ = run_quiet("open", ["-g", "-a", "Finder", "/Applications"])
+    sleep_ms(1000)
+    let lw = ss_blood("list_windows", json_empty_obj())?
+    let .Some((pid, wid)) = ss_pick_finder_window(lw) else {
+        return .Err("no Finder window with height < 760 found")
+    }
+    ss_blood("get_window_state", json_obj([("pid", json_i64(pid)), ("window_id", json_i64(wid))]))
+}
+
+priv fn ss_started() -> Vec<str> needs { std.sys.Process } {
+    match run_capture("pgrep", ["-fx", BLOOD_PROGRAM], "", .None) {
+        .Ok(o) => ss_parse_pids(o.stdout),
+        .Err(_) => [],
+    }
+}
+
+priv fn ss_cleanup(desktop: Set<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = run_quiet("pkill", ["-x", "System Settings"])
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    let _ = run_quiet("pkill", ["-x", "cua-driver"])
+    let _ = world_all_granted()
+    close_finder(desktop)
+}
+
+priv fn ss_vec_str_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn ss_run_body(mut log: CheckLog, mut hand: Hand) -> Result<(), str> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let ttf = json_list([json_bool(true), json_bool(true), json_bool(false)])
+    let ftf = json_list([json_bool(false), json_bool(true), json_bool(false)])
+    let tff = json_list([json_bool(true), json_bool(false), json_bool(false)])
+
+    log.check_json("both are on", ss_state()?, ttf)
+    let app = ss_started()
+
+    hand.switch_page("Privacy_Accessibility")?
+    log.check_json("Accessibility goes off in System Settings", ss_state()?, ftf)
+    log.check_str("get_window_state refuses", val_str(ss_finder()?, "code"), "permission_denied")
+
+    hand.switch_page("Privacy_Accessibility")?
+    log.check_json("Accessibility goes on again, and the running app has it", ss_state()?, ttf)
+    log.check_bool("get_window_state reads again", val_i64(ss_finder()?, "element_count", 0) > 20, true)
+    let now_app_1 = ss_started()
+    log.holds(
+        "it is still the same app",
+        ss_vec_str_eq(now_app_1, app),
+        "got [${std.text.join(now_app_1, ", ")}], wanted [${std.text.join(app, ", ")}]",
+    )
+    log.check_bool("and takes pictures", val_i64(ss_finder()?, "screenshot_width", 0) > 100, true)
+
+    hand.switch_page("Privacy_ScreenCapture")?
+    log.check_json("pictures go off in System Settings", ss_state()?, tff)
+    // macOS says here that the app can record the screen until it quits.
+    let sheet = hand.find_settings_window(true)
+    let said_later = match sheet {
+        .Some(sh) => hand.press(sh, "AXButton \"Later\"", .None),
+        .None => false,
+    }
+    log.check_bool("macOS offers to quit the app, and the person can say later", said_later, true)
+
+    let seen = ss_finder()?
+    log.holds(
+        "Blood Drive takes no more pictures, and still reads",
+        ss_no_picture_still_reads(seen),
+        "got screenshot_width=${json_dumps(reach(seen, "screenshot_width"))}, element_count=${val_i64(seen, "element_count", 0)}",
+    )
+    let now_app_2 = ss_started()
+    log.holds(
+        "it is still the same app",
+        ss_vec_str_eq(now_app_2, app),
+        "got [${std.text.join(now_app_2, ", ")}], wanted [${std.text.join(app, ", ")}]",
+    )
+
+    hand.switch_page("Privacy_ScreenCapture")?
+    log.check_json("pictures go on again", ss_state()?, ttf)
+    log.check_bool("and Blood Drive takes them", val_i64(ss_finder()?, "screenshot_width", 0) > 100, true)
+    .Ok(())
+}
+
+pub fn cmd_settings_switch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let _ = args
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let desktop = finder_windows()
+    defer { ss_cleanup(desktop) }
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    if world_all_granted() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let hand = match Hand.open() {
+        .Ok(h) => move h,
+        .Err(e) => {
+            err_println(e)
+            return 1
+        }
+    }
+    let log = CheckLog.new()
+    let body_res = ss_run_body(mut log, mut hand)
+    hand.close()
+    if body_res is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    log.finish()
+}

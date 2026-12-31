@@ -1,0 +1,544 @@
+/// Port of tests/vm/clipboard_agents.py: proves that clipboard tools hold under concurrent agents,
+/// concealed passwords, late promised text, 30 MB roundtrips, EXIF rotation, PDF, and truncated images.
+namespace vm_harness
+
+priv const CB_SECRET: str = "hunter2-secret"
+
+priv struct CbResult {
+    pub tag: str,
+    pub is_err: bool,
+    pub sc: std.json.Value,
+    pub text: str,
+    pub fault: Option<str>,
+}
+
+priv fn cb_call(mut a: Agent, tool: str, args: std.json.Value) -> Result<(bool, std.json.Value, str), str> needs { std.sys.Clock } {
+    let reply = a.call_reply(tool, args)?
+    let is_err = val_bool(reply, "isError", false)
+    let sc = match reply.get_view("structuredContent") {
+        .Some(v) => v.to_owned(),
+        .None => json_empty_obj(),
+    }
+    .Ok((is_err, sc, reply_text(reply)))
+}
+
+priv fn cb_app_pids() -> Vec<str> needs { std.sys.Process } {
+    let .Ok(out) = run_capture("pgrep", ["-fx", BLOOD_PROGRAM], "", .None) else { return [] }
+    let res: Vec<str> = []
+    for tok in out.stdout.trim().split("\n") {
+        let t = tok.trim()
+        if !t.is_empty() { res.push(t) }
+    }
+    res
+}
+
+priv fn cb_read_worker(
+    n: u64,
+    env: Vec<str>,
+    move out_shared: Shared<Mutex<Vec<CbResult>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move out_shared) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => {
+            Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "read", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            })
+            return
+        }
+    }
+    let inc = (n % 2) == 0
+    for _ in 0..60 {
+        match cb_call(mut a, "clipboard_read", json_obj([("include_text", json_bool(inc))])) {
+            .Ok((ie, sc, txt)) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "read", is_err: ie, sc: sc.clone(), text: txt.clone(), fault: .None })
+            }),
+            .Err(e) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "read", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            }),
+        }
+    }
+    let _ = a.close()
+}
+
+priv fn cb_write_worker(
+    n: u64,
+    env: Vec<str>,
+    move out_shared: Shared<Mutex<Vec<CbResult>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move out_shared) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => {
+            Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "write", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            })
+            return
+        }
+    }
+    for i in 0..80 {
+        match cb_call(mut a, "clipboard_write", json_obj([("text", json_str("text $n $i"))])) {
+            .Ok((ie, sc, txt)) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "write", is_err: ie, sc: sc.clone(), text: txt.clone(), fault: .None })
+            }),
+            .Err(e) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "write", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            }),
+        }
+    }
+    let _ = a.close()
+}
+
+priv fn cb_mixed_worker(
+    n: u64,
+    picture_path: str,
+    env: Vec<str>,
+    move out_shared: Shared<Mutex<Vec<CbResult>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move out_shared) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => {
+            Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "mixed", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            })
+            return
+        }
+    }
+    for i in 0..40 {
+        let wargs = if ((n + i) % 5) == 0 {
+            json_obj([("image_path", json_str(picture_path))])
+        } else {
+            json_obj([("text", json_str("text $n $i"))])
+        }
+        match cb_call(mut a, "clipboard_write", wargs) {
+            .Ok((ie, sc, txt)) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "write", is_err: ie, sc: sc.clone(), text: txt.clone(), fault: .None })
+            }),
+            .Err(e) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "write", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            }),
+        }
+        match cb_call(mut a, "clipboard_read", json_obj([("include_text", json_bool(true))])) {
+            .Ok((ie, sc, txt)) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "read", is_err: ie, sc: sc.clone(), text: txt.clone(), fault: .None })
+            }),
+            .Err(e) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "read", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            }),
+        }
+    }
+    let _ = a.close()
+}
+
+priv fn cb_secret_worker(
+    end_secs: f64,
+    env: Vec<str>,
+    move out_shared: Shared<Mutex<Vec<CbResult>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move out_shared) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => {
+            Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "secret", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            })
+            return
+        }
+    }
+    while now_secs() < end_secs {
+        match cb_call(mut a, "clipboard_read", json_obj([("include_text", json_bool(true))])) {
+            .Ok((ie, sc, txt)) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "secret", is_err: ie, sc: sc.clone(), text: txt.clone(), fault: .None })
+            }),
+            .Err(e) => Shared.with_mutex(out_shared, { mut v =>
+                v.push(CbResult { tag: "secret", is_err: true, sc: json_empty_obj(), text: "", fault: .Some(e.clone()) })
+            }),
+        }
+    }
+    let _ = a.close()
+}
+
+priv fn cb_spawn_copier_io(copier: str, args: Vec<str>) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(copier)
+    cmd.args = args.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, path } => return .Err("spawn copier ($path) failed: ${kind.message()}"),
+    }
+    .Ok(move child)
+}
+
+priv fn cb_holds_image() -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Ok(cb) = world_clipboard(.None) else { return std.json.Value.Null }
+    match cb.get_view("image") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+priv fn cb_late_read_worker(
+    env: Vec<str>,
+    move result_shared: Shared<Mutex<Option<(bool, std.json.Value, str)>>>,
+) needs { std.sys.Process, std.sys.Clock } {
+    defer { Shared.release_mutex(move result_shared) }
+    let a = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(env.clone())) {
+        .Ok(ag) => move ag,
+        .Err(e) => {
+            Shared.with_mutex(result_shared, { mut slot => slot = .Some((true, json_empty_obj(), e.clone())) })
+            return
+        }
+    }
+    match cb_call(mut a, "clipboard_read", json_obj([("include_text", json_bool(true))])) {
+        .Ok(r) => Shared.with_mutex(result_shared, { mut slot => slot = .Some(r.clone()) }),
+        .Err(e) => Shared.with_mutex(result_shared, { mut slot => slot = .Some((true, json_empty_obj(), e.clone())) }),
+    }
+    let _ = a.close()
+}
+
+pub fn run_clipboard_agents() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, VmMac } {
+    if require_virtual_mac() is .Err(e) {
+        err_println(e)
+        return 1
+    }
+    let log = CheckLog.new()
+    let work = match make_temp_dir("clipboard-agents") {
+        .Ok(d) => d,
+        .Err(e) => { log.holds("mkdtemp", false, e); return log.finish() }
+    }
+    defer {
+        let _ = run_quiet("pkill", ["-x", "blood-drive"])
+        let _ = try std.sys.Fs.remove_tree(work)
+        let _ = try std.sys.Fs.remove_tree(WORLD_FILES_DIR)
+    }
+
+    let copier = std.path.join(work, "copier")
+    let copier_src = std.path.join(std.path.join(std.path.join(drive_home(), "vm"), "guest"), "copier.swift")
+    match run_capture("swiftc", ["-O", copier_src, "-o", copier.clone()], "", .None) {
+        .Err(e) => { log.holds("compile copier.swift", false, e); return log.finish() }
+        .Ok(o) => if !(o.status is .Code { code: 0 }) {
+            log.holds("compile copier.swift", false, o.stderr)
+            return log.finish()
+        }
+    }
+
+    let names = match world_names() {
+        .Ok(m) => m,
+        .Err(e) => { log.holds("world_names", false, e); return log.finish() }
+    }
+    let picture_path = match names.get_view("files.picture") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let photo_path = match names.get_view("files.photo") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+
+    let _ = run_quiet("pkill", ["-x", "blood-drive"])
+    sleep_ms(500)
+    let base_env = env_with([])
+    let one = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(base_env.clone())) {
+        .Ok(a) => move a,
+        .Err(e) => { log.holds("connect one", false, e); return log.finish() }
+    }
+
+    let started = cb_app_pids()
+    log.check_i64("one app runs", started.len().to_i64(), 1)
+
+    // 4 agents read at the same time
+    let _ = cb_call(mut one, "clipboard_write", json_obj([("text", json_str("shared text"))]))
+    let reads_sh = Shared.new_mutex<Vec<CbResult>>([])
+    scope {
+        let t0 = fork { cb_read_worker(0, base_env, reads_sh.share()) }
+        let t1 = fork { cb_read_worker(1, base_env, reads_sh.share()) }
+        let t2 = fork { cb_read_worker(2, base_env, reads_sh.share()) }
+        let t3 = fork { cb_read_worker(3, base_env, reads_sh.share()) }
+        let () = t0.join_ok()
+        let () = t1.join_ok()
+        let () = t2.join_ok()
+        let () = t3.join_ok()
+    }
+    let reads = Shared.with_mutex(reads_sh, { mut v => v.clone() })
+    Shared.release_mutex(move reads_sh)
+    let bad_reads: Vec<str> = []
+    for r in reads {
+        if r.fault is .Some(f) {
+            bad_reads.push(f.clone())
+        } else if r.is_err {
+            bad_reads.push(r.text.clone())
+        } else {
+            let tv = match r.sc.get_view("text") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            if !tv.is_null() && (tv.as_str() ?? "") != "shared text" {
+                bad_reads.push(json_dumps(tv))
+            }
+        }
+    }
+    log.holds("4 agents read at the same time: every reply is right", bad_reads.is_empty(), std.text.join(bad_reads, "; "))
+
+    // 4 agents write at the same time
+    let writes_sh = Shared.new_mutex<Vec<CbResult>>([])
+    scope {
+        let env0 = base_env.clone()
+        let env1 = base_env.clone()
+        let env2 = base_env.clone()
+        let env3 = base_env.clone()
+        let t0 = fork { cb_write_worker(0, env0, writes_sh.share()) }
+        let t1 = fork { cb_write_worker(1, env1, writes_sh.share()) }
+        let t2 = fork { cb_write_worker(2, env2, writes_sh.share()) }
+        let t3 = fork { cb_write_worker(3, env3, writes_sh.share()) }
+        let () = t0.join_ok()
+        let () = t1.join_ok()
+        let () = t2.join_ok()
+        let () = t3.join_ok()
+    }
+    let writes = Shared.with_mutex(writes_sh, { mut v => v.clone() })
+    Shared.release_mutex(move writes_sh)
+    let bad_writes: Vec<str> = []
+    for w in writes {
+        if w.fault is .Some(f) { bad_writes.push(f.clone()) } else if w.is_err { bad_writes.push(w.text.clone()) }
+    }
+    log.holds("4 agents write at the same time: every write holds", bad_writes.is_empty(), std.text.join(bad_writes, "; "))
+
+    // 4 agents read and write mixed
+    let mixed_sh = Shared.new_mutex<Vec<CbResult>>([])
+    scope {
+        let t0 = fork { cb_mixed_worker(0, picture_path, base_env, mixed_sh.share()) }
+        let t1 = fork { cb_mixed_worker(1, picture_path, base_env, mixed_sh.share()) }
+        let t2 = fork { cb_mixed_worker(2, picture_path, base_env, mixed_sh.share()) }
+        let t3 = fork { cb_mixed_worker(3, picture_path, base_env, mixed_sh.share()) }
+        let () = t0.join_ok()
+        let () = t1.join_ok()
+        let () = t2.join_ok()
+        let () = t3.join_ok()
+    }
+    let both = Shared.with_mutex(mixed_sh, { mut v => v.clone() })
+    Shared.release_mutex(move mixed_sh)
+    let bad_both: Vec<str> = []
+    for b in both {
+        if b.fault is .Some(f) {
+            bad_both.push(f.clone())
+        } else if b.is_err && !(b.tag == "read" && val_str(b.sc, "code") == "clipboard_unavailable") {
+            bad_both.push("${b.tag}:${json_dumps(b.sc)}")
+        }
+    }
+    log.holds("4 agents read and write: nothing fails but a read that found no quiet moment", bad_both.is_empty(), std.text.join(bad_both, "; "))
+    log.holds("the app is still the same one", cb_app_pids() == started, "${std.text.join(cb_app_pids(), ",")} vs ${std.text.join(started, ",")}")
+
+    // Password concealment checks
+    let secret_cases: Vec<(str, i64, i64)> = [
+        ("marks", 0, 0),
+        ("marks", 5, 200),
+        ("declares", 0, 0),
+        ("declares", 5, 200),
+        ("marks", 30, 400),
+    ]
+    for scase in secret_cases {
+        let (how, gap, pause) = scase.clone()
+        let other = match cb_spawn_copier_io(copier, [how.clone(), "$gap", "$pause"]) {
+            .Ok(c) => move c,
+            .Err(e) => { log.holds("spawn copier $how", false, e); continue }
+        }
+        sleep_ms(300)
+        let end_at = now_secs() + 12.0
+        let seen_sh = Shared.new_mutex<Vec<CbResult>>([])
+        scope {
+            let t0 = fork { cb_secret_worker(end_at, base_env, seen_sh.share()) }
+            let t1 = fork { cb_secret_worker(end_at, base_env, seen_sh.share()) }
+            let t2 = fork { cb_secret_worker(end_at, base_env, seen_sh.share()) }
+            let () = t0.join_ok()
+            let () = t1.join_ok()
+            let () = t2.join_ok()
+        }
+        other.abort()
+        let seen = Shared.with_mutex(seen_sh, { mut v => v.clone() })
+        Shared.release_mutex(move seen_sh)
+        let leaked: Vec<str> = []
+        let told_count: u64 = 0
+        for s in seen {
+            if s.fault is .Some(f) {
+                leaked.push(f.clone())
+            } else {
+                if json_dumps(s.sc).contains(CB_SECRET) || s.text.contains(CB_SECRET) {
+                    leaked.push("leaked secret")
+                }
+                if val_bool(s.sc, "concealed", false) { told_count += 1 }
+            }
+        }
+        log.holds("$how $gap $pause: the password reaches no agent in ${seen.len()} reads", leaked.is_empty(), std.text.join(leaked, "; "))
+        if pause > 0 {
+            log.holds("$how $gap $pause: most reads say that the clipboard holds a secret ($told_count of ${seen.len()})", told_count * 2 > seen.len(), "$told_count / ${seen.len()}")
+        }
+    }
+
+    // Late promised text (45s hang, driver gives up in ~10s)
+    match cb_spawn_copier_io(copier, ["late", "45"]) {
+        .Err(e) => log.holds("spawn copier late", false, e),
+        .Ok(late_child) => {
+            let line_buf = std.bytes.Bytes.new()
+            let _ = try late_child.read_stdout_within(mut line_buf, 10_000_000_000)
+            let began_types = now_secs()
+            let types_ok = match cb_call(mut one, "clipboard_read", json_empty_obj()) {
+                .Ok((_, sc, _)) => match sc.get_view("types") {
+                    .Some(tv) => !list_items(tv.to_owned()).is_empty(),
+                    .None => false,
+                },
+                .Err(_) => false,
+            }
+            log.holds("the types of a promised text need no wait", types_ok && (now_secs() - began_types) < 3.0, "types_ok=$types_ok")
+
+            let second = match Agent.connect([BLOOD_PROGRAM, "mcp", "--full"], "Blood Drive", .Some(base_env.clone())) {
+                .Ok(a) => move a,
+                .Err(e) => {
+                    late_child.abort()
+                    let _ = one.close()
+                    log.holds("connect second", false, e)
+                    return log.finish()
+                }
+            }
+            let slow_sh = Shared.new_mutex<Option<(bool, std.json.Value, str)>>(.None)
+            let began_slow = now_secs()
+            scope {
+                let senv = base_env.clone()
+                let t_slow = fork { cb_late_read_worker(senv, slow_sh.share()) }
+                sleep_secs(1.0)
+                let now_check = now_secs()
+                let _ = cb_call(mut second, "list_windows", json_empty_obj())
+                let _ = cb_call(mut second, "clipboard_read", json_empty_obj())
+                log.holds("other agents go on", (now_secs() - now_check) < 3.0, "elapsed=${now_secs() - now_check}")
+                let () = t_slow.join_ok()
+            }
+            let slow_took = now_secs() - began_slow
+            let slow_res = Shared.with_mutex(slow_sh, { mut slot => slot.clone() })
+            Shared.release_mutex(move slow_sh)
+            match slow_res {
+                .None => log.holds("the read gives up and says why", false, "no result"),
+                .Some((failed, data, text)) => {
+                    let has_utf8 = match data.get_view("types") {
+                        .Some(tv) => {
+                            let ok = false
+                            for t in list_items(tv.to_owned()) { if (t.as_str() ?? "") == "public.utf8-plain-text" { ok = true } }
+                            ok
+                        }
+                        .None => false,
+                    }
+                    let txt_null = match data.get_view("text") {
+                        .Some(tv) => tv.to_owned().is_null(),
+                        .None => true,
+                    }
+                    log.holds(
+                        "the read gives up and says why",
+                        !failed && txt_null && val_str(data, "code") == "clipboard_text_late" && has_utf8 && text.contains("Next:"),
+                        "failed=$failed data=${json_dumps(data)} text=${str_prefix(text, 200)}",
+                    )
+                }
+            }
+            log.holds("after 10 seconds, not 45 ($slow_took)", slow_took < 13.0, "took=$slow_took")
+            let after_write_err = match cb_call(mut one, "clipboard_write", json_obj([("text", json_str("after"))])) {
+                .Ok((ie, _, _)) => ie,
+                .Err(_) => true,
+            }
+            log.check_bool("and a write works at once", after_write_err, false)
+            late_child.abort()
+            let _ = second.close()
+            let left_cb = match run_capture("pgrep", ["-f", "blood-drive clipboard"], "", .None) {
+                .Ok(o) => o.stdout,
+                .Err(_) => "",
+            }
+            log.check_str("no short program is left", left_cb, "")
+        }
+    }
+
+    // 30 megabytes roundtrip
+    let long_buf = std.bytes.Bytes.with_capacity(30_000_000)
+    let unit = std.bytes.of_str("x☕")
+    for _ in 0..7500000 { long_buf.push_bytes(unit) }
+    let long_str = long_buf.to_str() catch { std.Malformed { .. } => "" }
+    let b_w = now_secs()
+    let w_failed = match cb_call(mut one, "clipboard_write", json_obj([("text", json_str(long_str))])) {
+        .Ok((ie, _, _)) => ie,
+        .Err(_) => true,
+    }
+    let wrote_s = now_secs() - b_w
+    let b_r = now_secs()
+    let read_eq = match cb_call(mut one, "clipboard_read", json_obj([("include_text", json_bool(true))])) {
+        .Ok((_, sc, _)) => val_str(sc, "text") == long_str,
+        .Err(_) => false,
+    }
+    let read_s = now_secs() - b_r
+    log.holds("30 MB arrive whole: written in $wrote_s s, read in $read_s s", !w_failed && read_eq, "w_failed=$w_failed eq=$read_eq")
+    let max_s = if wrote_s > read_s { wrote_s } else { read_s }
+    log.holds("each in less than 10 seconds", max_s < 10.0, "wrote=$wrote_s read=$read_s")
+    log.holds("the app is still the same one", cb_app_pids() == started, "${std.text.join(cb_app_pids(), ",")}")
+
+    // EXIF rotated JPEG, PDF, and truncated vs whole formats
+    let raw_jpg = std.sys.Fs.read(photo_path) catch { std.sys.IoError { .. } => [] }
+    if raw_jpg.len() > 2 {
+        let turned = std.path.join(work, "turned.jpg")
+        let tag = std.bytes.Bytes.new()
+        tag.push_str("Exif")
+        tag.push_bytes([0u8, 0, 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0])
+        let out_jpg = std.bytes.Bytes.with_capacity(raw_jpg.len() + tag.len() + 4)
+        out_jpg.push_bytes(raw_jpg.view_of()[0..2])
+        out_jpg.push_bytes([255u8, 225])
+        out_jpg.push_u16_be((tag.len() + 2).to_u16())
+        out_jpg.push_bytes(tag.view_of())
+        out_jpg.push_bytes(raw_jpg.view_of()[2..raw_jpg.len()])
+        let _ = write_bytes_file(turned, std.bytes.Bytes.into_vec(move out_jpg))
+        let _ = cb_call(mut one, "clipboard_write", json_obj([("image_path", json_str(turned))]))
+        let img = cb_holds_image()
+        log.holds(
+            "a photo that the camera marked as turned stands upright",
+            val_i64(img, "width", 0) == 30 && val_i64(img, "height", 0) == 40,
+            json_dumps(img),
+        )
+    }
+
+    let pdf_path = std.path.join(work, "page.pdf")
+    let _ = run_quiet("sips", ["-s", "format", "pdf", picture_path, "--out", pdf_path.clone()])
+    let pdf_err = match cb_call(mut one, "clipboard_write", json_obj([("image_path", json_str(pdf_path))])) {
+        .Ok((ie, _, _)) => ie,
+        .Err(_) => true,
+    }
+    let pdf_img = cb_holds_image()
+    log.holds("a PDF becomes a picture", !pdf_err && val_i64(pdf_img, "width", 0) >= 40, json_dumps(pdf_img))
+
+    let _ = cb_call(mut one, "clipboard_write", json_obj([("text", json_str("old"))]))
+    for kind in ["png", "jpeg", "heic", "gif", "tiff"] {
+        let whole_p = std.path.join(work, "whole.$kind")
+        let cut_p = std.path.join(work, "cut.$kind")
+        let _ = run_quiet("sips", ["-s", "format", kind.clone(), "/System/Library/CoreServices/DefaultDesktop.heic", "-Z", "400", "--out", whole_p.clone()])
+        let whole_bytes = std.sys.Fs.read(whole_p) catch { std.sys.IoError { .. } => [] }
+        let _ = write_bytes_file(cut_p, whole_bytes.slice(0, whole_bytes.len() / 2))
+        let (cut_err, cut_sc) = match cb_call(mut one, "clipboard_write", json_obj([("image_path", json_str(cut_p))])) {
+            .Ok((ie, sc, _)) => (ie, sc),
+            .Err(_) => (true, json_empty_obj()),
+        }
+        let cb_now = match world_clipboard(.None) { .Ok(v) => v, .Err(_) => json_empty_obj() }
+        log.holds(
+            "half of a $kind file is refused, and the clipboard is as it was",
+            cut_err && val_str(cut_sc, "code") == "image_not_readable" && val_str(cb_now, "text") == "old",
+            "err=$cut_err sc=${json_dumps(cut_sc)} cb=${json_dumps(cb_now)}",
+        )
+        let whole_err = match cb_call(mut one, "clipboard_write", json_obj([("image_path", json_str(whole_p))])) {
+            .Ok((ie, _, _)) => ie,
+            .Err(_) => true,
+        }
+        let wimg = cb_holds_image()
+        log.holds("the whole $kind file works", !whole_err && val_i64(wimg, "width", 0) == 400, json_dumps(wimg))
+        let _ = cb_call(mut one, "clipboard_write", json_obj([("text", json_str("old"))]))
+    }
+
+    let _ = one.close()
+    log.finish()
+}

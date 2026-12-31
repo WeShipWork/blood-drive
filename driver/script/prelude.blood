@@ -1,0 +1,282 @@
+namespace drive
+
+/// The JavaScript side of `run_script`: the `drive` API that a script sees. It is one function that takes the script's
+/// body, and the engine runs `SCRIPT_PRELUDE` + script + `SCRIPT_END`. The names in here stay out of the script's reach.
+/// The `await` before it lets the script run in the outermost loop of the engine, where the engine frees memory first.
+/// `__send` is the only way out, and it answers at once: an action that the script does not await still happens, in
+/// order. The script cannot reach `__send`, because the prelude takes it off the global object before the script runs.
+///
+/// The names and the argument shapes follow Cua Driver 0.85 (MIT, Cua AI, Inc.; script_tool/prelude.js).
+const SCRIPT_PRELUDE: str = r#"return await (async (main) => {
+  const print = console.log;
+  const { stringify } = JSON;
+  const send = __send;
+  const facts = __facts;
+  for (const name of ["__send", "__facts", "__ps_module", "require"]) delete globalThis[name];
+
+  // The line of the script that led here. The script starts after line facts.first.
+  const lineOf = (stack) => {
+    for (const m of String(stack || "").matchAll(/<program>:(\d+):\d+/g)) {
+      const line = Number(m[1]) - facts.first;
+      if (line > 0) return line;
+    }
+    return 0;
+  };
+  const here = () => lineOf(new Error().stack);
+
+  class DriveError extends Error {
+    constructor(reply, line) {
+      super(`${reply.op} failed: ${reply.error}`);
+      this.name = "DriveError";
+      this.op = reply.op;
+      this.reason = reply.error;
+      this.code = reply.code || null;
+      this.call = reply.call || null;
+      this.line = line || null;
+    }
+  }
+
+  // A name or a text can be a pattern, such as /^Save/. JSON has none, so its words go over.
+  const plain = (_, value) => (value instanceof RegExp ? { pattern: value.source, flags: value.flags } : value);
+  const ask = (line, op, args) => {
+    const reply = send(op, stringify(args === undefined ? {} : args, plain), line);
+    if (!reply.ok) throw new DriveError(reply, line);
+    return reply;
+  };
+  const call = (line, op, args) => ask(line, op, args).result;
+  const rest = (line, ms) => call(line, "sleep", { ms: Math.min(Number(ms) || 0, 3600000) });
+
+  const show = (value) => {
+    if (typeof value === "string") return value;
+    try {
+      if (value instanceof Error) return `${value.name}: ${value.message}`;
+      const text = stringify(value);
+      return text === undefined ? String(value) : text;
+    } catch (_) {
+      // A line of the console never ends the script, whatever the value does when it turns into text.
+      try {
+        return String(value);
+      } catch (_) {
+        return "[a value without a text]";
+      }
+    }
+  };
+  // Blood keeps 200 lines and 32 KiB. This stops a little later, so that Blood can see that lines are missing.
+  let lines = 0;
+  let size = 0;
+  const terminal = {};
+  for (const level of ["log", "info", "warn", "error", "debug"]) {
+    terminal[level] = (...values) => {
+      if (lines > 200 || size > 35000) return;
+      let text = values.map(show).join(" ");
+      if (level !== "log" && level !== "info") text = `[${level}] ${text}`;
+      if (text.length > 2000) text = text.slice(0, 2000) + "\u2026";
+      lines += 1;
+      size += text.length;
+      print(text);
+    };
+  }
+  Object.freeze(terminal);
+
+  // A target: a token, a row of this app's last getState(), [x, y] in window pixels, or {role, name, nth}.
+  const target = (app, on) => {
+    if (on === undefined || on === null) return {};
+    if (typeof on === "string") return { element_token: on };
+    if (typeof on === "number") {
+      if (!app.snapshotId) throw new Error(`Row ${on} needs a getState() first. A token or {role, name} works without one.`);
+      return { element_token: `${app.snapshotId}:${on}` };
+    }
+    if (Array.isArray(on)) return { x: on[0], y: on[1] };
+    const out = {};
+    if (typeof on === "object") {
+      // A row of query() tells its role and its name too, and its token is the control itself.
+      if (on.element_token) return { element_token: on.element_token };
+      for (const key of ["role", "name", "label", "nth", "element_token", "x", "y", "timeout_ms"]) {
+        if (on[key] !== undefined) out[key] = on[key];
+      }
+      // Scripts write {text} here too, as in waitFor(). The words of a control are its name.
+      if (on.text !== undefined && on.name === undefined && on.label === undefined) out.name = on.text;
+    }
+    if (Object.keys(out).length === 0) throw new Error(`${show(on)} is not a target. Use {role, name, nth}, a token, a row or [x, y].`);
+    return out;
+  };
+
+  // rows[0] of a query that found nothing is undefined. Without this, a click has no target, and a text goes to whatever has the keyboard.
+  const found = (on) => {
+    if (on !== undefined && on !== null) return on;
+    throw new Error("This target is undefined, so nothing was sent. A query() that finds nothing gives an empty list, and it does not wait. Give {role, name} or {name} itself: an action waits until the control is there.");
+  };
+
+  // "cmd+shift+s" or ["cmd", "shift", "s"]. A plus at the end is the key itself: "cmd++".
+  const keysOf = (keys) => {
+    if (Array.isArray(keys)) return keys.map(String);
+    const text = String(keys).trim();
+    const parts = text.split("+").map((key) => key.trim()).filter(Boolean);
+    if (text.endsWith("+")) parts.push("+");
+    return parts;
+  };
+
+  class App {
+    constructor(info, pinned) {
+      this.pid = info.pid;
+      this.windowId = info.window_id === undefined ? null : info.window_id;
+      this.name = info.app || null;
+      this.title = info.title || null;
+      this.snapshotId = null;
+      // A pinned app stays with one window. Any other app follows its frontmost window, dialogs included.
+      this.pinned = pinned;
+    }
+    where() {
+      return this.pinned ? { pid: this.pid, window_id: this.windowId } : { pid: this.pid };
+    }
+    // One call on this app. Blood picks the frontmost window for a tool that needs one and says which it was.
+    tool(line, op, args) {
+      const reply = ask(line, op, { ...this.where(), ...args });
+      if (reply.window) {
+        this.windowId = reply.window.window_id;
+        this.title = reply.window.title || this.title;
+      }
+      return reply.result;
+    }
+    // Many scripts wait with their app at hand.
+    async sleep(ms) {
+      rest(here(), ms);
+    }
+    async window() {
+      const info = this.tool(here(), "get_app", {});
+      this.windowId = info.window_id;
+      this.title = info.title || this.title;
+      return info;
+    }
+    async getState(options = {}) {
+      const state = this.tool(here(), "get_window_state", options);
+      if (state && state.snapshot_id) this.snapshotId = state.snapshot_id;
+      return state;
+    }
+    async query(what = {}) {
+      return this.tool(here(), "find", what);
+    }
+    async waitFor(what, options = {}) {
+      return this.tool(here(), "wait_for", { ...what, ...options });
+    }
+    async verify(expect, options = {}) {
+      return this.tool(here(), "verify_state", { expect: Array.isArray(expect) ? expect : [expect], ...options });
+    }
+    async click(on, options = {}) {
+      return this.tool(here(), "click", { ...target(this, found(on)), ...options });
+    }
+    async doubleClick(on, options = {}) {
+      return this.click(on, { ...options, count: 2 });
+    }
+    async rightClick(on, options = {}) {
+      return this.click(on, { ...options, button: "right" });
+    }
+    async typeText(text, on, options = {}) {
+      if (arguments.length === 2) found(on);
+      return this.tool(here(), "type_text", { ...target(this, on), text: String(text), ...options });
+    }
+    async pressKey(key, on, options = {}) {
+      if (arguments.length === 2) found(on);
+      const parts = keysOf(key);
+      if (parts.length === 0) throw new Error("pressKey needs a key, such as \"return\" or \"cmd+s\".");
+      const last = { key: parts[parts.length - 1] };
+      if (parts.length > 1) last.modifiers = parts.slice(0, -1);
+      return this.tool(here(), "press_key", { ...target(this, on), ...options, ...last });
+    }
+    async hotkey(keys, on, options = {}) {
+      if (arguments.length === 2) found(on);
+      if (keysOf(keys).length < 2) throw new Error("A shortcut needs at least one modifier and a key, such as \"cmd+s\".");
+      return this.pressKey(keys, on, options);
+    }
+    async scroll(on, direction = "down", amount, options = {}) {
+      const args = { ...target(this, on), direction, ...options };
+      if (amount !== undefined) args.amount = amount;
+      return this.tool(here(), "scroll", args);
+    }
+    async setValue(on, value, options = {}) {
+      return this.tool(here(), "set_value", { ...target(this, found(on)), value: String(value), ...options });
+    }
+    async drag(from, to, options = {}) {
+      if (!Array.isArray(from) || !Array.isArray(to)) throw new Error("drag takes two positions: drag([x, y], [x, y]).");
+      return this.tool(here(), "drag", { from_x: from[0], from_y: from[1], to_x: to[0], to_y: to[1], ...options });
+    }
+    async zoom(area, options = {}) {
+      if (!Array.isArray(area) || area.length !== 4) throw new Error("zoom takes one area: zoom([x1, y1, x2, y2]).");
+      return this.tool(here(), "zoom", { x1: area[0], y1: area[1], x2: area[2], y2: area[3], ...options });
+    }
+  }
+
+  const isBundleId = (name) => /^[\w-]+(\.[\w-]+)+$/.test(name) && !name.endsWith(".app");
+
+  const drive = {
+    computer: Object.freeze({ target: facts.target }),
+    async getApp(which) {
+      const line = here();
+      if (which === undefined || which === null) throw new Error("getApp needs an app name, a bundle id or {pid, windowId}.");
+      if (typeof which === "string") return new App(call(line, "get_app", { app: which }), false);
+      const args = {};
+      if (which.pid !== undefined) args.pid = which.pid;
+      if (which.windowId !== undefined) args.window_id = which.windowId;
+      if (which.window_id !== undefined) args.window_id = which.window_id;
+      if (which.app !== undefined) args.app = which.app;
+      if (which.title !== undefined) args.window = which.title;
+      return new App(call(line, "get_app", args), args.window_id !== undefined || args.window !== undefined);
+    },
+    async launch(which, options = {}) {
+      const line = here();
+      const args = typeof which === "string" ? (isBundleId(which) ? { bundle_id: which } : { name: which }) : { ...which };
+      const launched = call(line, "launch_app", { ...args, ...options });
+      const pid = launched && launched.pid;
+      if (!pid) return launched;
+      try {
+        return new App(call(line, "get_app", { pid, timeout_ms: 5000 }), false);
+      } catch (error) {
+        // The app runs, but it shows no window: a menu bar app, for example.
+        if (error.code !== "window_not_found") throw error;
+        return new App({ pid, app: launched.name }, false);
+      }
+    },
+    async listApps(options = {}) {
+      const listed = call(here(), "list_apps", options);
+      return (listed && listed.apps) || listed;
+    },
+    async listWindows(options = {}) {
+      const listed = call(here(), "list_windows", options);
+      return (listed && listed.windows) || listed;
+    },
+    async sleep(ms) {
+      rest(here(), ms);
+    },
+    // Any allowed driver tool by its name, with its own arguments.
+    async call(tool, args = {}) {
+      return call(here(), String(tool), args);
+    },
+  };
+  Object.freeze(drive);
+
+  try {
+    Object.defineProperty(globalThis, "drive", { value: drive });
+    Object.assign(globalThis, { console: terminal, DriveError, sleep: drive.sleep });
+    await null;
+    const value = await main();
+    try {
+      return stringify({ ok: true, value: value === undefined ? null : value });
+    } catch (error) {
+      // A BigInt has no JSON; its text is still useful. An object without JSON is an error, not "[object Object]".
+      if (typeof value === "object") throw error;
+      return stringify({ ok: true, value: show(value) });
+    }
+  } catch (error) {
+    const known = error instanceof Error;
+    return stringify({
+      ok: false,
+      message: known && error.name !== "DriveError" ? `${error.name}: ${error.message}` : known ? error.message : show(error),
+      line: known ? (error instanceof DriveError && error.line) || lineOf(error.stack) : 0,
+      op: (known && error.op) || null,
+      code: (known && error.code) || null,
+      call: (known && error.call) || null,
+    });
+  }
+})(async () => {
+"#
+const SCRIPT_END: str = "\n})"

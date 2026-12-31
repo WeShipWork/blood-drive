@@ -1,0 +1,176 @@
+/// Blood Drive: classes that extend a built-in class. The built-in constructor makes its own kind of object, and the class
+/// that `new` names then gives it its prototype. `map`, `filter` and the like answer an object of the subclass, as
+/// `Symbol.species` tells them.
+namespace ps
+
+/// `[Symbol.species]` on each class whose methods make a new object of the receiver's class.
+priv fn sub_setup(mut vm: Vm) {
+    for name in ["Array", "Map", "Set", "Promise", "RegExp", "ArrayBuffer"] {
+        let id = str_intern(mut vm.strs, name)
+        let ctor = vm.globals.lookup(id) ?? SLOT_UNDEF
+        if !val_is_obj(ctor) { continue }
+        let label = str_intern(mut vm.strs, "get [Symbol.species]")
+        let get = vm_make_native_half(mut vm, label, BI_SPECIES, 0)
+        let pair = heap_alloc_accessor(mut vm.heap, get, SLOT_UNDEF)
+        obj_define_prop(mut vm.heap, val_as_id(ctor), SYM_SPECIES, true, Slot { raw: pair.to_u64() }, PROP_ACCESSOR | PROP_FIXED)
+    }
+}
+
+priv fn sub_is_constructor(vm: Vm, value: Slot) -> bool {
+    if !val_is_obj(value) || !ops_obj_live(vm, val_as_id(value)) { return false }
+    let at = val_as_id(value).to_u64()
+    let kind = vm.heap.objs[at].kind
+    let inner = vm.heap.objs[at].payload.to_u64()
+    if kind == KIND_NATIVE { return vm.heap.natives[inner].is_ctor }
+    if kind == KIND_BOUND { return sub_is_constructor(vm, vm.heap.bounds[inner].target) }
+    if kind == KIND_PROXY_FN { return sub_is_constructor(vm, prox_inner(vm, value)) }
+    if kind != KIND_CLOSURE { return false }
+    let closure = vm.heap.closures[inner].proto_id.to_u64()
+    vm.heap.closures[inner].makes || (closure < vm.program.protos.len() && vm.program.protos[closure].class_kind != CLASS_NONE)
+}
+
+/// A collection of a subclass starts empty, because the constructor adds each entry through the subclass's own `add` or
+/// `set`. `Object` ignores its argument.
+priv fn sub_base_args(_vm: Vm, native_id: u32, mut args: Vec<Slot>) {
+    if native_id == BI_OBJECT_CTOR || sub_is_collection(native_id) { args.clear() }
+}
+
+priv fn sub_is_collection(native_id: u32) -> bool {
+    native_id == BI_MAP_CTOR || native_id == BI_SET_CTOR || native_id == BI_WEAKMAP_CTOR || native_id == BI_WEAKSET_CTOR
+}
+
+/// Gives `made`, the object of a built-in constructor, the prototype of `child`. Errors have it already.
+priv fn sub_adopt(mut vm: Vm, native_id: u32, made: Slot, args: Vec<Slot>, child: Slot) needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if native_id == BI_ERROR_CTOR || !val_is_obj(made) { return }
+    vm.stack.push(made)
+    let proto = ops_get_prop(mut vm, child, ATOM_PROTOTYPE, false) ?? SLOT_UNDEF
+    if val_is_obj(proto) { vm.heap.objs[val_as_id(made).to_u64()].proto = val_as_id(proto).to_i32() }
+    if vm.has_exception || !sub_is_collection(native_id) || args.is_empty() || val_is_nullish(args[0]) { return }
+    let paired = native_id == BI_MAP_CTOR || native_id == BI_WEAKMAP_CTOR
+    let name = str_intern(mut vm.strs, if paired { "set" } else { "add" })
+    let adder = ops_get_prop(mut vm, made, name, false) ?? SLOT_UNDEF
+    if vm.has_exception { return }
+    if !ops_is_callable(vm, adder) {
+        vm_throw_type(mut vm, "The class has no ${if paired { "set" } else { "add" }} function.")
+        return
+    }
+    vm.stack.push(adder)
+    let .Some(items) = iter_get(mut vm, args[0]) else { return }
+    vm.stack.push(items)
+    while true {
+        if !vm_check_limits(mut vm, 1) { return }
+        let .Some(step) = iter_next(mut vm, items, SLOT_UNDEF) else { return }
+        if step.1 { return }
+        let given: Vec<Slot> = [step.0]
+        vm.stack.push(step.0)
+        if paired {
+            if !val_is_obj(step.0) {
+                vm_throw_type(mut vm, "An entry of a map must be a pair.")
+            } else {
+                let key = ops_get_elem(mut vm, step.0, val_u32(0)) ?? SLOT_UNDEF
+                vm.stack.push(key)
+                let value = if vm.has_exception { SLOT_UNDEF } else { ops_get_elem(mut vm, step.0, val_u32(1)) ?? SLOT_UNDEF }
+                vm.stack.push(value)
+                given = [key, value]
+            }
+        }
+        if !vm.has_exception { let _ = vm_call(mut vm, adder, made, given) }
+        if vm.has_exception || vm.has_fatal {
+            if vm.has_exception { iter_close_quiet(mut vm, items) }
+            return
+        }
+        vm.stack.truncate(vm.stack.len() - if paired { 3 } else { 1 })
+    }
+}
+
+/// The class that `receiver` wants its copies to have, or `.None` for the built-in one.
+priv fn sub_species(mut vm: Vm, receiver: Slot, built_in: u32) -> Option<Slot> needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if !val_is_obj(receiver) || vm.heap.objs[val_as_id(receiver).to_u64()].proto == built_in.to_i32() { return .None }
+    let own = ops_get_prop(mut vm, receiver, ATOM_CONSTRUCTOR, false) ?? SLOT_UNDEF
+    if vm.has_exception || !val_is_obj(own) { return .None }
+    let wanted = ops_get_prop(mut vm, own, SYM_SPECIES, true) ?? SLOT_UNDEF
+    if vm.has_exception || val_is_nullish(wanted) { return .None }
+    if !sub_is_constructor(vm, wanted) {
+        vm_throw_type(mut vm, "object.constructor[Symbol.species] is not a constructor.")
+        return .None
+    }
+    if sub_makes(vm, wanted, built_in) { return .None }
+    .Some(wanted)
+}
+
+/// True when `ctor` is the built-in constructor of `proto`.
+priv fn sub_makes(vm: Vm, ctor: Slot, proto: u32) -> bool {
+    if !val_is_obj(ctor) || ops_obj_kind(vm, val_as_id(ctor)) != KIND_NATIVE { return false }
+    let own = obj_get_own(vm.heap, val_as_id(ctor), ATOM_PROTOTYPE, false)
+    if own is .Some(p) { return p.val.raw == val_obj(proto).raw }
+    false
+}
+
+/// The result of an array method, as an array of the receiver's class.
+priv fn sub_array(mut vm: Vm, receiver: Slot, plain: Slot, sized: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal || !prox_is_array(mut vm, receiver) || !bi_arr_is_array(vm, plain) { return plain }
+    if vm.heap.objs[val_as_id(receiver).to_u64()].proto == vm.protos.array_proto.to_i32() { return plain }
+    let root = vm.stack.len()
+    vm.stack.push(plain)
+    let wanted = sub_species(mut vm, receiver, vm.protos.array_proto)
+    let out = if wanted is .Some(ctor) { sub_fill(mut vm, ctor, plain, sized) } else { plain }
+    vm.stack.truncate(root)
+    out
+}
+
+/// The result of `Array.from` and `Array.of` for the class that they ran on.
+priv fn sub_array_of(mut vm: Vm, ctor: Slot, plain: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal || !sub_is_constructor(vm, ctor) || sub_makes(vm, ctor, vm.protos.array_proto) { return plain }
+    let root = vm.stack.len()
+    vm.stack.push(plain)
+    let out = sub_fill(mut vm, ctor, plain, false)
+    vm.stack.truncate(root)
+    out
+}
+
+priv fn sub_fill(mut vm: Vm, ctor: Slot, plain: Slot, sized: bool) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    let n = bi_arr_len(mut vm, plain)
+    vm.stack.push(ctor)
+    let made = vm_construct(mut vm, ctor, [val_u32(if sized { n.to_u32() } else { 0 })]) ?? SLOT_UNDEF
+    if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    vm.stack.push(made)
+    for i in 0..n {
+        if !vm_check_limits(mut vm, 1) { return SLOT_UNDEF }
+        let key = PropKey { key: str_intern(mut vm.strs, "$i"), is_sym: false }
+        let own = ops_get_elem(mut vm, plain, val_num(i.to_f64())) ?? SLOT_UNDEF
+        if val_is_undef(own) && !(prox_in(mut vm, val_as_id(plain), key.key, false) ?? true) { continue }
+        let _ = ops_set_elem(mut vm, made, val_num(i.to_f64()), own)
+        if vm.has_exception || vm.has_fatal { return SLOT_UNDEF }
+    }
+    let _ = ops_set_prop(mut vm, made, ATOM_LENGTH, false, val_num(n.to_f64()))
+    made
+}
+
+/// The promise of `then`, `catch` and `finally`, as a promise of the receiver's class.
+priv fn sub_promise(mut vm: Vm, receiver: Slot, plain: Slot) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal || !val_is_obj(receiver) || !val_is_obj(plain) { return plain }
+    let root = vm.stack.len()
+    vm.stack.push(plain)
+    if sub_species(mut vm, receiver, vm.protos.promise_proto) is .Some(ctor) { sub_adopt(mut vm, PROM_NATIVE_CTOR, plain, [], ctor) }
+    vm.stack.truncate(root)
+    if vm.has_exception { SLOT_UNDEF } else { plain }
+}
+
+/// The promise of a static method, as a promise of the class that it ran on. `resolve` answers a promise of the same
+/// class as it is.
+priv fn sub_promise_of(mut vm: Vm, ctor: Slot, plain: Slot, args: Vec<Slot>) -> Slot needs { ps.Host, ps.Secrets, ps.OsAbi, ps.CodeStore, std.sys.Clock } {
+    if vm.has_exception || vm.has_fatal || !sub_is_constructor(vm, ctor) || !val_is_obj(plain) { return plain }
+    if sub_makes(vm, ctor, vm.protos.promise_proto) && vm.heap.objs[val_as_id(plain).to_u64()].proto == vm.protos.promise_proto.to_i32() { return plain }
+    let root = vm.stack.len()
+    vm.stack.push(plain)
+    let out = plain
+    if !args.is_empty() && args[0].raw == plain.raw {
+        // `P.resolve(q)` hands back `q` only when `q` is a `P`.
+        let own = ops_get_prop(mut vm, plain, ATOM_CONSTRUCTOR, false) ?? SLOT_UNDEF
+        if own.raw != ctor.raw && !vm.has_exception { out = prom_then_call(mut vm, plain, [], false) }
+        vm.stack.push(out)
+    }
+    if !vm.has_exception { sub_adopt(mut vm, PROM_NATIVE_CTOR, out, [], ctor) }
+    vm.stack.truncate(root)
+    if vm.has_exception { SLOT_UNDEF } else { out }
+}

@@ -1,0 +1,93 @@
+namespace drive
+
+// The name of a file in a list of Finder. A new value there changes the picture and not the file, so this does what a person
+// does: it chooses the file, presses Return, writes the name and presses Return again. Then it looks at the disk. That needs
+// no permission for scripts, and Finder can undo it. When a list shows such a name follows Cua Driver 0.85 (MIT, Copyright
+// (c) 2026 Cua AI, Inc.; platform-macos/src/tools/set_value.rs).
+
+shareable extern service FilePaths {
+    fn path_in(url: u64, style: i64) -> u64 = "CFURLCopyFileSystemPath"
+    fn compare(a: u64, b: u64, how: i64) -> i64 = "CFStringCompare"
+}
+
+/// Whether a disk takes two names for the same one. `é` has two spellings, one letter or a letter with a mark, and a disk
+/// keeps the one that the file came with. With `letters`, capital and small letters are the same too, as on most disks.
+priv fn same_file_name(one: str, other: str, letters: bool) -> bool needs { Mac, FilePaths } {
+    let a = cf(one)
+    let b = cf(other)
+    defer { Mac.release(a); Mac.release(b) }
+    // 16 compares what a letter means and not how it is spelled, and 1 leaves capitals out.
+    FilePaths.compare(a, b, if letters { 17 } else { 16 }) == 0
+}
+
+/// Whether a field is the name of a file in a list, and nobody edits it now.
+pub fn names_file(el: u64) -> bool needs { Mac } { !attribute_text(el, "AXFilename").is_empty() && attribute_text(el, "AXFocused") != "true" }
+
+priv fn file_behind(el: u64) -> str needs { Mac, Web, FilePaths } {
+    let url = attribute(el, "AXURL")
+    if url == 0 { return "" }
+    defer { Mac.release(url) }
+    if Mac.kind(url) != Web.url_kind() { return "" }
+    let path = FilePaths.path_in(url, 0)
+    if path == 0 { return "" }
+    defer { Mac.release(path) }
+    text_of(path)
+}
+
+priv fn rename_by_hand(why: str) -> Reply {
+    refuse("set_value_unavailable", "This is the name of a file in a list. $why", "Click the row to choose the file, press return with press_key to edit the name, write the new one with type_text, and press return again.").because("file_name_needs_rename")
+}
+
+/// The list around a control, which must have the keyboard for Return to start the work. Kept for the caller, or 0.
+priv fn list_around(el: u64) -> u64 needs { Mac } {
+    first_around(el, 12) { at => match attribute_text(at, "AXRole") { "AXOutline" | "AXTable" | "AXList" | "AXBrowser" | "AXGrid" => true, _ => false } }
+}
+
+/// Gives a file of a list another name.
+pub fn Setting.rename(s: Setting, d: Desk) -> Done needs { Ground } fails { Refused } {
+    let old = file_behind(s.el)
+    if !program_of(s.t.pid).contains("/Finder.app/") || old.is_empty() { fail Refused { reply: rename_by_hand("A new value would show here, and the file would keep its name. Nothing was sent.") } }
+    if s.value.is_empty() || s.value.contains("/") || s.value.contains("\n") || s.value.contains("\t") || s.value.len() > 255 { fail Refused { reply: s.wrong("needs a file name of up to 255 bytes without a slash or a line break.", "Send the whole name with its ending, such as \"list.txt\".") } }
+    let folder = std.path.parent(old) ?? "/"
+    let new = std.path.join(folder, s.value)
+    if same_file_name(new, old, false) { return s.same("the file has this name") }
+    let respelled = same_file_name(new, old, true)
+    if !respelled && (std.sys.Fs.exists(new) ?? false) { fail Refused { reply: refuse("file_exists", "The folder has a file ${quoted(s.value)} already. Nothing was changed.", "Choose another name.") } }
+    let row = selectable_around(s.el)
+    if row == 0 { fail Refused { reply: rename_by_hand("Its row cannot be selected. Nothing was sent.") } }
+    defer { Mac.release(row) }
+    let list = list_around(row)
+    defer { if list != 0 { Mac.release(list) } }
+    // Finder takes the name away from the list while someone edits it, so the rest aims at the window. It also goes to its end when
+    // the agent cancels the call, because half of it leaves the person with an open field.
+    let list_window = Aim { row: .None, call: Caller {}, ..s.t.under_way() }
+    let w = open_writer(d, list_window)?
+    defer { w.door.close(); w.room.leave(d, false) }
+    d.lead(s.t, .Text, 600.0, 0.0)
+    // Only this one file may be chosen, or Return would open or rename another one.
+    let chosen = d.deliver(s.t, .Behind, false) { if list != 0 { let _ = set_flag(list, "AXFocused", true) }; set_flag(row, "AXSelected", true) == 0 && says_true(row, "AXSelected") }?.answer
+    if !chosen { fail Refused { reply: rename_by_hand("Finder did not select its row. Nothing was changed.") } }
+    let _ = w.push(d, 0, .Stroke(KeyStroke { code: KEY_RETURN }))
+    let field: u64 = 0
+    let _ = comes_true(1_500_000_000, 30) {
+        // Finder edits the name in a small window of its own.
+        let now = attribute(w.room.app, "AXFocusedUIElement")
+        if now != 0 { if takes_text(attribute_text(now, "AXRole")) { field = now } else { Mac.release(now) } }
+        field != 0
+    }
+    if field == 0 { fail Refused { reply: rename_by_hand("Finder did not start to edit it. Nothing was changed.") } }
+    defer { Mac.release(field) }
+    let shown = Field.of(field)
+    let units = utf16_units(shown.value ?? "").len().to_i64()
+    // That small window has the keyboard now, so these go to the field itself.
+    w.inside = true
+    let wrote = d.deliver(list_window, .Behind, false) { w.push(d, field, .Select(TextRange { at: 0, len: units })) && w.push(d, field, .Insert(s.value.clone())) }?.answer
+    if !wrote || !same_file_name(shown.read() ?? "", s.value, false) {
+        let _ = d.deliver(list_window, .Behind, false) { w.push(d, field, .Stroke(KeyStroke { code: 53 })) }?
+        fail Refused { reply: rename_by_hand("Finder did not take the new name, and the old one stays.") }
+    }
+    let _ = d.deliver(list_window, .Behind, false) { w.push(d, field, .Stroke(KeyStroke { code: KEY_RETURN })) }?
+    let there = comes_true(3_000_000_000, 50) { if respelled { same_file_name(attribute_text(s.el, "AXFilename"), s.value, false) } else { (std.sys.Fs.exists(new) ?? false) && !(std.sys.Fs.exists(old) ?? true) } }
+    if there { return Done { route: .Events, summary: "Renamed the file ${old[std.num.min(folder.len() + 1, old.len())..old.len()]} to ${s.value}", ..s.done(.Confirmed, "the folder has ${quoted(s.value)} now", "committed") } }
+    Done { route: .Events, hint: "The folder does not have the new name yet. Finder can ask about the ending of the name: read list_windows and answer the question.", ..s.done(.Unverifiable, "", "not_committed") }
+}

@@ -1,0 +1,149 @@
+namespace drive
+
+// What became of a text that went to a field: the text before and after it, and what the field had to hold.
+
+/// A part of a text, counted in UTF-16 units.
+@derive(Copy, Eq) @repr(C)
+pub struct TextRange { pub at: i64, pub len: i64 }
+
+/// What became of a text that went to a field.
+@derive(Copy, Eq)
+pub enum Landing {
+    /// The field holds it at the right place.
+    Whole
+    /// The field is as before.
+    Nothing
+    /// Only the first characters came.
+    Part(u64)
+    /// The field holds something else than before, and not this text.
+    Changed
+    /// The field does not tell, or it held the same before.
+    Unknown
+}
+
+/// The text without what editors change by themselves: another space and another end of a line.
+priv fn plain_lines(s: str) -> str { s.replace("\r\n", "\n").replace("\r", "\n").replace("\u{A0}", " ") }
+
+/// How the text of a field stands to the value that it must have.
+@derive(Copy, Eq)
+pub enum Fit {
+    Whole
+    /// It is the same up to spaces and line ends, and it was so before anybody wrote.
+    Unclear
+    Other
+}
+
+/// An editor in a page shows some spaces as another kind of space, and a space more or less is a real difference.
+pub fn fit_of(before: Option<str>, now: Option<str>, wanted: str) -> Fit {
+    let .Some(shown) = now else { return .Other }
+    if shown.replace("\r\n", "\n") == wanted.replace("\r\n", "\n") { return .Whole }
+    if plain_lines(shown) != plain_lines(wanted) { return .Other }
+    if before == now { .Unclear } else { .Whole }
+}
+
+/// Whether only the first letters of a text got lost on their way, so that the field shows its end. A page that draws at that moment, or that
+/// gets the keyboard for the first time, drops them.
+pub fn is_start_lost(now: Option<str>, wanted: str) -> bool {
+    let .Some(shown) = now else { return false }
+    !shown.is_empty() && shown.len() < wanted.len() && wanted.ends_with(shown)
+}
+
+/// The same without empty last lines, because an editor can add one or leave one out.
+priv fn even(s: str) -> str {
+    let out = plain_lines(s)
+    while out.ends_with("\n") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// `whole` with `text` in the place of `r`, or nothing when `r` lies outside of it or cuts a character.
+pub fn put_text(whole: str, r: TextRange, text: str) -> Option<str> {
+    let from = place_of_unit(whole, r.at) ?? return .None
+    let to = place_of_unit(whole, r.at + r.len) ?? return .None
+    .Some("${whole[0..from]}$text${whole[to..whole.len()]}")
+}
+
+/// Where the UTF-16 unit `n` starts in the bytes of `s`.
+priv fn place_of_unit(s: str, n: i64) -> Option<u64> {
+    let unit: i64 = 0
+    let at: u64 = 0
+    while at < s.len() && unit < n {
+        let c = std.text.decode_char(s, at)
+        unit += if c.c >= 0x10000 { 2 } else { 1 }
+        at += c.len
+    }
+    if unit == n { .Some(at) } else { .None }
+}
+
+priv fn times_in(s: str, part: str) -> u64 {
+    if part.is_empty() { return 0 }
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let found = s.find_from(part, at) ?? return n
+        n += 1
+        at = found + part.len()
+    }
+    n
+}
+
+/// Compares a field before and after a text went to it. `r` is the part that was selected before, when the field told it.
+pub fn landing(before: Option<str>, after: Option<str>, text: str, r: Option<TextRange>) -> Landing {
+    let .Some(raw_old) = before else { return .Unknown }
+    let .Some(raw_new) = after else { return .Unknown }
+    let old = even(raw_old)
+    let new = even(raw_new)
+    let wanted: Option<str> = match r { .Some(place) => put_text(raw_old, place, text), .None => .None }
+    // Line breaks at the end count when they are all that can differ.
+    if new == old && plain_lines(raw_new) != plain_lines(raw_old) {
+        let grown = times_in(plain_lines(raw_new), "\n") >= times_in(plain_lines(raw_old), "\n") + times_in(plain_lines(text), "\n")
+        if wanted is .Some(whole) { if plain_lines(whole) == plain_lines(raw_new) || (even(whole) == new && grown) { return .Whole } } else if even(text).is_empty() && grown { return .Whole }
+        if even(text).is_empty() { return .Changed }
+    }
+    if wanted is .Some(whole) {
+        if new == even(whole) { return if new == old { .Unknown } else { .Whole } }
+    }
+    if new == old { return .Nothing }
+    if times_in(new, even(text)) > times_in(old, even(text)) { return .Whole }
+    // Some characters arrived in the right order, and the rest did not.
+    if r is .Some(place) {
+        let count: u64 = 0
+        let at: u64 = 0
+        while at < text.len() {
+            at = std.text.next_grapheme(text, at)
+            count += 1
+            if put_text(raw_old, place, text[0..at].clone()) is .Some(one) { if even(one) == new && at < text.len() { return .Part(count) } }
+            if count > 2000 { break }
+        }
+    }
+    .Changed
+}
+
+/// A field with hidden text shows a dot for each character. The right number of them is a sign and no proof.
+pub fn hidden_landing(before: Option<str>, after: Option<str>, part: str) -> Landing {
+    let .Some(old) = before else { return .Unknown }
+    let .Some(new) = after else { return .Unknown }
+    if new == old { return .Nothing }
+    if new.is_empty() { return .Changed }
+    .Unknown
+}
+
+const FIELD_SHOWN: u64 = 200
+
+/// What a field holds, in words for the evidence. A long text shows its end, where the new part usually is. Never call it for a password.
+pub fn text_words(now: Option<str>) -> str {
+    let .Some(s) = now else { return "" }
+    if s.is_empty() { return "it is empty now" }
+    if s.len() <= FIELD_SHOWN { return "it holds ${quoted(s)} now" }
+    let from = s.floor_char_boundary(s.len() - FIELD_SHOWN)
+    "it holds ${std.text.char_count(s)} characters now, and the last ones are ${quoted(s[from..s.len()].clone())}"
+}
+
+/// Splits a text at the first Return or Tab that the field does not keep as a character. The last part is the code of that key.
+pub fn split_run(text: str, keeps_lines: bool, keeps_tabs: bool) -> (str, str, u16) {
+    let raw = std.bytes.of_str(text)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if (b == '\n' && !keeps_lines) || (b == '\t' && !keeps_tabs) { return (text[0..i].clone(), text[i + 1..text.len()].clone(), if b == '\n' { KEY_RETURN } else { KEY_TAB }) }
+    }
+    (text.clone(), "", 0)
+}

@@ -1,0 +1,163 @@
+namespace drive
+
+// How macOS starts an app in the background, for the tool `launch_app`, and keeps the person's app in front. The request itself is in
+// mac/launch.blood.
+
+pub fn launch_on_mac(q: LaunchAsk, d: Desk) -> Up needs { World } fails { Refused } {
+    let goal = match find_app(q.id, q.name, q.home) { .Found(b) => b.clone(), .Refused(r) => fail Refused { reply: r.clone() } }
+    if goal.id == "com.trycua.driver" || goal.path == own_bundle() { fail Refused { reply: no_start("protected_host", "launch_app does not start a driver.", "The driver that answers you runs already.", false) } }
+    // Node reads its own arguments, also inside an app that is made with Electron.
+    if q.arguments.any({ one => opens_inspector(one) }) && is_electron("${goal.path}/Contents/") { fail Refused { reply: refuse("invalid_arguments", "Nothing was started: an open inspector of ${goal.name} would give every program on this computer the data of the person.", "Start it without the inspector. Blood Drive reads and uses the app without it.").because("remote_debugging_refused") } }
+    let urls = q.targets()?
+    let environment = clean_environment()
+    for one in q.inspector() { environment.push(one.clone()) }
+    let ask = StartAsk { goal: goal.clone(), by_id: !q.id.is_empty(), urls, arguments: q.arguments.clone(), environment, fresh: q.fresh, needs_new: q.needs_new(), session: q.session.clone() }
+    // Two agents that start one app at the same moment would both get the same process, and each would believe that it is new.
+    let start = d.queue("start ${file_key(goal.path)}") { ask.start(d) }
+    if start.refusal is .Some(r) { fail Refused { reply: r.clone() } }
+    let pid = start.pid
+
+    // The app needs a moment for its windows, and in this moment it can also push itself to the front.
+    let began = std.sys.Clock.now()
+    let last: Vec<str> = []
+    let since = began
+    while true {
+        let now = std.sys.Clock.now()
+        let spent = now - began
+        let seen = windows().filter({ w => w.pid == pid && w.is_normal() && w.frame.width > 1.0 && w.frame.height > 1.0 && (w.visible || !w.title.trim().is_empty()) })
+        let names = ["${w.id} ${w.title}" for w in seen]
+        if names != last { last = names.clone(); since = now }
+        if born_at(pid) != start.born { break }
+        // A window can come up without its title, or for a moment before the window of the file.
+        let settled = now - since > 250_000_000 && (seen.any({ w => !w.title.trim().is_empty() }) || spent > 1_500_000_000)
+        if spent > 600_000_000 && ((!seen.is_empty() && settled) || spent > 5_000_000_000 || (seen.is_empty() && is_quiet(pid))) { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if born_at(pid) != start.born {
+        d.with { mut st => st.unguard(start.guard); st.gone(pid) }
+        fail Refused { reply: no_start("launch_failed", "${goal.name} started as pid $pid and ended at once.", CRASH_HINT, true) }
+    }
+    // An app can come forward again long after its start. Cua Driver watches for 10.5 seconds after its request.
+    d.with { mut st => st.aim_guard(start.guard, pid, std.sys.Clock.now() + 12_000_000_000) }
+    // Blood Drive puts the front back within a few milliseconds.
+    let guard = d.with { mut st => st.guard_of(start.guard) }
+    for _ in 0..25u64 {
+        if !(match guard { .Some(w) => w.out, .None => false }) { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+        guard = d.with { mut st => st.guard_of(start.guard) }
+    }
+    let (pushes, out) = match guard { .Some(w) => (w.pushes, w.out), .None => (0u64, false) }
+
+    let spaces = Spaces.find()
+    let shown: Vec<Listed> = []
+    let mute: std.Set<i32> = std.Set.new()
+    for named in [true, false] {
+        for w in windows() {
+            if w.pid != pid || !w.is_normal() || w.frame.width <= 1.0 || w.frame.height <= 1.0 || w.title.is_empty() == named { continue }
+            if listed_window(w, spaces, mut mute) is .Some(one) { shown.push(one.clone()) }
+        }
+    }
+    Up { pid, id: goal.id, name: goal.name, owner: start.owner, port: q.port, before: start.before, pushes, out, shown }
+}
+
+/// One start: what the agent asked for, after all checks. `needs_new` says that the arguments or the environment matter,
+/// which macOS gives only to a new process.
+struct StartAsk { goal: Bundle, by_id: bool, urls: Vec<str>, arguments: Vec<str>, environment: Vec<str>, fresh: bool, needs_new: bool, session: str }
+
+/// What came of it. `before` is the app that was in front.
+struct Start { pid: i32 = 0, born: u64 = 0, owner: Owner = .Nobody, guard: u64 = 0, before: i32 = 0, refusal: Option<Reply> = .None }
+
+priv fn StartAsk.start(q: StartAsk, d: Desk) -> Start needs { World } {
+    let running = pids_of_bundle(q.goal.path)
+    if q.needs_new && !q.fresh && !running.is_empty() { return Start { refusal: .Some(runs_already(q.goal.name, running[0], false)) } }
+    let since = std.sys.Clock.now()
+    let all = solid_windows()
+    let before = in_front(all)
+    let skip = if q.fresh { running.clone() } else { [] }
+    skip.push(before.pid)
+    let out = Start { before: before.pid }
+    let guard = FrontGuard { bundle: file_key(q.goal.path), skip, before, top: top_window(all), since, until: since + 60_000_000_000 }
+    if before.pid != 0 {
+        out.guard = d.with { mut st => st.guard(guard) }
+        // The main thread can sleep for seconds while it has no guard.
+        ring_bell(d.with { mut st => st.bell })
+    }
+    let got = q.send()
+    out.pid = (got.int("pid") ?? 0).to_i32()
+    if out.pid <= 0 {
+        d.with { mut st => st.unguard(out.guard) }
+        let code = got.text("code")
+        out.refusal = .Some(no_start(code, "macOS did not start ${q.goal.name}: ${got.text("why")}", if code == "launch_failed" { CRASH_HINT } else { "Check the app with list_apps, then try again." }, code != "launch_helper_failed" && code != "app_url_invalid"))
+        return out
+    }
+    // The person works in the very process that answered, so there is nothing to keep it from.
+    d.with { mut st => if out.pid == before.pid { st.unguard(out.guard) } else { st.aim_guard(out.guard, out.pid, std.sys.Clock.now() + 60_000_000_000) } }
+    out.born = born_at(out.pid)
+    if out.born == 0 {
+        d.with { mut st => st.unguard(out.guard) }
+        out.refusal = .Some(no_start("launch_failed", "${q.goal.name} started as pid ${out.pid} and ended at once.", CRASH_HINT, true))
+        return out
+    }
+    let one = Launched { session: q.session.clone(), pid: out.pid, born: out.born, program: program_of(out.pid) }
+    let began = got.flag("began", false)
+    out.owner = d.with { mut st => st.claim(one, began) }
+    // The person can start the app in the same moment.
+    if q.needs_new && out.owner != .New { out.refusal = .Some(runs_already(q.goal.name, out.pid, true)) }
+    out
+}
+
+/// Whether an app is ready and has no place in the Dock, so that no window will come.
+priv fn is_quiet(pid: i32) -> bool needs { Mac } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let app = running_app(pid)
+    app != 0 && Mac.send_u8(app, Mac.sel(c"isFinishedLaunching")) != 0 && Mac.send(app, Mac.sel(c"activationPolicy")) != 0
+}
+
+priv enum AppGoal { Found(Bundle), Refused(Reply) }
+
+/// The app behind a bundle id, a path, or a name in any language.
+priv fn find_app(id: str, name: str, home: str) -> AppGoal needs { World } {
+    if !id.is_empty() { return match app_with_id(id) { .Some(b) => .Found(b), .None => .Refused(no_start("app_not_installed", "No app with the id $id is installed.", "Look for the id in list_apps, or give a name.", false)) } }
+    if name.starts_with("/") {
+        let path = if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
+        if path.ends_with(".app") { if bundle_at(path, false) is .Some(b) { return .Found(b.clone()) } }
+        return .Refused(no_start("app_not_installed", "There is no app at $name.", "Take launch_path from list_apps.", false))
+    }
+    if app_with_id(name) is .Some(b) { return .Found(b.clone()) }
+    let all: Vec<Bundle> = []
+    for path in installed_apps(home) { all.push(bundle_at(path, true) ?? continue) }
+    let m = match_name(name, all, person_languages())
+    if m.found is .Some(at) { return .Found(all[at].clone()) }
+    let close = std.text.join(m.close, ", ")
+    if m.many { return .Refused(no_start("app_name_ambiguous", "Several apps answer to $name: $close.", "Give the full name of one of them, or its bundle_id.", false)) }
+    .Refused(no_start("app_not_installed", "No app with the name $name is installed.${if close.is_empty() { "" } else { " Close names: $close." }}", "Look for it in list_apps.", false))
+}
+
+priv fn app_with_id(id: str) -> Option<Bundle> needs { World } {
+    let path = program_for(id)
+    if path.is_empty() { .None } else { bundle_at(path, false) }
+}
+
+/// Runs this program once more as `start-app`, with a clean environment.
+priv fn StartAsk.send(q: StartAsk) -> Args needs { World } {
+    let o = Out.new()
+    o.object("")
+    o.put("path", q.goal.path)
+    o.put("id", q.goal.id)
+    o.flag("by_id", q.by_id)
+    o.flag("fresh", q.fresh)
+    for (key, list) in [("urls", q.urls.clone()), ("arguments", q.arguments.clone()), ("environment", q.environment.clone())] {
+        o.list(key)
+        for one in list { o.put("", one) }
+        o.end_list()
+    }
+    o.end_object()
+    let run = std.sys.command(program_of(Mac.pid()))
+    run.args = ["start-app", o.done()]
+    run.env = .Some(q.environment.clone())
+    run.timeout_ns = 40_000_000_000
+    let bad = "{\"code\":\"launch_helper_failed\",\"why\":\"the helper of Blood Drive did not answer\"}"
+    let said = try { std.sys.Process.run_status(run)?.stdout } catch { std.sys.IoError { .. } => bad }
+    Args.parse(said.trim()) ?? Args { value: std.json.Value.parse(bad) ?? std.json.Value.Null }
+}

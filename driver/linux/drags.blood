@@ -1,0 +1,142 @@
+namespace drive
+
+// Several drags at the same moment, each with a pointer of its own (x11_together.blood). What the inputs mean, their defaults and the
+// order in which they count follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-linux/src/tools/parallel_mouse_drag.rs). There the points count in the window, and here in its last picture, as in `drag`.
+
+/// One of the drags. `t` is its start, and `way` are the points after it, from the corner of the window. `read` is the name of the session
+/// that has the picture.
+struct Pull { t: Aim, way: Vec<Point>, button: Button, ms: u64, read: str }
+
+/// Runs them all. Each one belongs to a session of its own, whose cursor shows it, so the call has to own each of these sessions.
+pub fn drags_on_linux(items: Vec<Args>, a: Args, d: Desk, c: Caller) -> Reply needs { World } {
+    let claims = [c.claim(one) for one in items]
+    for i in 1..claims.len() { for k in 0..i { if claims[i].key == claims[k].key { return refuse("invalid_arguments", "drags[$k] and drags[$i] have the same session.", "Give each drag a session name of its own. It names the pointer and the cursor.") } } }
+    let paths: Vec<Vec<Point>> = []
+    for i in 0..items.len() { paths.push(pull_path(items[i], "drags[$i]") catch { Refused { reply } => return reply.with("drag", "$i") }) }
+    let entered: Vec<str> = []
+    let shut: Option<Reply> = .None
+    for w in claims {
+        let _ = d.enter(w, false) catch { why => { shut = .Some(why.reply(w, false)); break } }
+        entered.push(w.key.clone())
+    }
+    let r = match shut { .Some(no) => no.clone(), .None => pulls_at_once(items, paths, a, d, c) catch { Refused { reply } => reply } }
+    for key in entered { d.leave(key) }
+    r
+}
+
+priv fn pulls_at_once(items: Vec<Args>, paths: Vec<Vec<Point>>, a: Args, d: Desk, c: Caller) -> Reply needs { World } fails { Refused } {
+    let all: Vec<Pull> = []
+    for i in 0..items.len() { all.push(pull_of(items[i], i, items, paths[i], d, c) catch { Refused { reply } => fail Refused { reply: reply.with("drag", "$i") } }) }
+    let seat = System.seat()
+    let one_app = all.all({ s => s.t.pid == all[0].t.pid })
+    let w = d.watch(a, c, if one_app { all[0].t.pid } else { 0 })
+    let proofs = [LinuxHaul.of(seat, s.t) for s in all]
+    let arrives: u64 = 0
+    for s in all { arrives = std.num.max(arrives, d.cursor_go(s.t.session, Flight { window: s.t.id, to: s.t.at })) }
+    await_cursor(arrives, 0.0)
+    let out = XGlided {}
+    let sent = d.act_on_all(seat, [s.t.clone() for s in all], .Behind, true) { mut x => try {
+        let glides: Vec<XGlide> = []
+        for s in all { glides.push(XGlide { window: x.window_at(s.t.id)?, points: [(p.x.to_i64(), p.y.to_i64()) for p in s.way], button: s.button.on_linux(), ms: s.ms }) }
+        for p in mut proofs { p.begin() }
+        for s in all { s.show(d) }
+        x.glide_together(glides, mut out, { => d.over(c) })?
+        for p in mut proofs { p.look(60) }
+        true
+    } }?
+    let cut = out.lifted || out.gripped || out.stopped || out.gone
+    if cut { for s in all { stop_haul(d, s.t, s.t.at) } }
+    if out.lifted { fail Refused { reply: refuse("background_unavailable", "The app of window ${out.by} started a drag and drop session with one of the drags, and only one pointer at a time can drop something. So the driver ended all drags. Nothing dropped, and the buttons are up.", "Use drag, one after the other. Read the windows first: the other drags can have changed something before the end.").with("reason", "\"drag_and_drop_session\"") } }
+    if out.gripped { fail Refused { reply: refuse("background_unavailable", "One of the drags holds window ${out.by} by its frame, and a desktop moves a window only for one pointer at a time. So the driver ended all drags, and the buttons are up.", "Move the window with set_window_frame, or use drag, one after the other. Read the windows first: the other drags can have changed something before the end.") } }
+    let done = Done { effect: .Unverifiable, route: .Events, summary: "Dragged in ${all.len()} places at the same moment: ${std.text.join([s.said() for s in all], "; ")}", hint: "Read each window with a picture, and look what the drags did, before you drag again." }
+    done.aimed(all[0].t, a)
+    done.session = all[0].read.clone()
+    if out.stopped || out.gone {
+        done.effect = .Partial
+        done.summary = if out.gone { "A window went away in the middle of the drags, so the driver ended all of them. The buttons are up" } else { "Stopped the drags before their end, because the call was cancelled. The buttons are up" }
+        return d.report(w, move done)
+    }
+    let seen: Vec<str> = []
+    let still: Vec<str> = []
+    let mixed = false
+    for i in 0..proofs.len() {
+        let what = proofs[i].change(d)
+        if !what.is_empty() { seen.push("drags[$i]: $what") } else if proofs[i].slides { still.push("The value under drags[$i] is still ${proofs[i].was}. Start the drag on its knob, or use set_value.") }
+        mixed = mixed || proofs[i].mixed
+    }
+    // One drag that the driver read back says nothing about the others.
+    if seen.len() == all.len() { done.effect = .Confirmed; done.evidence = std.text.join(seen, "; "); done.hint = "" } else {
+        if out.silent { done.waits_in("one of the apps", "end of its drag") }
+        if seen.is_empty() && !still.is_empty() { done.effect = .SuspectedNoop }
+        if !seen.is_empty() { add_sentence(mut done.hint, "Read back so far: ${std.text.join(seen, "; ")}.") }
+        for one in still { add_sentence(mut done.hint, one) }
+        if mixed { add_sentence(mut done.hint, "Another agent worked in the same app at that moment, so a change there can be its work.") }
+        if out.merged { add_sentence(mut done.hint, "Apps of Qt and Chromium, which Electron uses, know only one mouse in a window. Two drags in one window there can join into one. When the picture shows that, use drag, one after the other.") }
+    }
+    add_sentence(mut done.hint, sent.note())
+    d.report(w, move done)
+}
+
+/// The words for one drag in the reply.
+priv fn Pull.said(s: Pull) -> str { "${s.t.who()} to (${in_words(s.way[s.way.len() - 1])})" }
+
+/// Lets the cursor of the session go along with its drag.
+priv fn Pull.show(s: Pull, d: Desk) needs { Ground } {
+    let corner = Point { x: s.t.at.x - s.t.inside().x, y: s.t.at.y - s.t.inside().y }
+    let way = [Point { x: corner.x + p.x, y: corner.y + p.y } for p in s.way]
+    let _ = d.cursor_go(s.t.session, Flight { window: s.t.id, to: way[way.len() - 1], held: .Some(s.ms.to_f64()), begins: .Some(way[0]), through: [way[i] for i in 1..way.len() - 1] })
+    let marks = s.t.marks.clone()
+    let _ = d.cursor(s.t.session) { mut c => c.marks = marks.clone() }
+}
+
+/// Checks one item, and turns it into a drag. It sends nothing. `items` are all of them, because one read of a window serves them all.
+priv fn pull_of(one: Args, at: u64, items: Vec<Args>, path: Vec<Point>, d: Desk, c: Caller) -> Pull needs { World } fails { Refused } {
+    let id = one.window()
+    if is_land(id) { fail Refused { reply: refuse("background_unavailable", "Window $id is a window of Wayland, and there an agent has one pointer at most. Nothing was sent.", "Use drag, one after the other.") } }
+    // An agent reads a window once, in the session of the call or of one of the drags, and takes all points from that picture.
+    let names: Vec<str> = [session_label(one), ""]
+    for other in items { names.push(session_label(other)) }
+    let read = names.find({ name => d.sight(if name.is_empty() { c.session.clone() } else { "=$name" }, id).is_some() }) ?? session_label(one)
+    let t = aim(Args { value: std.json.Value.parse("{\"window_id\":$id,\"x\":${path[0].x},\"y\":${path[0].y},\"session\":${std.json.encode<str>(read)}}") ?? .Null }, d, c)?
+    t.session = c.session_of(one)
+    let sight = t.sight ?? { fail Refused { reply: gone(id, 0) } }
+    for p in path { if !sight.shows(p.x, p.y, .None) { fail Refused { reply: refuse("invalid_arguments", "The way of drags[$at] goes through (${in_words(p)}), outside of the picture of window $id, which has ${sight.width.to_i64()} by ${sight.height.to_i64()} pixels. Nothing was sent.", "Keep the whole way inside the last picture.").because("point_outside_window") } } }
+    let inside = [sight.point_of(p.x, p.y, .None) for p in path]
+    let long = path_length(inside)
+    if long == 0.0 { fail Refused { reply: refuse("invalid_arguments", "drags[$at] starts and ends at the same point.", "Use click for a press at one point.") } }
+    let steps = std.num.clamp(one.int("steps") ?? std.f64.round(long / 3.0).to_i64(), if one.has("steps") { 1 } else { 24 }, 300)
+    let ms = std.num.clamp(one.int("duration_ms") ?? (if one.has("path") || !one.has("fn") { 500 } else { 1500 }), 0, 10_000)
+    Pull { t: move t, way: along_path(inside, steps.to_u64()), button: match one.text("button") { "right" => .Right, "middle" => .Middle, _ => .Left }, ms: ms.to_u64(), read }
+}
+
+priv fn no_way(name: str, why: str, next: str) -> Refused { Refused { reply: refuse("invalid_arguments", "$name: $why.", next) } }
+
+/// The way of one drag in pixels of the picture: its `path`, or its formula `fn`, or the line between its two points.
+pub fn pull_path(one: Args, name: str) -> Vec<Point> fails { Refused } {
+    if one.has("path") {
+        let out: Vec<Point> = []
+        for p in one.items("path") {
+            let pair: Vec<f64> = []
+            for i in 0..p.value.len() { if number_in(p.value.at_view(i) ?? continue) is .Some(n) { pair.push(n) } }
+            if p.value.len() != 2 || pair.len() != 2 { fail no_way(name, "each point of path has two numbers", "Send path as [[x,y],[x,y]].") }
+            out.push(Point { x: pair[0], y: pair[1] })
+        }
+        if out.len() < 2 { fail no_way(name, "path needs two points or more", "Send path as [[x,y],[x,y]].") }
+        return out
+    }
+    let ends = ["from_x", "from_y", "to_x", "to_y"]
+    if one.has("fn") {
+        for key in ends { if one.has(key) { fail no_way(name, "fn and $key name two ways", "Leave one of them out. A way with fn goes from x_from to x_to.") } }
+        let (from, to) = (one.real("x_from"), one.real("x_to"))
+        let (.Some(low), .Some(high)) = (from, to) else { fail no_way(name, "fn needs x_from and x_to", "Add both. They say where the way starts and ends.") }
+        let steps = formula(one.text("fn")) catch { BadFormula { why } => fail no_way(name, "fn is no formula: $why", "Write y as a formula of x, such as 300+120*sin(x/40). It can have + - * / ^, brackets, sin, cos, tan, sqrt, abs, exp, ln, pi and e.") }
+        let out = formula_points(steps, low, high, std.num.clamp(one.int("samples") ?? 80, 2, 400).to_u64())
+        if out.len() < 2 { fail no_way(name, "fn has fewer than two values between x_from and x_to", "Take a part where the formula has a value.") }
+        return out
+    }
+    let all: Vec<f64> = []
+    for key in ends { if one.real(key) is .Some(n) { all.push(n) } }
+    if all.len() != 4 { fail no_way(name, "it needs path, or fn with x_from and x_to, or from_x, from_y, to_x and to_y", "Give the way of each drag in one of these three forms.") }
+    [Point { x: all[0], y: all[1] }, Point { x: all[2], y: all[3] }]
+}

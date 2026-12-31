@@ -1,0 +1,92 @@
+namespace drive
+
+// The place and the size of a window in Sway. A window that floats goes where somebody puts it. One that lies side by side with others has
+// its place from Sway, and a change of it would move the windows of the person.
+
+/// Gives a window a place and a size, for apps of Wayland and of X11, and says what it has then.
+pub fn XWire.push_on_sway(mut x: XWire, w: XWindow, want: Rect) -> Rect needs { Wires } fails { WireFault } {
+    let one = x.on_sway(w.id)?
+    if !one.floats { fail WireFault { code: "window_not_movable", message: "Sway lays out window ${w.id} side by side with others, so it has no place of its own. The person can let it float, and then it moves." } }
+    let was = one.place
+    if !is_land(w.id) && !same_size(was, want) {
+        // Sway goes past the limits of an app of X11, and the app then shows only a part of itself.
+        let l = x.size_limits(w)?
+        let near = Rect { width: kept_between(want.width.round().to_i64(), l[0], l[2]).to_f64(), height: kept_between(want.height.round().to_i64(), l[1], l[3]).to_f64(), ..want }
+        if !same_size(near, want) { return x.push_on_sway(w, near)? }
+    }
+    if same_size(was, want) { return x.settle_on_sway(one, want, false) { now => (now.width.to_i64(), now.height.to_i64()) }? }
+    // Sway gives the new size to its own frame around the window, also when the app keeps the old one. The app itself tells the truth.
+    let bus = a11y_open(x.seat) catch { WireFault { .. } => return x.settle_on_sway(one, want, false) { now => (now.width.to_i64(), now.height.to_i64()) }? }
+    let at = BusSpot { name: "", path: "" }
+    let first: Vec<i64> = []
+    let _ = try { at = bus.window_node(w)?; first = b_place(mut bus, at)? }
+    let known = first.len() == 4
+    let ran = try { x.settle_on_sway(one, want, known) { now => {
+        if !known { return (now.width.to_i64(), now.height.to_i64()) }
+        // It counts its shadow too, so only the difference says something.
+        let r = b_place(mut bus, at) ?? []
+        if r.len() == 4 { (r[2] - first[2] + was.width.to_i64(), r[3] - first[3] + was.height.to_i64()) } else { (0, 0) }
+    } }? }
+    bus.close()
+    ran?
+}
+
+/// `drawn` gives the size that the app draws now, and `known` says that the app itself tells it.
+priv fn XWire.settle_on_sway(mut x: XWire, one: SwayWindow, want: Rect, known: bool, drawn_now: |Rect| -> (i64, i64)) -> Rect needs { Wires } fails { WireFault } {
+    let (who, was) = ("[con_id=${one.id}]", one.place)
+    let (left, high) = (want.x.round().to_i64() - one.edges[0], want.y.round().to_i64() - one.edges[1])
+    let (wide, tall) = (want.width.round().to_i64() + one.edges[0] + one.edges[2], want.height.round().to_i64() + one.edges[1] + one.edges[3])
+    let front = sway_desk(x.seat.sway)?.keeps_front(one)
+    let until = std.sys.Clock.now() + FRAME_WAIT_NS
+    if !same_size(was, want) { sway_order(x.seat.sway, "$who resize set $wide px $tall px")? }
+    // A window with another size keeps its middle, so the place comes after the size.
+    sway_order(x.seat.sway, "$who move absolute position $left px $high px$front")?
+    let (got, same, held, drawn) = (was, 0u64, 0u64, (0i64, 0i64))
+    loop {
+        std.sys.Clock.sleep(std.time.millis(30))
+        let now = x.on_sway(one.number())?.place
+        drawn = drawn_now(now)
+        let agree = drawn.0 == now.width.to_i64() && drawn.1 == now.height.to_i64()
+        held = if agree && same_frame(now, want) { held + 1 } else { 0 }
+        // An app of X11 can take a size at first, and ask for another one a moment later.
+        if held >= (if is_land(one.number()) || same_size(was, want) { 1 } else { 4 }) { return now }
+        same = if same_frame(now, got) { same + 1 } else { 0 }
+        got = now
+        if (same >= 8 && agree) || same >= 20 || std.sys.Clock.now() > until { break }
+        // The app can take a moment to draw the new size, and then the window has moved.
+        if same == 4 { sway_order(x.seat.sway, "$who move absolute position $left px $high px$front")? }
+    }
+    if known && drawn.0 == was.width.to_i64() && drawn.1 == was.height.to_i64() && !same_size(got, was) {
+        // The app draws its old size inside a larger or a smaller frame, so the frame goes back.
+        let (back_wide, back_tall) = (was.width.to_i64() + one.edges[0] + one.edges[2], was.height.to_i64() + one.edges[1] + one.edges[3])
+        sway_order(x.seat.sway, "$who resize set $back_wide px $back_tall px")?
+        sway_order(x.seat.sway, "$who move absolute position ${was.x.to_i64() - one.edges[0]} px ${was.y.to_i64() - one.edges[1]} px$front")?
+        // It can also have its least size already.
+        if want.width <= was.width && want.height <= was.height { return was }
+        fail WireFault { code: "window_not_resizable", message: "The app keeps window ${one.number()} at the size ${was.width.to_i64()} by ${was.height.to_i64()}. The window is as it was." }
+    }
+    got
+}
+
+/// Moves and stretches a window of X11 from the place that `w` has, one step of a drag, without a wait for the app.
+pub fn XWire.pull_on_sway(mut x: XWire, w: XWindow, left: i64, high: i64, wide: i64, tall: i64) needs { Wires } fails { WireFault } {
+    let one = x.on_sway(w.id)?
+    if !one.floats { return }
+    let who = "[con_id=${one.id}]"
+    if wide != 0 || tall != 0 { sway_order(x.seat.sway, "$who resize set ${w.width + wide + one.edges[0] + one.edges[2]} px ${w.height + tall + one.edges[1] + one.edges[3]} px")? }
+    sway_order(x.seat.sway, "$who move absolute position ${w.x + left - one.edges[0]} px ${w.y + high - one.edges[1]} px${sway_desk(x.seat.sway)?.keeps_front(one)}")?
+}
+
+/// A window that comes to another workspace lies on top there. This is the end of an order that puts the person's window back over it in the
+/// same moment, or nothing when the other window lay over it before.
+pub fn SwayDesk.keeps_front(d: SwayDesk, one: SwayWindow) -> str {
+    let at = d.windows.find_index({ w => w.focused }) ?? return ""
+    let front = d.windows[at].clone()
+    let over = d.windows[at + 1..d.windows.len()].any({ w => w.id == one.id && w.desktop == front.desktop })
+    if over || !front.floats || front.id == one.id { "" } else { "; [con_id=${front.id}] focus" }
+}
+
+/// What Sway says about one window.
+pub fn XWire.on_sway(mut x: XWire, id: u32) -> SwayWindow needs { Wires } fails { WireFault } {
+    match sway_desk(x.seat.sway)?.windows.find({ s => s.number() == id }) { .Some(s) => s.clone(), .None => fail WireFault { code: "window_not_found", message: "The window is closed." } }
+}

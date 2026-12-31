@@ -1,0 +1,241 @@
+namespace drive
+
+// How Linux starts an app in the background, for the tool `launch_app`. The command comes from the desktop file, so only an installed app
+// starts. Which window belongs to a start follows Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.;
+// platform-linux/src/tools/launch_app.rs): the process itself, then one that it started, then one that took the wish over.
+
+/// How long an app gets for its first window, and how long after its own process has ended.
+const START_WAIT_NS: u64 = 12_000_000_000
+const HANDED_WAIT_NS: u64 = 3_000_000_000
+
+pub fn launch_on_linux(q: LaunchAsk, d: Desk) -> Up needs { World } fails { Refused } {
+    let seat = System.seat()
+    let all = installed_on(seat)
+    let app = find_on_linux(seat, all, q.id, q.name)?
+    let program = last_name(app.program)
+    if program == "blood-drive" || program == "cua-driver" { fail Refused { reply: no_start("protected_host", "launch_app does not start a driver.", "The driver that answers you runs already.", false) } }
+    // Node reads its own arguments, also inside an app that is made with Electron.
+    if q.arguments.any({ one => opens_inspector(one) }) && holds_node(app.program) { fail Refused { reply: refuse("invalid_arguments", "Nothing was started: an open inspector of ${app.name} would give every program on this computer the data of the person.", "Start it without the inspector. Blood Drive reads and uses the app without it.").because("remote_debugging_refused") } }
+    let targets = q.targets()?
+    // Two agents that start one app at the same moment would each believe that it is new.
+    let up = d.queue("start ${app.id}") { try { app.start(q, d, seat, all, targets)? } }
+    match up { .Ok { value } => value, .Err { error } => fail error }
+}
+
+/// Starts the app, or finds the one that runs, and waits for its window.
+priv fn DesktopApp.start(app: DesktopApp, q: LaunchAsk, d: Desk, seat: LinuxSeat, all: Vec<DesktopApp>, targets: Vec<str>) -> Up needs { World } fails { Refused } {
+    let x = XWire.open(seat) catch { why => fail why.refused() }
+    defer { x.close() }
+    let before = x.windows() catch { why => fail why.refused() }
+    let running = app.running(seat, all, before)
+    if q.needs_new() && !q.fresh && !running.is_empty() { fail Refused { reply: runs_already(app.name, running[0], false) } }
+    let up = Up { pid: 0, id: app.id.clone(), name: app.name.clone(), owner: .Nobody, port: q.port, before: System.front() }
+    let own = [w.clone() for w in before if running.contains(w.pid.to_i32()) && w.layer() == 0]
+    // It runs and shows a window, so there is nothing to start.
+    if !q.fresh && targets.is_empty() && !own.is_empty() { up.pid = own[own.len() - 1].pid.to_i32(); return d.told_up(up, q.session, false) }
+    let number = d.stay_for_start(mut x, app) catch { why => fail why.refused() }
+    let first: i32 = 0
+    for words in app.commands(targets) {
+        let line = words.clone()
+        for one in q.arguments { line.push(one.clone()) }
+        let got = send_start(app, line, q.inspector())
+        let pid = (got.int("pid") ?? 0).to_i32()
+        if pid <= 0 { d.with { mut st => st.end_stay(number) }; fail Refused { reply: no_start("launch_failed", "Linux did not start ${app.name}: ${got.text("why")}", "Check the app with list_apps, then try again.", true) } }
+        if first == 0 { first = pid }
+        d.with { mut st => st.stay_with(number, pid.to_i64()) }
+        d.guard_front(mut x)
+    }
+    let one = match d.with({ mut st => st.stay_of(number) }) { .Some(s) => s.start ?? Starting { number, app: app.clone() }, .None => Starting { number, app: app.clone(), families: [first.to_i64()], known: [w.id for w in before] } }
+    up.pid = one.wait_for_window(mut x, first, running)
+    if up.pid == 0 { d.with { mut st => st.end_stay(number) }; fail Refused { reply: no_start("launch_failed", "${app.name} started as pid $first and ended at once.", CRASH_HINT, true) } }
+    let pid = up.pid
+    d.with { mut st => st.stay_until(number, pid.to_i64(), std.sys.Clock.now()) }
+    // The watch gives the front back within a few milliseconds, and an app can take it right after its window shows.
+    // COSMIC tells late who has it, so there the answer has to stay the same for a while.
+    let (steady, enough) = (0u64, if x.is_cosmic() { 10u64 } else { 1 })
+    for _ in 0..25 + 2 * enough {
+        std.sys.Clock.sleep(std.time.millis(20))
+        steady = if (x.front() ?? 0u32) == 0u32 || System.front() != pid { steady + 1 } else { 0 }
+        if steady >= enough { break }
+    }
+    if d.with({ mut st => st.stay_of(number) }) is .Some(s) { up.pushes = s.pushes }
+    up.out = up.before != pid && System.front() == pid
+    d.told_up(up, q.session, !running.contains(pid))
+}
+
+/// Writes down who the app belongs to, and lists its windows.
+priv fn Desk.told_up(d: Desk, up: Up, session: str, began: bool) -> Up needs { World } {
+    let one = Launched { session: session.clone(), pid: up.pid, born: System.born(up.pid), program: System.program(up.pid) }
+    let owner = d.with { mut st => st.claim(one, began) }
+    let some = (System.windows() ?? []).filter({ w => w.pid == one.pid && w.layer == 0 && w.frame.width > 1.0 && w.frame.height > 1.0 })
+    Up { owner, shown: System.listed(some, some), ..up.clone() }
+}
+
+/// The process whose window came of the start, or 0 when there is none and nothing runs. An app that takes files in a window that it has
+/// already opens no new one, so then the running process is the answer.
+priv fn Starting.wait_for_window(one: Starting, mut x: XWire, first: i32, running: Vec<i32>) -> i32 needs { Wires } {
+    let began = std.sys.Clock.now()
+    let (since, last) = (began, "")
+    let gone: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        let mine = [w.clone() for w in x.windows() ?? [] if w.layer() == 0 && w.width > 1 && !w.kinds.contains("splash") && !one.known.contains(w.id) && one.opened(w)]
+        let names = std.text.join(["${w.id} ${w.title}" for w in mine], "\n")
+        if names != last { last = names; since = now }
+        // A window can come up without its title, or for a moment before the window of the file.
+        let settled = now - since > 250_000_000 && (mine.any({ w => !w.title.trim().is_empty() }) || now - began > 1_500_000_000)
+        if !mine.is_empty() && settled { return mine[mine.len() - 1].pid.to_i32() }
+        if gone == 0 && linux_stat(first).ended { gone = now }
+        if gone != 0 && now - gone > (if running.is_empty() { HANDED_WAIT_NS } else { 1_000_000_000 }) { return if running.is_empty() { 0 } else { running[0] } }
+        if now - began > START_WAIT_NS { return if gone == 0 { first } else { 0 } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The processes of an app, those with a window first.
+priv fn DesktopApp.running(app: DesktopApp, seat: LinuxSeat, all: Vec<DesktopApp>, wins: Vec<XWindow>) -> Vec<i32> needs { Wires } {
+    let out: Vec<i32> = []
+    for w in wins {
+        let pid = w.pid.to_i32()
+        if pid <= 0 || w.layer() != 0 || out.contains(pid) { continue }
+        let some = owners(all, linux_work(pid), [w.class.clone(), w.instance.clone()])
+        if !some.is_empty() && some[0].id == app.id { out.push(pid) }
+    }
+    if !out.is_empty() { return out }
+    for one in std.sys.Fs.list("/proc") ?? [] {
+        let pid = (std.num.parse_i64(one.name) ?? continue).to_i32()
+        let work = linux_work(pid)
+        if work.program.is_empty() || app.runs(work) == 0 || !seat.holds(pid) { continue }
+        let some = owners(all, work, [])
+        if some.len() == 1 && some[0].id == app.id { out.push(pid) }
+    }
+    out.sort()
+    out
+}
+
+/// The installed app that the agent means. A name can be the id, the command of list_apps, the desktop file, the program, or a name of
+/// the app in any language. An exact name comes before the start of one.
+pub fn find_on_linux(seat: LinuxSeat, all: Vec<DesktopApp>, id: str, name: str) -> DesktopApp needs { std.sys.Fs } fails { Refused } {
+    if !id.is_empty() {
+        for a in all { if a.id == app_id_of(id) && !a.words.is_empty() { return a.clone() } }
+        fail Refused { reply: no_start("app_not_installed", "No app with the id $id is installed.", "Look for the id in list_apps, or give a name.", false) }
+    }
+    let usable = all.filter({ a => !a.words.is_empty() })
+    let at = if name.starts_with("/") { std.sys.Fs.resolve(name) ?? name.clone() } else { "" }
+    for a in usable { if a.command() == name || a.id == app_id_of(name) || (!at.is_empty() && (a.file == name || a.file == at || a.program == at)) { return a.clone() } }
+    let m = match_app(name, usable)
+    if m.found is .Some(i) { return usable[i].clone() }
+    let close = std.text.join(m.close, ", ")
+    if m.many { fail Refused { reply: no_start("app_name_ambiguous", "Several apps answer to $name: $close.", "Give the full name of one of them, or its bundle_id.", false) } }
+    fail Refused { reply: no_start("app_not_installed", "No app with the name $name is installed.${if close.is_empty() { "" } else { " Close names: $close." }}", "Look for it in list_apps. launch_app starts only what has a desktop file.", false) }
+}
+
+/// The id of an app, also when it is written as the name of its file.
+priv fn app_id_of(name: str) -> str { if name.ends_with(".desktop") { name[0..name.len() - 8].clone() } else { name.clone() } }
+
+/// Finds the app that a name means, by the same rules as on macOS. An app that no menu shows counts only by its full name.
+pub fn match_app(query: str, all: Vec<DesktopApp>) -> Match {
+    let wanted = std.text.lower(query.trim())
+    let out = Match {}
+    if wanted.is_empty() { return out }
+    let ranks: Vec<u64> = []
+    for a in all {
+        let words = a.names.clone()
+        let parts = a.id.split(".")
+        words.push(parts[parts.len() - 1].clone())
+        if !a.terminal { words.push(last_name(a.words[0])) }
+        let best: u64 = 0
+        for one in words {
+            let text = std.text.lower(one.trim())
+            let rank: u64 = if text == wanted { 3 } else if !a.listed { 0 } else if text.starts_with(wanted) { 2 } else if text.contains(wanted) { 1 } else { 0 }
+            if rank > best { best = rank }
+        }
+        ranks.push(best)
+    }
+    let top: u64 = 0
+    for r in ranks { if r > top { top = r } }
+    let rank: u64 = 3
+    while rank > 0 {
+        for i in 0..all.len() {
+            if ranks[i] != rank { continue }
+            if out.close.len() < 5 && !out.close.contains(all[i].name) { out.close.push(all[i].name.clone()) }
+            if rank != top || rank < 2 { continue }
+            if out.found.is_none() { out.found = .Some(i) } else { out.many = true }
+        }
+        rank -= 1
+    }
+    if out.many { out.found = .None }
+    out
+}
+
+/// Whether a program carries Node, as an app that is made with Electron does.
+priv fn holds_node(program: str) -> bool needs { std.sys.Fs } {
+    let folder = program[0..program.len() - last_name(program).len()]
+    ["resources/app.asar", "resources/app/package.json", "resources/electron.asar", "resources/default_app.asar"].any({ one => std.sys.Fs.exists("$folder$one") ?? false })
+}
+
+/// Runs this program once more as `start-app`. The app then belongs to the system and not to Blood Drive, so it goes on when Blood Drive
+/// ends, and the system clears it away when it has ended.
+priv fn send_start(app: DesktopApp, words: Vec<str>, more: Vec<str>) -> Args needs { System, std.sys.Process } {
+    let o = Out.new()
+    o.object("")
+    o.put("folder", app.folder)
+    o.flag("terminal", app.terminal)
+    for (key, list) in [("words", words.clone()), ("more", more.clone())] {
+        o.list(key)
+        for one in list { o.put("", one) }
+        o.end_list()
+    }
+    o.end_object()
+    let run = std.sys.command(System.program(std.sys.Process.pid().to_i32()))
+    run.args = ["start-app", o.done()]
+    run.timeout_ns = 10_000_000_000
+    let bad = "{\"why\":\"the helper of Blood Drive did not answer\"}"
+    let said = try { std.sys.Process.run_status(run)?.stdout } catch { std.sys.IoError { .. } => bad }
+    Args.parse(said.trim()) ?? Args { value: std.json.Value.parse(bad) ?? std.json.Value.Null }
+}
+
+/// The command for a program that needs a terminal: the terminal that the person chose for all apps, or the first that is installed.
+priv const TERMINALS: Vec<(str, str)> = [("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"), ("xterm", "-e")]
+
+/// What `start-app` does: it starts one program in a session of its own and tells its number.
+pub fn start_for_agent(json: str) -> str needs { Whole } {
+    let a = Args.parse(json) catch { std.json.Bad { .. } => return no_pid("the request is not JSON") }
+    let words = a.texts("words")
+    let seat = LinuxSeat.here()
+    if a.flag("terminal", false) {
+        let one = TERMINALS.find({ t => !program_of_word(seat, t.0).is_empty() }) ?? return no_pid("it runs in a terminal, and no terminal is installed")
+        let inside: Vec<str> = [one.0.clone(), one.1.clone()]
+        for w in words { inside.push(w.clone()) }
+        words = move inside
+    }
+    if words.is_empty() { return no_pid("its desktop file names no program") }
+    let work = std.sys.command(words[0])
+    work.args = words.slice(1, words.len())
+    let given = [one.clone() for one in std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/environ") ?? []).split("\0") if goes_to_apps(one)]
+    for one in a.texts("more") { given.push(one.clone()) }
+    // A window that opens on the word of a program must not take the front. This says when the person last did something, and a window
+    // manager compares it with the last work in the window in front. GTK and Qt take 0 for "nobody knows".
+    given.push("DESKTOP_STARTUP_ID=blood-drive-${std.sys.Process.pid()}_TIME1")
+    work.env = .Some(given)
+    let home = std.sys.Env.var("HOME") ?? "/"
+    work.cwd = if a.text("folder").is_empty() { home } else { a.text("folder") }
+    let child = std.sys.spawn_io(work, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) catch { std.sys.IoError { .. } => return no_pid("${words[0]} is not there or cannot run") }
+    let pid = child.pid()
+    match child.detach() {
+        .Ok { .. } => "{\"pid\":$pid}"
+        .Err { error } => { let std.sys.IoDetachError { child: still, .. } = move error; still.abort(); no_pid("it did not start") }
+    }
+}
+
+priv fn no_pid(why: str) -> str { "{\"why\":${std.json.encode(why)}}" }
+
+/// Whether an app gets this part of the environment. Blood Drive can run with keys in its environment, from the terminal of an agent, and
+/// they are nothing for an app. So only what a desktop gives its apps goes on.
+pub fn goes_to_apps(pair: str) -> bool {
+    let name = pair.split("=")[0]
+    match name {
+        "HOME" | "USER" | "LOGNAME" | "SHELL" | "PATH" | "LANG" | "LANGUAGE" | "TZ" | "TMPDIR" | "DISPLAY" | "XAUTHORITY" | "WAYLAND_DISPLAY" | "DBUS_SESSION_BUS_ADDRESS" | "AT_SPI_BUS_ADDRESS" | "SESSION_MANAGER" | "DESKTOP_SESSION" | "SSH_AUTH_SOCK" | "XMODIFIERS" | "MOZ_ENABLE_WAYLAND" => true
+        _ => ["LC_", "XDG_", "GTK_", "GDK_", "GIO_", "GSETTINGS_", "QT_", "KDE_", "GNOME_", "PLASMA", "XCURSOR_", "PULSE_", "PIPEWIRE_", "LIBGL_", "MESA_", "__GL", "VK_"].any({ p => name.starts_with(p) })
+    }
+}

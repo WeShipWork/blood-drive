@@ -1,0 +1,504 @@
+namespace drive
+
+/// One window as the window manager and the X server describe it. `x`, `y`, `width` and `height` are what the person sees as the
+/// window: without the frame of a window manager, and without the shadow that an app draws around a frame of its own.
+pub struct XWindow {
+    pub id: u32
+    /// The window right below the root that holds this one: the frame of the window manager, or the window itself.
+    pub top: u32
+    /// The windows from `top` down to `id`.
+    pub path: Vec<u32>
+    pub title: str
+    /// What the window says that it is: the class of its app, and the name of this one of them.
+    pub class: str
+    pub instance: str
+    pub pid: i64
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+    /// Where this starts inside the X window. It is not 0,0 when the app draws a shadow around its window.
+    pub inset_x: i64
+    pub inset_y: i64
+    /// The size of the X window, with that shadow.
+    pub full_width: i64
+    pub full_height: i64
+    /// Left, right, top and bottom edge of the frame.
+    pub edges: Vec<u32>
+    pub desktop: i64
+    /// The server shows it: the window and everything above it is mapped.
+    pub shown: bool
+    pub states: Vec<str>
+    /// What the app says that the window is, such as normal, dialog, dock or desktop. The first word that the window manager knows counts.
+    pub kinds: Vec<str>
+    /// The window that this one belongs to, as a dialog does, or 0.
+    pub over: u32 = 0
+    /// The window manager leaves it alone, because the window asked for that: a menu, a note, or a lock screen.
+    pub free: bool = false
+    /// False on a desktop that tells no program where the window lies. `x` and `y` mean nothing then.
+    pub placed: bool = true
+    /// The element of the window, when the accessibility bus is what named it.
+    pub spot: Option<BusSpot> = .None
+    /// Another window has the same title, and nobody tells the two apart for sure.
+    pub twin: bool = false
+    /// How many pixels a point has that its app tells accessibility, where the desktop says so.
+    pub grain: f64 = 1.0
+}
+
+const X_NAMES: Vec<str> = ["_NET_CLIENT_LIST", "_NET_WM_NAME", "WM_NAME", "WM_CLASS", "_NET_WM_PID", "_NET_FRAME_EXTENTS", "_NET_WM_DESKTOP", "_NET_WM_STATE", "_GTK_FRAME_EXTENTS", "_NET_WM_WINDOW_TYPE", "WM_TRANSIENT_FOR"]
+
+/// All windows of apps, from the back to the front. The questions for all windows go out together, so the time hardly grows with
+/// their number. The order comes from the X server: Xfwm gives no list in that order before its second window opens.
+pub fn XWire.windows(mut x: XWire) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    let own = x.listed_by_manager()?
+    if x.has_sway() { x.among_sway(own)? } else if x.seat.is_told() { x.among_told(own, false)? } else if x.seat.is_plain() { x.among_plain(own)? } else { own }
+}
+
+/// A window of the shell of GNOME that nobody sees. It lies behind all others.
+const MUTTER_GUARD: str = "mutter guard window"
+
+fn XWire.listed_by_manager(mut x: XWire) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    let list = x.atom(X_NAMES[0])?
+    let root = x.root
+    let listed = x.ask_property(root, list)
+    let ids = x_numbers(x_property(x.reply(listed)?))
+    let order = x.children(root)?
+    // A window manager without a list has windows of its own there, which nobody ever sees.
+    let bare = ids.is_empty()
+    x.windows_of(if bare { order.clone() } else { ids }, order)?.filter({ w => !w.is_glass() && !(bare && !w.shown && w.title.is_empty() || w.title == "wlroots wm" || w.title == "Smithay X WM" || w.title == MUTTER_GUARD) })
+}
+
+/// The open menus and lists of all apps, from the back to the front.
+pub fn XWire.menus(mut x: XWire) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    let order = x.children(x.root)?
+    let ids = x.unmanaged(order)?
+    x.windows_of(ids, order)?.filter({ w => w.kinds.any({ k => k == "popup_menu" || k == "dropdown_menu" || k == "menu" || k == "combo" }) })
+}
+
+/// The windows on the screen that the window manager leaves alone, such as menus and notes. Its list never holds one.
+priv fn XWire.unmanaged(mut x: XWire, order: Vec<u32>) -> Vec<u32> needs { Wires } fails { WireFault } {
+    let asked = [(id, x.put(3, 0, x_word(id))) for id in order]
+    let ids: Vec<u32> = []
+    for (id, n) in asked {
+        let r = x.reply(n) catch { WireFault { code, message } => { if code != "x_error" { fail WireFault { code, message } }; continue } }
+        // It has something to see (class 1), it is on the screen, and it said "override redirect".
+        if r[12] == 1 && r[26] == 2 && r[27] == 1 { ids.push(id) }
+    }
+    ids
+}
+
+/// What lies over a window: the places of all windows in front of it, with their frames. The cursors do not count.
+pub fn XWire.covers(mut x: XWire, w: XWindow) -> Vec<Rect> needs { Wires } fails { WireFault } {
+    if x.has_sway() { return x.covers_on_sway(w)? }
+    if x.seat.is_told() { return x.covers_on_told(w)? }
+    // COSMIC tells no order. Only the window with the keyboard is surely in front, and any other one can cover the rest.
+    if x.seat.is_plain() && is_land(w.id) { return if w.states.contains("active") { [] } else { [one.seen_place() for one in x.on_screen()? if one.id != w.id && !one.is_glass()] } }
+    let order = x.children(x.root)?
+    let own = x_height(order, w.top)
+    [one.seen_place() for one in x.on_screen()?.filter({ one => !one.is_glass() && one.top != w.top && x_height(order, one.top) > own })]
+}
+
+/// Everything that the person can see now: the windows of apps, and what the window manager leaves alone.
+pub fn XWire.on_screen(mut x: XWire) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    let order = x.children(x.root)?
+    // Only the teller of KDE or GNOME knows the open menus of Wayland too.
+    let all = if x.seat.is_told() { let own = x.listed_by_manager()?; x.among_told(own, true)? } else { x.windows()? }
+    let land = !x.seat.land.is_empty()
+    let ids: Vec<u32> = if land { [] } else { [w.id for w in all] }
+    for id in x.unmanaged(order)? { if !ids.contains(id) { ids.push(id) } }
+    let some = x.windows_of(ids, order)?.filter({ w => w.is_visible() })
+    if !land { return some }
+    // What no manager handles lies in front of all windows there.
+    let seen = [w.clone() for w in all if w.is_visible() && w.placed]
+    // Mutter has windows of X11 for itself, and one of them is as large as the screen. Its shell does not count these.
+    for w in some { if x.seat.teller != TELLER_GNOME || x.told.get_cloned(w.id).is_some() { seen.push(w.clone()) } }
+    seen
+}
+
+/// Where the person sees the window with its frame, and without a shadow.
+pub fn XWindow.seen_place(w: XWindow) -> Rect {
+    let e = [v.to_f64() for v in w.edges]
+    Rect { x: w.x.to_f64() - e[0], y: w.y.to_f64() - e[2], width: w.width.to_f64() + e[0] + e[1], height: w.height.to_f64() + e[2] + e[3] }
+}
+
+/// One window or menu as it is now.
+pub fn XWire.window_at(mut x: XWire, id: u32) -> XWindow needs { Wires } fails { WireFault } {
+    // Sway tells of a window of X11 too whether its workspace shows.
+    if is_land(id) || x.has_sway() {
+        if x.windows()?.find({ w => w.id == id }) is .Some(w) { return w }
+        if is_land(id) { fail WireFault { code: "window_not_found", message: "The window is closed." } }
+    }
+    let order = x.children(x.root)?
+    let found = x.windows_of([id], order)?
+    if found.is_empty() { fail WireFault { code: "window_not_found", message: "The window is closed." } }
+    found[0].clone()
+}
+
+/// What the server knows about each of these windows. `order` are all windows below the root, from the back to the front.
+pub fn XWire.windows_of(mut x: XWire, ids: Vec<u32>, order: Vec<u32>) -> Vec<XWindow> needs { Wires } fails { WireFault } {
+    let atoms: Vec<u32> = []
+    for name in X_NAMES { atoms.push(x.atom(name)?) }
+    // Old programs name no process, and one in a sandbox names a number that is wrong out here. The server knows the right one.
+    let owners = x.extension("X-Resource") catch { WireFault { code, message } => { if code != "no_extension" { fail WireFault { code, message } }; 0 } }
+    let asked: Vec<Vec<u64>> = []
+    for id in ids {
+        let n: Vec<u64> = [x.put(14, 0, x_word(id)), x.put(3, 0, x_word(id)), x.ask_origin(id)]
+        for a in atoms[1..atoms.len()] { n.push(x.ask_property(id, a)) }
+        if owners != 0 { n.push(x.ask_owner(owners, id)) }
+        asked.push(move n)
+    }
+    let out: Vec<XWindow> = []
+    let marks: Vec<(Vec<u32>, Vec<u32>)> = []
+    for i in 0..asked.len() {
+        let n = asked[i]
+        // A window that closed between the questions is no window any more.
+        let w = x.window_of(ids[i], n, mut marks) catch { WireFault { code, message } => { if code != "x_error" { fail WireFault { code, message } }; continue } }
+        out.push(move w)
+    }
+    x.climb(mut out)
+    x.name_states(mut out, marks)?
+    out.sort_by({ a, b => std.Ord.cmp(x_height(order, a.top), x_height(order, b.top)) })
+    out
+}
+
+/// How far up a window lies. One that opened after the question for the order lies above all others.
+priv fn x_height(order: Vec<u32>, top: u32) -> u64 { for i in 0..order.len() { if order[i] == top { return i } }; order.len() }
+
+/// The answers to all these requests. After a refusal it still takes the rest, and an answer that was taken once never comes again.
+pub fn XWire.replies(mut x: XWire, asked: Vec<u64>) -> Vec<Vec<u8>> needs { Wires } fails { WireFault } {
+    let out: Vec<Vec<u8>> = []
+    let refused: Option<str> = .None
+    for n in asked {
+        out.push(x.reply(n) catch { WireFault { code, message } => { if code != "x_error" { fail WireFault { code, message } }; if refused.is_none() { refused = .Some(message) }; continue } })
+    }
+    if refused is .Some(why) { fail WireFault { code: "x_error", message: why } }
+    out
+}
+
+priv fn XWire.window_of(mut x: XWire, id: u32, n: Vec<u64>, mut marks: Vec<(Vec<u32>, Vec<u32>)>) -> XWindow needs { Wires } fails { WireFault } {
+    let r = x.replies(n)?
+    let long = x_text(x_property(r[3]))
+    let class = x_text(x_property(r[5])).split("\0")
+    let pid = x_numbers(x_property(r[6]))
+    let owner = if r.len() > 13 { x_owner(r[13]) } else { 0 }
+    let edges = x_numbers(x_property(r[7]))
+    let over = x_numbers(x_property(r[12]))
+    let desktop = x_numbers(x_property(r[8]))
+    marks.push((x_numbers(x_property(r[9])), x_numbers(x_property(r[11]))))
+    // Left, right, top and bottom width of the shadow.
+    let shade: Vec<i64> = []
+    for v in x_numbers(x_property(r[10])) { shade.push(v.to_i64()) }
+    if shade.len() != 4 { shade = [0, 0, 0, 0] }
+    XWindow {
+        id, top: id, path: [], title: if long.is_empty() { x_text(x_property(r[4])) } else { long }, class: if class.len() > 1 { class[1].clone() } else { class[0].clone() }, instance: class[0].clone(),
+        pid: if owner != 0 { owner.to_i64() } else if pid.is_empty() { 0 } else { pid[0].to_i64() },
+        x: x_short(r[2], 12) + shade[0], y: x_short(r[2], 14) + shade[2],
+        width: std.bytes.load_u16_le(r[0], 16).to_i64() - shade[0] - shade[1], height: std.bytes.load_u16_le(r[0], 18).to_i64() - shade[2] - shade[3],
+        inset_x: shade[0], inset_y: shade[2], full_width: std.bytes.load_u16_le(r[0], 16).to_i64(), full_height: std.bytes.load_u16_le(r[0], 18).to_i64(),
+        edges: if edges.len() == 4 { edges } else { [0, 0, 0, 0] },
+        desktop: if desktop.is_empty() || desktop[0] == 0xffff_ffff { -1 } else { desktop[0].to_i64() },
+        shown: r[1][26] == 2, free: r[1][27] == 1, states: [], kinds: [], over: if over.is_empty() { 0 } else { over[0] },
+    }
+}
+
+/// Finds the way from the root to each window, one level for all windows in each trip.
+priv fn XWire.climb(mut x: XWire, mut all: Vec<XWindow>) needs { Wires } {
+    let at: Vec<u32> = []
+    for w in all { at.push(w.id) }
+    for _ in 0..32u64 {
+        let asked: Vec<(u64, u64)> = []
+        for i in 0..all.len() { if at[i] != 0 { asked.push((i, x.put(15, 0, x_word(at[i])))) } }
+        if asked.is_empty() { break }
+        for (i, n) in asked {
+            let r = x.reply(n) catch { WireFault { .. } => { at[i] = 0; continue } }
+            all[i].path.push(at[i])
+            let parent = std.bytes.load_u32_le(r, 12)
+            if parent == x.root || parent == 0 { all[i].top = at[i]; at[i] = 0 } else { at[i] = parent }
+        }
+    }
+    for w in mut all { w.path.reverse() }
+}
+
+priv fn XWire.name_states(mut x: XWire, mut all: Vec<XWindow>, marks: Vec<(Vec<u32>, Vec<u32>)>) needs { Wires } fails { WireFault } {
+    for i in 0..marks.len() {
+        let (states, kinds) = marks[i].clone()
+        for a in states { all[i].states.push(std.text.lower(x.atom_name(a)?.replace("_NET_WM_STATE_", ""))) }
+        for a in kinds { all[i].kinds.push(std.text.lower(x.atom_name(a)?.replace("_NET_WM_WINDOW_TYPE_", ""))) }
+    }
+}
+
+pub fn XWire.atom_name(mut x: XWire, atom: u32) -> str needs { Wires } fails { WireFault } {
+    let r = x.ask(17, 0, x_word(atom))?
+    x_text(r[32..32 + std.bytes.load_u16_le(r, 8).to_u64()])
+}
+
+/// Whether a part of it can be on the screen now: it is mapped, and the person did not put it away.
+pub fn XWindow.is_visible(w: XWindow) -> bool { w.shown && !w.states.contains("hidden") }
+
+/// The layer in the numbers of macOS, which the contract uses: 0 for the window of an app, 20 for a dock or a panel, 101
+/// for an open menu, and a number below zero for the desktop with its icons.
+pub fn XWindow.layer(w: XWindow) -> i64 {
+    match if w.kinds.is_empty() { "" } else { w.kinds[0].clone() } { "desktop" => -2147483603, "dock" => 20, "popup_menu" | "dropdown_menu" | "menu" | "combo" => MENU_LAYER, _ => 0 }
+}
+
+/// A number that the window manager keeps at the root window, or nothing when it keeps none.
+pub fn XWire.root_number(mut x: XWire, name: str) -> Option<u32> needs { Wires } fails { WireFault } {
+    let (root, atom) = (x.root, x.atom(name)?)
+    let asked = x.ask_property(root, atom)
+    let all = x_numbers(x_property(x.reply(asked)?))
+    if all.is_empty() { .None } else { .Some(all[0]) }
+}
+
+/// The frames of the displays, the main one first. A server without RandR has one screen.
+pub fn XWire.screens(mut x: XWire) -> Vec<Rect> needs { Wires } fails { WireFault } {
+    let whole = Rect { x: 0.0, y: 0.0, width: x.width.to_f64(), height: x.height.to_f64() }
+    let randr = x.randr() catch { WireFault { code, message } => { if code == "no_extension" { return [whole] }; fail WireFault { code, message } } }
+    let root = x.root
+    let b = x_word(root)
+    b.push_u32_le(1)
+    let out = x_monitors(x.ask(randr, 42, b)?)
+    if out.is_empty() { [whole] } else { out }
+}
+
+/// The frames in the answer of RandR, the main one first.
+pub fn x_monitors(r: [u8]) -> Vec<Rect> {
+    let (main, others) = (Vec.new<Rect>(), Vec.new<Rect>())
+    if r.len() < 32 { return main }
+    let at: u64 = 32
+    for _ in 0..std.bytes.load_u32_le(r, 12) {
+        if at + 24 > r.len() { break }
+        let one = Rect { x: x_short(r, at + 8).to_f64(), y: x_short(r, at + 10).to_f64(), width: std.bytes.load_u16_le(r, at + 12).to_f64(), height: std.bytes.load_u16_le(r, at + 14).to_f64() }
+        if r[at + 4] != 0 { main.push(one) } else { others.push(one) }
+        at += 24 + std.bytes.load_u16_le(r, at + 6).to_u64() * 4
+    }
+    for one in others { main.push(one) }
+    main
+}
+
+/// Where the pointer of the person is. The server gives a connection that says nothing the first pointer, which is theirs.
+pub fn XWire.person_pointer(mut x: XWire) -> Point needs { Wires } fails { WireFault } {
+    if !x.seat.land.is_empty() { return x.pointer_on_land()? }
+    let root = x.root
+    let r = x.ask(38, 0, x_word(root))?
+    Point { x: x_short(r, 16).to_f64(), y: x_short(r, 18).to_f64() }
+}
+
+/// Left, top, width and height of the window on the screen in the three ways in which toolkits count: as the person sees it, with
+/// the shadow that the app draws, and with the frame of the window manager.
+pub fn XWindow.frames(w: XWindow) -> Vec<Vec<i64>> {
+    let left = w.x - w.inset_x
+    let high = w.y - w.inset_y
+    // An app of Wayland does not know where its window lies, so it counts from the corner of its own picture.
+    if is_land(w.id) { return [[0, 0, w.width, w.height], [0, 0, w.full_width, w.full_height]] }
+    let e: Vec<i64> = []
+    for v in w.edges { e.push(v.to_i64()) }
+    if e.len() != 4 { e = [0, 0, 0, 0] }
+    [[w.x, w.y, w.width, w.height], [left, high, w.full_width, w.full_height], [left - e[0], high - e[2], w.full_width + e[0] + e[1], w.full_height + e[2] + e[3]]]
+}
+
+/// Text of a property. Old properties are Latin-1 and new ones are UTF-8; a sign that is neither becomes U+FFFD.
+pub fn x_text(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+pub fn x_short(b: [u8], at: u64) -> i64 { let v = std.bytes.load_u16_le(b, at).to_i64(); if v > 32767 { v - 65536 } else { v } }
+
+pub fn XWire.children(mut x: XWire, window: u32) -> Vec<u32> needs { Wires } fails { WireFault } {
+    let r = x.ask(15, 0, x_word(window))?
+    x_numbers(r[32..32 + std.bytes.load_u16_le(r, 16).to_u64() * 4])
+}
+
+/// Asks where the inside of a window starts on the screen.
+priv fn XWire.ask_origin(mut x: XWire, id: u32) -> u64 { let root = x.root; x.ask_place(id, root, 0, 0) }
+
+/// Asks which child of `to` holds the point, and where the point is in `to`. The server looks at the input shape of each window,
+/// so a hole in a window counts as a hole.
+pub fn XWire.ask_place(mut x: XWire, from: u32, to: u32, px: i64, py: i64) -> u64 {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(from)
+    b.push_u32_le(to)
+    b.push_u16_le(px.to_u16())
+    b.push_u16_le(py.to_u16())
+    x.put(40, 0, b)
+}
+
+/// The window that the person works in, as the window manager says it.
+pub fn XWire.front(mut x: XWire) -> u32 needs { Wires } fails { WireFault } {
+    if x.has_sway() { return x.front_of_sway()? }
+    let known = x.front_of_x()?
+    if x.seat.is_told() { x.front_of_told(known)? } else if x.seat.is_plain() { x.front_of_plain(known)? } else { known }
+}
+
+/// The same as far as the X server knows: 0 while a window of Wayland has the keyboard.
+fn XWire.front_of_x(mut x: XWire) -> u32 needs { Wires } fails { WireFault } {
+    if x.seat.is_plain() { x.on_land()?; if x.is_cosmic() { return x.front_by_keyboard()? } }
+    let a = x.atom("_NET_ACTIVE_WINDOW")?
+    let root = x.root
+    let n = x.ask_property(root, a)
+    let ids = x_numbers(x_property(x.reply(n)?))
+    if ids.is_empty() { 0 } else { ids[0] }
+}
+
+/// The window of an app that holds the keyboard of the X server, or 0. When the keyboard goes from one window to another and back within
+/// a few milliseconds, COSMIC can name the wrong one as `_NET_ACTIVE_WINDOW` until the next change.
+priv fn XWire.front_by_keyboard(mut x: XWire) -> u32 needs { Wires } fails { WireFault } {
+    let mark = x.atom("WM_STATE")?
+    let at = std.bytes.load_u32_le(x.ask(43, 0, [])?, 8)
+    let found: u32 = 0
+    // A toolkit gives the keyboard to a small window inside its own. The window manager marks the outer one, and its frame around that has no mark.
+    while at > 1 && at != x.root {
+        let marked = x.ask_property(at, mark)
+        let above = x.put(15, 0, x_word(at))
+        let r = x.replies([marked, above]) catch { WireFault { code, message } => { if code != "x_error" { fail WireFault { code, message } }; return 0 } }
+        if !x_property(r[0]).is_empty() { found = at }
+        at = std.bytes.load_u32_le(r[1], 12)
+    }
+    found
+}
+
+/// Asks the window manager to bring a window to the front, as a taskbar does, and waits until it says that the window is there.
+pub fn XWire.bring(mut x: XWire, id: u32, ms: u64, look_ms: u64 = 10) -> bool needs { Wires } fails { WireFault } {
+    if x.has_sway() { x.order_sway(id, "focus")? } else if is_land(id) && x.seat.is_told() { x.order_teller(id, "front", "")? } else if is_land(id) { x.ask_front_on_plain(id)? } else { x.ask_front(id)? }
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while x.front()? != id {
+        if std.sys.Clock.now() > end { return false }
+        std.sys.Clock.sleep(std.time.millis(look_ms.to_i64()))
+    }
+    x.wait_for_order(id)?
+    true
+}
+
+/// How long COSMIC may take until the X server has the new order of the windows. It tells the order at most every 150 ms.
+const X_ORDER_NS: u64 = 400_000_000
+
+/// COSMIC gives a window the keyboard at once, and tells the X server later that the window lies in front. Until then a click at the
+/// window reaches the one that covered it. A dialog of the window may stay in front of it.
+pub fn XWire.wait_for_order(mut x: XWire, id: u32) needs { Wires } fails { WireFault } {
+    if is_land(id) || !x.seat.is_plain() { return }
+    x.on_land()?
+    if !x.is_cosmic() { return }
+    let all = x.listed_by_manager()?
+    let own = all.find({ w => w.id == id }) ?? return
+    let over = [w.top for w in all if w.id != id && w.over != id && w.is_visible() && w.seen_place().meets(own.seen_place())]
+    let end = std.sys.Clock.now() + X_ORDER_NS
+    while !over.is_empty() {
+        if in_front_of(x.children(x.root)?, own.top, over) || std.sys.Clock.now() > end { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Whether a window lies in front of all these others. One that closed covers nothing.
+fn in_front_of(order: Vec<u32>, top: u32, others: Vec<u32>) -> bool { !others.any({ o => order.contains(o) && x_height(order, o) > x_height(order, top) }) }
+
+test "a window is in front when none of the others lies later in the order" {
+    assert in_front_of([4, 5, 6], 6, [4, 5])
+    assert !in_front_of([4, 6, 5], 6, [4, 5])
+    assert in_front_of([4, 6], 6, [4, 5])
+}
+
+/// The word to the window manager, for a window of X11.
+priv fn XWire.ask_front(mut x: XWire, id: u32) needs { Wires } fails { WireFault } {
+    let name = x.atom("_NET_ACTIVE_WINDOW")?
+    let b = x_word(x.root)
+    // Who may hear it: the window manager alone, which asked for such events of the root window.
+    b.push_u32_le(0x18_0000)
+    b.push_bytes([33, 32, 0, 0])
+    b.push_u32_le(id)
+    b.push_u32_le(name)
+    // 2 says that the person chose the window in a tool, so the window manager does not hold it back.
+    for v in [2u32, 0, 0, 0, 0] { b.push_u32_le(v) }
+    let _ = x.put(25, 0, b)
+    x.hurry_front(id)?
+    x.settle()?
+}
+
+/// Has the server keep the content of a window in memory of its own, until our connection ends. A cover then hides nothing: the
+/// app gets the word that its window is in full view, and paints all of it. Chromium stops a page that is out of view, and a
+/// stopped page has no elements and answers no press. Gives the first byte of the requests of Composite.
+pub fn XWire.keep_drawn(mut x: XWire, w: XWindow) -> u8 needs { Wires } fails { WireFault } {
+    let op = x.extension("Composite")?
+    let version = x_word(0)
+    version.push_u32_le(4)
+    let _ = x.ask(op, 0, version)?
+    let keep = x_word(w.top)
+    keep.push_u32_le(0)
+    let _ = x.put(op, 1, keep)
+    x.settle()?
+    op
+}
+
+/// The first look at a window has to wait `paint_ms` until the app painted its covered parts. While a desktop with effects runs,
+/// they are there already.
+pub fn XWire.picture(mut x: XWire, w: XWindow, paint_ms: u64) -> Pixels needs { Wires } fails { WireFault } {
+    if is_land(w.id) { return x.window_on_land(w)? }
+    if !w.shown { fail WireFault { code: "window_not_shown", message: "The X server draws no window that is minimized or on another desktop." } }
+    let op = x.keep_drawn(w)?
+    std.sys.Clock.sleep(std.time.millis(paint_ms.to_i64()))
+    let pixmap = x.new_id()
+    let name = x_word(w.top)
+    name.push_u32_le(pixmap)
+    let _ = x.put(op, 6, name)
+    let g = x.ask(14, 0, x_word(w.top))?
+    let place = x.ask_place(w.id, w.top, 0, 0)
+    let r = x.reply(place)?
+    let border = std.bytes.load_u16_le(g, 20).to_i64()
+    let ask = std.bytes.Bytes.new()
+    ask.push_u32_le(pixmap)
+    ask.push_u16_le((x_short(r, 12) + border + w.inset_x).to_u16())
+    ask.push_u16_le((x_short(r, 14) + border + w.inset_y).to_u16())
+    ask.push_u16_le(w.width.to_u16())
+    ask.push_u16_le(w.height.to_u16())
+    ask.push_u32_le(0xffff_ffff)
+    let image = x.ask(73, 2, ask)?
+    let _ = x.put(54, 0, x_word(pixmap))
+    x_pixels(image, w.width.to_u64(), w.height.to_u64())?
+}
+
+/// The picture of a part of the screen, as the person sees it. The pointer is not in it.
+pub fn XWire.root_picture(mut x: XWire, r: Rect) -> Pixels needs { Wires } fails { WireFault } {
+    // Xwayland draws nothing on its root window.
+    if !x.seat.land.is_empty() { return x.land_picture(r)? }
+    let ask = x_word(x.root)
+    ask.push_u16_le(r.x.to_i64().to_u16())
+    ask.push_u16_le(r.y.to_i64().to_u16())
+    ask.push_u16_le(r.width.to_u16())
+    ask.push_u16_le(r.height.to_u16())
+    ask.push_u32_le(0xffff_ffff)
+    x_pixels(x.ask(73, 2, ask)?, r.width.to_u64(), r.height.to_u64())?
+}
+
+/// The pixels of an answer to GetImage. The server gives blue, green, red and one spare byte.
+priv fn x_pixels(image: [u8], width: u64, height: u64) -> Pixels fails { WireFault } {
+    let n = width * height
+    if image.len() < 32 + n * 4 { fail WireFault { code: "unsupported_screen", message: "The screen has ${image[1]} bits for each pixel, and only 24 and 32 work." } }
+    let pixels: Vec<u8> = Vec.with_capacity(n * 3)
+    for i in 0..n { let at = 32 + i * 4; pixels.push(image[at + 2]); pixels.push(image[at + 1]); pixels.push(image[at]) }
+    Pixels { width, height, pixels }
+}
+
+/// A PNG with three bytes for each pixel. Each row says how it differs from the row above, which packs flat areas well.
+pub fn Pixels.png(p: Pixels) -> Vec<u8> {
+    let row = p.width * 3
+    let raw: Vec<u8> = Vec.with_capacity((row + 1) * p.height)
+    for y in 0..p.height {
+        raw.push(if y == 0 { 0 } else { 2 })
+        for i in y * row..(y + 1) * row { raw.push(if y == 0 { p.pixels[i] } else { p.pixels[i].wrapping_sub(p.pixels[i - row]) }) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(p.width.to_u32())
+    head.push_u32_be(p.height.to_u32())
+    head.push_bytes([8, 2, 0, 0, 0])
+    png_part(mut out, "IHDR", head)
+    png_part(mut out, "IDAT", std.compress.deflate.deflate_zlib_level(raw, 1))
+    png_part(mut out, "IEND", [])
+    out.into_vec()
+}
+
+priv fn png_part(mut out: std.bytes.Bytes, name: str, body: [u8]) {
+    let part = std.bytes.Bytes.new()
+    part.push_str(name)
+    part.push_bytes(body)
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(part)
+    out.push_u32_be(std.hash.crc32(part))
+}

@@ -1,0 +1,543 @@
+/// Runs one command in a macOS or Linux test machine. When the command ends, or when the other end
+/// of standard input closes, it ends everything that the command started so the next holder finds a
+/// clean machine. Replaces tests/vm/guest/hold.py and tests/linux/guest/hold.py.
+namespace tools
+
+const HL_RTLD_DEFAULT: u64 = 0xFFFFFFFFFFFFFFFE
+const HL_POSIX_SPAWN_SETEXEC: i16 = 0x40
+const HL_SIGKILL: i32 = 9
+
+shareable extern service HoldMac {
+    @target(os: "macos")
+    fn getuid() -> u32 = "getuid"
+    @target(os: "macos")
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "macos")
+    fn cell(n: u64, size: u64) -> u64 = "calloc"
+    @target(os: "macos")
+    fn store(to: u64, @ptr value: [u64], n: u64) -> u64 = "memcpy"
+    @target(os: "macos")
+    fn spawnattr_init(mut attr: u64) -> i32 = "posix_spawnattr_init"
+    @target(os: "macos")
+    fn spawnattr_setflags(mut attr: u64, flags: i16) -> i32 = "posix_spawnattr_setflags"
+    @target(os: "macos")
+    fn posix_spawn(pid_out: u64, path: u64, actions: u64, mut attr: u64, argv: u64, envp: u64) -> i32 = "posix_spawn"
+    @target(os: "macos")
+    @indirect fn setdisclaim(fp: u64, mut attr: u64, yes: i32) -> i32
+    @target(os: "macos")
+    @indirect fn responsible(fp: u64, pid: i32) -> i32
+}
+
+struct HlProc {
+    pid: u64
+    uid: u32
+    command: str
+}
+
+struct HlMacWatch {
+    me: u64
+    my_uid: u32
+    drive_dir: str
+    before_pids: Vec<u64>
+    old_apps: Vec<u64>
+    resp_fp: u64
+}
+
+priv fn hl_c_list(words: Vec<u64>) -> u64 needs { HoldMac } {
+    if std.os.target() is .MacOs {
+        let at = HoldMac.cell(words.len() + 1, 8)
+        let _ = HoldMac.store(at, words, words.len() * 8)
+        return at
+    }
+    0u64
+}
+
+priv fn hl_c_bytes(bytes: [u8]) -> u64 needs { HoldMac } {
+    let words: Vec<u64> = Vec.filled(bytes.len / 8 + 1, 0u64)
+    for i in 0..bytes.len {
+        words[i / 8] |= bytes[i].to_u64() << (i % 8 * 8)
+    }
+    hl_c_list(words)
+}
+
+priv fn hl_c_text(s: str) -> u64 needs { HoldMac } {
+    let bytes = std.bytes.of_str(s)
+    hl_c_bytes(bytes.view_of())
+}
+
+priv fn hl_raw_command(words: Vec<str>, cwd: str) -> std.sys.RawCommand {
+    let argv: Vec<std.bytes.Bytes> = []
+    for w in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(w)
+        argv.push(move b)
+    }
+    std.sys.RawCommand { argv, cwd: cwd.clone() }
+}
+
+priv fn hl_run_inherit_null_stdin(words: Vec<str>, cwd: str) -> Result<std.sys.Exit, std.sys.IoError> needs { std.sys.Process } {
+    let cmd = hl_raw_command(words, cwd)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try std.sys.run_raw_inherit(cmd, opts)
+}
+
+priv fn hl_exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code
+        .Signal { number } => {
+            let n = 128u64 + number.to_u64()
+            if n > 255 { 255u8 } else { n.to_u8() }
+        }
+        .Unknown => 1u8
+    }
+}
+
+priv fn hl_parse_ps_line(line: str) -> Option<HlProc> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let bytes = std.bytes.of_str(trimmed)
+    let len = bytes.len()
+    let i: u64 = 0
+    // Field 1: pid
+    let p_start = i
+    while i < len && bytes[i] != ' ' && bytes[i] != '\t' { i += 1 }
+    let pid = std.num.parse_u64(trimmed[p_start..i]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    while i < len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    // Field 2: ppid (skip)
+    while i < len && bytes[i] != ' ' && bytes[i] != '\t' { i += 1 }
+    while i < len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    // Field 3: uid
+    let u_start = i
+    while i < len && bytes[i] != ' ' && bytes[i] != '\t' { i += 1 }
+    let uid_u64 = std.num.parse_u64(trimmed[u_start..i]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    while i < len && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1 }
+    if i >= len { return .None }
+    let command = trimmed[i..len].clone()
+    .Some(HlProc { pid, uid: uid_u64.to_u32(), command })
+}
+
+priv fn hl_mac_processes() -> Vec<HlProc> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axo", "pid=,ppid=,uid=,command="]
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return [] }
+    let procs: Vec<HlProc> = []
+    for line in out.stdout.lines() {
+        if hl_parse_ps_line(line) is .Some(p) {
+            procs.push(p)
+        }
+    }
+    procs
+}
+
+/// Matches /(Applications|System/Applications|Users)/.*\.app/Contents/MacOS/ at the start of command.
+pub fn hl_is_mac_app_cmd(command: str) -> bool {
+    let ok_prefix = command.starts_with("/Applications/")
+        || command.starts_with("/System/Applications/")
+        || command.starts_with("/Users/")
+    if !ok_prefix { return false }
+    command.contains(".app/Contents/MacOS/")
+}
+
+/// Matches (/private)?/(tmp|var/folders)/ or <drive_dir>/ at the start of command.
+pub fn hl_is_ours_cmd(command: str, drive_dir: str) -> bool {
+    if command.starts_with("/tmp/")
+        || command.starts_with("/private/tmp/")
+        || command.starts_with("/var/folders/")
+        || command.starts_with("/private/var/folders/")
+    {
+        return true
+    }
+    command.starts_with("$drive_dir/")
+}
+
+priv fn hl_contains_u64(list: Vec<u64>, target: u64) -> bool {
+    for x in list {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn hl_mac_end(
+    me: u64,
+    my_uid: u32,
+    drive_dir: str,
+    before_pids: Vec<u64>,
+    old_apps: Vec<u64>,
+    resp_fp: u64,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, HoldMac } {
+    let last_left: Vec<str> = []
+    for _ in 0..50u64 {
+        let now = hl_mac_processes()
+        let left_pids: Vec<u64> = []
+        let left_cmds: Vec<str> = []
+        for p in now {
+            if p.pid == me || p.command.starts_with("(") { continue }
+            let is_resp = if std.os.target() is .MacOs && resp_fp != 0 {
+                HoldMac.responsible(resp_fp, p.pid.to_i32()) == me.to_i32()
+            } else {
+                false
+            }
+            let is_new_app = p.uid == my_uid && hl_is_mac_app_cmd(p.command) && !hl_contains_u64(old_apps, p.pid)
+            let is_ours = p.uid == my_uid && !hl_contains_u64(before_pids, p.pid) && hl_is_ours_cmd(p.command, drive_dir)
+            if is_resp || is_new_app || is_ours {
+                left_pids.push(p.pid)
+                let short_cmd = if p.command.len() > 80 {
+                    p.command[0..p.command.floor_char_boundary(80)].clone()
+                } else {
+                    p.command.clone()
+                }
+                left_cmds.push(short_cmd)
+            }
+        }
+        if left_pids.is_empty() { return }
+        last_left = left_cmds
+        for pid in left_pids {
+            std.sys.Process.kill(pid, HL_SIGKILL) ?? ()
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if !last_left.is_empty() {
+        let joined = std.text.join(last_left, ", ")
+        std.sys.Stdio.eprintln("these programs did not end: [$joined]")
+    }
+}
+
+priv fn hl_drain_stdin() needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+}
+
+priv fn hl_mac_watch_task(move shared: std.sync.Shared<HlMacWatch>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, HoldMac } {
+    let (me, my_uid, drive_dir, before_pids, old_apps, resp_fp) = std.sync.Shared.with(shared, { w =>
+        (w.me, w.my_uid, w.drive_dir.clone(), w.before_pids.clone(), w.old_apps.clone(), w.resp_fp)
+    })
+    std.sync.Shared.release<HlMacWatch>(move shared)
+    hl_drain_stdin()
+    let restart_flag = std.path.join(drive_dir, "out/restart")
+    if std.sys.Fs.exists(restart_flag) ?? false {
+        let restart_sh = std.path.join(drive_dir, "vm/guest/restart.sh")
+        let cmd = std.sys.command("sh")
+        cmd.args = [restart_sh]
+        let _ = std.sys.Process.run_status(cmd) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+    }
+    hl_mac_end(me, my_uid, drive_dir, before_pids, old_apps, resp_fp)
+    std.sys.Process.exit(129u8)
+}
+
+priv fn hl_is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn hl_starts_with_bytes(hay: [u8], needle: [u8]) -> bool {
+    if hay.len < needle.len { return false }
+    for i in 0..needle.len {
+        if hay[i] != needle[i] { return false }
+    }
+    true
+}
+
+priv fn hl_linux_left(me: u64) -> Vec<u64> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return [] }
+    let sleep_inf: Vec<u8> = [
+        's', 'l', 'e', 'e', 'p', 0u8, 'i', 'n', 'f', 'i', 'n', 'i', 't', 'y',
+    ]
+    let out: Vec<u64> = []
+    for e in entries {
+        if !hl_is_all_digits(e.name) { continue }
+        let pid = std.num.parse_u64(e.name) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        if pid == 1 || pid == me { continue }
+        let words = std.sys.Fs.read("/proc/${e.name}/cmdline") catch { std.sys.IoError { .. } => continue }
+        if words.is_empty() { continue }
+        if hl_starts_with_bytes(words.view_of(), sleep_inf.view_of()) { continue }
+        out.push(pid)
+    }
+    out
+}
+
+priv fn hl_linux_end(me: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let last: Vec<u64> = []
+    for _ in 0..100u64 {
+        let rest = hl_linux_left(me)
+        if rest.is_empty() { return }
+        last = rest.clone()
+        for pid in rest {
+            std.sys.Process.kill(pid, HL_SIGKILL) ?? ()
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if !last.is_empty() {
+        let names: Vec<str> = []
+        for pid in last { names.push("$pid") }
+        let joined = std.text.join(names, ", ")
+        std.sys.Stdio.eprintln("these programs did not end: [$joined]")
+    }
+}
+
+priv fn hl_linux_watch_task(me: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    hl_drain_stdin()
+    hl_linux_end(me)
+    std.sys.Process.exit(129u8)
+}
+
+priv fn hl_reexec_disclaimed(args: Vec<str>, me: u64) -> Option<str> needs { std.sys.Process, std.sys.Env, HoldMac } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let self_bin = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => return .Some("could not determine executable path")
+    }
+    let alone = HoldMac.dlsym(HL_RTLD_DEFAULT, c"responsibility_spawnattrs_setdisclaim")
+    if alone == 0 { return .Some("responsibility_spawnattrs_setdisclaim not available") }
+    let rules: u64 = 0
+    let r1 = HoldMac.spawnattr_init(mut rules)
+    if r1 != 0 { return .Some("posix_spawnattr_init failed: error $r1") }
+    let r2 = HoldMac.spawnattr_setflags(mut rules, HL_POSIX_SPAWN_SETEXEC)
+    if r2 != 0 { return .Some("posix_spawnattr_setflags failed: error $r2") }
+    let r3 = HoldMac.setdisclaim(alone, mut rules, 1)
+    if r3 != 0 { return .Some("responsibility_spawnattrs_setdisclaim failed: error $r3") }
+
+    let argv_ptrs: Vec<u64> = []
+    argv_ptrs.push(hl_c_text(self_bin))
+    argv_ptrs.push(hl_c_text("hold"))
+    for a in args { argv_ptrs.push(hl_c_text(a)) }
+
+    let env_ptrs: Vec<u64> = []
+    let entries = std.sys.Env.vars_bytes()
+    for ent in entries {
+        if ent.key.view_of().eq(std.bytes.of_str("DRIVE_HOLD").view_of()) { continue }
+        let kv = std.bytes.Bytes.with_capacity(ent.key.len() + 1 + ent.value.len())
+        kv.push_bytes(ent.key.view_of())
+        kv.push_byte('=')
+        kv.push_bytes(ent.value.view_of())
+        env_ptrs.push(hl_c_bytes(kv.view_of()))
+    }
+    env_ptrs.push(hl_c_text("DRIVE_HOLD=$me"))
+
+    let rc = HoldMac.posix_spawn(0u64, hl_c_text(self_bin), 0u64, mut rules, hl_c_list(argv_ptrs), hl_c_list(env_ptrs))
+    .Some("could not start again: error $rc")
+}
+
+priv fn hl_mac_body(
+    args: Vec<str>,
+    my_uid: u32,
+    drive_dir: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let out_dir = std.path.join(drive_dir, "out")
+    std.sys.Fs.remove_tree(out_dir) ?? ()
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot create $out_dir: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+
+    let screen_src = std.path.join(drive_dir, "vm/guest/screen.swift")
+    let screen_bytes = std.sys.Fs.read(screen_src) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot read $screen_src: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+    let digest = std.crypto.sha256(screen_bytes.view_of())
+    let hex = std.enc.hex_str(digest)
+    let screen_name = "screen-${hex[0..12]}"
+    let screen_bin = std.path.join(drive_dir, screen_name)
+    if !(std.sys.Fs.exists(screen_bin) ?? false) {
+        let comp = hl_run_inherit_null_stdin(["swiftc", "-O", "vm/guest/screen.swift", "-o", screen_name.clone()], drive_dir)
+        let ok = match comp {
+            .Ok(.Code { code: 0 }) => true
+            _ => false
+        }
+        if !ok {
+            std.sys.Stdio.eprintln("failed to compile vm/guest/screen.swift")
+            return 1u8
+        }
+    }
+    let set_res = hl_run_inherit_null_stdin(["./$screen_name", "1024", "768"], drive_dir)
+    if !(set_res is .Ok(.Code { code: 0 })) {
+        std.sys.Stdio.eprintln("failed to set screen resolution")
+        return 1u8
+    }
+
+    let inst = hl_run_inherit_null_stdin(["sh", "vm/guest/install.sh"], drive_dir)
+    if !(inst is .Ok(.Code { code: 0 })) {
+        std.sys.Stdio.eprintln("failed to run vm/guest/install.sh")
+        return 1u8
+    }
+
+    let nc = std.sys.command("launchctl")
+    nc.args = ["bootout", "gui/$my_uid/com.apple.notificationcenterui.agent"]
+    let _ = std.sys.Process.run_status(nc) ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+
+    match hl_run_inherit_null_stdin(args, drive_dir) {
+        .Ok(ex) => hl_exit_code(ex)
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cannot run command: ${ws_io_reason(err.kind)}")
+            1u8
+        }
+    }
+}
+
+priv fn hl_run_mac(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, HoldMac } {
+    let sysctl = std.sys.command("/usr/sbin/sysctl")
+    sysctl.args = ["-n", "hw.model"]
+    let model = match try std.sys.Process.run_status(sysctl) {
+        .Ok(out) => out.stdout
+        .Err(_) => ""
+    }
+    if !model.starts_with("VirtualMac") {
+        std.sys.Stdio.eprintln("refused: tests run only in a virtual machine")
+        return 1u8
+    }
+
+    let me = std.sys.Process.pid().to_u64()
+    if (std.sys.Env.var("DRIVE_HOLD") ?? "") != "$me" {
+        if hl_reexec_disclaimed(args, me) is .Some(err) {
+            std.sys.Stdio.eprintln(err)
+            return 1u8
+        }
+    }
+
+    let resp_fp: u64 = if std.os.target() is .MacOs {
+        HoldMac.dlsym(HL_RTLD_DEFAULT, c"responsibility_get_pid_responsible_for_pid")
+    } else {
+        0u64
+    }
+    let my_uid: u32 = if std.os.target() is .MacOs { HoldMac.getuid() } else { 0u32 }
+
+    let before = hl_mac_processes()
+    let before_pids: Vec<u64> = []
+    let old_apps: Vec<u64> = []
+    for p in before {
+        before_pids.push(p.pid)
+        if p.uid == my_uid && hl_is_mac_app_cmd(p.command) {
+            old_apps.push(p.pid)
+        }
+    }
+    if std.os.target() is .MacOs {
+        if resp_fp == 0 || HoldMac.responsible(resp_fp, me.to_i32()) != me.to_i32() {
+            std.sys.Stdio.eprintln("macOS did not make this program responsible for what it starts")
+            return 1u8
+        }
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let drive_dir = std.path.join(home, "drive")
+    let watch_shared = std.sync.Shared.new(HlMacWatch {
+        me,
+        my_uid,
+        drive_dir: drive_dir.clone(),
+        before_pids: before_pids.clone(),
+        old_apps: old_apps.clone(),
+        resp_fp,
+    })
+
+    let exit_code: u8 = 1u8
+    scope {
+        let watcher = fork { hl_mac_watch_task(watch_shared.share()) }
+        exit_code = hl_mac_body(args, my_uid, drive_dir)
+        hl_mac_end(me, my_uid, drive_dir, before_pids, old_apps, resp_fp)
+        std.sys.Process.exit(exit_code)
+        watcher.join_ok()
+    }
+    std.sync.Shared.release<HlMacWatch>(move watch_shared)
+    exit_code
+}
+
+priv fn hl_linux_body(args: Vec<str>, drive_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let out_dir = std.path.join(drive_dir, "out")
+    std.sys.Fs.remove_tree(out_dir) ?? ()
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot create $out_dir: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+    match hl_run_inherit_null_stdin(args, drive_dir) {
+        .Ok(ex) => hl_exit_code(ex)
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cannot run command: ${ws_io_reason(err.kind)}")
+            1u8
+        }
+    }
+}
+
+priv fn hl_run_linux(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let in_container = (std.sys.Fs.exists("/.dockerenv") ?? false) || (std.sys.Fs.exists("/run/.containerenv") ?? false)
+    let has_cua = std.sys.Fs.exists("/opt/cua") ?? false
+    if !in_container || !has_cua {
+        std.sys.Stdio.eprintln("refused: tests run only in the Linux test machine")
+        return 1u8
+    }
+
+    let me = std.sys.Process.pid().to_u64()
+    hl_linux_end(me)
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let drive_dir = std.path.join(home, "drive")
+    let exit_code: u8 = 1u8
+    scope {
+        let watcher = fork { hl_linux_watch_task(me) }
+        exit_code = hl_linux_body(args, drive_dir)
+        hl_linux_end(me)
+        std.sys.Process.exit(exit_code)
+        watcher.join_ok()
+    }
+    exit_code
+}
+
+pub fn run_hold(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, HoldMac } {
+    let cmd_args = args.clone()
+    let forced = ""
+    if !cmd_args.is_empty() && (cmd_args[0] == "--linux" || cmd_args[0] == "--mac") {
+        forced = cmd_args[0].clone()
+        cmd_args = cmd_args.slice(1, cmd_args.len())
+    }
+    if cmd_args.is_empty() {
+        std.sys.Stdio.eprintln("usage: drive-tools hold [--linux|--mac] <command> [args...]")
+        return 2u8
+    }
+    if forced == "--linux" {
+        if std.os.target() is .Linux {
+            return hl_run_linux(cmd_args)
+        }
+        std.sys.Stdio.eprintln("refused: hold --linux runs only on Linux")
+        return 1u8
+    }
+    if forced == "--mac" {
+        if std.os.target() is .MacOs {
+            return hl_run_mac(cmd_args)
+        }
+        std.sys.Stdio.eprintln("refused: hold --mac runs only on macOS")
+        return 1u8
+    }
+    if std.os.target() is .MacOs {
+        hl_run_mac(cmd_args)
+    } else if std.os.target() is .Linux {
+        hl_run_linux(cmd_args)
+    } else {
+        std.sys.Stdio.eprintln("refused: hold runs only in macOS or Linux test machines")
+        1u8
+    }
+}

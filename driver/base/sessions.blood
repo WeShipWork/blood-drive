@@ -1,0 +1,334 @@
+namespace drive
+
+// The lifecycle of sessions. Who owns a name, and what a call may do after an end, follow Cua Driver 0.85 (MIT, Copyright (c)
+// 2026 Cua AI, Inc.; cua-driver-core/src/session.rs). The design is new: one list under the lock of `State`.
+
+/// How long a session may rest before it ends, in nanoseconds. Cua Driver waits as long.
+pub const SESSION_REST: u64 = 300_000_000_000
+
+/// How many sessions the list holds before the oldest ended name leaves it. Any call may then use that name again.
+const SESSIONS_KEPT: u64 = 1024
+
+/// The command that made a connection.
+@derive(Copy, Eq)
+pub enum Client { Mcp, Cli, Direct }
+
+/// The names that the contract has for a client and its transport.
+pub fn Client.kind(c: Client) -> str { match c { .Mcp => "mcp", .Cli => "cli", .Direct => "direct" } }
+pub fn Client.transport(c: Client) -> str { match c { .Mcp => "mcp_stdio", .Cli => "cli", .Direct => "daemon" } }
+
+/// `Ending`: no new call comes in, and what the session used is let go as soon as its last call is over.
+/// `Resting`: ended because nothing happened; the next call of its owner starts it again.
+/// `Ended`: ended by `end_session`; only `start_session` starts it again.
+@derive(Copy, Eq)
+pub enum Phase { Live, Ending, Resting, Ended }
+
+/// One session. `key` is its name inside Blood Drive, and `label` the name that the agent gave it, or nothing.
+/// `owner` is the connection that it belongs to; nobody owns the name of an ended session whose connection has closed.
+pub struct Session {
+    pub key: str
+    pub label: str
+    pub owner: str
+    pub client: Client
+    /// Sessions have growing numbers, so a page of the list can say where it stopped.
+    pub number: u64
+    pub used: u64
+    /// Calls that run now.
+    pub busy: u64 = 0
+    pub phase: Phase = .Live
+    /// The longest side of a picture, when set_config changed it for this session alone.
+    pub longest: Option<i64> = .None
+}
+
+priv fn State.drop_session(mut st: State, at: u64) { let _ = st.sessions.remove(at) catch { NotFound { .. } => return } }
+
+/// Who asks for which session, and with which message (`wire` and `request` of the caller).
+pub struct Claim { pub key: str, pub label: str, pub owner: str, pub client: Client, pub wire: u64 = 0, pub request: str = "" }
+
+pub fn Caller.claim(c: Caller, a: Args) -> Claim {
+    let label = session_label(a)
+    Claim { key: c.session_of(a), owner: if label.is_empty() { c.session.clone() } else { c.owner() }, label, client: c.client, wire: c.wire, request: c.request.clone() }
+}
+
+/// Why a call may not use a session.
+@derive(Copy, Eq)
+pub enum Shut {
+    /// It ended, and this caller may start it again.
+    Ended,
+    /// It ended, and its name belongs to another connection that is still open.
+    Taken,
+    /// It belongs to another connection.
+    Elsewhere { client: Client },
+    Ending,
+    /// The agent cancelled the call while it waited for an ending session.
+    Cancelled,
+}
+
+/// The place of a session in the list.
+pub fn State.session_at(st: State, key: str) -> Option<u64> { st.sessions.find_index({ s => s.key == key }) }
+
+/// Whether a session with this key runs now, whoever owns it.
+pub fn State.runs(st: State, key: str) -> bool { st.sessions.any({ s => s.key == key && (s.phase == .Live || s.phase == .Ending) }) }
+
+/// Lets a call into its session, which starts here when it does not run yet. `start` is true for start_session.
+/// Returns true when the session had ended before.
+pub fn State.enter(mut st: State, w: Claim, now: u64, start: bool) -> bool fails { Shut } {
+    let again = false
+    if st.session_at(w.key) is .Some(at) {
+        let s = st.sessions[at].clone()
+        let mine = s.owner == w.owner
+        match s.phase {
+            .Live | .Ending => {
+                if !mine { fail .Elsewhere { client: s.client } }
+                if s.phase == .Ending { fail .Ending }
+                st.sessions[at].used = now
+                st.sessions[at].busy += 1
+                return false
+            }
+            .Resting => if !mine { fail .Taken }
+            .Ended => {
+                if !mine && !s.owner.is_empty() { fail .Taken }
+                if !start { fail .Ended }
+            }
+        }
+        again = true
+        st.drop_session(at)
+    }
+    if st.sessions.len() >= SESSIONS_KEPT { if st.sessions.find_index({ s => s.phase == .Resting || s.phase == .Ended }) is .Some(at) { st.drop_session(at) } }
+    st.numbered += 1
+    st.sessions.push(Session { key: w.key.clone(), label: w.label.clone(), owner: w.owner.clone(), client: w.client, number: st.numbered, used: now, busy: 1 })
+    // The cursor keeps the saved settings of the person from this moment on.
+    let _ = st.cursor_of(w.key)
+    again
+}
+
+/// What an end leaves to do.
+@derive(Copy, Eq)
+pub enum End { Clear, Later, Nothing, Foreign { client: Client } }
+
+/// Asks for the end of a session. After `Clear` the caller lets go of what the session used and then calls `State.ended`.
+pub fn State.end(mut st: State, key: str, owner: str) -> End {
+    let at = match st.session_at(key) { .Some(at) => at, .None => return .Nothing }
+    let s = st.sessions[at].clone()
+    if s.owner != owner { return if s.phase == .Live || s.phase == .Ending { .Foreign { client: s.client } } else { .Nothing } }
+    match s.phase {
+        .Live => { st.sessions[at].phase = .Ending; if s.busy == 0 { .Clear } else { .Later } }
+        .Ending => .Later
+        .Resting => { st.ended(key, .Ended); .Nothing }
+        .Ended => .Nothing
+    }
+}
+
+/// Marks a session whose things are gone.
+pub fn State.ended(mut st: State, key: str, phase: Phase) {
+    let at = st.session_at(key) ?? return
+    st.sessions[at].phase = phase
+}
+
+/// A call is over. Returns true when an end waited for it, and the caller must finish that end.
+pub fn State.leave(mut st: State, key: str, now: u64) -> bool {
+    let at = st.session_at(key) ?? return false
+    if st.sessions[at].busy > 0 { st.sessions[at].busy -= 1 }
+    st.sessions[at].used = now
+    st.sessions[at].phase == .Ending && st.sessions[at].busy == 0
+}
+
+/// The sessions that nobody used for too long. They are `Ending` now, and the caller finishes each end.
+pub fn State.tired(mut st: State, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..st.sessions.len() {
+        if st.sessions[i].phase == .Live && st.sessions[i].rested(now) >= SESSION_REST {
+            st.sessions[i].phase = .Ending
+            out.push(st.sessions[i].key.clone())
+        }
+    }
+    out
+}
+
+/// A connection has closed. Returns the sessions that must still be cleared. A name that the agent ended stays ended, and from
+/// now on any connection may start it again. Each other name is free. Nothing while the sweep still ends one of the sessions: it
+/// knows only the name, and would clear the things of the next owner.
+pub fn State.closed(mut st: State, owner: str) -> Option<Vec<str>> {
+    if st.sessions.any({ s => s.owner == owner && s.phase == .Ending }) { return .None }
+    let out: Vec<str> = []
+    let kept: Vec<Session> = []
+    for s in st.sessions {
+        let one = s.clone()
+        if s.owner == owner {
+            match s.phase {
+                .Live | .Ending => { one.phase = .Ending; out.push(s.key.clone()) }
+                .Resting => continue
+                .Ended => { if s.label.is_empty() { continue }; one.owner = "" }
+            }
+        }
+        kept.push(move one)
+    }
+    st.sessions = move kept
+    .Some(out)
+}
+
+/// The live sessions of one connection, the oldest first.
+pub fn State.sessions_of(st: State, owner: str) -> Vec<Session> { st.sessions.filter({ s => s.owner == owner && (s.phase == .Live || s.phase == .Ending) }) }
+
+/// Whether an end of the session with this key came while a call runs in it.
+pub fn Desk.ended(d: Desk, key: str) -> bool {
+    d.with { mut st =>
+        for s in st.sessions { if s.key == key && s.phase != .Live { return true } }
+        false
+    }
+}
+
+/// How long a call waits for the end of the last life of its session, in nanoseconds: the video of its recording can need 26 seconds.
+const ENTER_WAIT: u64 = 30_000_000_000
+
+/// Lets a call into its session, or says why not. Each `enter` needs its `leave`. While the call waits, its connection answers nothing
+/// else, so a cancelled one leaves at once.
+pub fn Desk.enter(d: Desk, w: Claim, start: bool) -> bool needs { Ground } fails { Shut } {
+    let until = std.sys.Clock.now() + ENTER_WAIT
+    while true {
+        let now = std.sys.Clock.now()
+        // An end that only lets things go is over soon. An end that waits for a call can take long.
+        let soon = d.with { mut st => if st.session_at(w.key) is .Some(at) { let s = st.sessions[at].clone(); s.phase == .Ending && s.busy == 0 && s.owner == w.owner } else { false } }
+        if !soon || now > until { return d.with({ mut st => st.enter(w, now, start)? })? }
+        if d.over(Caller { wire: w.wire, request: w.request.clone() }) { fail .Cancelled }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+pub fn Desk.leave(d: Desk, key: str) needs { Ground } {
+    let now = std.sys.Clock.now()
+    if d.with({ mut st => st.leave(key, now) }) { d.finish(key, .Ended) }
+}
+
+/// Ends a session for its owner.
+pub fn Desk.end(d: Desk, key: str, owner: str) -> End needs { Ground } {
+    let what = d.with { mut st => st.end(key, owner) }
+    if what == .Clear { d.finish(key, .Ended) }
+    what
+}
+
+/// Ends the sessions that rest, until the app ends. This has a task of its own: the end of a video or of a display can take many
+/// seconds, and the main thread draws the cursors and guards the front window meanwhile.
+pub fn keep_sessions(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground } {
+    let d = Desk { state: move state, locks: move locks }
+    while !d.with({ mut st => st.ending }) {
+        let work = System.begin_work()
+        d.sweep()
+        System.end_work(work)
+        std.sys.Clock.sleep(std.time.seconds(5))
+    }
+    d.close()
+}
+
+/// Ends each session that has rested too long.
+pub fn Desk.sweep(d: Desk) needs { Ground } {
+    let now = std.sys.Clock.now()
+    for key in d.with({ mut st => st.tired(now) }) { d.finish(key, .Resting) }
+}
+
+/// Ends what a closed connection leaves. The named sessions of a shell stay: they belong to all its commands.
+pub fn Desk.hang_up(d: Desk, c: Caller) needs { Ground } {
+    let keys = d.with { mut st => st.closed(c.session) }
+    while keys.is_none() {
+        std.sys.Clock.sleep(std.time.millis(5))
+        keys = d.with { mut st => st.closed(c.session) }
+    }
+    for key in keys ?? [] {
+        d.let_go(key)
+        d.give_back(key)
+        d.with { mut st => if st.session_at(key) is .Some(at) { st.drop_session(at) } }
+    }
+    // Only the unnamed session has a view of the combined tools. It can have ended before.
+    d.with { mut st => st.drop_combined(c.session) }
+}
+
+/// How long the last action gets. `blood-drive stop` waits ten seconds before it ends the app by force.
+const LEAVE_WAIT_NS: u64 = 6_000_000_000
+
+/// Ends the app, for `blood-drive stop` and for a signal. No click, key or drag is half sent then, and what the sessions hold is
+/// let go.
+pub fn Desk.stop(d: Desk) needs { Ground } {
+    d.with { mut st => st.ending = true }
+    // Nobody gives this turn back, so no other action begins.
+    d.locks.with { l => l.hands.close_within(LEAVE_WAIT_NS) }
+    if std.os.target() is .MacOs { d.settle_debt() }
+    d.end_all()
+    if std.os.target() is .Linux { d.drop_displays() }
+    std.sys.Process.exit(0)
+}
+
+/// Ends every session, because the app is about to stop.
+pub fn Desk.end_all(d: Desk) needs { Ground } {
+    let keys = d.with { mut st =>
+        for s in mut st.sessions { s.phase = .Ending }
+        [s.key.clone() for s in st.sessions]
+    }
+    // First the recordings, also that of a shell without a session. A call that waits for its turn never ends now, and `end_tapes`
+    // waits one second for it. `let_go` would wait ten, and `blood-drive stop` ends the app by force after ten.
+    d.end_tapes()
+    for key in keys { d.let_go(key) }
+}
+
+priv fn Desk.finish(d: Desk, key: str, phase: Phase) needs { Ground } {
+    d.let_go(key)
+    d.give_back(key)
+    d.with { mut st => st.ended(key, phase) }
+}
+
+/// Everything that must happen when a session ends: by end_session, by rest, or because its connection closed. A feature that
+/// keeps something for a session adds its line here. `key` is what `c.session_of(a)` gave to the tool. The session takes no
+/// call while this runs, and its record in `State.sessions` is still there. What the record itself holds needs no line.
+priv fn Desk.let_go(d: Desk, key: str) needs { Ground } {
+    d.forget(key)
+    d.forget(after_action(key))
+    d.with { mut st => st.drop_seen(key) }
+    d.with { mut st => st.rest_combined(key) }
+    d.cursor_end(key)
+    d.end_tape_of(key)
+    if std.os.target() is .MacOs { d.let_held_go_of(key) } else if std.os.target() is .Windows { d.let_held_go_of_on_windows(key) }
+}
+
+/// The part of an end that waits for the turn of all input or for the main thread. A stop of the app keeps the turn, so this cannot
+/// stand in `let_go`: the stop would wait for itself.
+priv fn Desk.give_back(d: Desk, key: str) needs { Ground } {
+    if std.os.target() is .MacOs { d.settle_debt_of(key) }
+    d.end_displays_of(key)
+}
+
+/// The refusal for a call that may not use its session. The codes are those of Cua Driver.
+pub fn Shut.reply(s: Shut, w: Claim, start: bool) -> Reply {
+    let name = if w.label.is_empty() { "The unnamed session of this connection" } else { "Session ${std.json.encode(w.label)}" }
+    match s {
+        .Ended => refuse("session_ended", "$name has ended.", if w.label.is_empty() { "Call start_session without a session." } else { "Call start_session with this name to start it again, or use a new name." })
+        .Taken => refuse(if start { "session_unavailable" } else { "session_ended" }, "$name has ended, and its name belongs to another connection.", "Use a new name.")
+        .Elsewhere { client } => refuse("session_owned_by_other_transport", "$name runs on another connection (${client.transport()}).", "Call from that connection, or use a new name.")
+        .Ending => refuse("session_ended", "$name is ending: a call of it still runs, or its recording and its displays still close.", "Call again in a moment, or use a new name.")
+        .Cancelled => no_longer_wanted()
+    }
+}
+
+/// The name of a session in an answer. The contract calls the unnamed one `implicit`.
+pub fn shown_name(label: str) -> str { if label.is_empty() { "implicit" } else { label.clone() } }
+
+/// How long nobody has used a session, in nanoseconds. A call that runs uses it, however long it takes.
+priv fn Session.rested(s: Session, now: u64) -> u64 { if s.busy == 0 && now > s.used { now - s.used } else { 0 } }
+
+/// The same in whole seconds.
+pub fn Session.quiet(s: Session, now: u64) -> u64 { s.rested(now) / 1_000_000_000 }
+
+/// One session as get_session and list_sessions show it.
+pub fn Desk.put_session(d: Desk, mut o: Out, s: Session, now: u64) {
+    let rest = SESSION_REST - std.num.min(SESSION_REST, s.rested(now))
+    o.object("")
+    if s.label.is_empty() { o.none("session") } else { o.put("session", s.label) }
+    o.flag("implicit", s.label.is_empty())
+    o.put("state", if s.phase == .Ending { "ending" } else { "active" })
+    o.put("client_kind", s.client.kind())
+    o.put("transport", s.client.transport())
+    o.flag("cursor_visible", !(d.cursor_seen(s.key).scene(now).look is .Hidden))
+    o.flag("recording_active", d.with { mut st => st.tapes.of_key(s.key).is_some() })
+    o.int("idle_seconds", s.quiet(now).to_i64())
+    o.int("expires_in_seconds", (rest / 1_000_000_000).to_i64())
+    o.end_object()
+}

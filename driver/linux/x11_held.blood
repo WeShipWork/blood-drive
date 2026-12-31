@@ -1,0 +1,138 @@
+namespace drive
+
+// The keys and buttons that are down on the person's own keyboard and pointer while an action uses them in the foreground.
+//
+// A modifier key can wait for the next key ("latched", as with sticky keys) or stay on ("locked", as Caps Lock). The server adds it to each
+// key that we send, so a text would run shortcuts or come in capitals. An action therefore takes both away and gives them back at its end.
+// A modifier key that is really down belongs to the person or to another program. The action waits for its end, and refuses after that.
+// That such keys have to go first was found by Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; pull request 9084).
+//
+// A program can be killed in the middle. The server lets nothing go then, so the root window remembers what has to be put right.
+
+/// The modifier keys of a keyboard, a bit for each: really down, waiting for the next key, and staying on.
+@derive(Copy, Eq)
+pub struct XMods { pub down: u8 = 0, pub waits: u8 = 0, pub stays: u8 = 0 }
+
+/// All of them except Num Lock, which changes no letter and no shortcut.
+const X_MODS: u8 = 0xEF
+
+/// How long an action waits until the person lets the modifier keys go, in milliseconds.
+const X_MODS_WAIT: u64 = 500
+
+/// The property of the root window for what this program holds down or took away for a moment.
+const X_HELD: str = "_BLOOD_DRIVE_HELD"
+
+/// What an action does to the keyboard and the pointer of the person: the keys and the buttons that it holds, and the modifiers that it
+/// took away.
+pub struct XHeld { keys: Vec<u8> = [], buttons: Vec<u8> = [], was: XMods = XMods {} }
+
+/// The answer of XKB to the question for the state.
+pub fn x_mods(r: [u8]) -> XMods { XMods { down: r[9] & X_MODS, waits: r[10] & X_MODS, stays: r[11] & X_MODS } }
+
+/// The body of the request of XKB that sets the modifiers in `mask`: those in `waits` wait for the next key, and those in `stays` stay on.
+pub fn x_set_mods(mask: u8, stays: u8, waits: u8) -> Vec<u8> { [0, 1, mask, stays & mask, 0, 0, mask, waits & mask, 0, 0, 0, 0] }
+
+/// The numbers of the property: the program, when it started, and then one number for each thing. Its second byte says what it is.
+pub fn x_held_note(pid: u32, born: u64, h: XHeld) -> Vec<u32> {
+    let out: Vec<u32> = [pid, (born & 0xffff_ffff).to_u32()]
+    for k in h.keys { out.push(k.to_u32()) }
+    for b in h.buttons { out.push(0x100 | b.to_u32()) }
+    if h.was.waits != 0 { out.push(0x200 | h.was.waits.to_u32()) }
+    if h.was.stays != 0 { out.push(0x300 | h.was.stays.to_u32()) }
+    out
+}
+
+/// What such a property names. Every program can write it, so its numbers can be wrong.
+pub fn x_held_in(all: Vec<u32>) -> XHeld {
+    let h = XHeld {}
+    for i in 2..std.num.max(all.len(), 2) {
+        let one = (all[i] & 0xff).to_u8()
+        match all[i] >> 8 {
+            0 => h.keys.push(one)
+            1 => h.buttons.push(one)
+            2 => h.was.waits = one & X_MODS
+            3 => h.was.stays = one & X_MODS
+            _ => {}
+        }
+    }
+    h
+}
+
+/// The number of XKB, or nothing for a server without it.
+priv fn XWire.xkb(mut x: XWire) -> Option<u8> needs { Wires } fails { WireFault } {
+    let known = x.ops.contains("XKEYBOARD")
+    let op = x.extension("XKEYBOARD") catch { WireFault { code, message } => { if code == "no_extension" { return .None }; fail WireFault { code, message } } }
+    // The server takes no other request of XKB before this one.
+    if !known { let _ = x.ask(op, 0, [1, 0, 0, 0])? }
+    .Some(op)
+}
+
+/// Takes the waiting and the locked modifiers away from the keyboard that our connection follows.
+pub fn XWire.clear_mods(mut x: XWire) needs { Wires } fails { WireFault } { if x.xkb()? is .Some(op) { let _ = x.put(op, 5, x_set_mods(X_MODS, 0, 0)) } }
+
+/// Waits until no modifier key of the person is down, and gives the ones that wait and stay. The caller looks at the front window after
+/// that, because such a key can belong to a change of the window.
+pub fn XWire.await_mods(mut x: XWire) -> XMods needs { Wires } fails { WireFault } {
+    if !x.seat.land.is_empty() { return XMods {} }
+    let _ = x.person_hands()?
+    let op = x.xkb()? ?? return XMods {}
+    let until = std.sys.Clock.now() + X_MODS_WAIT * 1_000_000
+    loop {
+        let now = x_mods(x.ask(op, 4, [0, 1, 0, 0])?)
+        if now.down == 0 { return now }
+        if std.sys.Clock.now() > until { fail WireFault { code: "hands_busy", message: "Shift, ctrl, alt or another modifier key of the person's keyboard is down, and it would change this input. Nothing was sent." } }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+}
+
+/// Begins an action with the person's own keyboard and pointer, which will hold these keys and buttons. `give_back` ends it.
+/// `locks` leaves Caps Lock as it is, for an action that presses that key.
+pub fn XWire.take_free(mut x: XWire, keys: Vec<u8>, buttons: Vec<u8>, locks: bool) -> XHeld needs { Wires } fails { WireFault } {
+    // A compositor for Wayland takes the keys and buttons of a program back when the program ends.
+    if !x.seat.land.is_empty() { return XHeld {} }
+    x.mend_person()?
+    let was = x.await_mods()?
+    if locks { was.stays = 0 }
+    let h = XHeld { keys: keys.clone(), buttons: buttons.clone(), was }
+    if h.is_empty() { return h }
+    let (root, note) = (x.root, x.atom(X_HELD)?)
+    let (me, stat) = own_stat()
+    x.put_property(root, note, 0, x_held_note(me, stat.born, h))
+    if was.waits | was.stays != 0 { if x.xkb()? is .Some(op) { let _ = x.put(op, 5, x_set_mods(was.waits | was.stays, 0, 0)) } }
+    x.settle()?
+    h
+}
+
+pub fn XHeld.is_empty(h: XHeld) -> bool { h.keys.is_empty() && h.buttons.is_empty() && h.was.waits | h.was.stays == 0 }
+
+/// Ends such an action: nothing of ours stays down, and the person gets the modifiers back. Letting a key go twice does nothing.
+pub fn XWire.give_back(mut x: XWire, h: XHeld) needs { Wires } fails { WireFault } {
+    if h.is_empty() { return }
+    let hands = x.person_hands()?
+    for b in h.buttons { x.fake(hands, 5, b, 0, 0) }
+    for k in h.keys { x.fake(hands, 3, k, 0, 0) }
+    let mask = h.was.waits | h.was.stays
+    if mask != 0 { if x.xkb()? is .Some(op) { let _ = x.put(op, 5, x_set_mods(mask, h.was.stays, h.was.waits)) } }
+    let (root, note) = (x.root, x.atom(X_HELD)?)
+    x.drop_property(root, note)
+    x.settle()?
+}
+
+/// Puts right what a program of ours left on the person's keyboard and pointer when it was killed. One that still runs does it itself.
+pub fn XWire.mend_person(mut x: XWire) needs { Wires } fails { WireFault } {
+    if !x.seat.land.is_empty() { return }
+    let (root, note) = (x.root, x.atom(X_HELD)?)
+    let n = x.ask_property(root, note)
+    let all = x_numbers(x_property(x.reply(n)?))
+    if all.len() < 2 { return }
+    let one = linux_stat(all[0].to_i32())
+    if !one.ended && one.born != 0 && (one.born & 0xffff_ffff).to_u32() == all[1] { return }
+    x.give_back(x_held_in(all))?
+    x.drop_property(root, note)
+}
+
+/// The number of this program, and when it started.
+priv fn own_stat() -> (u32, LinuxStat) needs { std.sys.Fs } {
+    let line = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/stat") ?? [])
+    (std.num.parse_u32(line.split(" ")[0]) ?? 0, read_stat(line))
+}

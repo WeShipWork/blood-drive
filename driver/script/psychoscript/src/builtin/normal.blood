@@ -1,0 +1,207 @@
+/// Blood Drive: `String.prototype.normalize` (Unicode Standard Annex 15).
+namespace ps
+
+/// The decoded tables. `from` lists the characters that decompose, in order. The decomposition of `from[i]` is
+/// `to[at[i]..at[i + 1]]`, and the high bit of `at[i]` marks one of the compatibility forms. `pairs` maps two characters
+/// to the one that they compose to. `marks` holds `(first, length, class)` runs.
+priv struct NormalTable {
+    from: Vec<u32>
+    at: Vec<u32>
+    to: Vec<u32>
+    pairs: Map<u64, u32>
+    marks: Vec<(u32, u32, u8)>
+}
+
+priv const NORMAL_COMPAT: u32 = 0x8000_0000u32
+
+/// The text `id` in the form `form`: NFC, NFD, NFKC or NFKD.
+priv fn normal_text(mut vm: Vm, id: u32, form: str) -> u32 needs { std.sys.Clock } {
+    let units = str_to_utf16(vm.strs, id)
+    let composes = form == "NFC" || form == "NFKC"
+    // No character below U+00A0 changes, and none below U+0300 changes in NFC.
+    let first: u16 = if form == "NFC" { 0x300 } else { 0xa0 }
+    let plain = true
+    for u in units { if u >= first { plain = false } }
+    if plain { return id }
+    if vm.normal.from.is_empty() { vm.normal = normal_load() }
+    if !vm_check_limits(mut vm, units.len() + 4096) { return id }
+    let out: Vec<u32> = Vec.with_capacity(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        // One character can become 18, so the text can pass the limits long before it is whole.
+        if (i & 1023) == 0 && !normal_fits(mut vm, out) { return id }
+        let c = units[i].to_u32()
+        i += 1
+        if c >= 0xd800 && c < 0xdc00 && i < units.len() && units[i] >= 0xdc00 && units[i] < 0xe000 {
+            c = 0x10000 + ((c - 0xd800) << 10) + (units[i].to_u32() - 0xdc00)
+            i += 1
+        }
+        normal_split(vm.normal, c, form.byte(2) == 75, mut out)
+    }
+    if !normal_fits(mut vm, out) { return id }
+    normal_order(vm.normal, mut out)
+    if !normal_fits(mut vm, out) { return id }
+    if composes { out = normal_join(vm.normal, out) }
+    if !normal_fits(mut vm, out) { return id }
+    let made: Vec<u16> = Vec.with_capacity(out.len())
+    for c in out {
+        if c >= 0x10000 {
+            made.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            made.push((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        } else { made.push(c.to_u16()) }
+    }
+    if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, STRING_BYTES + made.len() * 2) }
+    str_alloc_utf16(mut vm.strs, move made)
+}
+
+/// Whether the script still has time, and memory for the characters so far. When not, the script ends.
+priv fn normal_fits(mut vm: Vm, text: Vec<u32>) -> bool needs { std.sys.Clock } {
+    if vm.limits.has_max_heap_bytes && text.len() * 4 > vm.limits.max_heap_bytes { vm_set_heap_fatal(mut vm) }
+    vm_check_limits(mut vm, 0)
+}
+
+/// The next number of `text` from `at` on.
+priv fn normal_number(text: str, mut at: u64) -> u32 {
+    let out: u32 = 0
+    let shift: u32 = 0
+    loop {
+        let b = text.byte(at).to_u32()
+        at += 1
+        let digit = if b >= 97 { b - 61 } else if b == 95 { 63 } else if b >= 65 { b - 55 } else if b == 45 { 62 } else { b - 48 }
+        out = out | ((digit & 31) << shift)
+        if digit < 32 { return out }
+        shift += 5
+    }
+}
+
+priv fn normal_load() -> NormalTable {
+    let out = NormalTable { from: Vec.with_capacity(6000), at: Vec.with_capacity(6000), to: Vec.with_capacity(12000), pairs: Map.new<u64, u32>(), marks: [] }
+    let at: u64 = 0
+    let last: u32 = 0
+    while at < NORMAL_MAPS.len() {
+        last += normal_number(NORMAL_MAPS, mut at)
+        let shape = normal_number(NORMAL_MAPS, mut at)
+        out.from.push(last)
+        out.at.push(out.to.len().to_u32() | if shape % 3 == 2 { NORMAL_COMPAT } else { 0 })
+        let c = last.to_i64()
+        for _ in 0..shape / 3 + 1 {
+            let step = normal_number(NORMAL_MAPS, mut at).to_i64()
+            c += if (step & 1) == 1 { -((step + 1) / 2) } else { step / 2 }
+            out.to.push(c.to_u32())
+        }
+        let n = out.to.len()
+        if shape % 3 == 0 { out.pairs.insert((out.to[n - 2].to_u64() << 32) | out.to[n - 1].to_u64(), last) }
+    }
+    out.at.push(out.to.len().to_u32())
+    at = 0
+    last = 0
+    while at < NORMAL_MARKS.len() {
+        last += normal_number(NORMAL_MARKS, mut at)
+        let count = normal_number(NORMAL_MARKS, mut at)
+        out.marks.push((last, count, normal_number(NORMAL_MARKS, mut at).to_u8()))
+    }
+    out
+}
+
+/// Appends the full decomposition of `c`.
+priv fn normal_split(t: NormalTable, c: u32, compat: bool, mut out: Vec<u32>) {
+    if c >= 0xac00 && c < 0xac00 + 11172 {
+        let s = c - 0xac00
+        out.push(0x1100 + s / 588)
+        out.push(0x1161 + s % 588 / 28)
+        if s % 28 != 0 { out.push(0x11a7 + s % 28) }
+        return
+    }
+    let low: u64 = 0
+    let high = t.from.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.from[mid] < c { low = mid + 1 } else { high = mid }
+    }
+    if c < 0xa0 || low >= t.from.len() || t.from[low] != c || (!compat && (t.at[low] & NORMAL_COMPAT) != 0) {
+        out.push(c)
+        return
+    }
+    let end = (t.at[low + 1] & (NORMAL_COMPAT - 1)).to_u64()
+    let i = (t.at[low] & (NORMAL_COMPAT - 1)).to_u64()
+    while i < end {
+        normal_split(t, t.to[i], compat, mut out)
+        i += 1
+    }
+}
+
+priv fn normal_class(t: NormalTable, c: u32) -> u8 {
+    if c < 0x300 { return 0 }
+    let low: u64 = 0
+    let high = t.marks.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.marks[mid].0 + t.marks[mid].1 <= c { low = mid + 1 } else { high = mid }
+    }
+    if low < t.marks.len() && t.marks[low].0 <= c { t.marks[low].2 } else { 0 }
+}
+
+/// Puts each run of marks in the order of their classes, without changing the order in one class.
+priv fn normal_order(t: NormalTable, mut text: Vec<u32>) {
+    let classes: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text { classes.push(normal_class(t, c)) }
+    let i: u64 = 0
+    while i < text.len() {
+        if classes[i] == 0 {
+            i += 1
+            continue
+        }
+        let end = i
+        while end < text.len() && classes[end] != 0 { end += 1 }
+        // Counting by class keeps a very long run of marks linear.
+        let run: Vec<(u8, u32)> = []
+        for at in i..end { run.push((classes[at], text[at])) }
+        run.sort_by { a, b => a.0.cmp(b.0) }
+        for at in i..end { text[at] = run[at - i].1 }
+        i = end
+    }
+}
+
+/// Composes each character with the ones before it.
+priv fn normal_join(t: NormalTable, text: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    let base: u64 = 0
+    let has_base = false
+    let before: u8 = 0
+    for c in text {
+        let class = normal_class(t, c)
+        let next_to = has_base && base + 1 == out.len()
+        if has_base && (next_to || (before != 0 && before < class)) {
+            let made = normal_pair(t, out[base], c)
+            if made != 0 {
+                out[base] = made
+                continue
+            }
+        }
+        if class == 0 {
+            base = out.len()
+            has_base = true
+        }
+        before = class
+        out.push(c)
+    }
+    out
+}
+
+/// The character that `a` and `b` compose to, or 0.
+priv fn normal_pair(t: NormalTable, a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 { return 0xac00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28 }
+    if a >= 0xac00 && a < 0xac00 + 11172 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 { return a + (b - 0x11a7) }
+    t.pairs.lookup((a.to_u64() << 32) | b.to_u64()) ?? 0
+}
+
+/// A text with all its accents composed, and the same with all of them apart, for code outside of a script.
+pub fn normal_forms(text: str) -> Vec<str> {
+    let table = normal_load()
+    let parts: Vec<u32> = []
+    for c in text.chars() { normal_split(table, c + 0, false, mut parts) }
+    normal_order(table, mut parts)
+    [normal_words(normal_join(table, parts)), normal_words(parts)]
+}
+
+priv fn normal_words(all: Vec<u32>) -> str { std.text.join([std.text.from_scalar(c) for c in all], "") }

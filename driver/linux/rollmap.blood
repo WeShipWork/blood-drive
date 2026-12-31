@@ -1,0 +1,189 @@
+namespace drive
+
+// Which parts of a window scroll, and how far each of them is. GTK and Qt have a scroll bar with a number for each part. A page of
+// Chromium has none, but it tells the true place of content that is out of sight.
+
+/// One part of a window that scrolls along the asked direction. `at` is its element, and `bar` its scroll bar. A part of a page has
+/// `first` and `last` instead: the elements that reach furthest to both ends of its content. All are places in the list of the map.
+@derive(Copy, Eq)
+pub struct RollPart { pub at: u64, pub bar: Option<u64> = .None, pub first: Option<u64> = .None, pub last: Option<u64> = .None }
+
+/// The elements of a window as a tree, with its parts that scroll.
+pub struct RollMap { pub nodes: Vec<A11yNode> = [], pub above: Vec<u64> = [], pub kids: Vec<Vec<u64>> = [], pub parts: Vec<RollPart> = [] }
+
+const NO_NODE: u64 = std.u64.MAX
+/// How far content must reach over the edge of a part to count, in points. A letter often reaches over its line by one or two.
+const ROLL_OVER: f64 = 3.0
+/// A part that shows less than this is no list.
+const ROLL_LEAST: f64 = 20.0
+
+const ROLL_LISTS: Vec<str> = ["list", "table", "tree", "tree table"]
+
+/// The place of an element inside its window. GTK gives an element out of sight a place far away, with a size of its own.
+pub fn A11yNode.frame(n: A11yNode) -> Rect {
+    if n.place.len() != 4 || n.place[0] < -1_000_000 || n.place[1] < -1_000_000 { return Rect.zero() }
+    Rect { x: n.place[0].to_f64(), y: n.place[1].to_f64(), width: n.place[2].to_f64(), height: n.place[3].to_f64() }
+}
+
+/// Finds the parts that scroll. The elements come in the order of a tree, each parent before its children, and the scroll bars
+/// have their numbers already. `lists` is true for Qt, which shows no scroll bar for a list and tells the true place of each row.
+pub fn roll_map(nodes: Vec<A11yNode>, r: Roll, lists: bool) -> RollMap {
+    let m = RollMap { nodes: nodes.clone() }
+    let path: Vec<u64> = []
+    for i in 0..nodes.len() {
+        while !path.is_empty() && nodes[path[path.len() - 1]].depth >= nodes[i].depth { path.truncate(path.len() - 1) }
+        m.above.push(if path.is_empty() { NO_NODE } else { path[path.len() - 1] })
+        m.kids.push([])
+        if !path.is_empty() { m.kids[path[path.len() - 1]].push(i) }
+        path.push(i)
+    }
+    m.find_bars(r)
+    m.find_page_parts(r, lists)
+    m
+}
+
+priv fn RollMap.find_bars(mut m: RollMap, r: Roll) {
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].is_bar(r) || m.above[i] == NO_NODE { continue }
+        let (least, most) = (std.num.parse_f64(m.nodes[i].least) ?? 0.0, std.num.parse_f64(m.nodes[i].most) ?? 0.0)
+        if most - least < 0.5 { continue }
+        // Qt lays a box of its own around each bar.
+        let at = m.above[i]
+        while m.kids[at].len() == 1 && m.above[at] != NO_NODE { at = m.above[at] }
+        m.parts.push(RollPart { at, bar: .Some(i) })
+    }
+}
+
+/// Whether an element is a scroll bar of this direction. Qt does not name the direction, and its shape tells it.
+pub fn A11yNode.is_bar(n: A11yNode, r: Roll) -> bool {
+    // Those of WebKitGTK count from 0 to 1, and the places of the elements tell more.
+    if n.role != "scroll bar" || n.kit == WEBKIT { return false }
+    if n.states.contains("vertical") || n.states.contains("horizontal") { return n.states.contains(if r.upright { "vertical" } else { "horizontal" }) }
+    let f = n.frame()
+    f.width > 0.0 && f.height > 0.0 && (f.height >= f.width) == r.upright
+}
+
+/// Finds the parts of pages whose content is longer than what they show. A part inside of another one counts there only with what it
+/// shows itself.
+priv fn RollMap.find_page_parts(mut m: RollMap, r: Roll, lists: bool) {
+    let web: Vec<bool> = []
+    for i in 0..m.nodes.len() {
+        let up = m.above[i]
+        // The items of a closed list lie somewhere, and nobody scrolls to them. In WebKitGTK the document is as large as its content, and
+        // the frame around it scrolls.
+        let starts = m.nodes[i].role.starts_with("document") || m.nodes[i].kit == WEBKIT || (lists && ROLL_LISTS.contains(m.nodes[i].role) && m.part_at(i).is_none())
+        // A scroll bar lies beside the content.
+        web.push(m.nodes[i].role != "scroll bar" && (starts || (up != NO_NODE && web[up] && m.nodes[up].role != "combo box")))
+    }
+    // How far the content of each element reaches, and which element reaches there.
+    let from: Vec<(f64, u64)> = [(std.f64.MAX, NO_NODE) for _ in m.nodes]
+    let to: Vec<(f64, u64)> = [(-std.f64.MAX, NO_NODE) for _ in m.nodes]
+    // An element whose parts show outside of it does not cut its content, so it does not scroll it either.
+    let open: Vec<bool> = [false for _ in m.nodes]
+    let found: Vec<RollPart> = []
+    for back in 0..m.nodes.len() {
+        let i = m.nodes.len() - 1 - back
+        if !web[i] { continue }
+        let f = m.nodes[i].frame()
+        let has_place = f.width > 0.0 && f.height > 0.0
+        let (lo, hi) = (from[i], to[i])
+        let longer = lo.1 != NO_NODE && (lo.0 < r.start(f) - ROLL_OVER || hi.0 > r.end(f) + ROLL_OVER)
+        let part = has_place && longer && !open[i] && r.size(f) >= ROLL_LEAST
+        if part { found.push(RollPart { at: i, first: .Some(lo.1), last: .Some(hi.1) }) }
+        if has_place && (part || r.start(f) < lo.0) { lo = (r.start(f), i) }
+        if has_place && (part || r.end(f) > hi.0) { hi = (r.end(f), i) }
+        let up = m.above[i]
+        if up == NO_NODE || lo.1 == NO_NODE { continue }
+        if lo.0 < from[up].0 { from[up] = lo }
+        if hi.0 > to[up].0 { to[up] = hi }
+        let around = m.nodes[up].frame()
+        if has_place && m.nodes[i].states.contains("showing") && (r.start(f) >= r.end(around) || r.end(f) <= r.start(around)) { open[up] = true }
+    }
+    for back in 0..found.len() { m.parts.push(found[found.len() - 1 - back]) }
+}
+
+pub fn RollMap.part_at(m: RollMap, node: u64) -> Option<u64> { m.parts.find_index({ p => p.at == node }) }
+
+/// The innermost element in sight at a point of the window. A later one lies above an earlier one.
+pub fn RollMap.at(m: RollMap, p: Point) -> Option<u64> { if m.nodes.is_empty() { .None } else { m.below(0, p) } }
+
+priv fn RollMap.below(m: RollMap, i: u64, p: Point) -> Option<u64> {
+    let here = m.nodes[i].frame().has(p)
+    if !here && m.part_at(i).is_some() { return .None }
+    let empty: Option<u64> = .None
+    for back in 0..m.kids[i].len() {
+        if m.below(m.kids[i][m.kids[i].len() - 1 - back], p) is .Some(hit) {
+            if !m.is_empty_box(hit) { return .Some(hit) }
+            if empty.is_none() { empty = .Some(hit) }
+        }
+    }
+    if empty.is_some() { return empty }
+    if here && m.nodes[i].states.contains("showing") { .Some(i) } else { .None }
+}
+
+/// A box that holds and says nothing. Electron lays one over its whole page, and what lies below it is what the pointer meets.
+priv fn RollMap.is_empty_box(m: RollMap, i: u64) -> bool {
+    m.kids[i].is_empty() && m.nodes[i].name.trim().is_empty() && (match m.nodes[i].role { "panel" | "filler" | "generic" => true, _ => false })
+}
+
+/// The parts around an element, from the inside to the outside, as places in the list of parts.
+pub fn RollMap.around(m: RollMap, node: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = node
+    while at != NO_NODE {
+        if m.part_at(at) is .Some(i) { out.push(i) }
+        at = m.above[at]
+    }
+    out
+}
+
+/// The part that a scroll without a point means: the one around the keyboard, or the one that shows the most.
+pub fn RollMap.main(m: RollMap, window: Rect) -> Option<u64> {
+    if m.nodes.find_index({ n => n.states.contains("focused") }) is .Some(i) { let inside = m.around(i); if !inside.is_empty() { return .Some(inside[0]) } }
+    let best: Option<u64> = .None
+    let size = 0.0f64
+    for i in 0..m.parts.len() {
+        let n = m.nodes[m.parts[i].at].clone()
+        let f = n.frame().shared(window)
+        if n.states.contains("showing") && f.width * f.height > size { best = .Some(i); size = f.width * f.height }
+    }
+    best
+}
+
+/// A point of the window where the wheel reaches this part, and not another one inside of it.
+pub fn RollMap.open_point(m: RollMap, part: u64, window: Rect, first: Option<Point>) -> Point {
+    let seen = m.nodes[m.parts[part].at].frame().shared(window)
+    let tries: Vec<Point> = []
+    if first is .Some(p) { if seen.has(p) { tries.push(p) } }
+    for p in tries_in(seen) { tries.push(p) }
+    for p in tries { if m.at(p) is .Some(i) { let inside = m.around(i); if !inside.is_empty() && inside[0] == part { return p } } }
+    tries[0]
+}
+
+/// The element inside a part whose place tells how far the content moved: a small one in sight, near the middle.
+pub fn RollMap.pin(m: RollMap, part: u64, r: Roll) -> Option<u64> {
+    let own = m.parts[part].at
+    let box = m.nodes[own].frame()
+    let middle = r.start(box) + r.size(box) / 2.0
+    let best: Option<u64> = .None
+    let far = std.f64.MAX
+    for i in own + 1..m.nodes.len() {
+        if m.nodes[i].depth <= m.nodes[own].depth { break }
+        let f = m.nodes[i].frame()
+        if !m.nodes[i].states.contains("showing") || m.nodes[i].role == "scroll bar" || f.width <= 0.0 || f.height <= 0.0 || m.inner_part(i, own) { continue }
+        // A large one can fill the part and still move with the content, so it only comes after all small ones.
+        let off = (r.start(f) + r.size(f) / 2.0 - middle).abs() + (if r.size(f) > r.size(box) / 2.0 { 10_000.0 } else { 0.0 })
+        if off < far { best = .Some(i); far = off }
+    }
+    best
+}
+
+/// Whether another part lies between an element and the part `own`. Its content moves on its own.
+priv fn RollMap.inner_part(m: RollMap, node: u64, own: u64) -> bool {
+    let at = m.above[node]
+    while at != NO_NODE && at != own {
+        if m.part_at(at).is_some() { return true }
+        at = m.above[at]
+    }
+    false
+}

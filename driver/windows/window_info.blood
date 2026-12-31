@@ -1,0 +1,129 @@
+namespace drive
+
+// What Windows says about the windows of one process, for debug_window_info. The members of the answer, the classes and the programs that
+// mean XAML follow Cua Driver 0.85 (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-windows/src/tools/debug_window_info.rs and
+// input/keyboard.rs).
+
+/// One window as Windows describes it. `owner` is the window that it belongs to, or 0. `inside` says that a part of it is made with XAML.
+struct WinFacts { id: u64, class: str, title: str, owner: u64, style: i64, further: i64, shown: bool, inside: bool }
+
+/// How many parts of a window the search for XAML looks at.
+const XAML_PARTS: u64 = 2000
+
+/// Whether XAML draws a window of this class.
+pub fn is_xaml_class(class: str) -> bool {
+    match class { "ApplicationFrameWindow" | "WinUIDesktopWin32WindowClass" | "Windows.UI.Core.CoreWindow" | "Microsoft.UI.Content.DesktopChildSiteBridge" => true, _ => false }
+}
+
+/// Whether a program came as a package of the Store.
+pub fn is_package_path(path: str) -> bool { std.text.lower(path).replace("/", "\\").contains("\\windowsapps\\") }
+
+/// Whether a program is one of Windows that is made with XAML. Notepad exists in an old form without it, so it needs more: a package, or
+/// a part of XAML in one of its windows, which `inside` says.
+pub fn is_xaml_program(path: str, inside: bool) -> bool {
+    match std.text.lower(file_stem(path)) {
+        "calculatorapp" | "calc" | "applicationframehost" | "photos" | "systemsettings" => true
+        "notepad" => inside || is_package_path(path)
+        _ => false
+    }
+}
+
+/// The name of the file of a program in small letters, as in `notepad.exe`.
+pub fn small_file_name(path: str) -> str { let parts = path.split("\\"); std.text.lower(parts[parts.len() - 1]) }
+
+/// The styles of a window, as the documentation of Windows writes them.
+pub fn style_word(style: i64) -> str { "0x${hex8(half_word(style).to_u32())}" }
+
+/// Whether a part of a window is made with XAML, at any depth.
+priv fn holds_xaml(top: u64) -> bool needs { Win } {
+    let rest: Vec<u64> = [Win.beside(top, 5)]
+    for _ in 0..XAML_PARTS {
+        let one = rest.pop() ?? return false
+        if one == 0 { continue }
+        if is_xaml_class(pane_class(one)) { return true }
+        rest.push(Win.beside(one, 2))
+        rest.push(Win.beside(one, 5))
+    }
+    false
+}
+
+/// The windows of a process that Windows calls visible, from front to back. The frame around an app of the Store counts for the app too.
+priv fn facts_of_windows(pid: i32) -> Vec<WinFacts> needs { Win } {
+    [WinFacts { id: w, class: pane_class(w), title: pane_title(w), owner: Win.beside(w, 4), style: Win.long(w, -16), further: Win.long(w, -20), shown: Win.is_small(w) == 0 && !is_cloaked(w), inside: holds_xaml(w) } for w in top_windows().filter({ w => Win.seen(w) != 0 && (pane_pid(w) == pid || pane_app(w) == pid) })]
+}
+
+/// The ways to act on a control, by the names of UI Automation.
+priv fn patterns_of(el: u64) -> Vec<str> needs { WinCore, WinCall } {
+    let out: Vec<str> = []
+    for (name, way) in [("Value", WinWay.Value), ("Invoke", WinWay.Press), ("Text", WinWay.Text), ("Toggle", WinWay.Toggle), ("ExpandCollapse", WinWay.Open), ("SelectionItem", WinWay.Choose), ("LegacyIAccessible", WinWay.Old)] {
+        let one = element_way(el, way)
+        if one != 0 { out.push(name.clone()); com_drop(one) }
+    }
+    out
+}
+
+/// The answer of debug_window_info for a process that runs.
+pub fn window_facts(pid: i32) -> Reply needs { System, Panes } {
+    let path = windows_program(pid)
+    let (session, own): (u32, u32) = (0, 0)
+    let _ = WinCore.session(pid.to_u32(), mut session)
+    let _ = WinCore.session(WinCore.me(), mut own)
+    let all = facts_of_windows(pid)
+    let inside = all.any({ w => w.inside })
+    let program = is_xaml_program(path, inside)
+    let rights = rights_word(rights_of(pid.to_u32()))
+    let closed = is_above_us(pid)
+    let o = Out.new()
+    o.object("")
+    o.int("pid", pid.to_i64())
+    o.int("session_id", session.to_i64())
+    o.int("daemon_pid", WinCore.me().to_i64())
+    o.int("daemon_session_id", own.to_i64())
+    if path.is_empty() { o.none("exe_path"); o.none("exe_basename") } else { o.put("exe_path", path); o.put("exe_basename", small_file_name(path)) }
+    o.put("integrity_level", rights)
+    o.flag("out_of_reach", closed)
+    o.flag("exe_xaml_match", program)
+    o.object("exe_xaml_evidence")
+    o.flag("packaged_path", is_package_path(path))
+    o.flag("xaml_descendant_class", inside)
+    o.end_object()
+    let say = "Pid $pid is ${if path.is_empty() { "a program whose path Windows does not tell" } else { path }}, in session $session with the rights \"$rights\". Blood Drive runs in session $own.${if closed { " It has fewer rights, so nothing reaches the windows of this process." } else { "" }}"
+    if all.is_empty() { say.push("\nIt has no visible window.") }
+    o.list("windows")
+    for w in all {
+        let kit = deaf_kit(w.class)
+        o.object("")
+        o.int("hwnd", w.id.to_i64())
+        o.put("class_name", w.class)
+        o.put("title", w.title)
+        o.flag("xaml_class_match", is_xaml_class(w.class))
+        o.flag("xaml_descendant_match", w.inside)
+        if w.owner == 0 { o.none("owner_hwnd") } else { o.int("owner_hwnd", w.owner.to_i64()) }
+        o.put("style", style_word(w.style))
+        o.put("extended_style", style_word(w.further))
+        if kit.is_empty() { o.none("toolkit") } else { o.put("toolkit", kit) }
+        o.flag("is_on_screen", w.shown)
+        o.end_object()
+        say.push("\nwindow ${w.id} · ${if w.title.is_empty() { "(no title)" } else { flat_text(w.title) }} · class ${flat_text(w.class)} · style ${style_word(w.style)}, ${style_word(w.further)}${if kit.is_empty() { "" } else { " · $kit" }}${if w.inside || is_xaml_class(w.class) { " · XAML" } else { "" }}")
+    }
+    o.end_list()
+    // The control of another app stays out: the person may have closed that app to the agent.
+    let el = focused_on_windows(System.kit(), pid)
+    defer { com_drop(el) }
+    if el == 0 { o.none("focused_element"); say.push("\nThe keyboard is not in this app.") } else {
+        let (name, kind, ways) = (element_text(el, 30005, true), element_fact(el, 30003, true).whole(0), patterns_of(el))
+        o.object("focused_element")
+        o.put("name", name)
+        o.put("class_name", element_text(el, 30012, true))
+        o.int("control_type_id", kind)
+        o.list("supported_patterns")
+        for one in ways { o.put("", one) }
+        o.end_list()
+        if ways.contains("Value") { o.flag("value_pattern_is_read_only", element_flag(el, 30046, true)) } else { o.none("value_pattern_is_read_only") }
+        o.end_object()
+        say.push("\nThe keyboard is in ${win_kind(kind)} \"${flat_text(name)}\". It offers: ${std.text.join(ways, ", ")}.")
+    }
+    o.flag("xaml_routing_recommended", program || inside || all.any({ w => is_xaml_class(w.class) }))
+    o.end_object()
+    Reply.of(say, o)
+}

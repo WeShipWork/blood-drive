@@ -1,0 +1,164 @@
+namespace drive
+
+/// When an app behind others opens a menu, WindowServer puts the window of that menu in front too. The person loses the
+/// front window, so a background action must not open one. Which controls count follows Cua Driver 0.85 (MIT, Copyright (c)
+/// 2026 Cua AI, Inc.; platform-macos/src/tools/menu_raise.rs). Cua Driver opens an AXMenuButton and then puts the
+/// person's window back. Blood Drive refuses that too.
+pub fn opens_menu(el: u64, wire: str) -> bool needs { Mac } {
+    let role = attribute_text(el, "AXRole")
+    if role == "AXPopUpButton" || role == "AXMenuButton" {
+        if wire != "AXPress" && wire != "AXShowMenu" { return false }
+        // A page draws some lists by itself, and those raise nothing. A real one has its menu as a child in Chromium. In WebKit it has
+        // the chosen item as its value, and a list of the page has none.
+        return !is_in_page(el) || has_menu(el) || (attribute_text(el, "ChromeAXNodeId").is_empty() && !attribute_text(el, "AXValue").is_empty())
+    }
+    // Each part of a page offers this action, whether the page answers it or not.
+    wire == "AXShowMenu" && action_names(el).contains("AXShowMenu") && !is_in_page(el)
+}
+
+/// Refuses a press on a control that would open a menu, when the window lies behind another one.
+pub fn no_menu_of(w: Window, el: u64, wire: str, who: str) needs { Mac } fails { Refused } {
+    if el != 0 && opens_menu(el, wire) && w.is_behind(windows()) { fail Refused { reply: menu_refusal(who, attribute_text(el, "AXRole") == "AXPopUpButton") } }
+}
+
+/// The same for what lies at a point. `place` says in words where that is, and `flags` are the keys that are down.
+pub fn no_menu_at(w: Window, at: Point, button: Button, flags: u64, place: str) needs { Mac } fails { Refused } {
+    if button == .Middle || !w.is_behind(windows()) { return }
+    let el = element_at(w, at)
+    defer { if el != 0 { Mac.release(el) } }
+    // Control and the left button are a right click for macOS.
+    no_menu_of(w, el, if button == .Right || (flags & KEY_CTRL) != 0 { "AXShowMenu" } else { "AXPress" }, "the ${attribute_text(el, "AXRole")} $place")?
+}
+
+/// Whether a click at a point can open a menu. A view does not always tell that it has a context menu, so each right click counts.
+pub fn may_open_menu(w: Window, at: Point, button: Button, flags: u64) -> bool needs { Mac } {
+    if button == .Middle { return false }
+    if button == .Right || (flags & KEY_CTRL) != 0 { return true }
+    let el = element_at(w, at)
+    defer { if el != 0 { Mac.release(el) } }
+    el != 0 && opens_menu(el, "AXPress")
+}
+
+priv fn has_menu(el: u64) -> bool needs { Mac } {
+    let kids = children(el, "AXChildren")
+    defer { for k in kids { Mac.release(k) } }
+    // A closed one in Chromium holds the chosen item alone, until its menu was open once.
+    kids.any({ k => let role = attribute_text(k, "AXRole"); role == "AXMenu" || role == "AXMenuItem" })
+}
+
+/// Whether a menu with at least one item is open under this control. SwiftUI puts it next to the control too.
+pub fn shows_menu(el: u64) -> bool needs { Mac } {
+    let open = holds_open_menu(el)
+    let above = attribute(el, "AXParent")
+    if above != 0 {
+        if holds_open_menu(above) { open = true }
+        Mac.release(above)
+    }
+    open
+}
+
+priv fn holds_open_menu(el: u64) -> bool needs { Mac } {
+    let open = false
+    for one in children(el, "AXChildren") {
+        if attribute_text(one, "AXRole") == "AXMenu" {
+            let items = children(one, "AXChildren")
+            for i in items { Mac.release(i) }
+            if !items.is_empty() { open = true }
+        }
+        Mac.release(one)
+    }
+    open
+}
+
+/// Whether a web page holds this element.
+pub fn is_in_page(el: u64) -> bool needs { Mac } {
+    let page = first_around(el, 200) { at => attribute_text(at, "AXRole") == "AXWebArea" }
+    if page != 0 { Mac.release(page) }
+    page != 0
+}
+
+/// Whether a window of another app lies in front of this one.
+pub fn Window.is_behind(w: Window, all: Vec<Window>) -> bool {
+    // A window that was asked for alone does not know its place among the others.
+    let place = match all.find_index({ o => o.id == w.id }) { .Some(at) => all[at].order, .None => w.order }
+    all.any({ o => o.pid != w.pid && o.layer == 0 && o.visible && o.alpha > 0.0 && o.frame.width > 1.0 && o.frame.height > 1.0 && o.order > place })
+}
+
+/// The element at a point of the screen in this window, also when others cover it. 0 when the app does not tell.
+pub fn element_at(w: Window, at: Point) -> u64 needs { Mac } {
+    if Mac.trusted() == 0 { return 0 }
+    let app = Mac.ax_app(w.pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 1.0)
+    let hit: u64 = 0
+    let best: u64 = 0
+    if Mac.ax_hit(app, at.x.to_f32(), at.y.to_f32(), mut hit) == 0 && hit != 0 {
+        // While the glass knob of a slider settles after a drag, AppKit names the window and not the slider, for 0.3 seconds.
+        if window_id_of(hit) == w.id {
+            if attribute_text(hit, "AXRole") != "AXWindow" { return hit }
+            best = hit
+        } else { Mac.release(hit) }
+    }
+    // The app names only the window, or another window of it that lies over the point. So go down by the frames.
+    let level = window_parts(app, w.id)
+    let steps: u64 = 0
+    while !level.is_empty() && steps < 200 {
+        let next: u64 = 0
+        for one in level {
+            let f = frame_of(one)
+            if at.x >= f.x && at.y >= f.y && at.x < f.x + f.width && at.y < f.y + f.height { next = one }
+        }
+        for one in level { if one != next { Mac.release(one) } }
+        if next == 0 { break }
+        if best != 0 { Mac.release(best) }
+        best = next
+        level = children(best, "AXChildren")
+        steps += 1
+    }
+    if steps >= 200 { for one in level { Mac.release(one) } }
+    best
+}
+
+/// The window whose tree holds this popup: a popover or a menu has a window of its own, and its controls belong to the window
+/// that opened it. 0 when nobody holds it. The way to find it follows Cua Driver 0.85 (ax/popup_host.rs).
+pub fn host_of(app: u64, w: Window) -> u32 needs { Mac } {
+    let at: u64 = 0
+    if Mac.ax_hit(app, (w.frame.x + w.frame.width / 2.0).to_f32(), (w.frame.y + w.frame.height / 2.0).to_f32(), mut at) != 0 { return 0 }
+    let popup = false
+    let host: u32 = 0
+    let steps: u64 = 0
+    while at != 0 && steps < 200 {
+        let role = attribute_text(at, "AXRole")
+        // Another popover can lie at the same point, so this one must fill most of the window.
+        if role == "AXPopover" || role == "AXMenu" { let f = frame_of(at); if f.width * f.height * 2.0 >= w.frame.width * w.frame.height { popup = true } }
+        if role == "AXWindow" {
+            let id = window_id_of(at)
+            if popup && id != w.id { host = id }
+            break
+        }
+        let up = attribute(at, "AXParent")
+        Mac.release(at)
+        at = up
+        steps += 1
+    }
+    if at != 0 { Mac.release(at) }
+    host
+}
+
+/// The refusal for an action that would open a menu in a window behind others.
+pub fn menu_refusal(who: str, popup: bool) -> Reply {
+    refuse("background_unavailable", "This opens the menu of $who, and macOS would bring its window in front of the person's window with it. Nothing was sent.",
+        if popup { "To choose an item, call set_value with the element_token and the title of the item. If the person agrees, call bring_to_front first." }
+        else { "Use the same command from the menu bar with invoke_menu, or its keyboard shortcut. If the person agrees, call bring_to_front first." })
+}
+
+/// How long an effect can take that starts at this control, or in the window with the keyboard when `el` is 0.
+pub fn wait_at(app: u64, el: u64) -> u64 needs { Mac } {
+    let w = attribute(if el == 0 { app } else { el }, if el == 0 { "AXFocusedWindow" } else { "AXWindow" })
+    if w == 0 { return ANSWER_WAIT }
+    defer { Mac.release(w) }
+    if attribute_text(w, "AXRole") == "AXSheet" || attribute_text(w, "AXSubrole").ends_with("Dialog") { DIALOG_WAIT } else { ANSWER_WAIT }
+}
+
+/// The windows of the menus that an app shows now: one for each open menu, and one for each menu inside it.
+pub fn open_menus(pid: i32) -> Vec<u32> needs { Mac } { [w.id for w in windows() if w.pid == pid && w.visible && w.layer == MENU_LAYER] }

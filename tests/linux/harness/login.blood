@@ -1,0 +1,620 @@
+/// Stand-in D-Bus service for `org.freedesktop.login1` and `org.gnome.DisplayManager` (port of `tests/linux/guest/login.py`),
+/// plus reusable pure-Blood D-Bus wire server helpers shared with `prompts.blood`.
+namespace linux_harness
+
+pub const LOGIN_SESSION_PATH: str = "/org/freedesktop/login1/session/one"
+
+pub const LOGIN_INTROSPECT_XML: str = """
+<node>
+ <interface name="org.freedesktop.login1.Manager">
+  <method name="GetSession"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="GetSessionByPID"><arg type="u" direction="in"/><arg type="o" direction="out"/></method>
+  <method name="Inhibit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="h" direction="out"/></method>
+  <signal name="PrepareForSleep"><arg type="b"/></signal>
+ </interface>
+ <interface name="org.freedesktop.login1.Session">
+  <method name="TakeControl"><arg type="b" direction="in"/></method>
+  <method name="ReleaseControl"/>
+  <method name="Activate"/>
+  <method name="SetType"><arg type="s" direction="in"/></method>
+  <method name="TakeDevice"><arg type="u" direction="in"/><arg type="u" direction="in"/><arg type="h" direction="out"/><arg type="b" direction="out"/></method>
+  <method name="ReleaseDevice"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
+  <method name="PauseDeviceComplete"><arg type="u" direction="in"/><arg type="u" direction="in"/></method>
+  <method name="SetLockedHint"><arg type="b" direction="in"/></method>
+  <method name="SetIdleHint"><arg type="b" direction="in"/></method>
+  <property name="Active" type="b" access="read"/>
+  <property name="State" type="s" access="read"/>
+  <property name="Id" type="s" access="read"/>
+  <property name="Type" type="s" access="read"/>
+  <property name="VTNr" type="u" access="read"/>
+  <property name="Seat" type="(so)" access="read"/>
+  <signal name="Lock"/><signal name="Unlock"/>
+ </interface>
+ <interface name="org.gnome.DisplayManager.Manager"><property name="Version" type="s" access="read"/></interface>
+ <interface name="org.freedesktop.login1.Seat">
+  <method name="SwitchTo"><arg type="u" direction="in"/></method>
+  <property name="Id" type="s" access="read"/>
+  <property name="CanGraphical" type="b" access="read"/>
+ </interface>
+</node>
+"""
+
+/// Computes Linux `makedev(major, minor)` matching glibc `sys/sysmacros.h`.
+pub fn login_makedev(major: u64, minor: u64) -> u64 {
+    ((major & 0xFFFF_F000u64) << 32u64)
+        | ((major & 0x0000_0FFFu64) << 8u64)
+        | ((minor & 0xFFFF_FF00u64) << 12u64)
+        | (minor & 0x0000_00FFu64)
+}
+
+// ============================================================================
+// Reusable pure-Blood D-Bus wire server / message helpers
+// ============================================================================
+
+/// One decoded incoming D-Bus message (METHOD_CALL, METHOD_RETURN, ERROR, or SIGNAL).
+pub struct DbusMsg {
+    pub msg_type: u8
+    pub serial: u32
+    pub reply_serial: u32
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub sender: str
+    pub err_name: str
+    pub signature: str
+    pub values: Vec<BusValue>
+}
+
+/// Live server-capable D-Bus connection over a Unix domain socket.
+pub linear struct DbusServerConn {
+    pub pipe: LhPipe
+    pub serial: u32
+    pub me: str
+}
+
+pub fn DbusServerConn.open(address: str) -> DbusServerConn needs { WireSys } fails { HarnessFault } {
+    let .Some(path) = bus_file(address) else {
+        fail HarnessFault { code: "no_bus", message: "The address \"$address\" names no Unix bus socket." }
+    }
+    let pipe = LhPipe.open(path, "D-Bus")?
+    dbus_srv_auth(mut pipe) catch {
+        HarnessFault { code, message } => {
+            pipe.close()
+            fail HarnessFault { code, message }
+        }
+    }
+    let conn = DbusServerConn {
+        pipe: move pipe,
+        serial: 0u32,
+        me: "",
+    }
+    errdefer { conn.close() }
+    let hello_serial = conn.send_call_raw(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        "",
+        [],
+        .None,
+    )?
+    let reply = conn.wait_reply(hello_serial, 5000u64)?
+    if !reply.values.is_empty() {
+        conn.me = reply.values[0].text()
+    }
+    conn
+}
+
+pub fn DbusServerConn.close(move c: DbusServerConn) needs { std.sys.Net } {
+    let DbusServerConn { pipe, .. } = move c
+    pipe.close()
+}
+
+pub fn DbusServerConn.fd(c: DbusServerConn) -> i32 {
+    c.pipe.number()
+}
+
+priv fn dbus_srv_auth(mut pipe: LhPipe) needs { WireSys } fails { HarnessFault } {
+    pipe.send([0u8])?
+    pipe.send(std.bytes.of_str("AUTH EXTERNAL\r\nDATA\r\nNEGOTIATE_UNIX_FD\r\nBEGIN\r\n").view_of())?
+    let first = dbus_srv_read_line(mut pipe)?
+    let second = dbus_srv_read_line(mut pipe)?
+    let _ = dbus_srv_read_line(mut pipe)?
+    if !first.starts_with("DATA") || !second.starts_with("OK") {
+        fail HarnessFault { code: "bus_refused", message: "D-Bus auth refused: $first $second" }
+    }
+}
+
+priv fn dbus_srv_read_line(mut p: LhPipe) -> str needs { WireSys } fails { HarnessFault } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 4096u64 {
+        p.need(1u64, 5000u64)?
+        let c = p.take(1u64)[0]
+        if c == 10u8 { break }
+        line.push_byte(c)
+    }
+    std.text.from_utf8_lossy(line.view_of())
+}
+
+pub fn dbus_pad(mut b: std.bytes.Bytes, align: u64) {
+    while b.len() % align != 0u64 { b.push_byte(0u8) }
+}
+
+pub fn dbus_push_str(mut b: std.bytes.Bytes, s: str) {
+    dbus_pad(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+pub fn dbus_push_sig(mut b: std.bytes.Bytes, sig: str) {
+    b.push_byte(sig.len().to_u8())
+    b.push_str(sig)
+    b.push_byte(0u8)
+}
+
+pub fn dbus_push_u32(mut b: std.bytes.Bytes, v: u32) {
+    dbus_pad(mut b, 4u64)
+    b.push_u32_le(v)
+}
+
+pub fn dbus_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    dbus_push_u32(mut b, if v { 1u32 } else { 0u32 })
+}
+
+pub fn dbus_push_variant_str(mut b: std.bytes.Bytes, s: str) {
+    dbus_push_sig(mut b, "s")
+    dbus_push_str(mut b, s)
+}
+
+pub fn dbus_push_variant_bool(mut b: std.bytes.Bytes, v: bool) {
+    dbus_push_sig(mut b, "b")
+    dbus_push_bool(mut b, v)
+}
+
+pub fn dbus_push_variant_u32(mut b: std.bytes.Bytes, v: u32) {
+    dbus_push_sig(mut b, "u")
+    dbus_push_u32(mut b, v)
+}
+
+pub fn dbus_push_variant_so(mut b: std.bytes.Bytes, first: str, obj_path: str) {
+    dbus_push_sig(mut b, "(so)")
+    dbus_pad(mut b, 8u64)
+    dbus_push_str(mut b, first)
+    dbus_push_str(mut b, obj_path)
+}
+
+priv fn dbus_push_hdr_str(mut fields: std.bytes.Bytes, code: u8, sig_char: u8, val: str) {
+    dbus_pad(mut fields, 8u64)
+    fields.push_bytes([code, 1u8, sig_char, 0u8])
+    dbus_push_str(mut fields, val)
+}
+
+priv fn dbus_push_hdr_u32(mut fields: std.bytes.Bytes, code: u8, val: u32) {
+    dbus_pad(mut fields, 8u64)
+    fields.push_bytes([code, 1u8, 117u8, 0u8])
+    fields.push_u32_le(val)
+}
+
+priv fn dbus_push_hdr_sig(mut fields: std.bytes.Bytes, sig: str) {
+    dbus_pad(mut fields, 8u64)
+    fields.push_bytes([8u8, 1u8, 103u8, 0u8])
+    dbus_push_sig(mut fields, sig)
+}
+
+/// Encodes a D-Bus `METHOD_CALL` with an already-encoded body and signature.
+pub fn dbus_encode_call_raw(
+    serial: u32,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str,
+    body: [u8],
+    num_fds: u32,
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    dbus_push_hdr_str(mut fields, 1u8, 111u8, path)
+    if !iface.is_empty() { dbus_push_hdr_str(mut fields, 2u8, 115u8, iface) }
+    dbus_push_hdr_str(mut fields, 3u8, 115u8, member)
+    if !dest.is_empty() { dbus_push_hdr_str(mut fields, 6u8, 115u8, dest) }
+    if !sig.is_empty() { dbus_push_hdr_sig(mut fields, sig) }
+    if num_fds > 0u32 { dbus_push_hdr_u32(mut fields, 9u8, num_fds) }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([108u8, 1u8, 0u8, 1u8])
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(serial)
+    m.push_u32_le(fields.len().to_u32())
+    m.push_bytes(fields.view_of())
+    dbus_pad(mut m, 8u64)
+    m.push_bytes(body)
+    std.bytes.Bytes.into_vec(move m)
+}
+
+/// Encodes a D-Bus `METHOD_RETURN` message.
+pub fn dbus_encode_return(
+    serial: u32,
+    reply_serial: u32,
+    dest: str,
+    sig: str,
+    body: [u8],
+    num_fds: u32,
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.new()
+    dbus_push_hdr_u32(mut fields, 5u8, reply_serial)
+    if !dest.is_empty() { dbus_push_hdr_str(mut fields, 6u8, 115u8, dest) }
+    if !sig.is_empty() { dbus_push_hdr_sig(mut fields, sig) }
+    if num_fds > 0u32 { dbus_push_hdr_u32(mut fields, 9u8, num_fds) }
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([108u8, 2u8, 0u8, 1u8])
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(serial)
+    m.push_u32_le(fields.len().to_u32())
+    m.push_bytes(fields.view_of())
+    dbus_pad(mut m, 8u64)
+    m.push_bytes(body)
+    std.bytes.Bytes.into_vec(move m)
+}
+
+/// Encodes a D-Bus `ERROR` message with a single string payload.
+pub fn dbus_encode_error(
+    serial: u32,
+    reply_serial: u32,
+    dest: str,
+    err_name: str,
+    message: str,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    dbus_push_str(mut body, message)
+    let fields = std.bytes.Bytes.new()
+    dbus_push_hdr_str(mut fields, 4u8, 115u8, err_name)
+    dbus_push_hdr_u32(mut fields, 5u8, reply_serial)
+    if !dest.is_empty() { dbus_push_hdr_str(mut fields, 6u8, 115u8, dest) }
+    dbus_push_hdr_sig(mut fields, "s")
+    let m = std.bytes.Bytes.new()
+    m.push_bytes([108u8, 3u8, 0u8, 1u8])
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(serial)
+    m.push_u32_le(fields.len().to_u32())
+    m.push_bytes(fields.view_of())
+    dbus_pad(mut m, 8u64)
+    m.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move m)
+}
+
+pub fn DbusServerConn.next_serial(mut c: DbusServerConn) -> u32 {
+    c.serial += 1u32
+    c.serial
+}
+
+pub fn DbusServerConn.send_call_raw(
+    mut c: DbusServerConn,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str,
+    body: [u8],
+    fd_opt: Option<i32>,
+) -> u32 needs { WireSys } fails { HarnessFault } {
+    let s = c.next_serial()
+    let nfds = if fd_opt.is_some() { 1u32 } else { 0u32 }
+    let bytes = dbus_encode_call_raw(s, dest, path, iface, member, sig, body, nfds)
+    match fd_opt {
+        .Some(fd) => c.pipe.send_file(bytes.view_of(), fd)?
+        .None => c.pipe.send(bytes.view_of())?
+    }
+    s
+}
+
+pub fn DbusServerConn.send_return(
+    mut c: DbusServerConn,
+    reply_serial: u32,
+    dest: str,
+    sig: str,
+    body: [u8],
+    fd_opt: Option<i32>,
+) needs { WireSys } fails { HarnessFault } {
+    let s = c.next_serial()
+    let nfds = if fd_opt.is_some() { 1u32 } else { 0u32 }
+    let bytes = dbus_encode_return(s, reply_serial, dest, sig, body, nfds)
+    match fd_opt {
+        .Some(fd) => c.pipe.send_file(bytes.view_of(), fd)?
+        .None => c.pipe.send(bytes.view_of())?
+    }
+}
+
+pub fn DbusServerConn.send_error(
+    mut c: DbusServerConn,
+    reply_serial: u32,
+    dest: str,
+    err_name: str,
+    message: str,
+) needs { WireSys } fails { HarnessFault } {
+    let s = c.next_serial()
+    let bytes = dbus_encode_error(s, reply_serial, dest, err_name, message)
+    c.pipe.send(bytes.view_of())?
+}
+
+pub fn DbusServerConn.request_name(mut c: DbusServerConn, name: str) needs { WireSys } fails { HarnessFault } {
+    let body = std.bytes.Bytes.new()
+    dbus_push_str(mut body, name)
+    dbus_push_u32(mut body, 0u32)
+    let ser = c.send_call_raw(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "RequestName",
+        "su",
+        body.view_of(),
+        .None,
+    )?
+    let _ = c.wait_reply(ser, 5000u64)?
+}
+
+/// Reads the next D-Bus message waiting up to `wait_ms` milliseconds. Returns `.None` on timeout.
+pub fn DbusServerConn.read_msg(mut c: DbusServerConn, wait_ms: u64) -> Option<DbusMsg> needs { WireSys } fails { HarnessFault } {
+    let got_head = try c.pipe.need(16u64, wait_ms)
+    match got_head {
+        .Ok(_) => {}
+        .Err(HarnessFault { code, message }) => {
+            if code == "no_answer" { return .None }
+            fail HarnessFault { code, message }
+        }
+    }
+    let head = c.pipe.look()
+    let big = head[0] == 'B'
+    let msg_type = head[1]
+    let body_len = (if big { std.bytes.load_u32_be(head, 4u64) } else { std.bytes.load_u32_le(head, 4u64) }).to_u64()
+    let serial = if big { std.bytes.load_u32_be(head, 8u64) } else { std.bytes.load_u32_le(head, 8u64) }
+    let fields_len = (if big { std.bytes.load_u32_be(head, 12u64) } else { std.bytes.load_u32_le(head, 12u64) }).to_u64()
+    if fields_len > 1_000_000u64 || body_len > 50_000_000u64 {
+        fail HarnessFault { code: "bad_message", message: "D-Bus message size out of bounds" }
+    }
+    let start = 16u64 + (fields_len + 7u64) / 8u64 * 8u64
+    c.pipe.need(start + body_len, 5000u64)?
+    let m = c.pipe.take(start + body_len)
+    let at: u64 = 12u64
+    let path = ""
+    let iface = ""
+    let member = ""
+    let err_name = ""
+    let reply_serial: u32 = 0u32
+    let sender = ""
+    let signature = ""
+    for f in bus_read(m.view_of(), mut at, "a(yv)", 0u64, big, 0u64)?.list() {
+        let pair = f.list()
+        if pair.len() < 2u64 { continue }
+        match pair[0].num() {
+            1 => path = pair[1].text()
+            2 => iface = pair[1].text()
+            3 => member = pair[1].text()
+            4 => err_name = pair[1].text()
+            5 => reply_serial = pair[1].num().to_u32()
+            7 => sender = pair[1].text()
+            8 => signature = pair[1].text()
+            _ => {}
+        }
+    }
+    at = start
+    let values: Vec<BusValue> = []
+    let k: u64 = 0u64
+    while k < signature.len() {
+        values.push(bus_read(m.view_of(), mut at, signature, k, big, 0u64)?)
+        k = bus_next(signature, k)
+    }
+    .Some(DbusMsg {
+        msg_type,
+        serial,
+        reply_serial,
+        path,
+        iface,
+        member,
+        sender,
+        err_name,
+        signature,
+        values,
+    })
+}
+
+pub fn DbusServerConn.wait_reply(mut c: DbusServerConn, want_serial: u32, wait_ms: u64) -> DbusMsg needs { WireSys } fails { HarnessFault } {
+    let deadline = lh_now_ms() + wait_ms
+    loop {
+        let now = lh_now_ms()
+        if now >= deadline {
+            fail HarnessFault { code: "no_answer", message: "D-Bus reply timed out for serial $want_serial" }
+        }
+        let rem = deadline - now
+        let .Some(msg) = c.read_msg(rem)? else {
+            fail HarnessFault { code: "no_answer", message: "D-Bus reply timed out for serial $want_serial" }
+        }
+        if (msg.msg_type == 2u8 || msg.msg_type == 3u8) && msg.reply_serial == want_serial {
+            return msg
+        }
+    }
+}
+
+// ============================================================================
+// login1 + DisplayManager stand-in server (`cmd_login`)
+// ============================================================================
+
+/// Encodes one property value of `login.py`'s `ABOUT` table as a D-Bus variant (`"v"`).
+pub fn login_encode_property(prop_name: str) -> Option<Vec<u8>> {
+    let b = std.bytes.Bytes.new()
+    match prop_name {
+        "Version" => dbus_push_variant_str(mut b, "48.0")
+        "Active" => dbus_push_variant_bool(mut b, true)
+        "State" => dbus_push_variant_str(mut b, "active")
+        "Id" => dbus_push_variant_str(mut b, "one")
+        "Type" => dbus_push_variant_str(mut b, "wayland")
+        "VTNr" => dbus_push_variant_u32(mut b, 1u32)
+        "Seat" => dbus_push_variant_so(mut b, "seat0", "/org/freedesktop/login1/seat/seat0")
+        "CanGraphical" => dbus_push_variant_bool(mut b, true)
+        _ => return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn login_encode_all_props(iface: str) -> Vec<u8> {
+    let prop_names: Vec<str> = match iface {
+        "org.freedesktop.login1.Session" => ["Active", "State", "Id", "Type", "VTNr", "Seat"]
+        "org.gnome.DisplayManager.Manager" => ["Version"]
+        "org.freedesktop.login1.Seat" => ["Id", "CanGraphical"]
+        _ => []
+    }
+    let arr = std.bytes.Bytes.new()
+    for pname in prop_names {
+        if login_encode_property(pname) is .Some(vbytes) {
+            dbus_pad(mut arr, 8u64)
+            dbus_push_str(mut arr, pname)
+            arr.push_bytes(vbytes.view_of())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    dbus_push_u32(mut out, arr.len().to_u32())
+    dbus_pad(mut out, 8u64)
+    out.push_bytes(arr.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn login_open_device_by_rdev(major: u64, minor: u64) -> Option<i32> needs { std.sys.Fs, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return .None }
+    let want = login_makedev(major, minor)
+    for folder in ["/dev/dri", "/dev/input"] {
+        let entries = std.sys.Fs.list(folder) ?? []
+        for e in entries {
+            let path = "$folder/${e.name}"
+            let cst = std.os.stat_bytes(std.bytes.of_str(path).view_of()) catch {
+                std.os.Errno { .. } => continue,
+            }
+            if std.sys.stat_rdev(cst) == want {
+                let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK
+                let fd = std.os.Libc.open(path, flags, 0u32) catch {
+                    std.os.Errno { .. } => return .None,
+                }
+                return .Some(fd)
+            }
+        }
+    }
+    .None
+}
+
+priv fn login_handle_call(mut conn: DbusServerConn, msg: DbusMsg, mut held_pipes: Vec<i32>) needs { WireSys } fails { HarnessFault } {
+    if msg.iface == "org.freedesktop.DBus.Peer" {
+        if msg.member == "Ping" {
+            conn.send_return(msg.serial, msg.sender, "", [], .None)?
+            return
+        }
+        if msg.member == "GetMachineId" {
+            let b = std.bytes.Bytes.new()
+            dbus_push_str(mut b, "blooddrivelogin10000000000000000")
+            conn.send_return(msg.serial, msg.sender, "s", b.view_of(), .None)?
+            return
+        }
+    }
+    if msg.iface == "org.freedesktop.DBus.Introspectable" && msg.member == "Introspect" {
+        let b = std.bytes.Bytes.new()
+        dbus_push_str(mut b, LOGIN_INTROSPECT_XML)
+        conn.send_return(msg.serial, msg.sender, "s", b.view_of(), .None)?
+        return
+    }
+    if msg.iface == "org.freedesktop.DBus.Properties" {
+        if msg.member == "Get" && msg.values.len() >= 2u64 {
+            let pname = msg.values[1].text()
+            if login_encode_property(pname) is .Some(vbytes) {
+                conn.send_return(msg.serial, msg.sender, "v", vbytes.view_of(), .None)?
+            } else {
+                conn.send_error(msg.serial, msg.sender, "org.freedesktop.DBus.Error.UnknownProperty", "unknown property $pname")?
+            }
+            return
+        }
+        if msg.member == "GetAll" && !msg.values.is_empty() {
+            let iface_q = msg.values[0].text()
+            let body = login_encode_all_props(iface_q)
+            conn.send_return(msg.serial, msg.sender, "a{sv}", body.view_of(), .None)?
+            return
+        }
+    }
+    match msg.member {
+        "GetSession" | "GetSessionByPID" => {
+            let b = std.bytes.Bytes.new()
+            dbus_push_str(mut b, LOGIN_SESSION_PATH)
+            conn.send_return(msg.serial, msg.sender, "o", b.view_of(), .None)?
+        }
+        "TakeDevice" => {
+            let major = if msg.values.len() >= 1u64 { msg.values[0].num().to_u64() } else { 0u64 }
+            let minor = if msg.values.len() >= 2u64 { msg.values[1].num().to_u64() } else { 0u64 }
+            if login_open_device_by_rdev(major, minor) is .Some(dev_fd) {
+                let b = std.bytes.Bytes.new()
+                dbus_push_u32(mut b, 0u32)
+                dbus_push_bool(mut b, false)
+                let sent = try conn.send_return(msg.serial, msg.sender, "hb", b.view_of(), .Some(dev_fd))
+                lh_close_raw(dev_fd)
+                sent?
+            } else {
+                conn.send_error(msg.serial, msg.sender, "org.freedesktop.login1.NoSuchDevice", "no such device")?
+            }
+        }
+        "Inhibit" => {
+            let (r_fd, w_fd) = lh_pipe_cloexec()?
+            held_pipes.push(r_fd)
+            let b = std.bytes.Bytes.new()
+            dbus_push_u32(mut b, 0u32)
+            let sent = try conn.send_return(msg.serial, msg.sender, "h", b.view_of(), .Some(w_fd))
+            lh_close_raw(w_fd)
+            sent?
+        }
+        _ => {
+            conn.send_return(msg.serial, msg.sender, "", [], .None)?
+        }
+    }
+}
+
+/// Parses `login` CLI arguments into the D-Bus address (requires 1 positional address argument).
+pub fn login_parse_args(args: Vec<str>) -> Option<str> {
+    if args.is_empty() || args[0].is_empty() || args[0].starts_with("-") {
+        return .None
+    }
+    .Some(args[0].clone())
+}
+
+/// CLI entrypoint for `linux-harness login <dbus-address>` (port of `tests/linux/guest/login.py`).
+pub fn cmd_login(args: Vec<str>) -> u8 needs { HarnessSys } {
+    let .Some(address) = login_parse_args(args) else {
+        lh_eprintln("usage: linux-harness login <dbus-address>")
+        return 2u8
+    }
+    let conn = DbusServerConn.open(address) catch {
+        HarnessFault { message, .. } => {
+            lh_eprintln("login bus connect failed: $message")
+            return 1u8
+        }
+    }
+    let held_pipes: Vec<i32> = []
+    defer {
+        conn.close()
+    }
+    for name in ["org.gnome.DisplayManager", "org.freedesktop.login1"] {
+        conn.request_name(name) catch {
+            HarnessFault { message, .. } => {
+                lh_eprintln("login RequestName $name failed: $message")
+                return 1u8
+            }
+        }
+    }
+    lh_println("ready")
+    loop {
+        let maybe_msg = conn.read_msg(60_000u64) catch {
+            HarnessFault { .. } => break,
+        }
+        if maybe_msg is .Some(msg) {
+            if msg.msg_type == 1u8 {
+                login_handle_call(mut conn, msg, mut held_pipes) catch {
+                    HarnessFault { .. } => break,
+                }
+            }
+        }
+    }
+    for fd in held_pipes { lh_close_raw(fd) }
+    0u8
+}

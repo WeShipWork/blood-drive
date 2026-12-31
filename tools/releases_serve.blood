@@ -1,0 +1,523 @@
+/// A release server for tests/vm/updates.sh. Answers based on the request path and logs each request.
+/// Replaces tests/vm/guest/releases.py.
+/// Usage: releases-serve LOG CERT KEY VERSION
+namespace tools
+
+const RS_HTTP_PORT: u16 = 8767
+const RS_HTTPS_PORT: u16 = 8768
+const RS_HEADER_LIMIT: u64 = 65_536
+
+struct RsShared {
+    log_path: str
+    version: str
+    cert_pem: Vec<u8>
+    key_pem: Vec<u8>
+}
+
+struct RsReq {
+    path: str
+    headers: Vec<(str, str)>
+}
+
+priv fn rs_release_json(tag: str, files: Vec<str>) -> str {
+    let assets: Vec<std.json.Value> = []
+    for f in files {
+        let ks: Vec<str> = ["name"]
+        let vs: Vec<std.json.Value> = [std.json.Value.Str { value: f.clone() }]
+        assets.push(std.json.Value.Object { keys: ks.items, values: vs.items })
+    }
+    let ks: Vec<str> = ["tag_name", "assets"]
+    let vs: Vec<std.json.Value> = [
+        std.json.Value.Str { value: tag.clone() },
+        std.json.Value.List { items: assets.items },
+    ]
+    std.json.encode(std.json.Value.Object { keys: ks.items, values: vs.items })
+}
+
+/// Returns (status, body) for the canned release routes in tests/vm/updates.sh.
+pub fn rs_fixed_answer(path: str, version: str) -> (u16, str) {
+    match path {
+        "/none" => (404u16, "{\"message\":\"Not Found\"}")
+        "/newer" => (200u16, rs_release_json("v99.0.0", ["Blood-Drive-99.0.0.zip", "install.sh"]))
+        "/page_only" => (200u16, rs_release_json("v99.0.0", ["Blood-Drive-99.0.0.zip"]))
+        "/same" => (200u16, rs_release_json("v$version", ["install.sh"]))
+        "/older" => (200u16, rs_release_json("v0.0.9", ["install.sh"]))
+        "/broken" => (200u16, "{\"tag_name\": \"v0.2")
+        "/login" => (200u16, "<html>Please log in to this network</html>")
+        "/shell" => (200u16, rs_release_json("v9.9.9; open -a Calculator", ["install.sh"]))
+        "/limit" => (403u16, "{\"message\":\"API rate limit exceeded\"}")
+        "/error" => (500u16, "oops")
+        _ => (404u16, "{\"message\":\"Not Found\"}")
+    }
+}
+
+priv fn rs_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    for i in 0..buf.len - 3 {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn rs_parse_request(head_bytes: [u8]) -> Option<RsReq> {
+    let head = std.text.from_utf8_slice(head_bytes) catch { std.Malformed { .. } => return .None }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_line = lines[0].clone()
+    let sp1 = req_line.find(" ") catch { NotFound => return .None }
+    let rest1 = req_line[sp1 + 1..req_line.len()].clone()
+    let sp2 = rest1.find(" ") catch { NotFound => return .None }
+    let path = rest1[0..sp2].clone()
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { NotFound => continue }
+        let key = line[0..colon].trim()
+        let val = line[colon + 1..line.len()].trim()
+        headers.push((key, val))
+    }
+    .Some(RsReq { path, headers })
+}
+
+priv fn rs_log_request(
+    log_path: str,
+    log_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+    req: RsReq,
+) needs { std.sys.Fs } {
+    let h_keys: Vec<str> = []
+    let h_vals: Vec<std.json.Value> = []
+    for pair in req.headers {
+        h_keys.push(pair.0.clone())
+        h_vals.push(std.json.Value.Str { value: pair.1.clone() })
+    }
+    let ks: Vec<str> = ["path", "headers"]
+    let vs: Vec<std.json.Value> = [
+        std.json.Value.Str { value: req.path.clone() },
+        std.json.Value.Object { keys: h_keys.items, values: h_vals.items },
+    ]
+    let line = "${std.json.encode(std.json.Value.Object { keys: ks.items, values: vs.items })}\n"
+    let _ = std.sync.Shared.with_mutex(log_lock, { mut _n =>
+        let fd = std.sys.Fs.open(log_path, std.sys.OpenHow.Append) catch { std.sys.IoError { .. } => return }
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of()) ?? ()
+        std.sys.Fs.close(move fd) ?? ()
+    })
+}
+
+priv fn rs_reason_phrase(status: u16) -> str {
+    match status {
+        200 => "OK"
+        302 => "Found"
+        403 => "Forbidden"
+        404 => "Not Found"
+        500 => "Internal Server Error"
+        _ => "Error"
+    }
+}
+
+priv fn rs_build_response(status: u16, extra_header: Option<str>, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len)
+    out.push_str("HTTP/1.0 $status ${rs_reason_phrase(status)}\r\n")
+    if extra_header is .Some(h) {
+        out.push_str("$h\r\n")
+    }
+    out.push_str("Content-Length: ${body.len}\r\n")
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn rs_handle_plain(
+    raw_fd: i32,
+    move shared: std.sync.Shared<RsShared>,
+    move log_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let fd = std.os.from_raw(raw_fd)
+    let (log_path, version) = std.sync.Shared.with(shared, { s => (s.log_path.clone(), s.version.clone()) })
+    defer {
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.release<RsShared>(move shared)
+        std.sync.Shared.release_mutex<u64>(move log_lock)
+    }
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let header_end: u64 = 0
+    while true {
+        if rs_find_header_end(buf.view_of()) is .Some(end_pos) {
+            header_end = end_pos
+            break
+        }
+        if buf.len() > RS_HEADER_LIMIT { return }
+        let got = std.sys.Net.recv(fd, mut buf) catch { std.sys.IoError { .. } => return }
+        if got == 0 { return }
+    }
+    let .Some(req) = rs_parse_request(buf.view_of()[0..header_end]) else { return }
+    rs_log_request(log_path, log_lock, req)
+    if req.path == "/slow" {
+        std.sys.Clock.sleep(std.time.seconds(30))
+    }
+    if req.path == "/moved" {
+        let resp = rs_build_response(302u16, .Some("Location: http://localhost:8767/newer"), std.bytes.of_str("").view_of())
+        std.sys.Net.send(fd, resp.view_of()) ?? ()
+        return
+    }
+    if req.path == "/endless" {
+        let head = "HTTP/1.0 200 OK\r\n\r\n"
+        std.sys.Net.send(fd, std.bytes.of_str(head).view_of()) catch { std.sys.IoError { .. } => return }
+        let chunk = Vec.filled<u8>(65536u64, ' ')
+        while true {
+            std.sys.Net.send(fd, chunk.view_of()) catch { std.sys.IoError { .. } => return }
+        }
+    }
+    let (status, body) = rs_fixed_answer(req.path, version)
+    let resp = rs_build_response(status, .None, std.bytes.of_str(body).view_of())
+    std.sys.Net.send(fd, resp.view_of()) ?? ()
+}
+
+priv fn rs_tls_write_all(move stream: tls.io.Stream, data: [u8]) -> (tls.io.Stream, bool) needs { std.sys.Net, tls.Tls } {
+    let cur = move stream
+    let off: u64 = 0
+    while off < data.len {
+        let end = std.num.min(off + 16384u64, data.len)
+        let (next, flow) = cur.write(data[off..end])
+        cur = move next
+        match flow {
+            .Moved { n } => off += n
+            .Blocked => {
+                match cur.flush() {
+                    .Done => ()
+                    .Pending => ()
+                    .Failed { .. } => return (move cur, false)
+                }
+            }
+            .Ended => return (move cur, false)
+            .Failed(_) => return (move cur, false)
+        }
+    }
+    while cur.wants_write() {
+        match cur.flush() {
+            .Done => break
+            .Pending => ()
+            .Failed { .. } => return (move cur, false)
+        }
+    }
+    (move cur, true)
+}
+
+priv fn rs_handle_tls(
+    raw_fd: i32,
+    move shared: std.sync.Shared<RsShared>,
+    move log_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let fd = std.os.from_raw(raw_fd)
+    let (log_path, version, cert_pem, key_pem) = std.sync.Shared.with(shared, { s =>
+        (s.log_path.clone(), s.version.clone(), s.cert_pem.clone(), s.key_pem.clone())
+    })
+    defer {
+        std.sync.Shared.release<RsShared>(move shared)
+        std.sync.Shared.release_mutex<u64>(move log_lock)
+    }
+
+    let ident = match try tls.ServerIdentity.from_pem(cert_pem.view_of(), key_pem.view_of(), []) {
+        .Ok(v) => move v
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    let cfg = tls.ServerConfig { identities: [ident], fallback: .Some(0u64) }
+    let server_opt: Option<tls.Server> = try tls.Tls.open_server(move cfg)
+    let server = match move server_opt {
+        .Some(s) => move s
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    defer { tls.Tls.close_server(move server) }
+
+    let seed_vec = std.sys.Random.bytes(32u64) catch {
+        std.os.Errno { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { seed[i] = seed_vec[i] }
+
+    let hs = match try tls.io.Handshake.server_manual(server, move fd, seed) {
+        .Ok(h) => move h
+        .Err(_) => return
+    }
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = move hs) {
+        let step = match try cur.advance() {
+            .Ok(st) => move st
+            .Err(_) => return
+        }
+        match move step {
+            .Waiting { hs: next } => continue(move next)
+            .Open { stream: s } => break move s
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    let header_end: u64 = 0
+    while true {
+        if rs_find_header_end(buf.view_of()) is .Some(end_pos) {
+            header_end = end_pos
+            break
+        }
+        if buf.len() > RS_HEADER_LIMIT {
+            stream.close()
+            return
+        }
+        let (next, flow) = stream.read(mut buf)
+        stream = move next
+        match flow {
+            .Moved { .. } => ()
+            .Blocked => ()
+            .Ended => {
+                stream.close()
+                return
+            }
+            .Failed(_) => {
+                stream.close()
+                return
+            }
+        }
+    }
+
+    let .Some(req) = rs_parse_request(buf.view_of()[0..header_end]) else {
+        stream.close()
+        return
+    }
+    rs_log_request(log_path, log_lock, req)
+    if req.path == "/slow" {
+        std.sys.Clock.sleep(std.time.seconds(30))
+    }
+    if req.path == "/moved" {
+        let resp = rs_build_response(302u16, .Some("Location: http://localhost:8767/newer"), std.bytes.of_str("").view_of())
+        let (s, _) = rs_tls_write_all(move stream, resp.view_of())
+        s.close()
+        return
+    }
+    if req.path == "/endless" {
+        let (s1, ok1) = rs_tls_write_all(move stream, std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\n").view_of())
+        stream = move s1
+        if !ok1 {
+            stream.close()
+            return
+        }
+        let chunk = Vec.filled<u8>(65536u64, ' ')
+        while true {
+            let (s2, ok2) = rs_tls_write_all(move stream, chunk.view_of())
+            stream = move s2
+            if !ok2 {
+                stream.close()
+                return
+            }
+        }
+    }
+    let (status, body) = rs_fixed_answer(req.path, version)
+    let resp = rs_build_response(status, .None, std.bytes.of_str(body).view_of())
+    let (s, _) = rs_tls_write_all(move stream, resp.view_of())
+    s.close()
+}
+
+priv fn rs_reap_tasks(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let kept: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+    for t in move tasks {
+        if t.is_finished() {
+            t.join_ok()
+        } else {
+            kept.push_linear(move t)
+        }
+    }
+    kept
+}
+
+priv fn rs_https_accept_loop(
+    raw_listener: i32,
+    move shared: std.sync.Shared<RsShared>,
+    move log_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls } {
+    let listener = std.os.from_raw(raw_listener)
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Shared.release<RsShared>(move shared)
+        std.sync.Shared.release_mutex<u64>(move log_lock)
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while !std.tasks.scope_token().is_cancelled() {
+            tasks = rs_reap_tasks(move tasks)
+            let client = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => continue }
+            let raw = std.os.into_raw(move client)
+            tasks.push_linear(fork { rs_handle_tls(raw, shared.share(), log_lock.share()) })
+        }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+priv fn rs_mint_leaf_from_ca(
+    cert_path: str,
+    key_path: str,
+    ca_pem: [u8],
+) -> Result<(Vec<u8>, Vec<u8>), str> needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    let tmp = "/tmp/blood-drive-releases-tls-$pid"
+    std.sys.Fs.remove_tree(tmp) ?? ()
+    std.sys.Fs.make_dir_all(tmp) catch {
+        err => return .Err("cannot create temp dir $tmp: ${ws_io_reason(err.kind)}")
+    }
+    defer { std.sys.Fs.remove_tree(tmp) ?? () }
+
+    let ext_path = std.path.join(tmp, "ext.cnf")
+    let leaf_key_path = std.path.join(tmp, "leaf.key")
+    let leaf_csr_path = std.path.join(tmp, "leaf.csr")
+    let leaf_crt_path = std.path.join(tmp, "leaf.crt")
+    let srl_path = std.path.join(tmp, "ca.srl")
+
+    let ext_text = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n"
+    std.sys.Fs.write(ext_path, std.bytes.of_str(ext_text)) catch {
+        err => return .Err("cannot write $ext_path: ${ws_io_reason(err.kind)}")
+    }
+
+    let req_cmd = std.sys.command("openssl")
+    req_cmd.args = [
+        "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-subj", "/CN=127.0.0.1",
+        "-keyout", leaf_key_path.clone(), "-out", leaf_csr_path.clone(),
+    ]
+    let req_out = std.sys.Process.run_status(req_cmd) catch {
+        err => return .Err("cannot run openssl req: ${ws_io_reason(err.kind)}")
+    }
+    if !(req_out.status is .Code { code: 0 }) {
+        return .Err("openssl req failed: ${req_out.stderr}")
+    }
+
+    let sign_cmd = std.sys.command("openssl")
+    sign_cmd.args = [
+        "x509", "-req", "-in", leaf_csr_path,
+        "-CA", cert_path.clone(), "-CAkey", key_path.clone(),
+        "-CAcreateserial", "-CAserial", srl_path,
+        "-out", leaf_crt_path.clone(), "-days", "30", "-extfile", ext_path,
+    ]
+    let sign_out = std.sys.Process.run_status(sign_cmd) catch {
+        err => return .Err("cannot run openssl x509: ${ws_io_reason(err.kind)}")
+    }
+    if !(sign_out.status is .Code { code: 0 }) {
+        return .Err("openssl x509 failed: ${sign_out.stderr}")
+    }
+
+    let leaf_crt = std.sys.Fs.read(leaf_crt_path) catch {
+        err => return .Err("cannot read $leaf_crt_path: ${ws_io_reason(err.kind)}")
+    }
+    let leaf_key = std.sys.Fs.read(leaf_key_path) catch {
+        err => return .Err("cannot read $leaf_key_path: ${ws_io_reason(err.kind)}")
+    }
+    let chain = std.bytes.Bytes.with_capacity(leaf_crt.len() + 1 + ca_pem.len)
+    chain.push_bytes(leaf_crt.view_of())
+    chain.push_byte('\n')
+    chain.push_bytes(ca_pem)
+    .Ok((std.bytes.Bytes.into_vec(move chain), leaf_key))
+}
+
+priv fn rs_validate_pem(cert_pem: [u8], key_pem: [u8]) fails { tls.ServerConfigError } {
+    let valid_ident = tls.ServerIdentity.from_pem(cert_pem, key_pem, [])?
+    let check_cfg = tls.ServerConfig { identities: [valid_ident], fallback: .Some(0u64) }
+    check_cfg.wipe()
+}
+
+pub fn run_releases_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, tls.Tls } {
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("usage: drive-tools releases-serve LOG CERT KEY VERSION")
+        return 2u8
+    }
+    let log_path = args[0].clone()
+    let cert_path = args[1].clone()
+    let key_path = args[2].clone()
+    let version = args[3].clone()
+
+    let cert_pem = std.sys.Fs.read(cert_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot read cert $cert_path: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+    let key_pem = std.sys.Fs.read(key_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot read key $key_path: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+
+    // Validate cert & key up front before claiming ready. If the caller supplied a self-signed CA
+    // cert (as openssl req -x509 produces by default in tests/vm/updates.sh), mint a leaf cert
+    // signed by that CA so TLS 1.3 leaf validation succeeds while chaining to the caller's root.
+    let first_check = try rs_validate_pem(cert_pem.view_of(), key_pem.view_of())
+    match first_check {
+        .Ok(_) => ()
+        .Err(tls.ServerConfigError.BadChain { fault: tls.CertError.CaAsLeaf, depth: 0 }) => {
+            let minted = match rs_mint_leaf_from_ca(cert_path, key_path, cert_pem.view_of()) {
+                .Ok(pair) => pair
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("cannot mint leaf cert: $msg")
+                    return 1u8
+                }
+            }
+            cert_pem = minted.0
+            key_pem = minted.1
+            rs_validate_pem(cert_pem.view_of(), key_pem.view_of()) catch {
+                err => {
+                    std.sys.Stdio.eprintln("invalid minted tls cert/key: $err")
+                    return 1u8
+                }
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("invalid tls cert/key: $err")
+            return 1u8
+        }
+    }
+
+    let plain_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: RS_HTTP_PORT }
+    let plain_listener = std.sys.Net.listen(plain_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot listen on 127.0.0.1:$RS_HTTP_PORT: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+    defer { std.sys.Net.close_quiet(move plain_listener) }
+
+    let safe_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: RS_HTTPS_PORT }
+    let safe_listener = std.sys.Net.listen(safe_addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot listen on 127.0.0.1:$RS_HTTPS_PORT: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+
+    let shared = std.sync.Shared.new(RsShared { log_path, version, cert_pem, key_pem })
+    let log_lock = std.sync.Shared.new_mutex(0u64)
+    let raw_safe = std.os.into_raw(move safe_listener)
+
+    std.sys.Stdio.write_out(std.bytes.of_str("ready\n").view_of()) ?? ()
+
+    scope {
+        let https_task = fork { rs_https_accept_loop(raw_safe, shared.share(), log_lock.share()) }
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while !std.tasks.scope_token().is_cancelled() {
+            tasks = rs_reap_tasks(move tasks)
+            let client = std.sys.Net.accept(plain_listener) catch { std.sys.IoError { .. } => continue }
+            let raw = std.os.into_raw(move client)
+            tasks.push_linear(fork { rs_handle_plain(raw, shared.share(), log_lock.share()) })
+        }
+        for t in move tasks { t.join_ok() }
+        https_task.join_ok()
+    }
+    std.sync.Shared.release<RsShared>(move shared)
+    std.sync.Shared.release_mutex<u64>(move log_lock)
+    0u8
+}

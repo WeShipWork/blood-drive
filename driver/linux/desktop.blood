@@ -1,0 +1,78 @@
+namespace drive
+
+// Finds the desktop of the person for an agent that runs outside of it: over SSH, in a text console, or as a service. The app belongs
+// into the desktop, so it starts with what the desktop gives its own programs.
+
+pub const NO_DESKTOP: str = "Blood Drive finds no desktop of yours on this computer. Log in to the desktop first, then try again."
+
+/// The environment for the app, or nothing when the person has no desktop here.
+pub fn desktop_env() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, std.os.Libc, LandTie } {
+    let own = pairs_of("self")
+    if display_answers(pair_value(own, "DISPLAY")) { return .Some(own) }
+    let best: Vec<str> = []
+    let rank: (u64, u64) = (0, 0)
+    let me = std.os.current_euid()
+    for one in std.sys.Fs.list("/proc") ?? [] {
+        let pid = (std.num.parse_i64(one.name) ?? continue).to_i32()
+        // What runs for somebody else shows its environment to root alone, and it is not the desktop of this person.
+        let st = std.os.stat_bytes(std.bytes.of_str("/proc/${one.name}")) catch { std.os.Errno { .. } => continue }
+        if me != .Some(std.sys.stat_uid(st)) { continue }
+        let pairs = pairs_of(one.name)
+        let display = pair_value(pairs, "DISPLAY")
+        if display.is_empty() || pair_value(pairs, "DBUS_SESSION_BUS_ADDRESS").is_empty() { continue }
+        // A test or a remote tool can have a display of its own. A real desktop names itself, and of two the older one is it.
+        let now = (if pair_value(pairs, "XDG_CURRENT_DESKTOP").is_empty() { 1u64 } else { 2u64 }, linux_stat(pid).born)
+        if rank.0 > now.0 || (rank.0 == now.0 && rank.1 <= now.1) || !display_answers(display) { continue }
+        best = pairs
+        rank = now
+    }
+    if best.is_empty() { .None } else { .Some(adopted(own, best, runtime_folder())) }
+}
+
+priv fn pairs_of(pid: str) -> Vec<str> needs { std.sys.Fs } { [one.clone() for one in std.text.from_utf8_lossy(std.sys.Fs.read("/proc/$pid/environ") ?? []).split("\0") if one.contains("=")] }
+
+/// What an environment says for a name, or nothing.
+pub fn pair_value(pairs: Vec<str>, name: str) -> str {
+    for one in pairs { if one.starts_with("$name=") { return one[name.len() + 1..one.len()].clone() } }
+    ""
+}
+
+/// Whether an X server of this computer listens at the display.
+pub fn display_answers(display: str) -> bool needs { std.os.Libc, std.sys.Net, std.sys.Clock, LandTie } {
+    let (path, _) = x_socket(display) ?? return false
+    // A server that is busy for so long is there all the same.
+    let fd = wire_connect(path, "the X server") catch { WireFault { code, .. } => return code == "no_answer" }
+    std.sys.Net.close_quiet(move fd)
+    true
+}
+
+/// The environment of the caller, with the desktop's own words in the place of its words about a desktop. The places of the settings
+/// and of the socket stay those of the caller, or it would not find the app that it started.
+pub fn adopted(own: Vec<str>, desktop: Vec<str>, run: str) -> Vec<str> {
+    let stays: Vec<str> = ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"]
+    let out = [one.clone() for one in own if stays.contains(one.split("=")[0]) || !goes_to_apps(one)]
+    for one in desktop { if goes_to_apps(one) && !stays.contains(one.split("=")[0]) { out.push(one.clone()) } }
+    if pair_value(own, "XDG_RUNTIME_DIR").is_empty() && !run.is_empty() { out.push("XDG_RUNTIME_DIR=$run") }
+    out
+}
+
+/// Puts right what an app left on the desktop that was killed in the middle of an action: a button that is down, or a second keyboard that
+/// takes the words of the person from their browser, or a display that nobody uses. The program that joined an agent to the app outlives it, so it does this.
+pub fn clean_after_app() needs { World, std.sys.Env, std.sys.Unix, std.os.Libc } {
+    // The app closes this connection too when it goes on without the agent. Its lock is gone a moment after its connections.
+    for _ in 0..10u64 {
+        if app_process(app_lock_path()).is_none() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if app_process(app_lock_path()).is_some() { return }
+    let env = desktop_env() ?? return
+    let seat = LinuxSeat { display: pair_value(env, "DISPLAY"), authority: pair_value(env, "XAUTHORITY"), ..System.seat() }
+    if seat.authority.is_empty() { seat.authority = std.path.join(pair_value(env, "HOME"), ".Xauthority") }
+    let x = XWire.open(seat) catch { WireFault { .. } => return }
+    defer { x.close() }
+    let _ = x.make_room() ?? false
+    x.end_left_displays() ?? ()
+    // An app that does not read its events keeps the keyboard here. The next app of Blood Drive tries again.
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while x.owes && std.sys.Clock.now() < until { if x.tend() ?? true { break }; std.sys.Clock.sleep(std.time.millis(100)) }
+}

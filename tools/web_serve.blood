@@ -1,0 +1,676 @@
+/// Serves the test page on 127.0.0.1 and appends JSONL event batches posted to /log.
+/// Replaces tests/apps/web/serve.py.
+namespace tools
+
+const WS_DEFAULT_PORT: u16 = 8765
+const WS_DEFAULT_LOG: str = "/tmp/blood-drive-web.log"
+const WS_DEFAULT_DIR: str = "tests/apps/web"
+const WS_BODY_LIMIT: u64 = 4_000_000
+const WS_HEADER_LIMIT: u64 = 65_536
+const WS_LISTENER_TOKEN: u64 = 0
+
+linear struct WsConn {
+    id: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    close_after_send: bool
+    closed: bool
+    want_write: bool
+}
+
+struct WsConfig {
+    port: u16
+    log_path: str
+    root_dir: str
+}
+
+struct WsRequest {
+    method: str
+    target: str
+    http_1_0: bool
+    content_length: u64
+    close_requested: bool
+    keep_alive_requested: bool
+}
+
+/// Maps std.sys.IoKind to the POSIX strerror wording expected by web_tests.swift.
+pub fn ws_io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "No such file or directory"
+        .Denied => "Permission denied"
+        .Exists => "File exists"
+        .NotDir => "Not a directory"
+        .IsDir => "Is a directory"
+        .Invalid => "Invalid argument"
+        .NotEmpty => "Directory not empty"
+        .TimedOut => "Operation timed out"
+        .BrokenPipe => "Broken pipe"
+        .UnexpectedEof => "Unexpected end of file"
+        .WouldBlock => "Resource temporarily unavailable"
+        .NotPermitted => "Operation not permitted"
+        .Other { code } => "error $code"
+    }
+}
+
+priv fn ws_log_fail_and_exit(path: str, err: std.sys.IoError) needs { std.sys.Stdio, std.sys.Process } {
+    let reason = ws_io_reason(err.kind)
+    let line = "cannot write the log $path: $reason\n"
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(line).view_of()) ?? ()
+    std.sys.Process.exit(3u8)
+}
+
+/// Opens the log file in append mode and appends text. Reopens on each write so tests may delete it between steps.
+priv fn ws_append_file(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    let write_res = try std.sys.Fs.write_all(fd, text)
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Err(e) => fail e
+        .Ok(_) => ()
+    }
+    match close_res {
+        .Err(e) => fail e
+        .Ok(_) => ()
+    }
+}
+
+/// Parses 4 ASCII hex digits starting at bytes[off].
+priv fn ws_parse_hex4(bytes: [u8], off: u64) -> Option<u16> {
+    if off + 4 > bytes.len { return .None }
+    let val: u16 = 0
+    for j in 0..4u64 {
+        let b = bytes[off + j]
+        let digit: u16 = if b >= '0' && b <= '9' {
+            (b - '0').to_u16()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u16()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u16()
+        } else {
+            return .None
+        }
+        val = (val << 4) | digit
+    }
+    .Some(val)
+}
+
+/// Replaces lone UTF-16 surrogate escapes (\ud800..\udfff) inside JSON string literals with \ufffd
+/// while preserving valid surrogate pairs (\ud800..\udbff followed by \udc00..\udfff).
+pub fn ws_sanitize_json_surrogates(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    let in_str: bool = false
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if !in_str {
+            if b == '"' { in_str = true }
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = false
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            if i + 1 >= raw.len {
+                out.push_byte(b)
+                i += 1
+                continue
+            }
+            let next = raw[i + 1]
+            if next != 'u' {
+                out.push_byte(b)
+                out.push_byte(next)
+                i += 2
+                continue
+            }
+            if ws_parse_hex4(raw, i + 2) is .Some(code) {
+                if code >= 0xD800u16 && code <= 0xDBFFu16 {
+                    if i + 12 <= raw.len && raw[i + 6] == '\\' && raw[i + 7] == 'u' {
+                        if ws_parse_hex4(raw, i + 8) is .Some(lo) {
+                            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                                out.push_bytes(raw[i..i + 12])
+                                i += 12
+                                continue
+                            }
+                        }
+                    }
+                    out.push_str("\\ufffd")
+                    i += 6
+                    continue
+                }
+                if code >= 0xDC00u16 && code <= 0xDFFFu16 {
+                    out.push_str("\\ufffd")
+                    i += 6
+                    continue
+                }
+                out.push_bytes(raw[i..i + 6])
+                i += 6
+                continue
+            }
+            out.push_byte(b)
+            out.push_byte(next)
+            i += 2
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses a POST /log JSON body into a list of JSON objects, replacing lone surrogates with U+FFFD.
+pub fn ws_parse_log_lines(raw: [u8]) -> Result<Vec<std.json.Value>, str> {
+    let clean = ws_sanitize_json_surrogates(raw)
+    let val = std.json.decode_bytes<std.json.Value>(clean.view_of()) catch {
+        e => return .Err("invalid json: ${e.format()}")
+    }
+    match move val {
+        .List { items } => {
+            let list: Vec<std.json.Value> = Vec { items }
+            for item in list {
+                if !(item is .Object { .. }) {
+                    return .Err("not a list of objects")
+                }
+            }
+            .Ok(list)
+        }
+        _ => .Err("not a list of objects")
+    }
+}
+
+/// Numbers each JSON object with seq starting at seq+1 and formats compact JSONL lines.
+pub fn ws_format_log_batch(lines: Vec<std.json.Value>, mut seq: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for line in lines {
+        seq += 1
+        let seq_val = std.json.Value.Number { value: std.json.Number { text: "$seq" } }
+        match line {
+            .Object { keys, values } => {
+                let k_vec: Vec<str> = Vec { items: keys.clone() }
+                let v_vec: Vec<std.json.Value> = Vec { items: values.clone() }
+                let out_keys: Vec<str> = []
+                let out_vals: Vec<std.json.Value> = []
+                let chosen_seq = seq_val
+                for i in 0..k_vec.len() {
+                    if k_vec[i] == "seq" {
+                        chosen_seq = v_vec[i].clone()
+                    }
+                }
+                out_keys.push("seq")
+                out_vals.push(chosen_seq)
+                for i in 0..k_vec.len() {
+                    if k_vec[i] != "seq" {
+                        out_keys.push(k_vec[i].clone())
+                        out_vals.push(v_vec[i].clone())
+                    }
+                }
+                let numbered = std.json.Value.Object { keys: out_keys.items, values: out_vals.items }
+                out.push_str(std.json.encode(numbered))
+                out.push_byte('\n')
+            }
+            _ => ()
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Validates a GET request target and returns (filename, content_type) if allowed.
+pub fn ws_resolve_static(target: str) -> Option<(str, str)> {
+    let base = match try target.find("?") {
+        .Ok(pos) => target[0..pos].clone()
+        .Err(_) => target.clone()
+    }
+    let bytes = std.bytes.of_str(base)
+    let start: u64 = 0
+    while start < bytes.len() && bytes[start] == '/' {
+        start += 1
+    }
+    let name = if start >= bytes.len() {
+        "index.html"
+    } else {
+        base[start..base.len()].clone()
+    }
+    if name.contains("/") || name.contains("\\") || name == "." || name == ".." {
+        return .None
+    }
+    let name_bytes = std.bytes.of_str(name)
+    for b in name_bytes {
+        if b == 0 { return .None }
+    }
+    let kind = if name.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if name.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if name.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else {
+        return .None
+    }
+    .Some((name, kind))
+}
+
+priv fn ws_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4 { return .None }
+    for i in 0..buf.len - 3 {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn ws_parse_request(head_bytes: [u8]) -> Option<WsRequest> {
+    let head = std.text.from_utf8_slice(head_bytes) catch { std.Malformed { .. } => return .None }
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .None }
+    let req_line = lines[0].clone()
+    let sp1 = req_line.find(" ") catch { NotFound => return .None }
+    let rest1 = req_line[sp1 + 1..req_line.len()].clone()
+    let sp2 = rest1.find(" ") catch { NotFound => return .None }
+    let method = req_line[0..sp1].clone()
+    let target = rest1[0..sp2].clone()
+    let version = rest1[sp2 + 1..rest1.len()].trim()
+    let http_1_0 = version == "HTTP/1.0"
+    let content_length: u64 = 0
+    let close_requested: bool = false
+    let keep_alive_requested: bool = false
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() { continue }
+        let colon = line.find(":") catch { NotFound => continue }
+        let key = line[0..colon].trim()
+        let val = line[colon + 1..line.len()].trim()
+        if std.text.eq_ignore_ascii_case(key, "content-length") {
+            let parsed = std.num.parse_u64(val) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            content_length = parsed
+        } else if std.text.eq_ignore_ascii_case(key, "connection") {
+            let low = std.text.ascii_lower_str(val)
+            if low.contains("close") { close_requested = true }
+            if low.contains("keep-alive") { keep_alive_requested = true }
+        }
+    }
+    .Some(WsRequest { method, target, http_1_0, content_length, close_requested, keep_alive_requested })
+}
+
+priv fn ws_reason_phrase(status: u16) -> str {
+    match status {
+        200 => "OK"
+        400 => "Bad Request"
+        404 => "Not Found"
+        413 => "Content Too Large"
+        501 => "Not Implemented"
+        _ => "Error"
+    }
+}
+
+priv fn ws_queue_response(mut tx: std.bytes.Bytes, status: u16, kind: str, body: [u8], close_conn: bool) {
+    tx.push_str("HTTP/1.1 $status ${ws_reason_phrase(status)}\r\n")
+    tx.push_str("Content-Type: $kind\r\n")
+    tx.push_str("Content-Length: ${body.len}\r\n")
+    tx.push_str("Cache-Control: no-store\r\n")
+    if close_conn {
+        tx.push_str("Connection: close\r\n")
+    }
+    tx.push_str("\r\n")
+    tx.push_bytes(body)
+}
+
+priv fn ws_consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    let total = buf.len()
+    if n >= total {
+        buf.clear()
+        return
+    }
+    let tail = buf.view_of()[n..total].to_vec()
+    buf.clear()
+    buf.push_bytes(tail.view_of())
+}
+
+priv fn ws_flush_conn(mut c: WsConn) needs { std.sys.Net } {
+    while c.tx_off < c.tx.len() {
+        let sent = std.sys.Net.send_from(c.fd, c.tx, c.tx_off) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { break }
+                c.closed = true
+                return
+            }
+        }
+        if sent == 0 { break }
+        c.tx_off += sent
+    }
+    if c.tx_off >= c.tx.len() {
+        c.tx.clear()
+        c.tx_off = 0
+        if c.close_after_send {
+            c.closed = true
+        }
+    }
+}
+
+priv fn ws_process_requests(
+    mut c: WsConn,
+    root_dir: str,
+    log_path: str,
+    mut seq: u64,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    while !c.closed && !c.close_after_send {
+        let .Some(header_end) = ws_find_header_end(c.rx.view_of()) else {
+            if c.rx.len() > WS_HEADER_LIMIT {
+                c.closed = true
+            }
+            return
+        }
+        let req = match ws_parse_request(c.rx.view_of()[0..header_end]) {
+            .Some(r) => r
+            .None => {
+                ws_queue_response(mut c.tx, 400, "text/plain", std.bytes.of_str("bad request").view_of(), true)
+                c.close_after_send = true
+                c.rx.clear()
+                return
+            }
+        }
+        let close_conn = req.close_requested || (req.http_1_0 && !req.keep_alive_requested)
+
+        if req.method == "POST" {
+            if req.target != "/log" || req.content_length == 0 || req.content_length > WS_BODY_LIMIT {
+                let status: u16 = if req.target != "/log" { 404 } else { 413 }
+                ws_queue_response(mut c.tx, status, "text/plain", std.bytes.of_str("").view_of(), true)
+                c.close_after_send = true
+                c.rx.clear()
+                return
+            }
+            if c.rx.len() < header_end + req.content_length {
+                return
+            }
+            let body = c.rx.view_of()[header_end..header_end + req.content_length].to_vec()
+            ws_consume_prefix(mut c.rx, header_end + req.content_length)
+            match ws_parse_log_lines(body.view_of()) {
+                .Err(msg) => {
+                    ws_queue_response(mut c.tx, 400, "text/plain", std.bytes.of_str(msg).view_of(), close_conn)
+                }
+                .Ok(lines) => {
+                    let text = ws_format_log_batch(lines, mut seq)
+                    ws_append_file(log_path, std.bytes.of_str(text).view_of()) catch {
+                        err => ws_log_fail_and_exit(log_path, err)
+                    }
+                    ws_queue_response(mut c.tx, 200, "text/plain", std.bytes.of_str("ok").view_of(), close_conn)
+                }
+            }
+            if close_conn { c.close_after_send = true }
+            continue
+        }
+
+        ws_consume_prefix(mut c.rx, header_end)
+        if req.method == "GET" {
+            match ws_resolve_static(req.target) {
+                .None => {
+                    ws_queue_response(mut c.tx, 404, "text/plain", std.bytes.of_str("not found").view_of(), close_conn)
+                }
+                .Some((name, kind)) => {
+                    let full = std.path.join(root_dir, name)
+                    let is_file = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) {
+                        .Ok(st) => st.kind is .File
+                        .Err(_) => false
+                    }
+                    if !is_file {
+                        ws_queue_response(mut c.tx, 404, "text/plain", std.bytes.of_str("not found").view_of(), close_conn)
+                    } else {
+                        match try std.sys.Fs.read(full) {
+                            .Ok(data) => ws_queue_response(mut c.tx, 200, kind, data.view_of(), close_conn)
+                            .Err(_) => ws_queue_response(mut c.tx, 404, "text/plain", std.bytes.of_str("not found").view_of(), close_conn)
+                        }
+                    }
+                }
+            }
+        } else {
+            ws_queue_response(mut c.tx, 501, "text/plain", std.bytes.of_str("unsupported method").view_of(), close_conn)
+        }
+        if close_conn { c.close_after_send = true }
+    }
+}
+
+priv fn ws_drive_conn(
+    mut c: WsConn,
+    readable: bool,
+    writable: bool,
+    hangup: bool,
+    root_dir: str,
+    log_path: str,
+    mut seq: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.sys.Process } {
+    if readable {
+        while !c.closed && !c.close_after_send {
+            let got = std.sys.Net.recv(c.fd, mut c.rx) catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is .WouldBlock { break }
+                    c.closed = true
+                    break
+                }
+            }
+            if got == 0 {
+                if c.tx_off >= c.tx.len() {
+                    c.closed = true
+                } else {
+                    c.close_after_send = true
+                }
+                break
+            }
+        }
+        if !c.closed {
+            ws_process_requests(mut c, root_dir, log_path, mut seq)
+        }
+    }
+    if !c.closed && (writable || c.tx_off < c.tx.len()) {
+        ws_flush_conn(mut c)
+    }
+    if hangup && c.tx_off >= c.tx.len() {
+        c.closed = true
+    }
+}
+
+priv fn ws_close_conn(move c: WsConn, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let WsConn { id: _, fd, rx: _, tx: _, tx_off: _, close_after_send: _, closed: _, want_write: _ } = move c
+    std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn ws_sync_interest(mut c: WsConn, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let need_write = c.tx_off < c.tx.len()
+    if need_write == c.want_write { return }
+    let interest = if need_write {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+    } else {
+        std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    }
+    std.sys.Poll.modify(mut poller, c.fd.borrow().raw_fd(), std.sys.Token { raw: c.id }, interest) ?? ()
+    c.want_write = need_write
+}
+
+priv fn ws_parse_args(args: Vec<str>) -> Result<WsConfig, str> {
+    let port: u16 = WS_DEFAULT_PORT
+    let log_path: str = WS_DEFAULT_LOG
+    let root_dir: str = WS_DEFAULT_DIR
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--port" {
+            if i + 1 >= args.len() { return .Err("missing value for --port") }
+            let n = std.num.parse_u64(args[i + 1]) catch { _ => return .Err("bad --port: ${args[i + 1]}") }
+            if n > 65535 { return .Err("bad --port: ${args[i + 1]}") }
+            port = n.to_u16()
+            i += 2
+        } else if a.starts_with("--port=") {
+            let v = a[7..a.len()].clone()
+            let n = std.num.parse_u64(v) catch { _ => return .Err("bad --port: $v") }
+            if n > 65535 { return .Err("bad --port: $v") }
+            port = n.to_u16()
+            i += 1
+        } else if a == "--log" {
+            if i + 1 >= args.len() { return .Err("missing value for --log") }
+            log_path = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--log=") {
+            log_path = a[6..a.len()].clone()
+            i += 1
+        } else if a == "--dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --dir") }
+            root_dir = args[i + 1].clone()
+            i += 2
+        } else if a.starts_with("--dir=") {
+            root_dir = a[6..a.len()].clone()
+            i += 1
+        } else {
+            return .Err("unknown argument: $a")
+        }
+    }
+    .Ok(WsConfig { port, log_path, root_dir })
+}
+
+pub fn run_web_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Process } {
+    let cfg = match ws_parse_args(args) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
+        }
+    }
+
+    // Verify log is writable before printing the port; exit 3 with exact message on failure.
+    ws_append_file(cfg.log_path, std.bytes.of_str("").view_of()) catch {
+        err => ws_log_fail_and_exit(cfg.log_path, err)
+    }
+
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: cfg.port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true }) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot listen on 127.0.0.1:${cfg.port}: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+
+    std.sys.Net.set_nonblocking(listener, true) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot configure listener: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+
+    let bound_port = std.sys.Net.local_port(listener) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot read bound port: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+
+    let poller = std.sys.Poll.open() catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot open poller: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+
+    std.sys.Poll.register(
+        mut poller,
+        listener.borrow().raw_fd(),
+        std.sys.Token { raw: WS_LISTENER_TOKEN },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    ) catch {
+        err => {
+            std.sys.Stdio.eprintln("cannot register listener: ${ws_io_reason(err.kind)}")
+            return 1u8
+        }
+    }
+
+    std.sys.Stdio.write_out(std.bytes.of_str("{\"port\":$bound_port}\n").view_of()) ?? ()
+
+    let seq: u64 = 0
+    let next_id: u64 = 1
+    let conns: Vec<WsConn> = Vec.new_linear()
+    defer {
+        for c in move conns { ws_close_conn(move c, mut poller) }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+
+    while true {
+        let count = std.sys.Poll.wait(mut poller, mut events, .None) catch {
+            std.sys.IoError { .. } => continue
+        }
+        if count == 0 { continue }
+
+        let accept_ready: bool = false
+        for ev in events {
+            if ev.token.raw == WS_LISTENER_TOKEN {
+                accept_ready = true
+            }
+        }
+
+        if accept_ready {
+            while true {
+                let client = std.sys.Net.accept_nonblocking(listener) catch {
+                    std.sys.IoError { .. } => break
+                }
+                let id = next_id
+                next_id += 1
+                let reg_ok = match try std.sys.Poll.register(
+                    mut poller,
+                    client.borrow().raw_fd(),
+                    std.sys.Token { raw: id },
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                ) {
+                    .Ok(_) => true
+                    .Err(_) => false
+                }
+                if !reg_ok {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                conns.push_linear(WsConn {
+                    id,
+                    fd: move client,
+                    rx: std.bytes.Bytes.with_capacity(4096),
+                    tx: std.bytes.Bytes.with_capacity(4096),
+                    tx_off: 0,
+                    close_after_send: false,
+                    closed: false,
+                    want_write: false,
+                })
+            }
+        }
+
+        let kept: Vec<WsConn> = Vec.new_linear()
+        for c in move conns {
+            let readable: bool = false
+            let writable: bool = false
+            let hangup: bool = false
+            for ev in events {
+                if ev.token.raw == c.id {
+                    if ev.readable { readable = true }
+                    if ev.writable { writable = true }
+                    if ev.hangup || ev.error { hangup = true }
+                }
+            }
+            if readable || writable || hangup {
+                ws_drive_conn(mut c, readable, writable, hangup, cfg.root_dir, cfg.log_path, mut seq)
+            }
+            if c.closed {
+                ws_close_conn(move c, mut poller)
+            } else {
+                ws_sync_interest(mut c, mut poller)
+                kept.push_linear(move c)
+            }
+        }
+        conns = move kept
+    }
+    0u8
+}

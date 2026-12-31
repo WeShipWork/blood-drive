@@ -1,0 +1,206 @@
+namespace drive
+
+// What a recording sees of a window right before and right after an action: one image and one read of the controls. All
+// recordings of the same call share it, and each one leaves its own secrets out.
+
+/// The limits of a read for a recording are those of Cua Driver.
+const VIEW_ELEMENTS: u64 = 2000
+const VIEW_DEPTH: u64 = 25
+/// How long an app may take for one small question, in milliseconds, before it counts as one that hangs.
+pub const VIEW_PATIENCE: u64 = 1000
+/// The same for an app that did not answer a moment ago.
+pub const VIEW_AGAIN: u64 = 100
+
+/// The controls of a window at one moment. `nodes` and `lines` are text only.
+pub struct TapeTree { pub pid: i32 = 0, pub window: u32 = 0, pub nodes: Vec<Node> = [], pub lines: Vec<Line> = [], pub note: str = "", pub rows: u64 = 0, pub stop: str = "", pub seen: u64 = 0, pub skipped: u64 = 0, pub ms: u64 = 0, pub limit_ms: u64 = 0 }
+
+/// `sure` names the controls that did not change around the moment of the image, `all` everything that was read, and `checked`
+/// says that both reads worked. They are there when a recording has secrets.
+/// `why` says why the image is missing, and `tree_why` the same for the controls, both in the words of Cua Driver. Nobody but
+/// `TapeView.close` releases `image`.
+pub struct TapeView { pub image: Option<Still> = .None, pub scale: f64 = 1.0, pub frame: Rect = Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, pub window: u32 = 0, pub why: str = "", pub tree: Option<TapeTree> = .None, pub tree_why: str = "", pub sure: Vec<Node> = [], pub all: Vec<Node> = [], pub checked: bool = false }
+
+pub fn TapeView.close(v: TapeView) needs { System } { if v.image is .Some(image) { System.drop_still(image) } }
+
+/// A view that nobody may keep.
+pub fn hidden_view() -> TapeView { TapeView { why: "privacy_suppressed", tree_why: "privacy_suppressed" } }
+
+/// Where a call acts. `pid` is 0 when it names no app; a recording then shows the whole display.
+@derive(Copy)
+pub struct TapeTarget { pub pid: i32 = 0, pub window: u32 = 0 }
+
+pub fn tape_target(a: Args, d: Desk) -> TapeTarget needs { System } {
+    if a.has("element_token") {
+        if d.find_any(a.text("element_token")) is .Some(f) { System.let_go(f.row.el); return TapeTarget { pid: f.pid, window: f.window } }
+    }
+    let t = a.part("target")
+    // Of several drags at the same moment, the recording shows the window of the first one.
+    let drags = a.items("drags")
+    let id = if a.has("window_id") { a.window() } else if !drags.is_empty() { drags[0].window() } else { t.window() }
+    let pid = a.int("pid") ?? t.int("pid") ?? 0
+    if id != 0 { if System.window(id) is .Some(w) { return TapeTarget { pid: w.pid, window: id } } }
+    TapeTarget { pid: if pid > 0 && pid <= std.i32.MAX.to_i64() { pid.to_i32() } else { 0 }, window: id }
+}
+
+/// The window to show: the target while it is there, else the front window of its app. An action can close its own window.
+priv fn TapeTarget.shown(t: TapeTarget) -> Option<Window> needs { System } {
+    if System.window(t.window) is .Some(w) { if w.visible || t.pid == 0 { return .Some(w) } }
+    let mine = (System.windows() catch { Refused { .. } => return .None }).filter({ w => w.pid == t.pid && w.is_normal() && w.alpha > 0.0 && w.frame.width > 1.0 && w.frame.height > 30.0 })
+    if mine.find({ w => w.visible }) is .Some(w) { return .Some(w) }
+    if System.window(t.window) is .Some(w) { return .Some(w) }
+    mine.find({ w => !w.title.is_empty() })
+}
+
+/// Looks at the target. `budget` is how long the read of the controls may take, or nothing for no read, and `skip` says why
+/// nobody wants the controls. With `veil`, the controls are read once more after the image, so that `sure` names those that
+/// did not change meanwhile. An app that hangs costs `patience` milliseconds, and with 0 nobody asks it.
+pub fn Desk.tape_view(d: Desk, t: TapeTarget, budget: Option<u64>, skip: str, veil: bool, patience: u64) -> TapeView needs { Ground } {
+    let v = TapeView {}
+    let may_see = d.allowed().screen
+    if t.pid == 0 {
+        v.tree_why = "no_target_pid"
+        // Without controls nobody knows where a secret stands.
+        if veil { v.why = "privacy_suppressed"; return v }
+        if may_see { if System.screen_still() is .Some(one) { v.frame = one.frame; v.scale = one.scale; v.image = .Some(one) } }
+        if v.image.is_none() { v.why = "capture_failed" }
+        return v
+    }
+    let w = t.shown() ?? return TapeView { why: "target_unavailable", tree_why: "target_unavailable" }
+    v.window = w.id
+    v.frame = w.frame
+    let wanted = budget.is_some() && skip.is_empty()
+    if wanted || veil { v.tree = d.tape_tree(w, budget ?? 1000, patience) }
+    if may_see {
+        v.image = System.still(w)
+        if v.image is .Some(one) { v.scale = one.scale }
+        // A window that moves meanwhile would get a black box at the wrong place.
+        let rests = match System.window(w.id) { .Some(now) => now.frame == w.frame, .None => false }
+        if veil && !rests { v.close(); v.image = .None }
+    }
+    if v.image.is_none() { v.why = "capture_failed" }
+    if veil && v.image.is_some() && (match v.tree { .Some(first) => first.stop != "app_unresponsive", .None => false }) {
+        if d.tape_tree(w, budget ?? 1000, patience) is .Some(again) { if v.tree is .Some(first) {
+            v.sure = steady(first.nodes, again.nodes)
+            v.all = first.nodes.clone()
+            for n in again.nodes { v.all.push(n.clone()) }
+            v.checked = first.note.is_empty() && again.note.is_empty()
+        } }
+    }
+    if v.tree.is_none() { v.tree_why = if d.trusted() { "state_capture_timeout" } else { "capture_failed" } }
+    if !wanted { v.tree = .None; v.tree_why = if skip.is_empty() { "state_capture_disabled" } else { skip.clone() } }
+    v
+}
+
+/// Whether nobody has to wait for the web page of an app any more.
+priv fn State.knows_page(st: State, pid: i32) -> bool { st.web.any({ one => one.pid == pid && (one.ready || !one.web) }) }
+
+/// The controls that are the same in two reads.
+pub fn steady(one: Vec<Node>, two: Vec<Node>) -> Vec<Node> {
+    let known: std.Set<str> = std.Set.new()
+    for n in one { known.insert(n.face()) }
+    two.filter({ n => known.contains(n.face()) })
+}
+
+/// All that a control shows, and its place.
+priv fn Node.face(n: Node) -> str { "${n.role}\n${n.title}\n${n.label}\n${n.value}\n${n.hint}\n${n.help}\n${n.frame.x} ${n.frame.y} ${n.frame.width} ${n.frame.height}" }
+
+/// Reads the controls of a window. What a password field holds never leaves this function. Nothing when the app does not answer.
+priv fn Desk.tape_tree(d: Desk, w: Window, ms: u64, patience: u64) -> Option<TapeTree> needs { Ground } {
+    if !d.trusted() || patience == 0 || System.hangs(w.pid, w.id, patience) { return .None }
+    let began = std.sys.Clock.now()
+    // The first question for a web page can take seconds, and the agent asked it when it read the window.
+    let walk = System.read(d, w, Walk { depth: VIEW_DEPTH, limit: VIEW_ELEMENTS, waits: d.with({ mut st => st.knows_page(w.pid) }) }, ms).walk
+    for i in 0..walk.nodes.len() {
+        if walk.nodes[i].usable && may_hide(walk.nodes[i].role) && System.is_password(walk.rows[walk.nodes[i].row].el) == .Some(true) {
+            walk.nodes[i].value = REDACTED
+            walk.lines[i].text = walk.nodes[i].line(walk.nodes[i].row)
+        }
+    }
+    walk.drop_rows()
+    .Some(TapeTree { pid: w.pid, window: w.id, lines: walk.shown(), nodes: walk.nodes.clone(), note: walk.note(), rows: walk.rows.len(), stop: walk.stop.clone(), seen: walk.seen, skipped: walk.skipped, ms: (std.sys.Clock.now() - began) / 1_000_000, limit_ms: ms })
+}
+
+/// Whether an action writes into a password field: the control that it names, or the one that has the focus in the app `pid`.
+/// Nothing when the control does not say what it is.
+pub fn types_password(a: Args, d: Desk, pid: i32) -> Option<bool> needs { System, std.sys.Clock } {
+    if a.has("element_token") {
+        if d.find_any(a.text("element_token")) is .Some(f) {
+            defer { System.let_go(f.row.el) }
+            return System.is_password(f.row.el)
+        }
+    }
+    let el = System.focused(pid)
+    if el == 0 { return .Some(false) }
+    defer { System.let_go(el) }
+    System.is_password(el)
+}
+
+/// Whether a control with this role can be a password field, so that a question about it is worth its time.
+priv fn may_hide(role: str) -> bool { role == "AXTextField" || role == "password text" || role == "Edit" }
+
+/// The controls as the content of a state file, without the secrets.
+pub fn TapeTree.file(t: TapeTree, secrets: Vec<str>) -> str {
+    let text = ""
+    for line in t.lines {
+        let n = t.nodes[line.node].clone()
+        // Half of a password that is on its way into a plain field is a secret too.
+        let part = is_hot(n.value, secrets)
+        if part { n.value = REDACTED }
+        text.push("${"  ".repeat(line.depth)}${hide_secrets(if part { n.line(n.row) } else { line.text }, secrets)}\n")
+    }
+    if !t.note.is_empty() { text.push("\n${t.note}\n") }
+    let o = Out.new()
+    o.object("")
+    o.int("pid", t.pid.to_i64())
+    o.int("window_id", t.window.to_i64())
+    o.int("element_count", t.rows.to_i64())
+    o.put("tree_markdown", text)
+    t.walk_facts(mut o)
+    o.end_object()
+    pretty(o.done())
+}
+
+/// How complete the read is.
+pub fn TapeTree.walk_facts(t: TapeTree, mut o: Out) {
+    o.flag("truncated", !t.note.is_empty())
+    if !t.note.is_empty() { o.put("truncation_reason", if t.stop.is_empty() { "max_depth" } else { t.stop }) }
+    o.int("nodes_visited", t.seen.to_i64())
+    o.int("nodes_pending", t.skipped.to_i64())
+    o.int("walk_elapsed_ms", t.ms.to_i64())
+    o.int("timeout_ms", t.limit_ms.to_i64())
+}
+
+// Pictures without secrets. No system can say which pixels hold a text, so a picture for an agent that named its secrets starts
+// black, and only the controls come back whose text the system knows and which hold no secret.
+
+/// The kinds of controls that show their own text and nothing else.
+priv fn shows_its_text(role: str) -> bool {
+    match role {
+        "AXButton" | "AXStaticText" | "AXTextField" | "AXTextArea" | "AXCheckBox" | "AXRadioButton" | "AXPopUpButton" | "AXMenuButton" | "AXComboBox" | "AXSlider" | "AXStepper" | "AXLink" | "AXHeading" | "AXMenuItem" | "AXDisclosureTriangle" | "AXProgressIndicator" | "AXSwitch" => true
+        "button" | "push button" | "toggle button" | "label" | "static" | "entry" | "text" | "check box" | "radio button" | "combo box" | "slider" | "spin button" | "link" | "heading" | "menu item" | "page tab" | "progress bar" | "switch" => true
+        "Button" | "Text" | "Edit" | "CheckBox" | "RadioButton" | "ComboBox" | "Slider" | "Spinner" | "Hyperlink" | "MenuItem" | "TabItem" | "ProgressBar" | "SplitButton" => true
+        _ => false
+    }
+}
+
+pub fn Node.is_hot(n: Node, secrets: Vec<str>) -> bool { [n.title.clone(), n.label.clone(), n.value.clone(), n.hint.clone(), n.help.clone()].any({ text => is_hot(text, secrets) }) }
+
+/// Whether a control has its text only from another one. Windows gives an area without a name the text of the label before it, and that
+/// label is black already. Else the whole area would be.
+priv fn borrows_text(n: Node, nodes: Vec<Node>) -> bool { n.role == "Pane" && nodes.any({ o => o.role != "Pane" && o.value == n.value && o.title.is_empty() }) }
+
+/// The places in a window where a secret stands, measured from the corner of the window.
+pub fn hot_spots(nodes: Vec<Node>, window: u32, corner: Rect, secrets: Vec<str>) -> Vec<HotSpot> {
+    [HotSpot { window, at: Rect { x: n.frame.x - corner.x, y: n.frame.y - corner.y, width: n.frame.width, height: n.frame.height } } for n in nodes if n.is_hot(secrets) && !borrows_text(n, nodes)]
+}
+
+/// The controls that a picture may show, measured from the corner of the window.
+pub fn clean_spots(sure: Vec<Node>, corner: Rect, secrets: Vec<str>, hot: Vec<Rect>) -> Vec<Rect> {
+    let out: Vec<Rect> = []
+    for n in sure {
+        if !shows_its_text(n.role) || n.value == REDACTED || n.is_hot(secrets) || n.frame.width < 1.0 || n.frame.height < 1.0 { continue }
+        let r = Rect { x: n.frame.x - corner.x, y: n.frame.y - corner.y, width: n.frame.width, height: n.frame.height }
+        if !hot.any({ h => h.meets(r) }) { out.push(r) }
+    }
+    out
+}

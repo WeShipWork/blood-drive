@@ -1,0 +1,100 @@
+namespace drive
+
+/// What the person does with the real mouse and keyboard. macOS counts what Blood Drive sends to the whole Mac in the
+/// foreground too, so `Desk.use_up_hands` follows such an action. Events for one app do not count.
+shareable extern service Person {
+    fn quiet_for(source: i32, kind: u32) -> f64 = "CGEventSourceSecondsSinceLastEventType"
+    fn is_down(source: i32, key: u16) -> u8 = "CGEventSourceKeyState"
+    fn flags(source: i32) -> u64 = "CGEventSourceFlagsState"
+}
+
+/// The last time that the person chose an app by hand. Each click counts as a choice only for the apps under the pointer.
+/// So a person who goes on clicking in their own window does not choose the app that pushes itself over it.
+pub struct Choice {
+    /// The time of the last click that was looked at.
+    seen: u64 = 0
+    at: u64 = 0
+    /// The apps whose windows took the click, or `any` when it opened something: the Dock, Finder or Spotlight.
+    pids: Vec<i32> = []
+    any: bool = false
+    /// Until this time the clicks were those of an action, and none of them is a choice.
+    used: u64 = 0
+}
+
+/// How long after a click its app may come to the front.
+const CHOICE_COUNTS: u64 = 1_500_000_000
+
+pub fn Choice.chose(h: Choice, pid: i32, now: u64) -> bool { h.is_after(0) && now < h.at + CHOICE_COUNTS && (h.any || h.pids.contains(pid)) }
+
+/// Whether the person chose something since a time.
+pub fn Choice.is_after(h: Choice, since: u64) -> bool { h.at > h.used && h.at >= since }
+
+/// Whether an action that began at this time used the last click up. On the desktop, an agent opens apps the way a person does: an
+/// app that comes forward after a click on its icon in the Dock or in Finder must stay, also when it is under a guard.
+pub fn Choice.is_spent(h: Choice, since: u64, desktop: bool) -> bool { h.seen >= since && !(desktop && h.any) }
+
+/// Keeps what one look found. Two threads look, and the one that began first can end last.
+pub fn State.keep_choice(mut st: State, h: Choice) {
+    let newest = if h.at >= st.choice.at { h.clone() } else { st.choice.clone() }
+    newest.seen = std.num.max(h.seen, st.choice.seen)
+    newest.used = std.num.max(h.used, st.choice.used)
+    st.choice = newest
+}
+
+/// Whether a click that came at this time or later is another one than the last. `seen` holds the latest time that the last one
+/// can have: on a busy Mac a look stands still between its questions, and an old click must not count again and hide a newer
+/// choice by keys.
+pub fn Choice.is_new_click(h: Choice, earliest: u64) -> bool { earliest > h.seen + 5_000_000 }
+
+/// The choice after one more look. Look often: the windows must still lie as they lay when the click came.
+pub fn Choice.look(h: Choice, all: Vec<Window>, now: u64) -> Choice needs { Mac, Hand, Person, std.sys.Clock } {
+    let out = h.clone()
+    // Command and Tab, or Return in Spotlight.
+    if is_switch(is_held(48), is_held(55) || is_held(54), Person.flags(1) & 0x9E0000, Person.quiet_for(1, 12)) { return Choice { seen: h.seen, at: now, any: true, used: h.used } }
+    if is_held(36) && all.any({ w => w.visible && w.layer > 0 && opens_apps(program_of(w.pid)) }) { return Choice { seen: h.seen, at: now, any: true, used: h.used } }
+    let before = std.sys.Clock.now()
+    let quiet = std.num.min(Person.quiet_for(1, 1), Person.quiet_for(1, 3))
+    let after = std.sys.Clock.now()
+    if !(quiet >= 0.0 && quiet < 0.5) { return out }
+    let ago = (quiet * 1_000_000_000.0).to_u64()
+    if !h.is_new_click(before - ago) { return out }
+    let at = pointer()
+    let under = windows_at(all, at)
+    Choice { seen: after - ago, at: now, pids: [w.pid for w in under], any: under.any({ w => opens_apps(program_of(w.pid)) }) || is_dock_item(all, at), used: h.used }
+}
+
+/// Whether the person switches to another app. `flags` are the modifier keys that macOS knows as held, and `moved` says how many
+/// seconds ago one of them went down or up. Each letter that Blood Drive types in front carries no modifier key, and macOS can then
+/// forget Command while the person still holds it. So Tab without any modifier key counts too, right after one of them moved.
+pub fn is_switch(tab: bool, command: bool, flags: u64, moved: f64) -> bool { tab && (command || (flags == 0 && moved >= 0.0 && moved < 0.5)) }
+
+priv fn is_held(key: u16) -> bool needs { Person } { Person.is_down(1, key) != 0 }
+
+/// The windows that can take a click at a point, from front to back: each panel and item of the menu bar, down to the
+/// first normal window. The desktop comes only where no normal window lies.
+pub fn windows_at(all: Vec<Window>, at: Point) -> Vec<Window> {
+    let out: Vec<Window> = []
+    for w in all {
+        if !w.visible || w.alpha <= 0.0 || !w.frame.holds(Rect { x: at.x, y: at.y, width: 0.0, height: 0.0 }) { continue }
+        out.push(w.clone())
+        if w.layer == 0 { break }
+    }
+    out
+}
+
+/// Whether a click in a window of this program can open another app. The Dock and the notices are not here: each of them
+/// has a clear window over the whole screen all the time.
+pub fn opens_apps(program: str) -> bool { ["Finder", "Spotlight"].any({ name => program.ends_with("/$name.app/Contents/MacOS/$name") }) }
+
+/// Whether the Dock has an icon at a point.
+priv fn is_dock_item(all: Vec<Window>, at: Point) -> bool needs { Mac } {
+    let w = all.find({ w => w.visible && w.layer != 0 && program_of(w.pid).ends_with("/Dock.app/Contents/MacOS/Dock") })
+    let pid = match w { .Some(w) => w.pid, .None => return false }
+    let app = Mac.ax_app(pid)
+    defer { Mac.release(app) }
+    let _ = Mac.ax_timeout(app, 0.2)
+    let hit: u64 = 0
+    if Mac.ax_hit(app, at.x.to_f32(), at.y.to_f32(), mut hit) != 0 || hit == 0 { return false }
+    defer { Mac.release(hit) }
+    attribute_text(hit, "AXRole") == "AXDockItem"
+}

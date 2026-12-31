@@ -1,0 +1,205 @@
+namespace drive
+
+// The video of a recording on Linux. The program `ffmpeg` takes the pictures from the X server and packs them, when the person has it, as
+// Cua Driver 0.85 does too (MIT, Copyright (c) 2025 Cua AI, Inc.; cua-driver-core/src/video_ffmpeg.rs). The file is made of parts of one
+// second each by the clock, so it plays up to its last whole part when the program ends at once.
+
+/// Pictures in one second, when the desktop gives them that fast.
+const FILM_RATE: u64 = 15
+/// How long `ffmpeg` gets for the first bytes of the file, and for its end.
+const FILM_START_NS: u64 = 10_000_000_000
+const FILM_END_NS: u64 = 10_000_000_000
+
+/// Ties a program that we start to the app. No library that Blood brings has these calls of Linux.
+shareable extern service LinuxTie {
+    fn prctl(what: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl"
+    fn parent() -> i32 = "getppid"
+    fn wait(pid: i32, status: u64, how: i32) -> i32 = "waitpid"
+}
+
+/// What `ffmpeg` reads on X11: the server itself.
+pub fn x_film_input(display: str, screen: Rect) -> Vec<str> {
+    ["-f", "x11grab", "-framerate", "$FILM_RATE", "-draw_mouse", "1", "-video_size", "${screen.width.to_u64()}x${screen.height.to_u64()}", "-i", "$display+${screen.x.to_i64()},${screen.y.to_i64()}"]
+}
+
+/// The words after `ffmpeg`. `input` gives pictures of `full` pixels. Each picture has the time of the clock, and `zero` is the moment 0 in
+/// microseconds of that clock.
+pub fn film_words(input: Vec<str>, full: (u64, u64), size: (u64, u64), encoder: str, zero: i64, path: str) -> Vec<str> {
+    // A file of these parts begins with its first picture, whenever that one came. So the first picture gets the moment 0 and stands for the
+    // time before it. Without that the whole film was early by the time that the desktop took for its first picture.
+    let filter = "setpts='if(eq(N,0),0,PTS-$zero/(1000000*TB))'"
+    if size != full { filter.push(",scale=${size.0}:${size.1}") }
+    let out: Vec<str> = ["-nostdin", "-loglevel", "quiet", "-copyts"]
+    for one in input { out.push(one.clone()) }
+    for one in ["-vf", filter, "-fps_mode", "vfr", "-c:v", encoder.clone()] { out.push(one.clone()) }
+    // Fast before small: the encoder shares the computer with the apps that it films. With one thread for each processor, x264 holds back up
+    // to three seconds of pictures, and a film that ends at once loses them. With `zerolatency` it holds back none.
+    if encoder == "libx264" { for one in ["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26", "-threads", "2"] { out.push(one.clone()) } } else { for one in ["-b:v", "4M"] { out.push(one.clone()) } }
+    // A part of the file begins with the first picture of each second of the clock, and not after a count of pictures: KWin, which draws
+    // in software in the test machine, gave 4 pictures in a second, so 15 of them made a part of almost 4 seconds, and a film that ended at
+    // once had lost 2.6 s. Now it loses at most one second and the time between two pictures.
+    for one in ["-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced)", "-g", "${FILM_RATE * 2}", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", "-y", path.clone()] { out.push(one.clone()) }
+    out
+}
+
+/// The best encoder for a file that every player opens, out of the list that `ffmpeg -encoders` prints.
+pub fn film_encoder(list: str) -> str {
+    // Each line has marks, the name and a description, which can name another encoder.
+    let names: Vec<str> = []
+    for line in list.split("\n") { names.push([w.clone() for w in line.split(" ") if !w.is_empty()].get(1) ?? "") }
+    for one in ["libx264", "libopenh264", "mpeg4"] { if names.contains(one) { return one.clone() } }
+    ""
+}
+
+/// Not for people: the app runs `blood-drive film APP WORDS`, and this process becomes the encoder. Before that it asks the kernel to end it
+/// together with the app. Without that an encoder films on for days after a crash. SIGKILL also ends one that is held.
+pub fn film_for_app(app: str, words: str) needs { LinuxTie, LandTie, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+    let _ = LinuxTie.prctl(1, FILM_KILL.to_u64(), 0, 0, 0)
+    // The app can have ended before this process asked.
+    if "${LinuxTie.parent()}" != app { return }
+    let told = Args.parse(words) catch { std.json.Bad { .. } => return }
+    let all = told.texts("words")
+    if !told.text("socket").is_empty() {
+        let from = start_feeder(told.text("socket"), told.int("output") ?? 0) ?? return
+        for i in 0..all.len() { if all[i] == "pipe:" { all[i] = "pipe:$from" } }
+    }
+    if !all.is_empty() { std.sys.exec_replace(all[0], all, std.sys.Env.snapshot()) ?? () }
+}
+
+/// Starts a program as a child of the app that ends with it, such as the encoder. The kernel counts the thread that starts it as the parent, and a thread of Blood stays as
+/// long as the app.
+pub fn start_tied(words: Vec<str>, camera: LandCamera) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let o = Out.new()
+    o.object("")
+    o.list("words")
+    for one in words { o.put("", one) }
+    o.end_list()
+    if !camera.socket.is_empty() { o.put("socket", camera.socket); o.int("output", camera.output.to_i64()) }
+    o.end_object()
+    let me = std.sys.Process.pid()
+    let work = std.sys.command(linux_program(me.to_i32()))
+    work.args = ["film", "$me", o.done()]
+    work.env = .Some([one.clone() for one in std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/environ") ?? []).split("\0") if goes_to_apps(one)])
+    let child = std.sys.spawn_io(work, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) catch { std.sys.IoError { .. } => return 0 }
+    match child.detach() {
+        .Ok(pid) => pid.to_u64()
+        .Err(error) => { let std.sys.IoDetachError { child: still, .. } = move error; still.abort(); 0 }
+    }
+}
+
+pub fn film_on_linux(seat: LinuxSeat, path: str, born: u64) -> Reel needs { Wires, LinuxTie, std.sys.Process } fails { NoFilm } {
+    let program = program_of_word(seat, "ffmpeg")
+    if program.is_empty() { fail NoFilm { why: "The program ffmpeg makes it, and this computer has none. The person can install the package ffmpeg." } }
+    let ask = std.sys.command(program)
+    ask.args = ["-hide_banner", "-encoders"]
+    ask.timeout_ns = 10_000_000_000
+    let encoder = film_encoder(try { std.sys.Process.run_status(ask)?.stdout } catch { std.sys.IoError { .. } => fail NoFilm { why: "The program ffmpeg of this computer does not start." } })
+    if encoder.is_empty() { fail NoFilm { why: "The program ffmpeg of this computer has no encoder for MP4." } }
+    let x = XWire.open(seat) catch { WireFault { .. } => fail NoFilm { why: "The X server does not answer." } }
+    let screens = x.screens() ?? []
+    let camera = LandCamera {}
+    if !seat.land.is_empty() && !screens.is_empty() { camera = x.land_camera(screens[0]) catch { WireFault { message, .. } => { x.close(); fail NoFilm { why: message.clone() } } } }
+    x.close()
+    if screens.is_empty() { fail NoFilm { why: "The desktop did not tell the size of the screen." } }
+    let screen = screens[0]
+    let full = if camera.socket.is_empty() { (screen.width.to_u64(), screen.height.to_u64()) } else { (camera.wide, camera.tall) }
+    let size = film_size(full.0.to_f64(), full.1.to_f64())
+    let now = std.sys.Clock.now() / 1_000_000
+    let zero = std.sys.Clock.wall().ns / 1000 - (now - std.num.min(born, now)).to_i64() * 1000
+    // The file is ours before the program opens it, so nobody else can read it.
+    let fd = open_own(path) catch { std.sys.IoError { .. } => fail NoFilm { why: "Blood Drive could not write recording.mp4." } }
+    std.sys.Fs.close_quiet(move fd)
+    let words: Vec<str> = [program]
+    for one in film_words(if camera.socket.is_empty() { x_film_input(seat.display, screen) } else { land_film_input(camera) }, full, size, encoder, zero, path) { words.push(one.clone()) }
+    let pid = start_tied(words, camera)
+    if pid == 0 { fail NoFilm { why: "The program ffmpeg did not start." } }
+    let reel = Reel { cell: pid, width: size.0, height: size.1, scale: size.0.to_f64() / screen.width, born }
+    let until = std.sys.Clock.now() + FILM_START_NS
+    while (match try std.sys.Fs.stat(path) { .Ok(s) => s.len, .Err(_) => 0 }) == 0 {
+        if !reel.runs() { reel.bury(); fail NoFilm { why: if camera.socket.is_empty() { "The program ffmpeg ended at once. It needs the input x11grab for the screen." } else { "The program ffmpeg ended at once." } } }
+        if std.sys.Clock.now() > until { reel.kill(); reel.bury(); fail NoFilm { why: "The program ffmpeg made no picture in time." } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    reel
+}
+
+pub fn Reel.runs(r: Reel) -> bool needs { std.sys.Fs } { runs_still(r.cell) }
+
+pub fn runs_still(pid: u64) -> bool needs { std.sys.Fs } { !linux_stat(pid.to_i32()).ended }
+
+/// Stops the encoder in the middle, or lets it go on. The pictures have the time of the clock, so a pause stays a pause.
+pub fn Reel.halt(r: Reel, on: bool) needs { std.sys.Process, std.sys.Fs } { r.signal(if on { FILM_HALT } else { FILM_GO }) }
+
+/// Ends the encoder at once. The file plays up to its last whole second.
+pub fn Reel.kill(r: Reel) needs { std.sys.Process, std.sys.Fs } { r.signal(FILM_KILL) }
+
+/// The numbers of SIGINT, SIGKILL, SIGCONT and SIGSTOP on Linux.
+const FILM_END: i32 = 2
+pub const FILM_KILL: i32 = 9
+const FILM_GO: i32 = 18
+const FILM_HALT: i32 = 19
+
+/// A process that ended can have given its number to another one, so this looks first.
+priv fn Reel.signal(r: Reel, what: i32) needs { std.sys.Process, std.sys.Fs } { if r.runs() { std.sys.Process.kill(r.cell, what) ?? () } }
+
+priv fn Reel.bury(r: Reel) needs { LinuxTie, std.sys.Clock } { bury(r.cell) }
+
+/// Takes the end of a child from the kernel, which keeps an entry for it until then.
+pub fn bury(pid: u64) needs { LinuxTie, std.sys.Clock } {
+    for _ in 0..50u64 {
+        if LinuxTie.wait(pid.to_i32(), 0, 1) != 0 { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Ends the video and waits for the end of its file.
+pub fn Reel.finish(r: Reel, now: u64) -> Wrapped needs { LinuxTie, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ms = now - std.num.min(now, r.born)
+    defer { r.bury() }
+    if !r.runs() { return Wrapped { ms, whole: false } }
+    r.signal(FILM_END)
+    r.signal(FILM_GO)
+    let until = std.sys.Clock.now() + FILM_END_NS
+    while r.runs() {
+        if std.sys.Clock.now() > until { r.kill(); return Wrapped { ms, whole: false } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    Wrapped { ms, whole: true }
+}
+
+/// Watches the clipboard for all recordings until the app ends, because a person can paste a password without any call. The X server tells
+/// each new content, so this sleeps until then, and until somebody records.
+pub fn watch_clips_on_linux(move state: Shared<Mutex<State>>, move locks: Shared<Locks>) needs { Ground, Wires } {
+    let d = Desk { state: move state, locks: move locks }
+    let bell = System.new_bell()
+    d.with { mut st => st.tapes.clip_bell = bell }
+    while true {
+        if d.with({ mut st => st.tapes.live.is_empty() }) { System.sleep_on(bell, 3_600_000); continue }
+        let seat = System.seat()
+        if seat.clips_on_land() {
+            let _ = try { d.follow_land_clip(seat)? }
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue
+        }
+        let x = XWire.open(seat) catch { WireFault { .. } => { std.sys.Clock.sleep(std.time.millis(500)); continue } }
+        let _ = try { d.follow_clip(mut x)? }
+        x.close()
+    }
+    d.close()
+}
+
+/// Looks at each new content while somebody records.
+priv fn Desk.follow_clip(d: Desk, mut x: XWire) needs { Ground, Wires } fails { WireFault } {
+    let told = x.hear_selection("CLIPBOARD")?
+    x.flush()?
+    x.keeps = true
+    // What came before the first news.
+    let _ = d.watch_clip()
+    while !d.with({ mut st => st.tapes.live.is_empty() }) {
+        if !x.pipe.wait(200_000_000) { continue }
+        x.read_one()?
+        let news = x.mail.any({ m => m[0] & 0x7f == told })
+        x.mail.clear()
+        if news { let _ = d.watch_clip() }
+    }
+}

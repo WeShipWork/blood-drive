@@ -1,0 +1,231 @@
+namespace drive
+
+shareable extern service Permit {
+    fn listening() -> u8 = "CGPreflightListenEventAccess"
+    fn ask_control(options: u64) -> u8 = "AXIsProcessTrustedWithOptions"
+    fn ask_screen() -> u8 = "CGRequestScreenCaptureAccess"
+    fn session() -> u64 = "CGSessionCopyCurrentDictionary"
+    fn parent() -> i32 = "getppid"
+    @indirect fn responsible(fp: u64, pid: i32) -> i32
+}
+
+pub const OWN_BUNDLE: str = "work.weship.blood-drive"
+
+/// How a person opens the running app again. The agents lose their connections with it.
+pub const REOPEN: str = "Run pkill -x blood-drive, then connect the agent again. That opens the app again."
+
+/// The permissions as this process sees them. macOS keeps the first answer for as long as a process runs.
+pub fn grants_here() -> Grants needs { Mac, Permit } {
+    let control = Mac.trusted() != 0
+    Grants { control, chosen: control && !may_use("*"), screen: Mac.can_capture() != 0, listen: Permit.listening() != 0 }
+}
+
+/// Whether the person let Blood Drive use the app with this bundle id, or every app for "*". `Mac.trusted` says yes from macOS 27.3 on as soon
+/// as one app is allowed. An older macOS does not know the question and gives the answer for all apps. Nothing opens a dialog here.
+/// Learned from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; https://github.com/trycua/cua/pull/10398).
+pub fn may_use(app: str) -> bool needs { Mac, Permit } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let (key, value) = (cf("AXTrustedCheckOptionTargetBundleIdentifier"), cf(app))
+    defer { Mac.release(key); Mac.release(value) }
+    Permit.ask_control(Mac.send2(Mac.class(c"NSDictionary"), Mac.sel(c"dictionaryWithObject:forKey:"), value, key)) != 0
+}
+
+/// The permissions as one line, for the short program that `grants` starts.
+pub fn Grants.line(g: Grants) -> str { "control=${g.control} screen=${g.screen} listen=${g.listen} chosen=${g.chosen}" }
+
+/// Which apps the permission is for, in the words of Cua Driver.
+pub fn Grants.scope(g: Grants) -> str { if !g.control { "none" } else if g.chosen { "per_app" } else { "all_apps" } }
+
+pub const ONLY_CHOSEN: str = "The person allowed only some apps. Every other app refuses Blood Drive until the person adds it on the page Accessibility of System Settings."
+
+pub fn Grants.from_line(line: str) -> Option<Grants> {
+    if !line.starts_with("control=") { return .None }
+    .Some(Grants { control: line.contains("control=true"), screen: line.contains("screen=true"), listen: line.contains("listen=true"), chosen: line.contains("chosen=true") })
+}
+
+/// The permissions as they are now. The app runs for days, and in it macOS still says "allowed" after the person took a
+/// permission away. A new process gets the true answer, and it answers for the same app, because the app starts it.
+pub fn grants() -> Grants needs { Mac, Permit, std.sys.Process } {
+    let here = grants_here()
+    let me = program_of(Mac.pid())
+    if !me.ends_with("/blood-drive") { return here }
+    let said = run_self(["grants"], 5, 4096) ?? return here
+    let now = Grants.from_line(std.text.from_utf8_lossy(said.stdout)) ?? return here
+    now.reopen = (now.control && !here.control) || (now.screen && !here.screen)
+    now
+}
+
+/// The permissions for a tool that reads, acts or takes a picture. The true answer takes a new process, so it counts for one
+/// second. macOS lets a running app take pictures until it quits, also after the person switched that off. Blood Drive stops.
+pub fn Desk.grants_now(d: Desk) -> Grants needs { Mac, Permit, std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let (kept, until) = d.with { mut st => (st.allowed, st.allowed_until) }
+    if kept is .Some(g) { if now < until { return g } }
+    let g = grants()
+    d.with { mut st => st.allowed = .Some(g); st.allowed_until = now + 1_000_000_000 }
+    g
+}
+
+/// The app that macOS asks about, because it is responsible for this process: Blood Drive itself, or the terminal that started it.
+pub struct Holder { pub pid: i32, pub program: str, pub bundle: str, pub id: str, pub own: bool }
+
+pub fn holder() -> Holder needs { Mac, Permit } {
+    let me = Mac.pid()
+    let ask = Mac.dlsym(0xFFFFFFFFFFFFFFFE, c"responsibility_get_pid_responsible_for_pid")
+    let pid = if ask == 0 { 0i32 } else { Permit.responsible(ask, me) }
+    if pid <= 0 { pid = me }
+    let program = program_of(pid)
+    let bundle = bundle_of(program)
+    let id = bundle_id_at(bundle)
+    Holder { pid, program, bundle, own: pid == me && id == OWN_BUNDLE, id }
+}
+
+/// The app that holds a program, or nothing when no app does.
+pub fn bundle_of(program: str) -> str {
+    let at = program.find(".app/Contents/") ?? return ""
+    program[0..at + 4].clone()
+}
+
+/// The bundle id of the app at a path, or nothing.
+pub fn bundle_id_at(path: str) -> str needs { Mac } {
+    if path.is_empty() { return "" }
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let name = cf(path)
+    defer { Mac.release(name) }
+    let bundle = Mac.send1(Mac.class(c"NSBundle"), Mac.sel(c"bundleWithPath:"), name)
+    if bundle == 0 { "" } else { text_of(Mac.send(bundle, Mac.sel(c"bundleIdentifier"))) }
+}
+
+/// What the person switches on, and where. `bundle` is the app, or the program when it is in no app.
+pub fn Holder.shown(h: Holder) -> str { if h.bundle.is_empty() { h.program.clone() } else { h.bundle.clone() } }
+
+/// One permission: its name in our replies, its name in System Settings, and the address that opens that page.
+@derive(Copy, Eq)
+pub enum Permission { Control, Screen }
+
+pub fn Permission.word(p: Permission) -> str { match p { .Control => "accessibility", .Screen => "screen_recording" } }
+pub fn Permission.page(p: Permission) -> str { match p { .Control => "Accessibility", .Screen => "Screen & System Audio Recording" } }
+pub fn Permission.address(p: Permission) -> str {
+    match p { .Control => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility", .Screen => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture" }
+}
+
+/// Where the person clicks, in order.
+pub fn Permission.steps(p: Permission, app: str) -> Vec<str> {
+    let parts = app.split("/")
+    let name = parts.pop() ?? app.clone()
+    if name.ends_with(".app") { name = name[0..name.len() - 4].clone() }
+    [
+        "Open System Settings and click Privacy & Security, then ${p.page()}."
+        "Switch on $name. If $name is not in the list, click +, choose $app and click Open. macOS then asks for the password or Touch ID of the person."
+        "If macOS offers Quit & Reopen, click it."
+    ]
+}
+
+/// Asks macOS for one permission. The first time, macOS opens a dialog and puts the app into the list of System Settings.
+/// A new process asks: for one that had the permission at its start, macOS still says "allowed" and opens nothing.
+pub fn Permission.ask(p: Permission) -> bool needs { Mac, std.sys.Process } { run_self(["ask", p.word()], 20, 4096).is_some() }
+
+/// The short program behind `ask`.
+pub fn Permission.ask_here(p: Permission) needs { Mac, Permit } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    match p {
+        .Control => {
+            let key = cf("AXTrustedCheckOptionPrompt")
+            defer { Mac.release(key) }
+            let yes = Mac.send1(Mac.class(c"NSNumber"), Mac.sel(c"numberWithBool:"), 1)
+            let _ = Permit.ask_control(Mac.send2(Mac.class(c"NSDictionary"), Mac.sel(c"dictionaryWithObject:forKey:"), yes, key))
+        }
+        .Screen => {
+            let _ = Permit.ask_screen()
+            // On macOS 15 and newer the app is sometimes missing from the list after that call alone. This request adds it.
+            // Learned from Cua Driver (MIT, Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/permissions/status.rs).
+            let listing = Answer.new()
+            let _ = Mac.send1(Mac.class(c"SCShareableContent"), Mac.sel(c"getShareableContentWithCompletionHandler:"), listing.block)
+            let found = listing.take(5)
+            if found != 0 { Mac.release(found) }
+        }
+    }
+}
+
+/// What the login session of the person says. `secure` is on while an app such as a password field hides keys from others.
+@derive(Copy, Eq)
+pub struct Login { pub known: bool, pub here: bool = false, pub ready: bool = false, pub locked: bool = false, pub secure: bool = false }
+
+pub fn login() -> Login needs { Mac, Permit } {
+    let facts = Permit.session()
+    if facts == 0 { return Login { known: false } }
+    defer { Mac.release(facts) }
+    Login { known: true, here: session_flag(facts, "kCGSSessionOnConsoleKey"), ready: session_flag(facts, "kCGSessionLoginDoneKey"), locked: session_flag(facts, "CGSSessionScreenIsLocked"), secure: session_flag(facts, "kCGSSessionSecureInputPID") }
+}
+
+priv fn session_flag(facts: u64, name: str) -> bool needs { Mac } {
+    let key = cf(name)
+    defer { Mac.release(key) }
+    let v = plain(Mac.get(facts, key))
+    v == "true" || (std.num.parse_i64(v) ?? 0) != 0
+}
+
+/// How a small test picture of the screen went. macOS can ask the person for a second consent at the first picture.
+@derive(Copy, Eq)
+pub enum Probe { Ready, Unavailable, TimedOut, Failed }
+
+const PROBE_SECONDS: i64 = 10
+
+pub fn probe_picture() -> Probe needs { Mac, Shot, std.sys.Clock } {
+    let pool = Mac.pool()
+    defer { Mac.drain(pool) }
+    let clock = std.time.Timer.start()
+    let listing = Answer.new()
+    let _ = Mac.send1(Mac.class(c"SCShareableContent"), Mac.sel(c"getShareableContentWithCompletionHandler:"), listing.block)
+    let content = listing.take(PROBE_SECONDS)
+    if content == 0 { return if clock.elapsed_ms() >= 9_900 { .TimedOut } else { .Unavailable } }
+    defer { Mac.release(content) }
+    let screen = Mac.send(Mac.send(content, Mac.sel(c"displays")), Mac.sel(c"firstObject"))
+    if screen == 0 { return .Failed }
+    let filter = Mac.send2(Mac.send(Mac.class(c"SCContentFilter"), Mac.sel(c"alloc")), Mac.sel(c"initWithDisplay:excludingWindows:"), screen, Mac.send(Mac.class(c"NSArray"), Mac.sel(c"array")))
+    let config = Mac.send(Mac.class(c"SCStreamConfiguration"), Mac.sel(c"new"))
+    defer { Mac.release(filter) }
+    defer { Mac.release(config) }
+    let _ = Mac.send1(config, Mac.sel(c"setWidth:"), 16)
+    let _ = Mac.send1(config, Mac.sel(c"setHeight:"), 16)
+    let taking = Answer.new()
+    let _ = Mac.send3(Mac.class(c"SCScreenshotManager"), Mac.sel(c"captureImageWithFilter:configuration:completionHandler:"), filter, config, taking.block)
+    let image = taking.take(PROBE_SECONDS)
+    if image == 0 { return if clock.elapsed_ms() >= 9_900 { .TimedOut } else { .Unavailable } }
+    Mac.release(image)
+    .Ready
+}
+
+/// The time of the last good test picture, kept in a file, so that a later check knows that a picture opens no dialog.
+priv fn proof_file(folder: str) -> str { std.path.join(folder, "picture-proof.json") }
+
+/// Keeps or removes the proof.
+pub fn note_probe(folder: str, good: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !good {
+        std.sys.Fs.remove(proof_file(folder)) ?? ()
+        return true
+    }
+    let o = Out.new()
+    o.object("")
+    o.put("source", "check_permissions")
+    o.put("verified_at", utc(std.sys.Clock.wall()))
+    o.put("bundle_id", OWN_BUNDLE)
+    o.end_object()
+    (try std.sys.Fs.write_atomic(proof_file(folder), std.bytes.of_str(o.done()))).is_ok()
+}
+
+/// The proof as JSON, or nothing when there is none for this app.
+pub fn picture_proof(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let kept = std.sys.Fs.read_text(proof_file(folder)) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let a = Args.parse(kept) catch { std.json.Bad { .. } => return .None }
+    if a.text("bundle_id") != OWN_BUNDLE || a.text("verified_at").is_empty() { .None } else { .Some(a.value.encode()) }
+}
+
+/// A time in the form 2026-12-24T03:00:00Z.
+pub fn utc(t: std.time.Timestamp) -> str {
+    let full = std.time.format_rfc3339(t)
+    if full.len() < 19 { full } else { "${full[0..19]}Z" }
+}

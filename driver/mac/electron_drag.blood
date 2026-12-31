@@ -1,0 +1,537 @@
+namespace drive
+
+// A drag in a covered window of an Electron app. Chromium reads the held button of a move from the real mouse, so a page behind
+// another window sees the moves of `haul_behind` without a button and takes no drop (docs/agents/macos.md). The main program of an
+// Electron app can send the same gesture with the button in it. The way in through the inspector of Node, the use of
+// `Input.dispatchMouseEvent`, and `Input.setInterceptDrags` with `Input.dispatchDragEvent` for a drop follow Cua Driver 0.85 (MIT,
+// Copyright (c) 2025 Cua AI, Inc.; platform-macos/src/browser/electron.rs and platform-macos/src/input/electron_drag.rs).
+//
+// The gesture runs by itself in the app, so the button comes up also when Blood Drive ends in the middle. Blood Drive looks at its
+// progress, tells it to stop when the agent cancels, and closes the inspector again when it was closed before. Each program of this
+// Mac gets in through an open inspector, so it opens only in the turn of its drag, and a `DoorGuard` closes one that nobody else can.
+
+shareable extern service Inspect {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
+    fn connect(fd: i32, @ptr to: [u8], size: u32) -> i32 = "connect"
+    fn option(fd: i32, level: i32, name: i32, @ptr value: [u64], size: u32) -> i32 = "setsockopt"
+    fn send(fd: i32, @ptr bytes: [u8], n: u64, flags: i32) -> i64 = "send"
+    fn receive(fd: i32, @ptr mut out: [u8], room: u64, flags: i32) -> i64 = "recv"
+    fn close(fd: i32) -> i32 = "close"
+    fn facts(@ptr name: [i32], names: u32, @ptr mut out: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctl"
+    fn signal(pid: i32, which: i32) -> i32 = "kill"
+    fn reap(pid: i32, @ptr mut status: [i32], how: i32) -> i32 = "waitpid"
+}
+
+/// The signal on which Node opens its inspector.
+const INSPECT_SIGNAL: u64 = 30
+/// How long an app gets to open its inspector, while all other agents wait. An idle app needs some four milliseconds.
+const INSPECT_OPEN_NS: u64 = 500_000_000
+/// When the app gets the signal once more. It ignores one that comes while the inspector of an earlier drag still closes.
+const INSPECT_AGAIN_NS: u64 = 150_000_000
+/// How long the look at the open ports of an app takes at most, before the turn of the drag.
+const INSPECT_LOOK_NS: u64 = 1_500_000_000
+/// How long the guard waits for an inspector after it last saw the app hang. A busy app opens it when it goes on.
+const DOOR_LATE_NS: u64 = 600_000_000_000
+/// An app that answered questions for so long had its turn to open the inspector, and could not.
+const DOOR_CALM_NS: u64 = 2_000_000_000
+/// How long the main program of an app may be silent in the middle of a drag.
+const INSPECT_QUIET_NS: u64 = 500_000_000
+/// An answer never needs more room than this.
+const INSPECT_ROOM: u64 = 262_144
+
+/// Whether the program at this path belongs to an app that is made with Electron.
+pub fn is_electron(program: str) -> bool needs { std.sys.Fs } {
+    let end = program.find(".app/Contents/") ?? return false
+    std.sys.Fs.exists("${program[0..end]}.app/Contents/Frameworks/Electron Framework.framework") ?? false
+}
+
+/// A connection to the inspector of one app. `opened` is true when the app opened it for us.
+struct ElectronLine { fd: i32, port: u64, asked: u64 = 0, held: std.bytes.Bytes, opened: bool }
+
+/// The ports of an app that are no way in: something else waits there, or nobody answers. This asks before the turn of the drag,
+/// because a server that is slow holds the question up, and it opens nothing.
+pub fn deaf_ports(d: Desk, c: Caller, pid: i32) -> Vec<u64> needs { Inspect, std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + INSPECT_LOOK_NS
+    let deaf: Vec<u64> = []
+    for port in inspector_ports(pid) { if d.over(c) || inspector_at(port, std.num.min(until, std.sys.Clock.now() + INSPECT_QUIET_NS)).is_empty() { deaf.push(port) } }
+    deaf
+}
+
+/// Drags in a covered page through the main program of its Electron app. Nothing when that does not go, and then nothing was sent.
+pub fn haul_page(d: Desk, c: Caller, t: Aim, w: Window, deaf: Vec<u64>, h: Haul, mut proof: HaulProof) -> Option<HaulEnd> needs { Ground } {
+    // An inspector that comes late belongs to an earlier drag, and only its guard knows the ports from before that one.
+    let before = d.relieve_guard(w.pid) ?? inspector_ports(w.pid)
+    let until = std.sys.Clock.now() + INSPECT_OPEN_NS
+    for port in before { if !deaf.contains(port) { if line_at(port, false, until) is .Some(line) {
+        let end = haul_electron(d, c, t, w, mut line, 0, h, mut proof)
+        let _ = line.finish()
+        return end
+    } } }
+    // Without a handler this signal would end the app. An app that switched its inspector off has none.
+    if !hears_signal(w.pid, INSPECT_SIGNAL) { return .None }
+    let guard = DoorGuard.start(w.pid, before) ?? return .None
+    let end: Option<HaulEnd> = .None
+    // A signal that does not go out opens nothing.
+    let shut = Inspect.signal(w.pid, INSPECT_SIGNAL.to_i32()) != 0
+    let asked = std.sys.Clock.now()
+    let again = true
+    until = asked + INSPECT_OPEN_NS
+    while !shut && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(20))
+        if new_line(w.pid, before, until) is .Some(line) {
+            end = haul_electron(d, c, t, w, mut line, guard.child.pid(), h, mut proof)
+            shut = line.finish()
+            break
+        }
+        // For an app that hangs, macOS makes one signal of the two. For one with an open inspector, the second does nothing.
+        if again && std.sys.Clock.now() > asked + INSPECT_AGAIN_NS && hears_signal(w.pid, INSPECT_SIGNAL) {
+            again = false
+            let _ = Inspect.signal(w.pid, INSPECT_SIGNAL.to_i32())
+        }
+    }
+    guard.done(d, w.pid, before, shut)
+    end
+}
+
+/// A line to the inspector that an app opened since the look `before`.
+priv fn new_line(pid: i32, before: Vec<u64>, until: u64) -> Option<ElectronLine> needs { Inspect, std.sys.Process, std.sys.Clock } {
+    for port in inspector_ports(pid) { if !before.contains(port) { if line_at(port, true, until) is .Some(line) { return .Some(line) } } }
+    .None
+}
+
+/// Closes the inspector from the inside, a moment later, so that the answer goes out first.
+const INSPECT_SHUT: str = "setTimeout(() => (typeof require === 'function' ? require : process.mainModule.require.bind(process.mainModule))('inspector').close(), 20);"
+
+/// Stops the drag when it still runs, closes an inspector that opened for us, and hangs up. False when that one is still open.
+priv fn ElectronLine.finish(mut line: ElectronLine) -> bool needs { Inspect, std.sys.Clock } {
+    let shut = if line.opened { "else $INSPECT_SHUT" } else { "" }
+    let said = line.run("{ const now = $HAUL_NAME; if (now) { now.stop = true; now.close(); } $shut delete $HAUL_NAME; } ''")
+    line.hang_up(said.is_some())
+}
+
+/// The same for the guard `by`. A drag that has another guard, or none, closes its door itself.
+priv fn ElectronLine.finish_late(mut line: ElectronLine, by: i32) -> bool needs { Inspect, std.sys.Clock } {
+    let said = line.run("(() => { const now = $HAUL_NAME; if (now && !now.end && now.guard !== $by) return 'busy'; if (now) { now.stop = true; now.close(); } $INSPECT_SHUT return ''; })()")
+    line.hang_up(said == .Some(""))
+}
+
+/// Ends the connection. An inspector of ours must be closed when the next drag looks for one, so this waits for it when the app
+/// agreed to close it.
+priv fn ElectronLine.hang_up(line: ElectronLine, agreed: bool) -> bool needs { Inspect, std.sys.Clock } {
+    let _ = Inspect.close(line.fd)
+    if !line.opened || !agreed { return !line.opened }
+    comes_true(300_000_000, 5) {
+        let fd = plug_port(line.port)
+        if fd >= 0 { let _ = Inspect.close(fd) }
+        fd < 0
+    }
+}
+
+/// A second small program that closes the inspector when Blood Drive cannot: an app that was busy opens it late, and Blood Drive
+/// can end before it closed it. It goes on by itself when its input ends without a word of goodbye.
+linear struct DoorGuard { child: std.sys.IoChild }
+
+/// A guard that stayed behind, its app, and the ports that were open before the app got the signal.
+pub struct LateDoor { guard: i32, pid: i32, born: u64, before: Vec<u64> }
+
+/// Starts the guard before the app gets the signal, or gives nothing when macOS does not start another program.
+priv fn DoorGuard.start(pid: i32, before: Vec<u64>) -> Option<DoorGuard> needs { Mac, std.sys.Process } {
+    let work = std.sys.command(program_of(Mac.pid()))
+    work.args = ["door-guard", "$pid", "${born_at(pid)}", std.text.join(["$port" for port in before], ",")]
+    let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(work, how) catch { std.sys.IoError { .. } => return .None }
+    .Some(DoorGuard { child: move child })
+}
+
+/// `shut` is true when the inspector is closed. Otherwise the guard stays behind and looks after it.
+priv fn DoorGuard.done(move g: DoorGuard, d: Desk, pid: i32, before: Vec<u64>, shut: bool) needs { Mac, std.sys.Process } {
+    let DoorGuard { child } = move g
+    if shut {
+        child.write_all(std.bytes.of_str(DRAG_BYE)) ?? ()
+        let _ = child.close() catch { std.sys.IoError { .. } => return }
+        return
+    }
+    match child.detach() {
+        .Ok { value } => { let late = LateDoor { guard: value.to_i32(), pid, born: born_at(pid), before: before.clone() }; d.with { mut st => st.late_doors.push(late.clone()) } }
+        .Err { error } => { let std.sys.IoDetachError { child: still, .. } = move error; still.abort() }
+    }
+}
+
+/// Ends the guard that an earlier drag in this app left behind, so that it closes no door of the next one, and closes the door of
+/// that earlier drag. It gives the ports from before it, or nothing when no guard stands there. Guards that are done go off the list.
+priv fn Desk.relieve_guard(d: Desk, pid: i32) -> Option<Vec<u64>> needs { Mac, Inspect, std.sys.Process, std.sys.Clock } {
+    let born = born_at(pid)
+    let before: Option<Vec<u64>> = .None
+    let stay: Vec<LateDoor> = []
+    // Only a drag in its turn comes here, so nobody else changes the list meanwhile.
+    for late in d.with({ mut st => st.late_doors.clone() }) {
+        let status: Vec<i32> = [0]
+        if Inspect.reap(late.guard, mut status, 1) != 0 { continue }
+        if late.pid != pid || late.born != born { stay.push(late.clone()); continue }
+        let _ = Inspect.signal(late.guard, 9)
+        let _ = Inspect.reap(late.guard, mut status, 0)
+        before = .Some(late.before.clone())
+    }
+    d.with { mut st => st.late_doors = stay.clone() }
+    if before is .Some(ports) { if new_line(pid, ports, std.sys.Clock.now() + INSPECT_QUIET_NS) is .Some(line) { let _ = line.finish() } }
+    before
+}
+
+/// What an app says to a small question: it answers, it lets the question wait, or macOS does not let us ask.
+@derive(Copy, Eq)
+enum AppWord { Answers, Hangs, Unknown }
+
+priv fn door_word(app: u64) -> AppWord needs { Mac } {
+    let key = cf("AXWindows")
+    defer { Mac.release(key) }
+    let n: i64 = 0
+    match Mac.ax_count(app, key, mut n) { 0 => .Answers, CANNOT_COMPLETE => .Hangs, _ => .Unknown }
+}
+
+/// How long a guard stays: until the app had its turn to open the inspector. `calm` is the time since when the app answers, or 0.
+@derive(Copy)
+struct DoorWatch { until: u64, calm: u64 = 0 }
+
+/// Hears what the app says at the time `now`, when no late inspector is there. False when the guard can go.
+pub fn DoorWatch.stays(mut w: DoorWatch, now: u64, word: AppWord) -> bool {
+    if word == .Hangs { w.until = now + DOOR_LATE_NS }
+    if word != .Answers { w.calm = 0 } else if w.calm == 0 { w.calm = now }
+    now < w.until && (w.calm == 0 || now - w.calm < DOOR_CALM_NS)
+}
+
+/// The hidden command `door-guard PID BORN PORTS`. `PORTS` are the ones that were open before.
+pub fn keep_door_guard(args: Vec<str>) needs { Native, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if args.len() < 4 { return }
+    for which in [1i32, 2, 15] { let _ = Keeper.on_signal(which, 1) }
+    let pid = std.num.parse_i32(args[1]) ?? return
+    let app = Mac.ax_app(pid)
+    defer { Mac.release(app) }
+    // An app that is gone takes its permission along, so this asks while Blood Drive still lives.
+    let _ = Mac.trusted()
+    let _ = Mac.ax_timeout(app, DRAG_ASK_S)
+    let heard = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut heard) ?? 0) > 0 {}
+    if heard.len() > 0 { return }
+    let before = [std.num.parse_u64(port) ?? 0 for port in args[3].split(",")]
+    let watch = DoorWatch { until: std.sys.Clock.now() + DOOR_LATE_NS }
+    let rest: i64 = 0
+    while "${born_at(pid)}" == args[2] {
+        // The question comes first: an app that answers it and opens a door right after it is seen in this same round.
+        let word = door_word(app)
+        if new_line(pid, before, std.sys.Clock.now() + INSPECT_QUIET_NS) is .Some(line) { if line.finish_late(Mac.pid()) { return } }
+        if !watch.stays(std.sys.Clock.now(), word) { return }
+        rest = std.num.min(rest + 100, 5000)
+        std.sys.Clock.sleep(std.time.millis(rest))
+    }
+}
+
+/// The ports of this computer on which a process waits for connections.
+priv fn inspector_ports(pid: i32) -> Vec<u64> needs { std.sys.Process } {
+    let look = std.sys.command("/usr/sbin/lsof")
+    look.args = ["-a", "-n", "-P", "-p", "$pid", "-iTCP", "-sTCP:LISTEN", "-Fn"]
+    look.timeout_ns = 3_000_000_000
+    let got = std.sys.run_bytes(look, 65536) catch { std.sys.IoError { .. } => return [] }
+    ports_in(std.text.from_utf8_lossy(got.stdout))
+}
+
+/// The ports in the words of `lsof -Fn`, such as `n127.0.0.1:9229`.
+pub fn ports_in(said: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for line in said.lines() {
+        for place in ["n127.0.0.1:", "n*:", "nlocalhost:"] {
+            if !line.starts_with(place) { continue }
+            let port = std.num.parse_u64(line[place.len()..line.len()]) ?? continue
+            if port > 0 && port < 65536 && !out.contains(port) { out.push(port) }
+        }
+    }
+    out
+}
+
+/// Whether a process has a handler for a signal: `kp_proc.p_sigcatch` of its `kinfo_proc`.
+priv fn hears_signal(pid: i32, which: u64) -> bool needs { Inspect } {
+    let facts: Vec<u8> = std.Vec.filled(648, 0u8)
+    let size: Vec<u64> = [648]
+    if Inspect.facts([1, 14, 1, pid], 4, mut facts, mut size, 0, 0) != 0 || size[0] != 648 { return false }
+    let caught: u64 = 0
+    for i in 0..4 { caught |= facts[236 + i].to_u64() << (i * 8) }
+    (caught & (1 << (which - 1))) != 0
+}
+
+/// A connection to a port of this computer. It is below 0 when nobody waits there.
+priv fn plug_port(port: u64) -> i32 needs { Inspect } {
+    let fd = Inspect.socket(2, 1, 0)
+    if fd < 0 { return -1 }
+    // No signal when the app is gone, and a limit for each write. `receive_some` sets the one for each read.
+    let _ = Inspect.option(fd, 0xFFFF, 0x1022, [1], 4)
+    let _ = Inspect.option(fd, 0xFFFF, 0x1005, [0, INSPECT_QUIET_NS / 1000], 16)
+    let to: Vec<u8> = [16, 2, (port >> 8).to_u8(), (port & 0xFF).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    if Inspect.connect(fd, to, 16) != 0 { let _ = Inspect.close(fd); return -1 }
+    fd
+}
+
+priv fn send_all(fd: i32, all: [u8]) -> bool needs { Inspect } {
+    let sent: u64 = 0
+    while sent < all.len() {
+        let n = Inspect.send(fd, all[sent..all.len()], all.len() - sent, 0)
+        if n <= 0 { return false }
+        sent += n.to_u64()
+    }
+    true
+}
+
+/// Puts what came into `held`. False when nothing came until then, or when the app hung up. A server that sends a little again and
+/// again gets no more time.
+priv fn receive_some(fd: i32, mut held: std.bytes.Bytes, until: u64) -> bool needs { Inspect, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // macOS takes a limit of 0 as none.
+    if until < now + 1000 || held.len() > INSPECT_ROOM { return false }
+    let _ = Inspect.option(fd, 0xFFFF, 0x1006, [0, std.num.min(until - now, INSPECT_QUIET_NS) / 1000], 16)
+    let piece: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let n = Inspect.receive(fd, mut piece, 4096, 0)
+    if n <= 0 { return false }
+    held.push_bytes(piece[0..n.to_u64()])
+    true
+}
+
+/// Asks a port for its inspector of Node, and gives its path or nothing.
+priv fn inspector_at(port: u64, until: u64) -> str needs { Inspect, std.sys.Clock } {
+    let fd = plug_port(port)
+    if fd < 0 { return "" }
+    let said = std.bytes.Bytes.new()
+    if send_all(fd, std.bytes.of_str("GET /json HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")) { while !holds_whole_answer(said) && receive_some(fd, mut said, until) {} }
+    let _ = Inspect.close(fd)
+    inspector_path(said.to_str() ?? "", port)
+}
+
+/// Opens a line to the inspector of Node on a port.
+priv fn line_at(port: u64, opened: bool, until: u64) -> Option<ElectronLine> needs { Inspect, std.sys.Clock } {
+    let path = inspector_at(port, until)
+    if path.is_empty() { return .None }
+    let line = plug_port(port)
+    if line < 0 { return .None }
+    let hello = std.bytes.Bytes.new()
+    let ask = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: Ymxvb2QtZHJpdmUtbGluZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    if send_all(line, std.bytes.of_str(ask)) { while !(hello.to_str() ?? "").contains("\r\n\r\n") && receive_some(line, mut hello, until) {} }
+    let answer = hello.to_str() ?? ""
+    if !answer.starts_with("HTTP/1.1 101") || !answer.contains("\r\n\r\n") { let _ = Inspect.close(line); return .None }
+    .Some(ElectronLine { fd: line, port, held: std.bytes.Bytes.new(), opened })
+}
+
+/// Whether an answer of HTTP came to its end, by its length.
+priv fn holds_whole_answer(said: std.bytes.Bytes) -> bool {
+    let text = said.to_str() ?? return false
+    let head = text.find("\r\n\r\n") ?? return false
+    for line in std.text.lower(text[0..head]).split("\r\n") {
+        if !line.starts_with("content-length:") { continue }
+        let size = std.num.parse_u64(line[15..line.len()].trim()) ?? return false
+        return text.len() - head - 4 >= size
+    }
+    false
+}
+
+/// The path of the inspector in the answer to `/json`. Only one of Node on this same port counts: a page or a tool of a developer
+/// can wait there too.
+pub fn inspector_path(answer: str, port: u64) -> str {
+    let head = answer.find("\r\n\r\n") ?? return ""
+    let list = Args.parse("{\"all\":${answer[head + 4..answer.len()].trim()}}") catch { std.json.Bad { .. } => return "" }
+    let .Some(all) = list.value.get_view("all") else { return "" }
+    for i in 0..all.len() {
+        let one = match all.at_view(i) { .Some(v) => Args { value: v.to_owned() }, .None => continue }
+        let lead = "ws://127.0.0.1:$port/"
+        let place = one.text("webSocketDebuggerUrl")
+        if one.text("type") == "node" && place.starts_with(lead) && !place.contains("\r") && !place.contains(" ") { return place[lead.len() - 1..place.len()].clone() }
+    }
+    ""
+}
+
+/// One text as a frame of a WebSocket. A client has to mask what it sends, and the mask 0 leaves the text as it is.
+pub fn socket_frame(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 14)
+    out.push_byte(0x81)
+    if text.len() < 126 { out.push_byte(0x80 | text.len().to_u8()) } else if text.len() < 65536 { out.push_byte(0xFE); out.push_u16_be(text.len().to_u16()) } else { out.push_byte(0xFF); out.push_u64_be(text.len()) }
+    out.push_bytes([0, 0, 0, 0])
+    out.push_str(text)
+    out
+}
+
+/// Takes the first whole frame out of `held`.
+pub fn cut_frame(mut held: std.bytes.Bytes) -> Option<str> {
+    let all = held.view_of()
+    if all.len() < 2 { return .None }
+    let short = (all[1] & 0x7F).to_u64()
+    let wide: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    if all.len() < 2 + wide { return .None }
+    let size = short
+    if wide > 0 {
+        size = 0
+        for i in 0..wide { size = (size << 8) | all[2 + i].to_u64() }
+    }
+    if size > INSPECT_ROOM || all.len() < 2 + wide + size { return .None }
+    let text = std.text.from_utf8_lossy(all[2 + wide..2 + wide + size])
+    held.consume(2 + wide + size)
+    .Some(text)
+}
+
+/// Runs one piece of JavaScript in the main program and gives its text back. Nothing when the app does not answer in time.
+priv fn ElectronLine.run(mut line: ElectronLine, code: str) -> Option<str> needs { Inspect, std.sys.Clock } {
+    line.asked += 1
+    let o = Out.new()
+    o.object("")
+    o.int("id", line.asked.to_i64())
+    o.put("method", "Runtime.evaluate")
+    o.object("params")
+    o.put("expression", code)
+    o.flag("returnByValue", true)
+    o.end_object()
+    o.end_object()
+    if !send_all(line.fd, socket_frame(o.done()).view_of()) { return .None }
+    let until = std.sys.Clock.now() + INSPECT_QUIET_NS
+    while std.sys.Clock.now() < until {
+        while cut_frame(mut line.held) is .Some(text) {
+            let said = Args.parse(text) catch { std.json.Bad { .. } => continue }
+            if said.int("id") == .Some(line.asked.to_i64()) { return .Some(said.part("result").part("result").text("value")) }
+        }
+        if !receive_some(line.fd, mut line.held, until) { return .None }
+    }
+    .None
+}
+
+/// The name under which the drag of this moment stands in the app.
+const HAUL_NAME: str = "globalThis[Symbol.for('blood-drive.drag')]"
+
+/// What the app does. `HAUL` is the drag as JSON. The points are measured from the corner of the window.
+const HAUL_SCRIPT: str = """
+((haul) => {
+  const load = typeof require === 'function' ? require : process.mainModule && process.mainModule.require.bind(process.mainModule);
+  if (!load) return 'no_require';
+  const { BrowserWindow } = load('electron');
+  const win = BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && String(w.getMediaSourceId()).split(':')[1] === String(haul.window));
+  if (!win) return 'no_window';
+  const page = win.webContents, frame = win.getBounds(), room = win.getContentBounds();
+  const place = (p) => ({ x: p.x + frame.x - room.x, y: p.y + frame.y - room.y });
+  const from = place(haul.from), to = place(haul.to), track = haul.track ? haul.track.map(place) : null;
+  const within = (p, r) => p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height;
+  for (const p of [from, to, ...(track || [])]) if (!within(p, { x: 0, y: 0, width: room.width, height: room.height })) return 'outside_content';
+  // A second page can lie over the first one. This way in reaches only the page of the window itself.
+  const views = (win.contentView && win.contentView.children) || (win.getBrowserViews && win.getBrowserViews()) || [];
+  for (const v of views) if (v.webContents && v.webContents !== page && (within(from, v.getBounds()) || within(to, v.getBounds()))) return 'other_page';
+  const line = page.debugger;
+  let mine = false;
+  try { if (!line.isAttached()) { line.attach('1.3'); mine = true; } } catch (e) { return 'no_debugger'; }
+  const now = { step: 0, stop: false, end: '', dropped: false, guard: haul.guard, close() {} };
+  globalThis[Symbol.for('blood-drive.drag')] = now;
+  const rest = (ms) => new Promise((done) => setTimeout(done, ms));
+  let data = null, over = false, late = false;
+  const hear = (event, method, given) => { if (method === 'Input.dragIntercepted') data = given.data; };
+  line.on('message', hear);
+  // A page that hangs never answers. Nobody waits longer for it than this.
+  const tell = (method, given) => new Promise((done) => {
+    const limit = setTimeout(() => { late = true; done(); }, late ? 20 : 1000);
+    line.sendCommand(method, given).catch(() => {}).then(() => { clearTimeout(limit); done(); });
+  });
+  const zoom = page.getZoomFactor() || 1, spot = (p) => ({ x: p.x / zoom, y: p.y / zoom, modifiers: haul.keys });
+  const mouse = (type, p, held, clicks) => tell('Input.dispatchMouseEvent', { type, ...spot(p), button: held === null ? 'none' : haul.button, buttons: held ? haul.mask : 0, clickCount: clicks, pointerType: 'mouse' });
+  const drag = (type, p) => tell('Input.dispatchDragEvent', { type, ...spot(p), data });
+  const throttled = page.backgroundThrottling;
+  (async () => {
+    let last = from;
+    try {
+      // Chromium draws no picture of a covered page, and a move waits for the next picture.
+      page.backgroundThrottling = false;
+      await tell('Input.setInterceptDrags', { enabled: true });
+      await mouse('mouseMoved', from, null, 0);
+      await mouse('mousePressed', from, true, 1);
+      const began = Date.now() + 30;
+      for (let i = 1; i <= haul.steps && !now.stop && !late; i++) {
+        while (Date.now() < began + haul.ms * (i - 1) / haul.steps && !now.stop) await rest(Math.min(20, Math.max(1, began + haul.ms * (i - 1) / haul.steps - Date.now())));
+        if (now.stop) break;
+        last = track ? track[i - 1] : { x: from.x + (to.x - from.x) * i / haul.steps, y: from.y + (to.y - from.y) * i / haul.steps };
+        if (data && !over) { over = true; await drag('dragEnter', last); }
+        if (data) await drag('dragOver', last); else await mouse('mouseMoved', last, true, 0);
+        now.step = i;
+      }
+      if (!now.stop && !late) await rest(50);
+      if (data && !now.stop && !late) {
+        if (!over) await drag('dragEnter', to);
+        await drag('dragOver', to);
+        await drag('drop', to);
+        now.dropped = true;
+      } else if (data) await drag('dragCancel', last);
+      now.carried = !!data;
+      await mouse('mouseReleased', last, false, 1);
+      await tell('Input.setInterceptDrags', { enabled: false });
+    } finally {
+      page.backgroundThrottling = throttled;
+      line.removeListener('message', hear);
+      if (mine) try { line.detach(); } catch (e) {}
+      now.end = late ? 'late' : now.stop ? 'stopped' : 'arrived';
+      // Nobody looks at the end when Blood Drive and its guard are gone.
+      if (haul.shut) setTimeout(() => now.close(), 1000);
+    }
+  })();
+  let shut = !haul.shut;
+  // The answer to the one who closes it goes out first.
+  now.close = () => { if (!shut) { shut = true; setTimeout(() => load('inspector').close(), 20); } };
+  return 'started';
+})(HAUL)
+"""
+
+/// The drag as the script wants it. `guard` is the process that looks after the door, or 0 for a door that was open before.
+pub fn Haul.script(h: Haul, w: Window, shut: bool, guard: u32) -> str {
+    let o = Out.new()
+    o.object("")
+    o.int("window", w.id.to_i64())
+    for (name, p) in [("from", h.from), ("to", h.to)] {
+        o.object(name)
+        o.real("x", p.x - w.frame.x)
+        o.real("y", p.y - w.frame.y)
+        o.end_object()
+    }
+    o.int("steps", h.steps.to_i64())
+    o.int("ms", h.ms.to_i64())
+    // A path has the place of each step, because the script itself knows only a straight line.
+    if !h.via.is_empty() {
+        o.list("track")
+        for i in 1..=h.steps {
+            o.object("")
+            o.real("x", h.at(i).x - w.frame.x)
+            o.real("y", h.at(i).y - w.frame.y)
+            o.end_object()
+        }
+        o.end_list()
+    }
+    let (button, mask) = match h.button { .Left => ("left", 1i64), .Right => ("right", 2i64), .Middle => ("middle", 4i64) }
+    o.put("button", button)
+    o.int("mask", mask)
+    let keys: i64 = 0
+    for (flag, bit) in [(0x80000u64, 1i64), (0x40000u64, 2i64), (0x100000u64, 4i64), (0x20000u64, 8i64)] { if (h.keys & flag) != 0 { keys += bit } }
+    o.int("keys", keys)
+    o.flag("shut", shut)
+    o.int("guard", guard.to_i64())
+    o.end_object()
+    HAUL_SCRIPT.trim().replace("(HAUL)", "(${o.done()})")
+}
+
+/// Sends the drag through a line. Nothing when the main program cannot do it, and then nothing was sent.
+priv fn haul_electron(d: Desk, c: Caller, t: Aim, w: Window, mut line: ElectronLine, guard: u32, h: Haul, mut proof: HaulProof) -> Option<HaulEnd> needs { Ground } {
+    proof.begin()
+    match line.run(h.script(w, line.opened, guard)) { .Some(said) => { if said != "started" { return .None } }, .None => return .Some(.Silent) }
+    show_haul(d, t, h)
+    let end: HaulEnd = .Arrived
+    let told = false
+    while true {
+        std.sys.Clock.sleep(std.time.millis(20))
+        if window_alone(w.id).is_none() { end = .Vanished; break }
+        // A stop goes in again until the app says that it ended: the button comes up there.
+        let ask = "JSON.stringify($HAUL_NAME)"
+        if d.over(c) { ask = "$HAUL_NAME.stop = true; $ask"; told = true }
+        let now = match line.run(ask) { .Some(text) => Args.parse(text) catch { std.json.Bad { .. } => { end = .Silent; break } }, .None => { end = .Silent; break } }
+        let how = now.text("end")
+        if how.is_empty() { continue }
+        end = if how == "stopped" || told { .Stopped } else if how == "late" { .Silent } else if now.flag("dropped", false) { .Carried } else { .Arrived }
+        if end is .Stopped { let _ = d.cursor_go(t.session, Flight { window: t.id, to: h.at(std.num.max(now.int("step") ?? 0, 0).to_u64()), held: .Some(1.0) }) }
+        break
+    }
+    proof.look(0)
+    .Some(end)
+}

@@ -1,0 +1,108 @@
+namespace drive
+
+/// The refusal code for some inputs, or the target in words.
+priv fn goal(json: str) -> str {
+    let a = Args.parse(json) catch { std.json.Bad { .. } => return "no JSON" }
+    let g = Goal.of(a) catch { Refused { reply } => return word_of(reply) }
+    if g.desktop { "desktop" } else { "pid ${g.pid ?? 0} window ${g.window ?? 0}" }
+}
+
+priv fn word_of(r: Reply) -> str {
+    let a = Args.parse(r.data) catch { std.json.Bad { .. } => return "no JSON" }
+    a.text("code")
+}
+
+test "a target names a window or the desktop, and stands alone" {
+    assert goal("{\"target\":{\"kind\":\"window\",\"pid\":7,\"window_id\":9},\"x\":1,\"y\":1}") == "pid 7 window 9"
+    assert goal("{\"target\":{\"kind\":\"desktop\",\"display_id\":\"primary\"},\"x\":1,\"y\":1}") == "desktop"
+    // Without a display_id, the desktop is the main display.
+    assert goal("{\"target\":{\"kind\":\"desktop\"},\"x\":1,\"y\":1}") == "desktop"
+    for wrong in ["{\"kind\":\"desktop\",\"display_id\":\"DP-2\"}", "{\"kind\":\"desktop\",\"display_id\":\"primary\",\"pid\":7}", "{\"kind\":\"window\",\"pid\":7}", "{\"kind\":\"window\",\"pid\":0,\"window_id\":9}", "{\"kind\":\"window\",\"pid\":7,\"window_id\":9,\"display_id\":\"primary\"}"] {
+        assert goal("{\"target\":$wrong,\"x\":1,\"y\":1}") == "invalid_action_target"
+    }
+    // Another display has its number as the name.
+    assert goal("{\"target\":{\"kind\":\"desktop\",\"display_id\":\"7\"},\"x\":1,\"y\":1}") == "desktop"
+    for wrong in ["main", "0", ""] { assert goal("{\"target\":{\"kind\":\"desktop\",\"display_id\":\"$wrong\"},\"x\":1,\"y\":1}") == "invalid_action_target" }
+    // A token is a control of a window, so one of the two would be ignored.
+    assert goal("{\"target\":{\"kind\":\"desktop\",\"display_id\":\"primary\"},\"element_token\":\"s00000001:1\"}") == "invalid_action_target"
+    for more in ["\"pid\":7", "\"window_id\":9", "\"scope\":\"window\""] {
+        assert goal("{\"target\":{\"kind\":\"window\",\"pid\":7,\"window_id\":9},$more,\"x\":1,\"y\":1}") == "invalid_action_target"
+    }
+}
+
+test "a pid and a window_id say that a target is a window, and the desktop must be named" {
+    assert goal("{\"target\":{\"pid\":7,\"window_id\":9},\"x\":1,\"y\":1}") == "pid 7 window 9"
+    for wrong in ["{}", "{\"display_id\":\"primary\"}", "{\"pid\":7}"] { assert goal("{\"target\":$wrong,\"x\":1,\"y\":1}") == "invalid_action_target" }
+}
+
+test "the older inputs name a target too" {
+    assert goal("{\"pid\":7,\"x\":1,\"y\":1}") == "pid 7 window 0"
+    assert goal("{\"scope\":\"desktop\",\"x\":1,\"y\":1}") == "desktop"
+    assert goal("{\"scope\":\"desktop\",\"pid\":7,\"x\":1,\"y\":1}") == "invalid_action_target"
+    assert goal("{\"x\":1,\"y\":1}") == "desktop_scope_disabled"
+}
+
+test "the desktop has no background, whatever names it" {
+    for desk in ["\"scope\":\"desktop\"", "\"target\":{\"kind\":\"desktop\"}", "\"target\":{\"kind\":\"desktop\",\"display_id\":\"primary\"}"] {
+        assert goal("{$desk,\"x\":1,\"y\":1,\"delivery_mode\":\"background\"}") == "background_unavailable"
+        // Keys for the desktop have no point.
+        assert goal("{$desk,\"delivery_mode\":\"background\"}") == "background_unavailable"
+        assert goal("{$desk,\"x\":1,\"y\":1,\"delivery_mode\":\"foreground\"}") == "desktop"
+        assert goal("{$desk,\"x\":1,\"y\":1}") == "desktop"
+    }
+    assert goal("{\"pid\":7,\"x\":1,\"y\":1,\"delivery_mode\":\"background\"}") == "pid 7 window 0"
+}
+
+test "two places in one call are refused" {
+    for both in ["\"x\":1", "\"capture_id\":\"c\"", "\"coordinate_space\":{\"width\":1,\"height\":1}"] {
+        assert goal("{\"element_token\":\"s00000001:1\",$both}") == "invalid_arguments"
+    }
+    assert goal("{\"scope\":\"desktop\",\"x\":1,\"y\":1,\"ui_tree_revision\":1}") == "invalid_arguments"
+}
+
+priv fn space(json: str) -> str {
+    let a = Args.parse("{\"coordinate_space\":$json}") catch { std.json.Bad { .. } => return "no JSON" }
+    let s = space_of(a) catch { Refused { reply } => return word_of(reply) }
+    match s { .Some(p) => "${number(p.x)} by ${number(p.y)}", .None => "none" }
+}
+
+test "an image of the agent needs a real size" {
+    assert space("null") == "none"
+    assert space("{\"width\":100,\"height\":50.5}") == "100 by 50.5"
+    for wrong in ["{\"width\":0,\"height\":5}", "{\"width\":5}", "{\"width\":-1,\"height\":5}", "{\"width\":1e300,\"height\":5}"] { assert space(wrong) == "invalid_arguments" }
+}
+
+priv fn spent(t: Aim, d: Desk) -> str needs { std.sys.Clock } {
+    t.spend(d) catch { Refused { reply } => return word_of(reply) }
+    "sent"
+}
+
+test "a name that cannot be a capture_id has its own code" {
+    assert word_of(no_picture("nope", "Take a new picture.")) == "capture_id_invalid"
+    assert word_of(no_picture("capture_none", "Take a new picture.")) == "capture_not_found"
+    // click takes an empty capture_id up to here, and the text must still name what is wrong.
+    assert word_of(no_picture("", "Take a new picture.")) == "capture_id_invalid" && no_picture("", "Take a new picture.").text.starts_with("An empty text does not have the form of a capture_id.")
+}
+
+test "an action that waited is refused when its tree or its picture is too old by now" {
+    provide { std.sys.Host, std.Unsafe } { provide { Native, System.OnMac, std.sys.Clock.Test, std.tasks.PoolTasks } {
+        let d = Desk.new("/", "/")
+        let first = d.with { mut st => st.reads.keep(PastRead { id: 1, session: "b", window: 9, view: "v", rows: ["Donate"], born: 0 }, 17) }
+        let t = Aim { id: 9, session: "a", revision: .Some(first.to_i64()) }
+        assert spent(t, d) == "sent"
+        let _ = d.with { mut st => st.reads.keep(PastRead { id: 2, session: "b", window: 9, view: "v", rows: ["Thanks"], born: 1 }, 18) }
+        assert spent(t, d) == "stale_revision"
+        // The second step of an action that is under way goes on.
+        assert spent(t.under_way(), d) == "sent"
+        let sight = Sight { width: 30.0, height: 40.0, scale: 1.0, window: Point { x: 30.0, y: 40.0 } }
+        let old = d.with { mut st => st.pictures.name("a", 9, sight, std.sys.Clock.now(), 5) }
+        let new = d.with { mut st => st.pictures.name("a", 9, sight, std.sys.Clock.now(), 6) }
+        assert spent(Aim { id: 9, session: "a", capture: new.clone() }, d) == "sent"
+        // The keys after a click at a point are the second step of one action: the click used the picture up, and they go on.
+        assert spent((Aim { id: 9, session: "a", capture: new.clone() }).under_way(), d) == "sent"
+        assert spent(Aim { id: 9, session: "a", capture: new }, d) == "capture_not_found"
+        std.sys.Clock.sleep(std.time.millis(60_000))
+        assert spent(Aim { id: 9, session: "a", capture: old }, d) == "capture_expired"
+        d.close()
+    } }
+}

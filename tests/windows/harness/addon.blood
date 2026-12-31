@@ -1,0 +1,489 @@
+/// Port of tests/windows/guest/addon.py: proves the vision add-on lifecycle, crash recovery,
+/// clean environment, tamper detection, file-lock retries, and HTTP release installation on Windows.
+namespace win_harness
+
+const WH_ADDON_NAME: str = "blood-drive-vision.exe"
+
+priv linear struct AddonWork {
+    home: str,
+    card_path: str,
+    ours: str,
+    fake_exe: str,
+    scene: WhScene,
+    agent: Option<WhAgent>,
+    place: str,
+}
+
+priv fn addon_vision_cmd(ours: str, env: Map<str, str>, words: Vec<str>) -> Result<std.json.Value, str> needs { std.sys.Process } {
+    let args: Vec<str> = ["vision"]
+    for w in words { args.push(w.clone()) }
+    let out = wh_run_cmd_input(ours, args, .Some(wh_env_vec(env)), "yes\n", 300_000)?
+    let parsed = wh_parse_json_stream(out.stdout)
+    if parsed.is_empty() { return .Ok(wh_empty_obj()) }
+    .Ok(parsed[parsed.len() - 1].clone())
+}
+
+priv fn addon_work_new(home: str, card_path: str) -> Result<AddonWork, str> needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let scene = wh_scene_new(home, wh_empty_obj(), Map.new<str, std.json.Value>())?
+    wh_env_set_ci(mut scene.env, "BLOOD_DRIVE_HOME", wh_join_path(scene.folder, "Blood Drive"))
+    let ours = wh_join_path(home, "blood-drive.exe")
+    let fake_exe = wh_join_path(wh_join_path(home, "apps"), "eye.exe")
+    let ag = match scene.new_agent("Blood Drive", true) {
+        .Ok(a) => move a,
+        .Err(e) => { scene.close(); return .Err(e) }
+    }
+    let vis = match addon_vision_cmd(ours, scene.env, []) {
+        .Ok(v) => v,
+        .Err(e) => { ag.close(); scene.close(); return .Err(e) }
+    }
+    let place = wh_json_str(vis, "destination")
+    .Ok(AddonWork {
+        home: home.clone(),
+        card_path: card_path.clone(),
+        ours: ours,
+        fake_exe: fake_exe,
+        scene: move scene,
+        agent: .Some(move ag),
+        place: place,
+    })
+}
+
+priv fn AddonWork.vision(w: AddonWork, words: Vec<str>) -> Result<std.json.Value, str> needs { std.sys.Process } {
+    addon_vision_cmd(w.ours, w.scene.env, words)
+}
+
+priv fn AddonWork.fresh(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.mem.replace(mut w.agent, .None) is .Some(old) { old.close() }
+    let ag = w.scene.new_agent("Blood Drive", true)?
+    if std.mem.replace(mut w.agent, .Some(move ag)) is .Some(prev) { prev.close() }
+    .Ok(())
+}
+
+priv fn AddonWork.hand(w: AddonWork, tool: str, args: std.json.Value) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(ag) = w.agent else { return .Err("no active agent") }
+    let reply = ag.call_tool(tool, args)?
+    match reply.get_view("structuredContent") {
+        .Some(sc) => .Ok(sc.to_owned()),
+        .None => .Ok(wh_empty_obj()),
+    }
+}
+
+priv fn AddonWork.clear(w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for pid in wh_pids_of(WH_ADDON_NAME) { wh_taskkill_pid(pid) }
+    let deadline = wh_now_ms() + 10_000
+    while wh_now_ms() < deadline {
+        std.sys.Fs.remove_tree(w.place) ?? ()
+        if !(std.sys.Fs.exists(w.place) ?? false) { return .Ok(()) }
+        wh_sleep_ms(30)
+    }
+    .Err("no empty place for the add-on in 10 s")
+}
+
+priv fn AddonWork.fake(w: AddonWork, kind: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    w.clear()?
+    std.sys.Fs.make_dir_all(w.place) catch {
+        std.sys.IoError { kind: k, path: p } => return .Err("mkdir $p: ${k.message()}"),
+    }
+    wh_write_text(wh_join_path(w.place, "kind"), kind)?
+    let body = std.sys.Fs.read(w.fake_exe) catch {
+        std.sys.IoError { kind: k, path: p } => return .Err("read $p: ${k.message()}"),
+    }
+    std.sys.Fs.write(wh_join_path(w.place, WH_ADDON_NAME), body) catch {
+        std.sys.IoError { kind: k, path: p } => return .Err("write $p: ${k.message()}"),
+    }
+    let .Some(card_v) = wh_parse_json_file(w.card_path) else { return .Err("cannot parse ${w.card_path}") }
+    let cm = wh_obj_map(card_v)
+    let f_entry = Map.new<str, std.json.Value>()
+    f_entry.insert("path", std.json.Value.Str { value: WH_ADDON_NAME })
+    f_entry.insert("size", std.json.Value.from_u64(body.len()))
+    f_entry.insert("sha256", std.json.Value.Str { value: wh_sha256_hex(body.view_of()) })
+    let files_list: Vec<std.json.Value> = [wh_obj_from_map(f_entry)]
+    cm.insert("files", std.json.Value.List { items: files_list.items })
+    wh_write_text(wh_join_path(w.place, "card.json"), wh_py_json_dumps(wh_obj_from_map(cm)))
+}
+
+priv fn AddonWork.install(w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["install"]
+    let got = w.vision(args)?
+    if !wh_json_bool(got, "installed", false) || !wh_json_bool(got, "mutation_performed", false) {
+        return .Err("vision install failed: ${wh_py_json_dumps_utf8(got)}")
+    }
+    let dot_new = wh_join_path(wh_parent_path(w.place), ".new")
+    if std.sys.Fs.exists(dot_new) ?? false {
+        return .Err("the installation left its folder")
+    }
+    .Ok(())
+}
+
+priv fn AddonWork.read(w: AddonWork) -> Result<std.json.Value, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let desk = w.hand("get_desktop_state", wh_empty_obj())?
+    let cid = wh_json_str(desk, "capture_id")
+    let args = Map.new<str, std.json.Value>()
+    args.insert("capture_id", std.json.Value.Str { value: cid })
+    w.hand("parse_visual_regions", wh_obj_from_map(args))
+}
+
+priv fn AddonWork.ask(w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let desk = w.hand("get_desktop_state", wh_empty_obj())?
+    let cid = wh_json_str(desk, "capture_id")
+    let .Some(ag) = w.agent else { return .Err("no active agent") }
+    let a = Map.new<str, std.json.Value>()
+    a.insert("capture_id", std.json.Value.Str { value: cid })
+    let params = Map.new<str, std.json.Value>()
+    params.insert("name", std.json.Value.Str { value: "parse_visual_regions" })
+    params.insert("arguments", wh_obj_from_map(a))
+    let msg = Map.new<str, std.json.Value>()
+    msg.insert("jsonrpc", std.json.Value.Str { value: "2.0" })
+    msg.insert("id", std.json.Value.from_i64(9000))
+    msg.insert("method", std.json.Value.Str { value: "tools/call" })
+    msg.insert("params", wh_obj_from_map(params))
+    ag.send(wh_obj_from_map(msg))
+    .Ok(())
+}
+
+priv fn AddonWork.app_pid(_w: AddonWork) -> Result<u32, str> needs { std.sys.Process } {
+    let pids = wh_blood_drive_subcmd_pids("serve")
+    if pids.len() != 1 { return .Err("expected 1 serve pid, got ${pids.len()}") }
+    .Ok(pids[0])
+}
+
+priv fn AddonWork.stop(w: AddonWork) needs { std.sys.Process } {
+    let args: Vec<str> = ["stop"]
+    let _ = wh_run_cmd(w.ours, args, .Some(wh_env_vec(w.scene.env)), 20_000)
+}
+
+priv fn AddonWork.end_app(w: AddonWork, way: str) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    let app = w.app_pid()?
+    if way == "stop" { w.stop() } else { wh_taskkill_pid(app) }
+    let d = wh_now_ms() + 5_000
+    while wh_now_ms() < d {
+        if !wh_pids_of("blood-drive.exe").contains(app) { return .Ok(()) }
+        wh_sleep_ms(30)
+    }
+    .Err("no end of the app in 5 s")
+}
+
+priv fn AddonWork.close(move w: AddonWork) needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio } {
+    w.stop()
+    for pid in wh_pids_of(WH_ADDON_NAME) { wh_taskkill_pid(pid) }
+    let AddonWork { agent, scene, .. } = move w
+    if move agent is .Some(ag) { ag.close() }
+    scene.close()
+}
+
+priv fn addon_has_region_text(res: std.json.Value, wanted: str) -> bool {
+    let .Some(rv) = res.get_view("regions") else { return false }
+    for r in wh_list_items(rv.to_owned()) {
+        if wh_json_str(r, "text") == wanted { return true }
+    }
+    false
+}
+
+priv fn addon_part_real(mut w: AddonWork) -> Result<(), str> needs { WinApi, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Threads } {
+    w.install()?
+    let doc = std.json.Value.parse(r#"{"apps":[{"name":"Donor","app":"donor","at":[200,150]}]}"#) catch {
+        std.json.Bad { .. } => wh_empty_obj(),
+    }
+    w.scene.open(doc)?
+    let first = w.read()?
+    if !addon_has_region_text(first, "Donate") { return .Err("expected Donate in regions: ${wh_py_json_dumps_utf8(first)}") }
+    let ps = wh_pids_of(WH_ADDON_NAME)
+    if ps.len() != 1 { return .Err("expected 1 vision pid, got ${ps.len()}") }
+    let second = w.read()?
+    if !addon_has_region_text(second, "Donate") || wh_pids_of(WH_ADDON_NAME) != ps {
+        return .Err("the second question went to another program")
+    }
+    let ended = wh_now_sec()
+    let d = wh_now_ms() + 50_000
+    while wh_now_ms() < d {
+        if wh_pids_of(WH_ADDON_NAME).is_empty() { break }
+        wh_sleep_ms(50)
+    }
+    if !wh_pids_of(WH_ADDON_NAME).is_empty() { return .Err("add-on did not rest in 50 s") }
+    let elapsed = wh_now_sec() - ended
+    if elapsed <= 25.0 || elapsed >= 40.0 {
+        return .Err("it ended after $elapsed s, and half a minute was wanted")
+    }
+    let third = w.read()?
+    if !addon_has_region_text(third, "Donate") { return .Err("after its rest it reads something else") }
+    w.end_app("kill")?
+    let d2 = wh_now_ms() + 3_000
+    while wh_now_ms() < d2 {
+        if wh_pids_of(WH_ADDON_NAME).is_empty() { return .Ok(()) }
+        wh_sleep_ms(30)
+    }
+    .Err("add-on did not end with the app in 3 s")
+}
+
+priv fn addon_part_alone(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    w.fake("answers")?
+    let res = w.read()?
+    if !addon_has_region_text(res, "Fake") { return .Err("expected Fake region: ${wh_py_json_dumps_utf8(res)}") }
+    let .Some(seen_v) = wh_parse_json_file(wh_join_path(w.place, "seen")) else { return .Err("missing seen file") }
+    let got: Vec<str> = []
+    for item in wh_list_items(seen_v) {
+        let up = std.text.ascii_upper_str(wh_py_str(item))
+        if !got.contains(up) { got.push(up) }
+    }
+    got.sort()
+    let want: Vec<str> = ["HOME", "LOCALAPPDATA", "PATH", "SYSTEMROOT", "TEMP", "TMP", "USERPROFILE", "WINDIR"]
+    if got != want {
+        return .Err("unexpected addon env: [${std.text.join(got, ", ")}]")
+    }
+    .Ok(())
+}
+
+priv fn addon_part_again(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    w.fake("crash_once")?
+    let res = w.read()?
+    if !addon_has_region_text(res, "Fake") { return .Err("expected Fake region after restart") }
+    let started = wh_read_text_or_empty(wh_join_path(w.place, "started"))
+    if started != "xx" { return .Err("started is '$started', wanted 'xx'") }
+    .Ok(())
+}
+
+priv fn addon_part_together(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for kind in ["mute", "silent"] {
+        for way in ["kill", "stop"] {
+            w.fake(kind)?
+            w.fresh()?
+            w.ask()?
+            let marker = wh_join_path(w.place, if kind == "mute" { "started" } else { "asked" })
+            let d = wh_now_ms() + 10_000
+            while wh_now_ms() < d {
+                if std.sys.Fs.exists(marker) ?? false { break }
+                wh_sleep_ms(30)
+            }
+            if !(std.sys.Fs.exists(marker) ?? false) { return .Err("no start of $kind in 10 s") }
+            if wh_pids_of(WH_ADDON_NAME).len() != 1 { return .Err("expected 1 addon pid for $kind/$way") }
+            w.end_app(way)?
+            let d2 = wh_now_ms() + 3_000
+            while wh_now_ms() < d2 {
+                if wh_pids_of(WH_ADDON_NAME).is_empty() { break }
+                wh_sleep_ms(30)
+            }
+            if !wh_pids_of(WH_ADDON_NAME).is_empty() { return .Err("no end of $kind after $way in 3 s") }
+        }
+    }
+    .Ok(())
+}
+
+priv fn addon_part_damaged(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    w.install()?
+    let r0 = w.read()?
+    if r0.get_view("regions").is_none() { return .Err("initial read had no regions") }
+    let old_pids = wh_pids_of(WH_ADDON_NAME)
+    if old_pids.len() != 1 { return .Err("expected 1 vision pid") }
+    let old = old_pids[0]
+    wh_write_text(wh_join_path(w.place, "LICENSE"), "changed")?
+    w.ask()?
+    let got = w.vision(["install"])?
+    if !wh_json_bool(got, "mutation_performed", false) { return .Err("expected mutation_performed: ${wh_py_json_dumps_utf8(got)}") }
+    if wh_pids_of(WH_ADDON_NAME).contains(old) { return .Err("the old program still runs") }
+    let .Some(ag) = w.agent else { return .Err("no agent") }
+    let reply_9000 = wh_empty_obj()
+    loop {
+        let line_opt = ag.read_line(40_000)?
+        let .Some(line) = line_opt else { return .Err("agent closed waiting for 9000") }
+        if (try std.json.Value.parse(line)) is .Ok(v) {
+            if wh_json_i64(v, "id", -1) == 9000 { reply_9000 = v; break }
+        }
+    }
+    if wh_reach(reply_9000, "result.structuredContent.regions").is_null() {
+        return .Err("reply 9000 had no regions: ${wh_py_json_dumps_utf8(reply_9000)}")
+    }
+    if std.sys.Fs.exists(wh_join_path(wh_parent_path(w.place), ".new")) ?? false {
+        return .Err("the installation left its folder")
+    }
+    let r1 = w.read()?
+    if r1.get_view("regions").is_none() || wh_pids_of(WH_ADDON_NAME).contains(old) {
+        return .Err("post-install read failed or old pid still alive")
+    }
+    w.end_app("stop")?
+    w.fresh()?
+    let model = wh_join_path(w.place, "icons/model.json")
+    let mb = std.sys.Fs.read(model) catch { std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}") }
+    mb.push(32u8)
+    std.sys.Fs.write(model, mb) catch { std.sys.IoError { kind, path } => return .Err("write $path: ${kind.message()}") }
+    let bad_r = w.read()?
+    if wh_json_str(bad_r, "code") != "artifact_invalid" {
+        return .Err("expected artifact_invalid, got ${wh_py_json_dumps_utf8(bad_r)}")
+    }
+    if !wh_pids_of(WH_ADDON_NAME).is_empty() { return .Err("a changed add-on started") }
+    w.install()?
+    let r2 = w.read()?
+    if r2.get_view("regions").is_none() { return .Err("repaired read failed") }
+    .Ok(())
+}
+
+priv linear struct AddonHoldArg {
+    path: str,
+    hold_ms: u64,
+    ready: std.sync.Sink<bool>,
+}
+
+priv fn addon_hold_file_task(move arg: AddonHoldArg) needs { std.sys.Fs, std.sys.Clock } {
+    let AddonHoldArg { path, hold_ms, ready } = move arg
+    let fd_res = try std.sys.Fs.open(path, .Read)
+    let _ = ready.try_send(fd_res.is_ok())
+    if move fd_res is .Ok(fd) {
+        wh_sleep_ms(hold_ms)
+        std.sys.Fs.close_quiet(move fd)
+    }
+    std.sync.Sink.release(move ready)
+}
+
+priv fn addon_part_held(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    w.install()?
+    let lic_path = wh_join_path(w.place, "LICENSE")
+    let whole = std.sys.Fs.read(lic_path) catch { std.sys.IoError { kind, path } => return .Err("read $path: ${kind.message()}") }
+    let hold_path = wh_join_path(w.place, "text/model.json")
+    for spec in [(3u64, ""), (25u64, "install_failed")] {
+        let secs = spec.0
+        let want_code = spec.1
+        wh_write_text(lic_path, "changed")?
+        let ready = std.sync.Channel.new<bool>(1)
+        let ready_worker = ready.sink()
+        let arg = AddonHoldArg {
+            path: hold_path.clone(),
+            hold_ms: secs * 1000,
+            ready: move ready_worker,
+        }
+        // Hold the file open on a worker thread for `secs` seconds.
+        let holder = match std.sys.Thread.spawn(move arg, std.sys.Thread.Options {}, { move a =>
+            addon_hold_file_task(move a)
+        }) {
+            .Ok(th) => move th,
+            .Err(std.sys.Thread.SpawnError { arg: a_err, error: e }) => {
+                let AddonHoldArg { ready: r_err, .. } = move a_err
+                std.sync.Sink.release(move r_err)
+                std.sync.Channel.release(move ready)
+                return .Err("spawn holder ${e.path}: ${e.kind.message()}")
+            }
+        }
+        let opened = ready.recv() ?? false
+        std.sync.Channel.release(move ready)
+        if !opened {
+            holder.join()
+            return .Err("holder failed to open $hold_path")
+        }
+        let began = wh_now_sec()
+        let got_res = w.vision(["install"])
+        let took = wh_now_sec() - began
+        holder.join()
+        let got = got_res?
+        let code = wh_json_str(got, "code")
+        let timing_ok = if want_code.is_empty() { took > secs.to_f64() - 0.5 } else { took < secs.to_f64() }
+        if code != want_code || !timing_ok {
+            return .Err("held($secs s): code='$code' (wanted '$want_code'), took=$took s")
+        }
+        std.sys.Fs.write(lic_path, whole) catch { std.sys.IoError { kind, path } => return .Err("restore $path: ${kind.message()}") }
+        let r = w.read()?
+        if r.get_view("regions").is_none() { return .Err("addon stopped working after held($secs s)") }
+    }
+    .Ok(())
+}
+
+priv fn addon_part_released(mut w: AddonWork) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Threads } {
+    let folder = wh_join_path(w.scene.folder, "release")
+    std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, path } => return .Err("mkdir $path: ${kind.message()}") }
+    let srv = wh_http_start(.StaticDir { dir: folder.clone() })?
+    let place_url = "http://127.0.0.1:${srv.port}"
+    let .Some(card_v) = wh_parse_json_file(w.card_path) else { srv.close(); return .Err("bad card.json") }
+    let arch_name = wh_json_str(wh_reach(card_v, "archive"), "name")
+    let card_name = wh_basename(w.card_path)
+    let arch_path = wh_join_path(wh_parent_path(w.card_path), arch_name)
+    let card_bytes = std.sys.Fs.read(w.card_path) catch { std.sys.IoError { kind, path } => { srv.close(); return .Err("read $path: ${kind.message()}") } }
+    let arch_bytes = std.sys.Fs.read(arch_path) catch { std.sys.IoError { kind, path } => { srv.close(); return .Err("read $path: ${kind.message()}") } }
+    std.sys.Fs.write(wh_join_path(folder, card_name), card_bytes) catch { _ => { srv.close(); return .Err("write card copy") } }
+    std.sys.Fs.write(wh_join_path(folder, arch_name), arch_bytes) catch { _ => { srv.close(); return .Err("write archive copy") } }
+
+    let assets: Vec<std.json.Value> = []
+    for pair in [(card_name.clone(), card_bytes.clone()), (arch_name.clone(), arch_bytes.clone())] {
+        let am = Map.new<str, std.json.Value>()
+        am.insert("name", std.json.Value.Str { value: pair.0.clone() })
+        am.insert("browser_download_url", std.json.Value.Str { value: "$place_url/${pair.0}" })
+        am.insert("digest", std.json.Value.Str { value: "sha256:${wh_sha256_hex(pair.1.view_of())}" })
+        assets.push(wh_obj_from_map(am))
+    }
+    let rel_doc = Map.new<str, std.json.Value>()
+    rel_doc.insert("tag_name", std.json.Value.Str { value: "v0.1.0" })
+    rel_doc.insert("assets", std.json.Value.List { items: assets.items })
+    let _ = wh_write_text(wh_join_path(folder, "release.json"), wh_py_json_dumps(wh_obj_from_map(rel_doc)))
+
+    wh_env_remove_ci(mut w.scene.env, "BLOOD_DRIVE_VISION")
+    wh_env_set_ci(mut w.scene.env, "BLOOD_DRIVE_RELEASES", "$place_url/release.json")
+    if w.end_app("stop") is .Err(e) { srv.close(); return .Err(e) }
+    if w.fresh() is .Err(e) { srv.close(); return .Err(e) }
+    let offer = match w.vision([]) { .Ok(v) => v, .Err(e) => { srv.close(); return .Err(e) } }
+    let app = match w.app_pid() { .Ok(p) => p, .Err(e) => { srv.close(); return .Err(e) } }
+    if wh_json_bool(offer, "installed", true) || wh_json_str(offer, "destination") != w.place {
+        srv.close()
+        return .Err("unexpected offer: ${wh_py_json_dumps_utf8(offer)}")
+    }
+    let corrupted = arch_bytes[0..arch_bytes.len() - 1].to_vec()
+    corrupted.push(120u8)
+    std.sys.Fs.write(wh_join_path(folder, arch_name), corrupted) catch { _ => { srv.close(); return .Err("write corrupted") } }
+    let broken = match w.vision(["install"]) { .Ok(v) => v, .Err(e) => { srv.close(); return .Err(e) } }
+    if wh_json_str(broken, "code") != "artifact_invalid" || (std.sys.Fs.exists(w.place) ?? false) {
+        srv.close()
+        return .Err("broken archive was not rejected: ${wh_py_json_dumps_utf8(broken)}")
+    }
+    std.sys.Fs.write(wh_join_path(folder, arch_name), arch_bytes) catch { _ => { srv.close(); return .Err("restore archive") } }
+    if w.install() is .Err(e) { srv.close(); return .Err(e) }
+    srv.close()
+    let gone = w.hand("check_for_update", wh_empty_obj())?
+    let app_after = w.app_pid()?
+    if wh_json_str(gone, "code") != "network_unavailable" || app_after != app {
+        return .Err("unexpected check_for_update after shutdown: ${wh_py_json_dumps_utf8(gone)}")
+    }
+    .Ok(())
+}
+
+/// CLI entrypoint for `addon [PART..]`.
+pub fn addon_main(args: Vec<str>) -> u8 needs { WinApi, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Threads } {
+    let home = wh_home_dir()
+    let .Some(card) = wh_find_first_ext(wh_join_path(home, "eye"), ".json") else {
+        wh_eprintln("there is no add-on for Windows in dist/vision: run ./drive windows vision first")
+        return 1
+    }
+    let parts: Vec<str> = ["real", "alone", "again", "together", "damaged", "held", "released"]
+    if wh_known(args, parts) is .Err(e) {
+        wh_eprintln(e)
+        return 1
+    }
+    let good = true
+    for part in parts {
+        if !args.is_empty() && !args.contains(part) { continue }
+        let began = wh_now_sec()
+        let w_res = addon_work_new(home, card)
+        match move w_res {
+            .Err(e) => {
+                good = false
+                wh_println("FAIL  $part: $e")
+            }
+            .Ok(w) => {
+                let res: Result<(), str> = match part {
+                    "real" => addon_part_real(mut w),
+                    "alone" => addon_part_alone(mut w),
+                    "again" => addon_part_again(mut w),
+                    "together" => addon_part_together(mut w),
+                    "damaged" => addon_part_damaged(mut w),
+                    "held" => addon_part_held(mut w),
+                    "released" => addon_part_released(mut w),
+                    _ => .Err("unknown part $part"),
+                }
+                w.close()
+                match res {
+                    .Ok(_) => wh_println("pass  $part in ${(wh_now_sec() - began).to_i64()} s"),
+                    .Err(e) => {
+                        good = false
+                        let cut = if e.len() > 1500 { e[0..1500].clone() } else { e }
+                        wh_println("FAIL  $part: $cut")
+                    }
+                }
+            }
+        }
+    }
+    if good { 0 } else { 1 }
+}
