@@ -40,6 +40,7 @@ main() {
   no_connect=no
   uninstall=no
   purge=no
+  work=
 
   if [ "$(uname -s)" = Linux ]; then
     [ -n "$for_linux" ] || fail "Blood Drive $version has no program for Linux."
@@ -233,8 +234,9 @@ TEXT
 }
 
 maybe_connect() {
-  if [ -n "${work:-}" ]; then
+  if [ -n "$work" ]; then
     rm -rf "$work" 2>/dev/null || true
+    work=
     trap - EXIT
   fi
   if [ $no_connect = no ] && [ -z "${CI:-}" ] && [ -z "${BLOOD_DRIVE_NO_PROMPT:-}" ] && [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
@@ -265,6 +267,8 @@ remove() {
     register -u "$moved"
     register -u "$app"
     rm -rf "$work"
+    work=
+    trap - EXIT
     say "Removed $app."
     gone=yes
   done

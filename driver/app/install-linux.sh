@@ -36,6 +36,7 @@ main() {
   no_connect=no
   uninstall=no
   purge=no
+  work=
 
   while [ $# -gt 0 ]; do
     case $1 in
@@ -100,6 +101,7 @@ install() {
   mv -f "$work/LICENSES.txt" "$data/LICENSES.txt"
   mv -f "$work/blood-drive" "$program"
   rm -rf "$work" 2>/dev/null || true
+  work=
   trap - EXIT
   say "Blood Drive $version is in $program."
 }
