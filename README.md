@@ -263,6 +263,8 @@ Windows asks you for no permission. How much stays in the background depends on 
 
 ### Connect your agent
 
+<!-- from HELP in driver/main.blood and ConnectOptions.read in driver/connect.blood -->
+
 Blood Drive speaks MCP over standard input and output. The fastest way is the interactive setup command (also offered at the end of the installer):
 
 ```sh
