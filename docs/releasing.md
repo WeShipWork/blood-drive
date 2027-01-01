@@ -102,7 +102,7 @@ Never change the files of a published release. The installer holds the hash of i
 `.github/workflows/release.yml` builds all four targets (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x64`) without local Docker or `DRIVE_WINDOWS_HOST`:
 
 - **`linux-windows` (`ubuntu-24.04`):** builds `linux-arm64`, `linux-x86_64`, and `windows-x64` on one standard x86_64 runner (no ARM Linux or Windows runners needed).
-- **`macos` (`macos-15`, in parallel):** builds `Blood Drive.app` and packages `install.sh`. If Apple signing secrets (`APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`) are set on the repository, it signs with Developer ID and notarizes; otherwise it signs ad hoc.
+- **`macos` (`macos-26`, in parallel):** builds `Blood Drive.app` and packages `install.sh`. If Apple signing secrets (`APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`) are set on the repository, it signs with Developer ID and notarizes; otherwise it signs ad hoc.
 - **Vision add-ons (optional):** set repository secret or variable `VISION_WEIGHTS_URL` to a `.tar.gz` or `.zip` archive containing `model-VERSION/` and `text-VERSION/` to bundle `blood-drive-vision-VERSION-*` alongside the core binaries.
 
 Push a tag matching `driver/base/rpc.blood` (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or dispatch the workflow manually. By default it creates a **draft** release; inspect it and publish with `gh release edit vVERSION --draft=false --latest`.
