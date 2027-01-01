@@ -1,0 +1,446 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to create or update (defaults to v<VERSION> from driver/base/rpc.blood)'
+        required: false
+        type: string
+        default: ''
+      skip_macos:
+        description: 'Build only Linux + Windows on ubuntu-24.04 (finish macOS locally via driver/app/finish-release.sh)'
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: 'Publish immediately instead of leaving as a draft release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: '0.0.28'
+  BLOOD_LINUX_X86_64_SHA256: '6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b'
+  BLOOD_MACOS_ARM64_SHA256: '67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1'
+  DEBIAN_IMAGE: 'debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979'
+
+jobs:
+  # Builds Linux arm64, Linux x86_64, and Windows x64 on one standard ubuntu-24.04 runner.
+  # Avoids scarce ARM Linux and slow/flaky Windows runners entirely.
+  linux-windows:
+    name: Build Linux & Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve and verify version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' driver/base/rpc.blood)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read VERSION from driver/base/rpc.blood"
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="v${version}"
+          fi
+          if [ "$tag" != "v${version}" ]; then
+            echo "::error::Tag ${tag} does not match driver/base/rpc.blood VERSION (${version})"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Building Blood Drive ${version} (${tag})"
+
+      - name: Build slim Debian Trixie cross-build image for Linux (arm64 + x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t blood-drive-linux-build - <<EOF
+          FROM ${DEBIAN_IMAGE}
+          RUN dpkg --add-architecture arm64 \
+           && apt-get update \
+           && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                ca-certificates curl git clang lld musl-dev musl-dev:arm64 \
+           && rm -rf /var/lib/apt/lists/*
+          RUN set -eu; cd /tmp; \
+              curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
+              echo "${BLOOD_LINUX_X86_64_SHA256}  blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | sha256sum -c -; \
+              mkdir -p /opt/blood; \
+              tar -xzf "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -C /opt/blood; \
+              rm "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"; \
+              chmod -R a+rX /opt/blood; \
+              /opt/blood/blood --version
+          ENV PATH=/opt/blood:/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 BLOOD_TOOLCHAIN_AUTO=0
+          EOF
+
+      - name: Build Linux arm64 and x86_64 binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux dist/release-lw
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp/blood-home \
+            -e BLOOD_CPU=generic \
+            -v "$PWD:/work:ro" \
+            -v "$PWD/dist/linux:/out" \
+            blood-drive-linux-build \
+            sh -eu -c '
+              mkdir -p /tmp/blood-home /tmp/src
+              cp -a /work/driver /work/tools /work/vision /work/contract /work/LICENSE /tmp/src/
+              cd /tmp/src/driver
+              blood pkg fetch
+              blood build drive.main --target aarch64-unknown-linux-musl -o /out/blood-drive-aarch64
+              blood build drive.main --target x86_64-unknown-linux-musl -o /out/blood-drive-x86_64
+              cd /tmp/src/tools
+              blood pkg fetch
+              blood build --target x86_64-unknown-linux-musl -o /out/drive-tools
+            '
+          said=$(./dist/linux/blood-drive-x86_64 version)
+          echo "Linux x86_64 binary says: ${said}"
+          [ "$said" = "blood-drive ${{ steps.meta.outputs.version }}" ]
+          sh driver/app/pack_linux.sh dist/linux/blood-drive-aarch64 dist/linux/blood-drive-x86_64 dist/release-lw
+
+      - name: Cross-build Windows x64 binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/windows
+          docker build -q -t blood-drive-windows-build tests/windows/image
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp/blood-home \
+            -e BLOOD_CPU=generic \
+            -v "$PWD:/work:ro" \
+            -v "$PWD/dist/windows:/out" \
+            blood-drive-windows-build \
+            sh -eu -c '
+              mkdir -p /tmp/blood-home /tmp/src
+              cp -a /work/driver /tmp/src/
+              cd /tmp/src/driver
+              blood pkg fetch
+              blood build drive.main --target windows-x64 -o /out/blood-drive.exe
+            '
+          cp dist/linux/drive-tools dist/drive-tools
+          sh driver/app/pack_windows.sh dist/windows/blood-drive.exe dist/release-lw
+
+      - name: Bundle optional vision add-ons for Linux & Windows
+        env:
+          VISION_WEIGHTS_URL: ${{ secrets.VISION_WEIGHTS_URL || vars.VISION_WEIGHTS_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$VISION_WEIGHTS_URL" ]; then
+            echo "VISION_WEIGHTS_URL not configured; skipping Linux/Windows vision add-on bundles."
+            exit 0
+          fi
+          version="${{ steps.meta.outputs.version }}"
+          weights_dir="$HOME/.cache/blood-drive-vision"
+          mkdir -p "$weights_dir" dist/vision
+          archive="/tmp/vision-weights"
+          curl -fsSL -o "$archive" "$VISION_WEIGHTS_URL"
+          if file "$archive" | grep -qi 'zip archive'; then
+            unzip -q "$archive" -d "$weights_dir"
+          else
+            tar -xf "$archive" -C "$weights_dir"
+          fi
+          rm -f "$archive"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp/blood-home \
+            -e BLOOD_CPU=generic \
+            -v "$PWD:/work:ro" \
+            -v "$PWD/dist/linux:/out" \
+            blood-drive-linux-build \
+            sh -eu -c '
+              mkdir -p /tmp/blood-home /tmp/src
+              cp -a /work/vision /tmp/src/
+              cd /tmp/src/vision
+              blood pkg fetch
+              blood build vision.main --target aarch64-unknown-linux-musl -o /out/blood-drive-vision-aarch64
+              blood build vision.main --target x86_64-unknown-linux-musl -o /out/blood-drive-vision-x86_64
+            '
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp/blood-home \
+            -e BLOOD_CPU=generic \
+            -v "$PWD:/work:ro" \
+            -v "$PWD/dist/windows:/out" \
+            blood-drive-windows-build \
+            sh -eu -c '
+              mkdir -p /tmp/blood-home /tmp/src
+              cp -a /work/vision /tmp/src/
+              cd /tmp/src/vision
+              blood pkg fetch
+              blood build vision.main --target windows-x64 -o /out/blood-drive-vision.exe
+            '
+          ./dist/drive-tools vision-bundle dist/linux/blood-drive-vision-x86_64 dist/vision
+          ./dist/drive-tools vision-bundle --not-run dist/linux/blood-drive-vision-aarch64 dist/vision
+          ./dist/drive-tools vision-bundle --not-run dist/windows/blood-drive-vision.exe dist/vision
+          for system in linux-arm64 linux-x86_64 windows-x86_64; do
+            cp "dist/vision/blood-drive-vision-${version}-${system}.zip" dist/release-lw/
+            cp "dist/vision/blood-drive-vision-${version}-${system}.json" dist/release-lw/
+          done
+
+      - name: Upload Linux & Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-windows-release
+          path: dist/release-lw/*
+          if-no-files-found: error
+
+  # Runs in parallel with linux-windows so any Mac runner queue overlaps rather than stacking.
+  # Set skip_macos=true on workflow_dispatch to bypass Mac runners and finish locally on your Mac.
+  macos:
+    name: Build macOS arm64
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_macos }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    outputs:
+      signed_mode: ${{ steps.pack.outputs.signed_mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          echo "${BLOOD_MACOS_ARM64_SHA256}  blood-${BLOOD_VERSION}-macos-arm64.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -C "$HOME/.local/blood"
+          rm -f "blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Build Blood Drive.app
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd driver && blood pkg fetch)
+          (cd tools && blood pkg fetch)
+          BLOOD_CPU=generic ./drive build
+          sh driver/app/bundle.sh dist/release-app
+
+      - name: Configure Apple Developer ID signing (optional)
+        id: sign_setup
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$APPLE_CERTIFICATE_P12_BASE64" ] && [ -n "$APPLE_SIGN_IDENTITY" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            keychain="$RUNNER_TEMP/blood-drive-signing.keychain-db"
+            keychain_pass=$(openssl rand -hex 24)
+            p12="$RUNNER_TEMP/cert.p12"
+            printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$p12"
+            security create-keychain -p "$keychain_pass" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_pass" "$keychain"
+            security import "$p12" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$keychain_pass" "$keychain"
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            xcrun notarytool store-credentials blood-drive \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --keychain "$keychain"
+            rm -f "$p12"
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "keychain=${keychain}" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer ID secrets not configured; packaging with ad-hoc signature."
+          fi
+
+      - name: Package macOS release
+        id: pack
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release-macos
+          if [ "${{ steps.sign_setup.outputs.enabled }}" = "true" ]; then
+            DRIVE_SIGN="$APPLE_SIGN_IDENTITY" DRIVE_NOTARY="blood-drive" \
+              sh driver/app/pack.sh "dist/release-app/Blood Drive.app" dist/release-macos
+            echo "signed_mode=developer-id" >> "$GITHUB_OUTPUT"
+          else
+            sh driver/app/pack.sh "dist/release-app/Blood Drive.app" dist/release-macos
+            echo "signed_mode=ad-hoc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bundle optional vision add-on for macOS
+        env:
+          VISION_WEIGHTS_URL: ${{ secrets.VISION_WEIGHTS_URL || vars.VISION_WEIGHTS_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$VISION_WEIGHTS_URL" ]; then
+            echo "VISION_WEIGHTS_URL not configured; skipping macOS vision add-on bundle."
+            exit 0
+          fi
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' driver/base/rpc.blood)
+          weights_dir="$HOME/.cache/blood-drive-vision"
+          mkdir -p "$weights_dir"
+          archive="$RUNNER_TEMP/vision-weights"
+          curl -fsSL -o "$archive" "$VISION_WEIGHTS_URL"
+          if file "$archive" | grep -qi 'zip archive'; then
+            unzip -q "$archive" -d "$weights_dir"
+          else
+            tar -xf "$archive" -C "$weights_dir"
+          fi
+          rm -f "$archive"
+          (cd vision && blood pkg fetch)
+          BLOOD_CPU=generic ./drive vision
+          cp "dist/vision/blood-drive-vision-${version}-macos-arm64.zip" dist/release-macos/
+          cp "dist/vision/blood-drive-vision-${version}-macos-arm64.json" dist/release-macos/
+
+      - name: Clean up signing keychain
+        if: always() && steps.sign_setup.outputs.enabled == 'true'
+        shell: bash
+        run: |
+          security delete-keychain "${{ steps.sign_setup.outputs.keychain }}" || true
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: dist/release-macos/*
+          if-no-files-found: error
+
+  release:
+    name: Assemble GitHub Release
+    needs: [linux-windows, macos]
+    if: ${{ always() && needs.linux-windows.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download Linux & Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-windows-release
+          path: dist/release
+
+      - name: Download macOS artifacts
+        if: ${{ needs.macos.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: dist/release
+
+      - name: Embed Linux installer hash into install.sh
+        if: ${{ needs.macos.result == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          linux_sha=$(sha256sum dist/release/install-linux.sh | cut -c 1-64)
+          sed -i "s|^  for_linux=''\$|  for_linux='${linux_sha}'|" dist/release/install.sh
+          grep -Fqx "  for_linux='${linux_sha}'" dist/release/install.sh
+          if grep -n '@[A-Z0-9_]*@' dist/release/install.sh; then
+            echo "::error::install.sh still contains an unexpanded placeholder"
+            exit 1
+          fi
+          sh -n dist/release/install.sh
+
+      - name: Create or update GitHub Release
+        if: ${{ needs.macos.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.linux-windows.outputs.version }}
+          TAG: ${{ needs.linux-windows.outputs.tag }}
+          SIGNED_MODE: ${{ needs.macos.outputs.signed_mode }}
+          PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes=$(mktemp)
+          {
+            echo "## Blood Drive ${VERSION}"
+            echo ""
+            if [ "$SIGNED_MODE" = "ad-hoc" ]; then
+              echo "> **macOS signing note:** This build is ad-hoc signed (no Apple Developer ID certificate configured yet). On macOS, upgrading from an earlier build will ask you to re-grant Accessibility and Screen Recording permissions."
+              echo ""
+            fi
+            echo "### Install"
+            echo ""
+            echo "macOS (Apple silicon, macOS 15+) and Linux (x86_64 / arm64):"
+            echo '```sh'
+            echo "curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install.sh | sh"
+            echo '```'
+            echo ""
+            echo "Windows (x64, and Windows 11 on arm64):"
+            echo '```powershell'
+            echo "powershell -c \"irm https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/install.ps1 | iex\""
+            echo '```'
+          } > "$notes"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/release/* --clobber
+          else
+            flags=(--title "Blood Drive ${VERSION}" --notes-file "$notes" --target "${GITHUB_SHA}")
+            if [ "$PUBLISH" != "true" ]; then
+              flags+=(--draft)
+            fi
+            gh release create "$TAG" "${flags[@]}" dist/release/*
+          fi
+
+          {
+            echo "### Release \`${TAG}\` assembled (${SIGNED_MODE})"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            for f in dist/release/*; do
+              printf '| `%s` | `%s` |\n' "$(basename "$f")" "$(sha256sum "$f" | cut -c 1-64)"
+            done
+            if [ "$PUBLISH" != "true" ]; then
+              echo ""
+              echo "Release was uploaded as a **draft**. Publish with:"
+              echo '```sh'
+              echo "gh release edit ${TAG} --draft=false --latest"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Print local-Mac finish instructions when macOS was skipped
+        if: ${{ needs.macos.result == 'skipped' }}
+        shell: bash
+        run: |
+          {
+            echo "### Linux & Windows artifacts built (macOS skipped)"
+            echo ""
+            echo "Finish macOS locally on your Mac (uses your local toolchain and Keychain, no Mac runner queue):"
+            echo '```sh'
+            echo "sh driver/app/finish-release.sh ${GITHUB_RUN_ID}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

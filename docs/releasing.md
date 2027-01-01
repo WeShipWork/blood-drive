@@ -97,6 +97,29 @@ A release works without it. [Smart App Control](https://learn.microsoft.com/en-u
 
 Never change the files of a published release. The installer holds the hash of its archive, and people may have read it. Make a new version instead.
 
+## Release through GitHub Actions
+
+`.github/workflows/release.yml` builds all four targets (`macos-arm64`, `linux-arm64`, `linux-x86_64`, `windows-x64`) without local Docker or `DRIVE_WINDOWS_HOST`:
+
+- **`linux-windows` (`ubuntu-24.04`):** builds `linux-arm64`, `linux-x86_64`, and `windows-x64` on one standard x86_64 runner (no ARM Linux or Windows runners needed).
+- **`macos` (`macos-15`, in parallel):** builds `Blood Drive.app` and packages `install.sh`. If Apple signing secrets (`APPLE_CERTIFICATE_P12_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGN_IDENTITY`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`) are set on the repository, it signs with Developer ID and notarizes; otherwise it signs ad hoc.
+- **Vision add-ons (optional):** set repository secret or variable `VISION_WEIGHTS_URL` to a `.tar.gz` or `.zip` archive containing `model-VERSION/` and `text-VERSION/` to bundle `blood-drive-vision-VERSION-*` alongside the core binaries.
+
+Push a tag matching `driver/base/rpc.blood` (e.g. `git tag v0.1.0 && git push origin v0.1.0`) or dispatch the workflow manually. By default it creates a **draft** release; inspect it and publish with `gh release edit vVERSION --draft=false --latest`.
+
+### When GitHub Mac runners queue (or to sign with your local Keychain)
+
+Dispatch the workflow with `skip_macos=true` so `ubuntu-24.04` builds Linux and Windows right away, then finish macOS locally on your Mac:
+
+```sh
+gh workflow run release.yml -f skip_macos=true
+# once the run finishes:
+DRIVE_SIGN="Developer ID Application: NAME (TEAM)" DRIVE_NOTARY=blood-drive \
+  sh driver/app/finish-release.sh <run-id>
+```
+
+Leave `DRIVE_SIGN` and `DRIVE_NOTARY` unset for an ad-hoc build. `finish-release.sh` puts the complete release into `dist/release` and prints the `gh release create --draft` command.
+
 ## When a step fails
 
 - **`Apple refused the app`**: the list above that line names each file and its fault.
