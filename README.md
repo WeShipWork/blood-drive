@@ -13,13 +13,26 @@
 </p>
 
 <p align="center">
+  <a href="#get-it">Install</a> ·
+  <a href="https://github.com/WeShipWork/blood-drive/releases">Releases</a> ·
+  <a href="https://blood-drive.weship.work">Docs</a> ·
   <a href="#what-works-today">Today</a> ·
   <a href="#what-an-agent-does">What an agent does</a> ·
-  <a href="#get-it">Get it</a> ·
   <a href="#what-it-does-not-do">Safety</a> ·
-  <a href="#beside-cua-driver">Compare</a> ·
-  <a href="docs/spec.md">Specification</a>
+  <a href="#beside-cua-driver">Compare</a>
 </p>
+
+```sh
+# macOS (Apple silicon, macOS 15+) & Linux (x86_64 / arm64)
+curl -fsSL https://github.com/WeShipWork/blood-drive/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows (10 2004+ x64, Windows 11 arm64)
+powershell -c "irm https://github.com/WeShipWork/blood-drive/releases/latest/download/install.ps1 | iex"
+```
+
+<p align="center"><sub><a href="https://github.com/WeShipWork/blood-drive/releases">All releases &amp; archives</a> · <a href="driver/app/install.sh">install.sh</a> · <a href="driver/app/install-linux.sh">install-linux.sh</a> · <a href="driver/app/install.ps1">install.ps1</a> · <a href="#build-from-source">Build from source</a></sub></p>
 
 <p>
 <picture>
@@ -118,11 +131,41 @@ A click that was sent can still miss. So Blood Drive says `confirmed` only when 
 
 ## Get it
 
-<!-- docs/releasing.md holds the text for the day of the first release -->
+Download prebuilt archives from [GitHub Releases](https://github.com/WeShipWork/blood-drive/releases) or install with one command.
 
-There is no download yet. The first release will install with one command. You will grant the permissions once, and an update will keep them.
+You need a Mac with Apple silicon and macOS 15 or newer, a computer with Linux on X11 or Wayland, or a computer with Windows 10 version 2004 or newer (Windows 11 on arm64).
 
-You can build what exists today. You need a Mac with Apple silicon, macOS 15 or newer, the command line tools of Xcode, and [Blood](https://github.com/anomalyco/blood) 0.0.28.
+**macOS and Linux:**
+
+```sh
+curl -fsSL https://github.com/WeShipWork/blood-drive/releases/latest/download/install.sh | sh
+```
+
+On macOS, this puts `Blood Drive.app` into `/Applications` without `sudo` and links `blood-drive` into `~/.local/bin` ([read install.sh](driver/app/install.sh)). Then grant its two permissions, **Accessibility** and **Screen & System Audio Recording**:
+
+```sh
+~/.local/bin/blood-drive permissions
+```
+
+Current macOS releases are ad-hoc signed, so macOS asks for both permissions again after an update until a Developer ID signature is in place.
+
+On Linux, the same command puts one binary into `~/.local/bin`, starts it at each login, and reports what works ([read install-linux.sh](driver/app/install-linux.sh)). Apps that were already open may need a restart so Chromium and Qt enable accessibility. On KDE, GNOME and COSMIC under Wayland, run `~/.local/bin/blood-drive permissions grant` once in a desktop terminal (on GNOME, log out and in once; on COSMIC, choose "Always allow").
+
+**Windows (PowerShell, non-administrator terminal):**
+
+```powershell
+powershell -c "irm https://github.com/WeShipWork/blood-drive/releases/latest/download/install.ps1 | iex"
+```
+
+This puts `blood-drive.exe` into `%LOCALAPPDATA%\Programs\blood-drive` without administrator rights, adds it to your `Path`, starts it at login, and reports what works ([read install.ps1](driver/app/install.ps1)). Windows builds are currently unsigned, so Windows 11 refuses them where Smart App Control is on. Do not run the terminal as administrator.
+
+- **Update:** run the install command again. `blood-drive call check_for_update` checks for a newer release.
+- **Remove on macOS and Linux:** `curl -fsSL https://github.com/WeShipWork/blood-drive/releases/latest/download/install.sh | sh -s -- --uninstall`
+- **Remove on Windows:** `powershell -c "& ([scriptblock]::Create((irm https://github.com/WeShipWork/blood-drive/releases/latest/download/install.ps1))) -Uninstall"`
+
+### Build from source
+
+You need a Mac with Apple silicon, macOS 15 or newer, the command line tools of Xcode, and [Blood](https://github.com/anomalyco/blood) 0.0.28.
 
 <!-- version from `blood --version`; the command from ./drive help -->
 
@@ -321,7 +364,7 @@ Tests that click or type run in a virtual machine or a container, not on a perso
 
 | | Blood Drive | Cua Driver 0.90 |
 | --- | --- | --- |
-| Install | Build from source | Prebuilt release |
+| Install | [Prebuilt release](https://github.com/WeShipWork/blood-drive/releases) or build from source | Prebuilt release |
 | Written in | Blood only | Rust |
 | Systems | macOS 15 or newer on Apple silicon, Linux, and Windows 10 version 2004 or newer (Windows 11 on ARM64) | macOS 14 or newer, Windows and Linux |
 | Tool names and inputs | Its own, and those of Cua Driver for each tool that both have | Its own |
@@ -334,7 +377,7 @@ Tests that click or type run in a virtual machine or a container, not on a perso
 | Vision add-on | Our own, built from source, with an icon model from an Apache-licensed base | Optional, with an icon model under AGPL-3.0 |
 | Libraries for your own app | None | Python and TypeScript |
 
-Choose Cua Driver when you need a prebuilt installer, a Python or TypeScript library, or its built-in browser tool.
+Choose Cua Driver when you need a Python or TypeScript library, or its built-in browser tool.
 
 Thanks to the people at [Cua AI](https://cua.ai). They worked out how to use a Mac in the background without a fight over the pointer, and they published it under the MIT license. We read their source to learn how macOS behaves. Where a sequence of calls comes from them, a comment at that place says so. Through them, we also owe thanks to [yabai](https://github.com/koekeishiya/yabai).
 
