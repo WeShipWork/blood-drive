@@ -168,7 +168,13 @@ pub fn connect_quote_arg_for(s: str, is_windows: bool) -> str {
     }
     if safe { return s.clone() }
     if is_windows {
-        "'${s.replace("'", "''")}'"
+        let escaped = s
+            .replace("'", "''")
+            .replace("\u{2018}", "\u{2018}\u{2018}")
+            .replace("\u{2019}", "\u{2019}\u{2019}")
+            .replace("\u{201a}", "\u{201a}\u{201a}")
+            .replace("\u{201b}", "\u{201b}\u{201b}")
+        "'$escaped'"
     } else {
         "'${s.replace("'", "'\\''")}'"
     }
@@ -395,8 +401,51 @@ pub fn connect_strip_jsonc(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
+/// Returns true if an object contains more than one member with the given key name.
+priv fn connect_count_key(v: std.json.Value, name: str) -> u64 {
+    match v {
+        .Object { keys, .. } => {
+            let n: u64 = 0
+            for i in 0..keys.len() {
+                if keys[i] == name { n += 1 }
+            }
+            n
+        }
+        _ => 0,
+    }
+}
+
+/// Returns true if there are duplicate keys along `target.section` / `target.nested` / `"blood-drive"` (ignoring unrelated profile keys).
+priv fn connect_has_duplicate_keys_along(root: std.json.Value, target: ConnectJsonTarget) -> bool {
+    if connect_count_key(root, target.section) > 1 { return true }
+    let sec = match try root.get(target.section) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if target.nested.is_empty() {
+        if connect_count_key(sec, "blood-drive") > 1 { return true }
+        if (try sec.get("blood-drive")) is .Ok(entry) {
+            return connect_has_duplicate_keys(entry)
+        }
+        false
+    } else {
+        if connect_count_key(sec, target.nested) > 1 { return true }
+        if connect_count_key(sec, "blood-drive") > 1 { return true }
+        if (try sec.get(target.nested)) is .Ok(inner) {
+            if connect_count_key(inner, "blood-drive") > 1 { return true }
+            if (try inner.get("blood-drive")) is .Ok(entry) {
+                return connect_has_duplicate_keys(entry)
+            }
+        }
+        if (try sec.get("blood-drive")) is .Ok(entry) {
+            return connect_has_duplicate_keys(entry)
+        }
+        false
+    }
+}
+
 /// Extracts previously saved MCP args from a JSON config object (handles `args` and OpenCode's `command` array).
-/// Returns `.Err(why)` if the file is malformed or contains duplicate JSON keys.
+/// Returns `.Err(why)` if the file is malformed or contains duplicate keys along the MCP server path.
 pub fn connect_existing_json_args_checked(existing: str, target: ConnectJsonTarget) -> Result<Option<Vec<str>>, str> {
     let trimmed = existing.trim()
     if trimmed.is_empty() { return .Ok(.None) }
@@ -404,7 +453,7 @@ pub fn connect_existing_json_args_checked(existing: str, target: ConnectJsonTarg
         std.json.Bad { .. } => return .Err("existing file is not plain JSON (it may contain comments or syntax errors)")
     }
     if !root.is_object() { return .Err("existing config root is not a JSON object") }
-    if connect_has_duplicate_keys(root) { return .Err("existing config has duplicate JSON keys") }
+    if connect_has_duplicate_keys_along(root, target) { return .Err("existing config has duplicate JSON keys") }
     let entry_opt: Option<std.json.Value> = if target.nested.is_empty() {
         match try root.get(target.section) {
             .Ok(sec) => try sec.get("blood-drive")
@@ -875,6 +924,10 @@ priv fn connect_apply_one(
                         let (effective_args, kept_limits) = match connect_claude_existing_args() {
                             .Some(existing_args) => connect_preserve_saved_args(existing_args, mcp_args, overrides)
                             .None => {
+                                if overrides.full && !overrides.limits {
+                                    std.sys.Stdio.eprintln("Claude Code already has blood-drive configured and its existing settings could not be inspected; remove it with `claude mcp remove --scope user blood-drive` first to apply --full safely.")
+                                    return false
+                                }
                                 if !overrides.limits {
                                     say("Claude Code already has blood-drive configured; kept existing settings. Remove it with `claude mcp remove --scope user blood-drive` first to replace it.")
                                     return true
@@ -914,6 +967,10 @@ priv fn connect_apply_one(
                         let (effective_args, kept_limits) = match connect_codex_existing_args(bin) {
                             .Some(existing_args) => connect_preserve_saved_args(existing_args, mcp_args, overrides)
                             .None => {
+                                if overrides.full && !overrides.limits {
+                                    std.sys.Stdio.eprintln("Codex already has blood-drive configured and its existing settings could not be inspected; remove it with `codex mcp remove blood-drive` first to apply --full safely.")
+                                    return false
+                                }
                                 if !overrides.limits {
                                     say("Codex already has blood-drive configured; kept existing settings. Remove it with `codex mcp remove blood-drive` first to replace it.")
                                     return true
@@ -948,27 +1005,27 @@ priv fn connect_apply_one(
                 let effective_args = mcp_args.clone()
                 let kept_limits: Option<str> = .None
                 if !overrides.limits || !overrides.full {
-                    let inspected_path: Option<str> = .None
+                    let candidates: Vec<str> = []
                     if oc_jsonc is .Some(jc) {
-                        if std.sys.Fs.exists(jc) ?? false { inspected_path = .Some(jc.clone()) }
+                        if std.sys.Fs.exists(jc) ?? false { candidates.push(jc.clone()) }
                     }
-                    if inspected_path.is_none() {
-                        if oc_json is .Some(jp) {
-                            if std.sys.Fs.exists(jp) ?? false { inspected_path = .Some(jp.clone()) }
-                        }
+                    if oc_json is .Some(jp) {
+                        if std.sys.Fs.exists(jp) ?? false { candidates.push(jp.clone()) }
                     }
-                    if inspected_path is .Some(cfg_path) {
+                    for cfg_path in candidates {
                         let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
                         let .Some(raw_text) = raw_opt else {
                             std.sys.Stdio.eprintln("OpenCode: could not read $cfg_path to preserve existing settings. Run manually:\n  ${connect_cli_display(c, program, mcp_args)}")
                             return false
                         }
-                        let normalized_json = if cfg_path.ends_with(".jsonc") { connect_strip_jsonc(raw_text) } else { raw_text }
+                        // OpenCode accepts JSONC comments and trailing commas in both opencode.jsonc and opencode.json.
+                        let normalized_json = connect_strip_jsonc(raw_text)
                         match connect_existing_json_args_checked(normalized_json, ConnectJsonTarget { section: "mcp", nested: "servers" }) {
                             .Ok(.Some(existing_args)) => {
                                 let (merged_args, kept) = connect_preserve_saved_args(existing_args, mcp_args, overrides)
                                 effective_args = merged_args
                                 kept_limits = kept
+                                break
                             }
                             .Ok(.None) => ()
                             .Err(why) => {
