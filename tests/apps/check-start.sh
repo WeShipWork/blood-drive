@@ -9,7 +9,7 @@ for name in "$@"; do
   while IFS= read -r path; do
     [ "${path%%/*}" = "$name" ] || continue
     seen=1
-    if [ "${path##*.}" = py ]; then [ -f "$out/$path" ]; else [ -f "$out/$path" ] && [ -x "$out/$path" ]; fi ||
+    if [ "$path" = web ]; then [ -d "$out/$path" ]; else [ -f "$out/$path" ] && [ -x "$out/$path" ]; fi ||
       { echo "README.md starts $path, but the build has no such program" >&2; exit 1; }
     if [ "${name##*.}" = app ]; then
       program="$(plutil -extract CFBundleExecutable raw "$out/$name/Contents/Info.plist")"

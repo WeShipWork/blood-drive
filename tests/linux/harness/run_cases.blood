@@ -930,7 +930,49 @@ priv fn McpAgent.read_line_timeout(mut a: McpAgent, timeout_s: u64) -> Option<st
     }
 }
 
-pub fn McpAgent.ask(mut a: McpAgent, method: str, params: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+priv fn McpAgent.try_read_line_ms(mut a: McpAgent, wait_ms: u64) -> Option<Option<str>> needs { HarnessSys } {
+    let deadline = lh_now_ms() + wait_ms
+    loop {
+        let bv = a.buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..bv.len() {
+            if bv[i] == 10u8 { nl = .Some(i); break }
+        }
+        if nl is .Some(pos) {
+            let line_bytes = bv[0..pos].to_vec()
+            let rem = bv[pos + 1u64..bv.len()].to_vec()
+            a.buf.clear()
+            a.buf.push_bytes(rem.view_of())
+            return .Some(.Some(std.text.from_utf8_lossy(line_bytes.view_of())))
+        }
+        let now = lh_now_ms()
+        if now >= deadline { return .None }
+        let rem_ns = (deadline - now) * 1_000_000u64
+        let step_ns = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+        let chunk = std.bytes.Bytes.new()
+        let n = a.child.read_stdout_within(mut chunk, step_ns) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n > 0u64 {
+            a.buf.push_bytes(chunk.view_of())
+            continue
+        }
+        let exited = a.child.try_wait() catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if exited.is_some() {
+            let tail = std.bytes.Bytes.new()
+            let m = a.child.read_stdout_within(mut tail, 50_000_000u64) catch { std.sys.IoError { .. } => 0u64 }
+            if m > 0u64 {
+                a.buf.push_bytes(tail.view_of())
+                continue
+            }
+            return .Some(.None)
+        }
+    }
+}
+
+pub fn McpAgent.send(mut a: McpAgent, method: str, params: std.json.Value) -> i64 needs { HarnessSys } fails { HarnessFault } {
     a.next_id += 1
     let req_m = Map.new<str, std.json.Value>()
     req_m.insert("jsonrpc", std.json.Value.Str { value: "2.0" })
@@ -941,11 +983,16 @@ pub fn McpAgent.ask(mut a: McpAgent, method: str, params: std.json.Value) -> std
     a.child.write_all(std.bytes.of_str(line_out).view_of()) catch {
         std.sys.IoError { .. } => fail HarnessFault { code: "agent_write", message: "could not send $method to ${a.name}" },
     }
+    a.next_id
+}
+
+pub fn McpAgent.ask(mut a: McpAgent, method: str, params: std.json.Value) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
+    let want_id = a.send(method, params)?
     loop {
         let maybe_line = a.read_line_timeout(40u64)?
         let .Some(line) = maybe_line else {
             let log_txt = lh_read_text_lossy(a.log_path)
-            let tail = if log_txt.len() > 600u64 { log_txt[log_txt.len() - 600u64..log_txt.len()].clone() } else { log_txt }
+            let tail = if log_txt.len() > 600u64 { log_txt[log_txt.floor_char_boundary(log_txt.len() - 600u64)..log_txt.len()].clone() } else { log_txt }
             fail HarnessFault { code: "agent_closed", message: "${a.name} closed the connection. The end of its log: $tail" }
         }
         let trimmed = line.trim()
@@ -955,7 +1002,7 @@ pub fn McpAgent.ask(mut a: McpAgent, method: str, params: std.json.Value) -> std
             .Some(v) => lh_json_i64(v.to_owned())
             .None => -1
         }
-        if rid == a.next_id {
+        if rid == want_id {
             if reply.get_view("error") is .Some(ev) {
                 let msg = match ev.get_view("message") { .Some(mv) => mv.as_str() ?? "", .None => "" }
                 fail HarnessFault { code: "agent_error", message: "${a.name}: $msg" }
@@ -1426,7 +1473,7 @@ pub fn Scene.look_at_clipboard(s: Scene) needs { HarnessSys } fails { HarnessFau
     m.insert("app", std.json.Value.Str { value: "clipboard" })
     m.insert("kind", std.json.Value.Str { value: "clipboard" })
     m.insert("event", std.json.Value.Str { value: "holds" })
-    let line = "${jc_py_json_dumps_utf8(jc_obj_from_map(m))}\n"
+    let line = "${jc_py_json_dumps_utf8_order(jc_obj_from_map(m))}\n"
     let existing = lh_read_text_lossy(s.log_path)
     std.sys.write_text(s.log_path, "$existing$line") catch {
         std.sys.IoError { .. } => fail HarnessFault { code: "log_append", message: "could not append clipboard line" },
@@ -2288,61 +2335,159 @@ priv fn rc_run_one(
         let held_stays: u32 = 0u32
         let dull = Set.new<str>()
 
-        // Execute calls sequentially (batching `together` calls sequentially with 50ms stagger when single-agent or via separate agents).
-        for ci in 0..calls.len() {
-            let call = calls[ci].clone()
-            let tool = match call.get_view("tool") { .Some(v) => v.as_str() ?? "", .None => "" }
-            let refused = match call.get_view("refused") { .Some(v) => v.as_bool() ?? false, .None => false }
-            let agent_key = match call.get_view("agent") { .Some(v) => v.as_str() ?? "first", .None => "first" }
-            if call.get_view("end") is .Some(ev) {
-                if ev.as_str() is .Some(end_name) {
-                    scene.end_app(mut desk, end_name)?
+        // Execute calls, grouping consecutive `"together": true` calls concurrently across agents.
+        let next_ci: u64 = 0u64
+        let aborted = false
+        while next_ci < calls.len() && !aborted {
+            let group_idx: Vec<u64> = []
+            while next_ci < calls.len() {
+                let idx_here = next_ci
+                let c = calls[idx_here].clone()
+                next_ci += 1u64
+                group_idx.push(idx_here)
+                let tog = match c.get_view("together") { .Some(v) => v.as_bool() ?? false, .None => false }
+                if !tog { break }
+            }
+            let g_filled: Vec<std.json.Value> = []
+            let g_flies: Vec<bool> = []
+            let g_written: Vec<u64> = []
+            let g_began: Vec<u64> = []
+            let g_agent_idx: Vec<u64> = []
+            let g_req_id: Vec<i64> = []
+            let g_done: Vec<bool> = []
+            let g_replies: Vec<std.json.Value> = []
+            let g_took: Vec<f64> = []
+            for gi in 0..group_idx.len() {
+                let call = calls[group_idx[gi]].clone()
+                let tool = match call.get_view("tool") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let agent_key = match call.get_view("agent") { .Some(v) => v.as_str() ?? "first", .None => "first" }
+                if call.get_view("end") is .Some(ev) {
+                    if ev.as_str() is .Some(end_name) {
+                        scene.end_app(mut desk, end_name)?
+                    }
+                }
+                let raw_args = match call.get_view("args") {
+                    .Some(av) => av.to_owned()
+                    .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+                }
+                let filled_args = scene.fill(raw_args)
+                let flies = false
+                if use_eye {
+                    if filled_args.get_view("window_id") is .Some(wid_v) {
+                        if filled_args.get_view("x") is .Some(ax_v) {
+                            let wid = lh_json_i64(wid_v.to_owned()).to_u64()
+                            let (left, top) = scene.corner_of(wid)?
+                            let ax = jc_num_f64(ax_v.to_owned()) ?? 0.0
+                            let ay = match filled_args.get_view("y") { .Some(ay_v) => jc_num_f64(ay_v.to_owned()) ?? 0.0, .None => 0.0 }
+                            let came_had = eye.has_tip
+                            let came_x = eye.tip_x
+                            let came_y = eye.tip_y
+                            eye.has_tip = true
+                            eye.tip_x = std.f64.round_ties_even(left.to_f64() + ax).to_i64()
+                            eye.tip_y = std.f64.round_ties_even(top.to_f64() + ay).to_i64()
+                            eye.sent_ms = lh_now_ms()
+                            if call.get_view("effects").is_some() || call.get_view("looks").is_some() {
+                                flies = true
+                                if came_had && manager == "kde" {
+                                    eye.part = .Some(eye.way_rect(came_x, came_y)?)
+                                } else {
+                                    eye.part = .None
+                                }
+                            }
+                        }
+                    }
+                }
+                let written = scene.lines().len()
+                let began = lh_now_ms()
+                let call_params_m = Map.new<str, std.json.Value>()
+                call_params_m.insert("name", std.json.Value.Str { value: tool.clone() })
+                call_params_m.insert("arguments", filled_args.clone())
+                let a_pos: u64 = agents.len()
+                let req_id: i64 = -1
+                for ai in 0..agents.len() {
+                    if agents[ai].0 == agent_key {
+                        a_pos = ai
+                        if group_idx.len() == 1u64 {
+                            let rep = agents[ai].1.ask("tools/call", jc_obj_from_map(call_params_m))?
+                            g_replies.push(rep)
+                            g_took.push((lh_now_ms() - began).to_f64())
+                            g_done.push(true)
+                        } else {
+                            req_id = agents[ai].1.send("tools/call", jc_obj_from_map(call_params_m))?
+                            g_replies.push(std.json.Value.Null)
+                            g_took.push(0.0)
+                            g_done.push(false)
+                        }
+                        break
+                    }
+                }
+                if a_pos == agents.len() {
+                    g_replies.push(std.json.Value.Null)
+                    g_took.push(0.0)
+                    g_done.push(true)
+                }
+                g_filled.push(filled_args)
+                g_flies.push(flies)
+                g_written.push(written)
+                g_began.push(began)
+                g_agent_idx.push(a_pos)
+                g_req_id.push(req_id)
+                let tog = match call.get_view("together") { .Some(v) => v.as_bool() ?? false, .None => false }
+                if group_idx.len() > 1u64 && tog {
+                    lh_sleep_ms(50u64)
                 }
             }
-            let raw_args = match call.get_view("args") {
-                .Some(av) => av.to_owned()
-                .None => std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
-            }
-            let filled_args = scene.fill(raw_args)
-            let flies = false
-            if use_eye {
-                if filled_args.get_view("window_id") is .Some(wid_v) {
-                    if filled_args.get_view("x") is .Some(ax_v) {
-                        let wid = lh_json_i64(wid_v.to_owned()).to_u64()
-                        let (left, top) = scene.corner_of(wid)?
-                        let ax = jc_num_f64(ax_v.to_owned()) ?? 0.0
-                        let ay = match filled_args.get_view("y") { .Some(ay_v) => jc_num_f64(ay_v.to_owned()) ?? 0.0, .None => 0.0 }
-                        let came_had = eye.has_tip
-                        let came_x = eye.tip_x
-                        let came_y = eye.tip_y
-                        eye.has_tip = true
-                        eye.tip_x = std.f64.round_ties_even(left.to_f64() + ax).to_i64()
-                        eye.tip_y = std.f64.round_ties_even(top.to_f64() + ay).to_i64()
-                        eye.sent_ms = lh_now_ms()
-                        if call.get_view("effects").is_some() || call.get_view("looks").is_some() {
-                            flies = true
-                            if came_had && manager == "kde" {
-                                eye.part = .Some(eye.way_rect(came_x, came_y)?)
-                            } else {
-                                eye.part = .None
+            if group_idx.len() > 1u64 {
+                let deadline = lh_now_ms() + 40_000u64
+                loop {
+                    let remaining: u64 = 0u64
+                    for gi in 0..group_idx.len() {
+                        if !g_done[gi] { remaining += 1u64 }
+                    }
+                    if remaining == 0u64 { break }
+                    if lh_now_ms() >= deadline {
+                        fail HarnessFault { code: "agent_timeout", message: "concurrent call gave no answer in 40 s. ${rc_waits(desk.env)}" }
+                    }
+                    for gi in 0..group_idx.len() {
+                        if g_done[gi] { continue }
+                        let ai = g_agent_idx[gi]
+                        if ai >= agents.len() { g_done[gi] = true; continue }
+                        if agents[ai].1.try_read_line_ms(15u64) is .Some(maybe_line) {
+                            let .Some(line) = maybe_line else {
+                                let log_txt = lh_read_text_lossy(agents[ai].1.log_path)
+                                let tail = if log_txt.len() > 600u64 { log_txt[log_txt.floor_char_boundary(log_txt.len() - 600u64)..log_txt.len()].clone() } else { log_txt }
+                                fail HarnessFault { code: "agent_closed", message: "${agents[ai].1.name} closed the connection. The end of its log: $tail" }
+                            }
+                            let trimmed = line.trim()
+                            if trimmed.is_empty() { continue }
+                            let reply = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => continue }
+                            let rid = match reply.get_view("id") { .Some(v) => lh_json_i64(v.to_owned()), .None => -1 }
+                            for gj in 0..group_idx.len() {
+                                if !g_done[gj] && g_agent_idx[gj] == ai && g_req_id[gj] == rid {
+                                    if reply.get_view("error") is .Some(ev) {
+                                        let msg = match ev.get_view("message") { .Some(mv) => mv.as_str() ?? "", .None => "" }
+                                        fail HarnessFault { code: "agent_error", message: "${agents[ai].1.name}: $msg" }
+                                    }
+                                    g_replies[gj] = match reply.get_view("result") { .Some(rv) => rv.to_owned(), .None => std.json.Value.Null }
+                                    g_took[gj] = (lh_now_ms() - g_began[gj]).to_f64()
+                                    g_done[gj] = true
+                                    break
+                                }
                             }
                         }
                     }
                 }
             }
-            let written = scene.lines().len()
-            let began = lh_now_ms()
-            let call_params_m = Map.new<str, std.json.Value>()
-            call_params_m.insert("name", std.json.Value.Str { value: tool.clone() })
-            call_params_m.insert("arguments", filled_args.clone())
-            let reply = std.json.Value.Null
-            for ai in 0..agents.len() {
-                if agents[ai].0 == agent_key {
-                    reply = agents[ai].1.ask("tools/call", jc_obj_from_map(call_params_m))?
-                    break
-                }
-            }
-            let took_ms = (lh_now_ms() - began).to_f64()
+            for gi in 0..group_idx.len() {
+            let ci = group_idx[gi]
+            let call = calls[ci].clone()
+            let tool = match call.get_view("tool") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let refused = match call.get_view("refused") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let filled_args = g_filled[gi].clone()
+            let flies = g_flies[gi]
+            let written = g_written[gi]
+            let reply = g_replies[gi].clone()
+            let took_ms = g_took[gi]
             let data = jc_told(reply)
             let text_parts: Vec<str> = []
             if reply.get_view("content") is .Some(cv) {
@@ -2353,8 +2498,8 @@ priv fn rc_run_one(
             let text = std.text.join(text_parts, "\n")
             if show && driver == "Blood Drive" {
                 let dj = jc_py_json_dumps_utf8(data)
-                let d_lim = if dj.len() > 6000u64 { dj[0..6000u64].clone() } else { dj }
-                let t_lim = if text.len() > 6000u64 { text[0..6000u64].clone() } else { text.clone() }
+                let d_lim = if dj.len() > 6000u64 { dj[0..dj.floor_char_boundary(6000u64)].clone() } else { dj }
+                let t_lim = if text.len() > 6000u64 { text[0..text.floor_char_boundary(6000u64)].clone() } else { text.clone() }
                 lh_println("$d_lim\n$t_lim")
             }
             let is_err = match reply.get_view("isError") { .Some(v) => v.as_bool() ?? false, .None => false }
@@ -2367,15 +2512,17 @@ priv fn rc_run_one(
                 let why_label = if stays { "the window stays" } else { plain_why ?? "refused" }
                 ended = "$tool: $why_label"
                 if !jc_regex_search("Next: |Hint: |Use |For a command, |To run it, ", text) {
-                    let preview = if text.len() > 500u64 { text[0..500u64].clone() } else { text }
+                    let preview = if text.len() > 500u64 { text[0..text.floor_char_boundary(500u64)].clone() } else { text }
                     failed.insert("answer", "$tool refused without a next step: $preview")
                 }
+                aborted = true
                 break
             }
             if is_err != refused {
                 let verb = if is_err { "failed" } else { "did not refuse" }
-                let preview = if text.len() > 500u64 { text[0..500u64].clone() } else { text }
+                let preview = if text.len() > 500u64 { text[0..text.floor_char_boundary(500u64)].clone() } else { text }
                 failed.insert("answer", "$tool ${jc_py_json_dumps_utf8(filled_args)} $verb: $preview")
+                aborted = true
                 break
             }
             let eff_data = if refused { jc_refusal(data) } else { data }
@@ -2413,7 +2560,7 @@ priv fn rc_run_one(
                     if !jc_meets(got, want_adj) {
                         let prev = failed.lookup("expect") ?? ""
                         let got_s = jc_py_json_dumps_utf8(got)
-                        let got_p = if got_s.len() > 700u64 { got_s[0..700u64].clone() } else { got_s }
+                        let got_p = if got_s.len() > 700u64 { got_s[0..got_s.floor_char_boundary(700u64)].clone() } else { got_s }
                         failed.insert("expect", "$prev$tool: $path is $got_p, wanted ${jc_py_repr(want_adj)}. ")
                     }
                 }
@@ -2561,6 +2708,7 @@ priv fn rc_run_one(
                     }
                     lh_sleep_ms(100u64)
                 }
+            }
             }
         }
 

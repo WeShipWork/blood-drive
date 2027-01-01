@@ -131,7 +131,7 @@ Leave `DRIVE_SIGN` and `DRIVE_NOTARY` unset for an ad-hoc build. `finish-release
 Replace the first paragraph of "Get it" with this text, and put the heading `### Build it yourself` above "You can build what exists today":
 
 ````markdown
-You need a Mac with Apple silicon and macOS 15 or newer, a computer with Linux and a desktop on X11, or a computer with Windows 10 version 2004 or newer. On arm64 it must be Windows 11.
+You need a Mac with Apple silicon and macOS 15 or newer, a computer with Linux on X11 or Wayland, or a computer with Windows 10 version 2004 or newer. On arm64 it must be Windows 11.
 
 On a Mac and on Linux:
 

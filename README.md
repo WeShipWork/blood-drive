@@ -46,7 +46,7 @@ On macOS, an agent can do this in a window that another app covers:
 | **Act** | Click, type, press keys, scroll, drag, and use the menu bar |
 | **Fill in** | Fields, switches, sliders, lists and dates, and read each new value back |
 | **Wait** | Until the window shows what the agent expects |
-| **Do more at once** | Up to 64 steps in one call, or a small JavaScript program that decides what comes next |
+| **Do more at once** | Up to 64 steps in one call, or a small Psychoscript (JavaScript syntax) program that decides what comes next |
 | **Stay out of the way** | Work on a virtual display that you do not see |
 | **Record** | Its own steps, with pictures and a video. Typed passwords stay out of the files |
 
@@ -202,7 +202,7 @@ mise install
 DRIVE_WINDOWS_HOST=COMPUTER ./drive windows build
 ```
 
-This makes `dist/windows/blood-drive.exe`. Copy it to Windows 10 version 2004 or newer, and run it in a terminal without rights of an administrator:
+This makes `dist/windows/blood-drive.exe`. Copy it to Windows 10 version 2004 or newer (Windows 11 on ARM64), and run it in a terminal without rights of an administrator:
 
 ```powershell
 .\blood-drive.exe call list_windows
@@ -213,7 +213,7 @@ Windows asks you for no permission. How much stays in the background depends on 
 | App | Your pointer and your keyboard |
 | --- | --- |
 | Classic apps, Windows Forms, Chromium, Edge and Electron | Stay yours |
-| WPF and apps of the Store | Stay yours while the agent uses the controls of an app. A click at a point and keys need yours for a moment, and the agent has to say so |
+| WPF, WinUI, GTK, Tk and apps of the Store | Stay yours while the agent uses the controls of an app (or a plain left click over an actionable control). Other clicks at a point, drags and keys need yours for a moment, and the agent has to say so |
 | An app that runs as administrator, the lock screen, and each question for a password or for rights | Nothing reaches them |
 
 </details>
@@ -252,7 +252,7 @@ The agent then sees the two combined tools, which cost it little space. With `["
 | `blood-drive recording start FOLDER [--video]` | Starts a recording of the steps of all agents in the folder. With `--video` it also films the main display |
 | `blood-drive recording stop` | Ends that recording |
 | `blood-drive recording` | Prints whether a recording runs, and where |
-| `blood-drive permissions` | Opens the dialogs of macOS for the two permissions, waits until you switched them on, and takes a test picture. On Linux, `permissions grant` lets it in on KDE and GNOME, and `permissions revoke` takes that back |
+| `blood-drive permissions` | Opens the dialogs of macOS for the two permissions, waits until you switched them on, and takes a test picture. On Linux, `permissions grant` lets it in on KDE, GNOME and COSMIC, and `permissions revoke` takes that back |
 | `blood-drive serve` | Runs the app in this terminal, with the permissions of the terminal |
 | `blood-drive stop` | Stops the app and the work of all agents. The next command starts it again |
 | `blood-drive version` | Prints the version |
@@ -290,8 +290,8 @@ Write a file with the apps and the tools that the agent may use:
 Then start the agent with `"args": ["mcp", "--limits", "/path/to/the/file.json"]`, and with `"--full"` too when it wants the single tools. The limits hold for each action of a combined tool.
 
 - **An app** is a bundle id or a full path. A name is not enough, because two apps can have the same name. A path is the strictest choice, because another app can use the same bundle id.
-- **Leave out `apps` or `tools`** when you want no limit on it. With a list of apps, some tools are closed unless `tools` names them: those that see the whole screen, record it or use the clipboard, and `set_config`, whose settings hold for every agent. An approved app then starts without start arguments, because an argument can make an app run another program. `computer` in `tools` allows all that it does; single tools such as `click` allow it only that.
-- **`write`** names the folders where the agent may save pictures. Without it, the agent saves none. No agent, with a list or without one, can put a picture in the place of a file that is no picture.
+- **Leave out `apps` or `tools`** when you want no limit on it. With a list of apps, some tools are closed unless `tools` names them: those that see the whole screen, record it, make a virtual display (`agent_display`), or use the clipboard, and `set_config`, whose settings hold for every agent. An approved app then starts without start arguments, because an argument can make an app run another program. `computer` in `tools` allows all that it does; single tools such as `click` allow it only that.
+- **`write`** names the folders where the agent may save pictures and recordings. Without it, the agent saves none. No agent, with a list or without one, can put a picture in the place of a file that is no picture.
 - **For every agent on this computer,** save the file in one of the places below. It holds from the moment when you save it. To allow more later, or to take the list away, change the file and run `blood-drive stop`.
 - **A file with a mistake** allows nothing, also when it names an app or a folder that is not there. With `--limits`, the agent then does not start, and the command says why. A bundle id that no app has gives a warning only.
 
@@ -323,10 +323,10 @@ Tests that click or type run in a virtual machine or a container, not on a perso
 | --- | --- | --- |
 | Install | Build from source | Prebuilt release |
 | Written in | Blood only | Rust |
-| Systems | macOS 15 or newer on Apple silicon, Linux, and Windows 10 version 2004 or newer | macOS 14 or newer, Windows and Linux |
+| Systems | macOS 15 or newer on Apple silicon, Linux, and Windows 10 version 2004 or newer (Windows 11 on ARM64) | macOS 14 or newer, Windows and Linux |
 | Tool names and inputs | Its own, and those of Cua Driver for each tool that both have | Its own |
 | Web pages | [Browse](https://github.com/anomalyco/browse) | Its own `browser` tool |
-| Scripts | Psychoscript | None |
+| Scripts | Psychoscript (JavaScript syntax) | None |
 | A wait for what a window shows | The tool `verify_state`, and `wait_for` and `expect` in `run_steps` | No standalone tool |
 | A check of the target before an action | `fast_path` of `set_config` | No input for it |
 | The look and the motion of the agent cursor | Inputs of `set_agent_cursor`, `start_session` and `set_config` | Visibility and badge only |

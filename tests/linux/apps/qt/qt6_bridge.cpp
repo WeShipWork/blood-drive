@@ -417,7 +417,7 @@ uint64_t qt6_widget_parent_widget(uint64_t w_ptr) {
 void qt6_widget_set_accessible_identifier(uint64_t w_ptr, const char *id) {
     auto *w = reinterpret_cast<QWidget *>(w_ptr);
     if (!w || !id) return;
-#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
     w->setAccessibleIdentifier(QString::fromUtf8(id));
 #else
     (void)w;

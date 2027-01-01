@@ -131,6 +131,7 @@ pub fn cb_png_summary(raw: [u8]) -> Option<CbPngInfo> {
     if raw.len() < 33u64 { return .None }
     let at: u64 = 8u64
     let head: Vec<u8> = []
+    let plte: Vec<u8> = []
     let packed = std.bytes.Bytes.new()
     while at + 12u64 <= raw.len() {
         let size = std.bytes.load_u32_be(raw, at).to_u64()
@@ -140,6 +141,9 @@ pub fn cb_png_summary(raw: [u8]) -> Option<CbPngInfo> {
         if name == std.bytes.of_str("IHDR").view_of() {
             head.clear()
             head.push_bytes(part)
+        } else if name == std.bytes.of_str("PLTE").view_of() {
+            plte.clear()
+            plte.push_bytes(part)
         } else if name == std.bytes.of_str("IDAT").view_of() {
             packed.push_bytes(part)
         }
@@ -161,14 +165,14 @@ pub fn cb_png_summary(raw: [u8]) -> Option<CbPngInfo> {
     let row_bytes = 1u64 + (width * depth * channels + 7u64) / 8u64
     let need_rows: u64 = if height < 2u64 { height } else { 2u64 }
     let want_bytes = need_rows * row_bytes
-    let inflated = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: want_bytes }) catch {
+    let inflated = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options { max_out: 64_000_000u64 }) catch {
         std.compress.deflate.Error.Malformed
         | std.compress.deflate.Error.Truncated
         | std.compress.deflate.Error.OutputTooLarge
         | std.compress.deflate.Error.ChecksumMismatch
         | std.compress.deflate.Error.BlockLimit
         | std.compress.deflate.Error.UnsupportedDictionary => {
-            // Fall back to full decode for small PNGs if inflate_zlib enforces exact stream end.
+            // Fall back to full decode for small PNGs if inflate_zlib fails.
             let img = image.decode(raw, image.Caps {}) catch {
                 image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None,
             }
@@ -180,14 +184,18 @@ pub fn cb_png_summary(raw: [u8]) -> Option<CbPngInfo> {
             return .Some(CbPngInfo { width, height, color: col })
         }
     }
+    let prefix = if inflated.len() >= want_bytes { inflated.view_of()[0..want_bytes] } else { inflated.view_of() }
     let small_hdr = std.bytes.Bytes.new()
     small_hdr.push_bytes(head.view_of()[0..4u64])
     small_hdr.push_u32_be(need_rows.to_u32())
     small_hdr.push_bytes(head.view_of()[8..13u64])
-    let recompressed = std.compress.deflate.deflate_zlib(inflated.view_of())
+    let recompressed = std.compress.deflate.deflate_zlib(prefix)
     let small_png = std.bytes.Bytes.new()
     small_png.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
     small_png.push_bytes(cb_png_chunk(std.bytes.of_str("IHDR").view_of(), small_hdr.view_of()).view_of())
+    if !plte.is_empty() {
+        small_png.push_bytes(cb_png_chunk(std.bytes.of_str("PLTE").view_of(), plte.view_of()).view_of())
+    }
     small_png.push_bytes(cb_png_chunk(std.bytes.of_str("IDAT").view_of(), recompressed.view_of()).view_of())
     small_png.push_bytes(cb_png_chunk(std.bytes.of_str("IEND").view_of(), []).view_of())
     let img = image.decode(small_png.view_of(), image.Caps.default()) catch {
@@ -203,11 +211,11 @@ pub fn cb_png_summary(raw: [u8]) -> Option<CbPngInfo> {
 
 // --- X11 Selection clipboard owner & reader ---
 
-priv fn cb_x11_serve(forms: Map<str, Vec<u8>>) needs { HarnessSys } fails { HarnessFault } {
+priv fn cb_x11_serve(display: str, forms: Map<str, Vec<u8>>) needs { HarnessSys } fails { HarnessFault } {
     if !(std.os.target() is .Linux) {
         fail HarnessFault { code: "unsupported_os", message: "X11 clipboard requires Linux" }
     }
-    let d = XDisplay.open("")?
+    let d = XDisplay.open(display)?
     defer { d.close() }
     let win = LinuxX11.create_simple_window(d.handle, d.root, 0i32, 0i32, 1u32, 1u32, 0u32, 0u64, 0u64)
     defer { let _ = LinuxX11.destroy_window(d.handle, win) }
@@ -331,8 +339,8 @@ priv fn cb_x11_convert_once(mut d: XDisplay, win: u64, selection: u64, target: u
     .None
 }
 
-priv fn cb_x11_read_all() -> (Vec<str>, Map<str, Vec<u8>>) needs { LinuxX11, LinuxPosix, std.sys.Clock } fails { HarnessFault } {
-    let d = XDisplay.open("")?
+priv fn cb_x11_read_all(display: str) -> (Vec<str>, Map<str, Vec<u8>>) needs { LinuxX11, LinuxPosix, std.sys.Clock } fails { HarnessFault } {
+    let d = XDisplay.open(display)?
     defer { d.close() }
     let win = LinuxX11.create_simple_window(d.handle, d.root, 0i32, 0i32, 1u32, 1u32, 0u32, 0u64, 0u64)
     defer { let _ = LinuxX11.destroy_window(d.handle, win) }
@@ -361,7 +369,7 @@ priv fn cb_x11_read_all() -> (Vec<str>, Map<str, Vec<u8>>) needs { LinuxX11, Lin
 /// Reads the current clipboard and formats the JSON result matching `clipboard.py`.
 pub fn clipboard_holds_json(env: Map<str, str>) -> std.json.Value needs { HarnessSys } fails { HarnessFault } {
     let is_land = !lh_env_get(env, "WAYLAND_DISPLAY").is_empty()
-    let (names, contents) = if is_land { land_paste_all(env)? } else { cb_x11_read_all()? }
+    let (names, contents) = if is_land { land_paste_all(env)? } else { cb_x11_read_all(lh_env_get(env, "DISPLAY"))? }
     let type_set = Set.new<str>()
     for n in names {
         if !cb_is_talk_atom(n) {
@@ -464,7 +472,7 @@ pub fn run_clipboard(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
             }
             return 0u8
         }
-        cb_x11_serve(forms) catch {
+        cb_x11_serve(lh_env_get(env, "DISPLAY"), forms) catch {
             HarnessFault { message, .. } => { lh_eprintln("clipboard set failed: $message"); return 1u8 }
         }
         return 0u8
@@ -472,6 +480,6 @@ pub fn run_clipboard(args: [str]) -> u8 needs { HarnessSys, std.sys.Env } {
     let holds = clipboard_holds_json(env) catch {
         HarnessFault { message, .. } => { lh_eprintln("clipboard read failed: $message"); return 1u8 }
     }
-    lh_println(jc_py_json_dumps_utf8(holds))
+    lh_println(jc_py_json_dumps_utf8_order(holds))
     0u8
 }
