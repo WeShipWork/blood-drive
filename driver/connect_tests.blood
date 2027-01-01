@@ -79,8 +79,10 @@ test "connect strips JSONC comments and trailing commas and rejects duplicate ke
       // blood-drive comment with --limits should not fool parser
       "mcp": {
         /* block comment */
-        "other": { "type": "local", "command": ["/bin/other", "--limits", "/etc/other.json"], },
-        "blood-drive": { "type": "local", "command": ["/bin/bd", "mcp", "--limits", "/etc/bd.json"], },
+        "servers": {
+          "other": { "type": "local", "command": ["/bin/other", "--limits", "/etc/other.json"], },
+          "blood-drive": { "type": "local", "command": ["/bin/bd", "mcp", "--limits", "/etc/bd.json"], },
+        },
       },
     }
     """
@@ -91,16 +93,27 @@ test "connect strips JSONC comments and trailing commas and rejects duplicate ke
     }
 
     // CR-only and CRLF line endings terminate `//` comments before closing braces.
-    let cr_only = "{\"mcp\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--full\"]}}// trailing comment\r}"
+    let cr_only = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--full\"]}}}// trailing comment\r}"
     match connect_existing_json_args_checked(connect_strip_jsonc(cr_only), ConnectJsonTarget { section: "mcp", nested: "servers" }) {
         .Ok(.Some(args)) => assert args == ["mcp", "--full"]
         _ => assert false
     }
-    let crlf = "{\"mcp\":{\r\n// comment\r\n\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\"]}\r\n}}"
+    let crlf = "{\"mcp\":{\"servers\":{\r\n// comment\r\n\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\"]}\r\n}}}"
     match connect_existing_json_args_checked(connect_strip_jsonc(crlf), ConnectJsonTarget { section: "mcp", nested: "servers" }) {
         .Ok(.Some(args)) => assert args == ["mcp"]
         _ => assert false
     }
+
+    // Legacy OpenCode `mcp.blood-drive` is refused for automatic writes so a second `mcp.servers.blood-drive` is never created.
+    let legacy_oc = "{\"mcp\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--limits\",\"/etc/a.json\"]}}}"
+    assert connect_existing_json_args_checked(legacy_oc, ConnectJsonTarget { section: "mcp", nested: "servers" }).is_err()
+    assert connect_merge_json(legacy_oc, ConnectJsonTarget { section: "mcp", nested: "servers" }, "{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\"]}").is_err()
+
+    // Cursor inline command arguments without `args` MUST fail closed so saved limits are never dropped.
+    let inline_cursor = "{\"mcpServers\":{\"blood-drive\":{\"command\":\"/bin/blood-drive mcp --limits /etc/safe.json\"}}}"
+    assert connect_existing_json_args_checked(inline_cursor, ConnectJsonTarget { section: "mcpServers" }).is_err()
+    let inline_with_args = "{\"mcpServers\":{\"blood-drive\":{\"command\":\"/bin/blood-drive --limits /etc/safe.json\",\"args\":[\"mcp\"]}}}"
+    assert connect_existing_json_args_checked(inline_with_args, ConnectJsonTarget { section: "mcpServers" }).is_err()
 
     let dup_json = "{\"mcpServers\":{\"blood-drive\":{\"command\":\"/a\",\"args\":[\"mcp\",\"--limits\",\"/etc/a.json\"]},\"blood-drive\":{\"command\":\"/b\",\"args\":[\"mcp\"]}}}"
     assert connect_existing_json_args_checked(dup_json, ConnectJsonTarget { section: "mcpServers" }).is_err()
@@ -120,12 +133,23 @@ test "connect parses agy mcp list flags only after mcp token" {
     assert info.present
     assert !info.has_limits
     assert info.has_full
+    assert !info.invalid_args
 
     let listing2 = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp --limits /etc/bd.json\n"
     let info2 = connect_agy_list_info(listing2)
     assert info2.present
     assert info2.has_limits
     assert !info2.has_full
+    assert !info2.invalid_args
+
+    // Mistyped `--limit` or missing `mcp` token marks invalid_args so reconnect refuses instead of dropping limits.
+    let listing_typo = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp --limit /etc/safe.json\n"
+    let info_typo = connect_agy_list_info(listing_typo)
+    assert info_typo.present
+    assert info_typo.invalid_args
+
+    let listing_missing_val = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp --limits\n"
+    assert connect_agy_list_info(listing_missing_val).invalid_args
 
     let listing3 = "other-mcp stdio enabled /usr/bin/other mcp --limits /x\n"
     assert !connect_agy_list_info(listing3).present
@@ -240,7 +264,7 @@ test "connect inspects Codex and OpenCode configs safely before overwriting" {
         "type": "stdio",
         "command": "/bin/bd",
         "args": ["mcp", "--limits", "/etc/c.json"],
-        "env": { "BLOOD_DRIVE_HOME": "/tmp/bd" },
+        "env": null,
         "env_vars": [],
         "cwd": null
       },
@@ -251,33 +275,50 @@ test "connect inspects Codex and OpenCode configs safely before overwriting" {
     }
     """
     match connect_codex_inspect(codex_ok) {
-        .Ok(x) => {
-            assert x.args == ["mcp", "--limits", "/etc/c.json"]
-            assert x.env == [("BLOOD_DRIVE_HOME", "/tmp/bd")]
-        }
+        .Ok(x) => assert x.args == ["mcp", "--limits", "/etc/c.json"]
         .Err(_) => assert false
     }
 
+    // Codex entries with env, cwd, or disabled state refuse automatic overwrite so env secrets never appear in argv.
+    let codex_with_env = "{\"name\":\"blood-drive\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\"],\"env\":{\"BLOOD_DRIVE_HOME\":\"/tmp/bd\"}}}"
+    assert connect_codex_inspect(codex_with_env).is_err()
     let codex_with_cwd = "{\"name\":\"blood-drive\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\"],\"cwd\":\"/tmp\"}}"
     assert connect_codex_inspect(codex_with_cwd).is_err()
     let codex_disabled = "{\"name\":\"blood-drive\",\"enabled\":false,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\"]}}"
     assert connect_codex_inspect(codex_disabled).is_err()
 
-    let oc_ok = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--limits\",\"/etc/o.json\"],\"environment\":{\"BLOOD_DRIVE_HOME\":\"/tmp/oc\"}}}}}"
-    match connect_opencode_inspect(oc_ok) {
+    // Codex config.toml inspection allows plain command+args and rejects fields omitted by `codex mcp get --json`.
+    let toml_simple = "[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\n  \"mcp\",\n  \"--limits\",\n  \"/etc/c.json\",\n]\n"
+    assert connect_codex_toml_is_simple_blood_drive(toml_simple).is_ok()
+    assert connect_codex_toml_is_simple_blood_drive("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\nrequired = true\n").is_err()
+    assert connect_codex_toml_is_simple_blood_drive("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\ndefault_tools_approval_mode = \"approve\"\n").is_err()
+    assert connect_codex_toml_is_simple_blood_drive("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\n[mcp_servers.blood-drive.env]\nFOO = \"bar\"\n").is_err()
+    assert connect_codex_toml_is_simple_blood_drive("mcp_servers.blood-drive.required = true\n").is_err()
+    assert connect_codex_toml_is_simple_blood_drive("[other]\na = 1\n").is_err()
+
+    let oc_plain = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--limits\",\"/etc/o.json\"]}}}}"
+    match connect_opencode_inspect(oc_plain) {
         .Ok(.Some(x)) => {
             assert x.args == ["mcp", "--limits", "/etc/o.json"]
-            assert x.env == [("BLOOD_DRIVE_HOME", "/tmp/oc")]
+            assert !x.has_custom_fields
         }
         _ => assert false
     }
-    let oc_custom = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\"],\"pool\":true}}}}"
-    assert connect_opencode_inspect(oc_custom).is_err()
+    let oc_with_env = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--limits\",\"/etc/o.json\"],\"environment\":{\"BLOOD_DRIVE_HOME\":\"/tmp/oc\"}}}}}"
+    match connect_opencode_inspect(oc_with_env) {
+        .Ok(.Some(x)) => {
+            assert x.args == ["mcp", "--limits", "/etc/o.json"]
+            assert x.has_custom_fields
+        }
+        _ => assert false
+    }
+    let oc_legacy = "{\"mcp\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/a\",\"mcp\"]}}}"
+    assert connect_opencode_inspect(oc_legacy).is_err()
     let oc_both = "{\"mcp\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/a\",\"mcp\"]},\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/b\",\"mcp\"]}}}}"
     assert connect_opencode_inspect(oc_both).is_err()
 }
 
-test "connect rejects relative XDG paths and follows OpenCode file precedence" {
+test "connect rejects relative XDG paths and follows OpenCode 4-file precedence" {
     assert !connect_is_abs_path_for("relative/dir", false)
     assert !connect_is_abs_path_for("", false)
     assert connect_is_abs_path_for("/home/ada/.config", false)
@@ -288,12 +329,20 @@ test "connect rejects relative XDG paths and follows OpenCode file precedence" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("bd-connect-oc-") catch { std.sys.IoError { .. } => { assert false; return } }
         let root = td.path()
+        let dot_dir = std.path.join(root, ".opencode")
+        std.sys.Fs.make_dir_all(dot_dir) catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+        let dot_jsonc = std.path.join(dot_dir, "opencode.jsonc")
+        let dot_json = std.path.join(dot_dir, "opencode.json")
         let jsonc = std.path.join(root, "opencode.jsonc")
         let json = std.path.join(root, "opencode.json")
+        std.sys.write_text(dot_jsonc, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+        assert connect_opencode_active_file(root) == .Some((dot_jsonc.clone(), true))
+        std.sys.write_text(dot_json, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+        assert connect_opencode_active_file(root) == .Some((dot_json.clone(), false))
         std.sys.write_text(jsonc, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
         assert connect_opencode_active_file(root) == .Some((jsonc.clone(), true))
         std.sys.write_text(json, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
-        // OpenCode prefers opencode.json over opencode.jsonc when both exist.
+        // Exact OpenCode precedence: opencode.json > opencode.jsonc > .opencode/opencode.json > .opencode/opencode.jsonc.
         assert connect_opencode_active_file(root) == .Some((json.clone(), false))
         td.close_quiet()
     }
