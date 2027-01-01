@@ -15,6 +15,7 @@
 #   --purge            with --uninstall: removes your settings, your limits and the permissions too
 #   --bin-dir FOLDER   puts the link into FOLDER
 #   --no-modify-path   never writes to ~/.zshrc or ~/.bash_profile
+#   --no-connect       skips the interactive MCP client setup prompt
 # BLOOD_DRIVE_DOWNLOADS=ADDRESS loads the archive from a mirror. The hash below must fit all the same.
 
 # The shell runs nothing before it has read the bracket that closes this one, on the last line. So a script that arrived only in
@@ -36,6 +37,7 @@ main() {
   mark=work.weship.blood-drive.new-signer
   bin=$HOME/.local/bin
   modify_path=yes
+  no_connect=no
   uninstall=no
   purge=no
 
@@ -52,6 +54,7 @@ main() {
       --uninstall) uninstall=yes ;;
       --purge) purge=yes ;;
       --no-modify-path) modify_path=no ;;
+      --no-connect) no_connect=yes ;;
       --bin-dir) [ $# -gt 1 ] || fail "--bin-dir needs a folder."; bin=${2%/}; shift ;;
       *) fail "There is no option $1. The first lines of this script list the options." ;;
     esac
@@ -83,6 +86,7 @@ main() {
   finish
   make_link
   next_steps
+  maybe_connect
 }
 
 say() { printf '%s\n' "$*"; }
@@ -209,17 +213,30 @@ make_link() {
 }
 
 next_steps() {
+  case $signer in
+    cdhash*) keep_note="This build is ad-hoc signed, so an update will ask for them again." ;;
+    *) keep_note="An update keeps them." ;;
+  esac
   cat <<TEXT
 
 Next:
-1. Give Blood Drive its two permissions, Accessibility and Screen & System Audio Recording. An update keeps them.
+1. Run this first so macOS adds Blood Drive to System Settings and prompts for Accessibility and Screen & System Audio Recording ($keep_note):
      $command permissions
-2. Connect your agent. Most agents take this block in their settings for MCP servers:
+2. Connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):
+     $command connect
+   Or add this block manually in your agent's MCP settings:
      {"mcpServers": {"blood-drive": {"command": "$program", "args": ["mcp"]}}}
 
 To remove Blood Drive:
      curl -fsSL $place/install.sh | sh -s -- --uninstall
 TEXT
+}
+
+maybe_connect() {
+  if [ $no_connect = no ] && [ -z "${CI:-}" ] && [ -z "${BLOOD_DRIVE_NO_PROMPT:-}" ] && [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    say ""
+    PATH=$your_path "$program" connect </dev/tty || true
+  fi
 }
 
 remove() {

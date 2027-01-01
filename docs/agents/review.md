@@ -4,7 +4,7 @@ For a reviewer who may be new to Blood. Each point below is a fault that this pr
 
 ## Before you judge
 
-- **Read the `blood` skill** (`.agents/skills/blood/SKILL.md` and its `references/traps.md`), then [blood.md](blood.md). Blood 0.0.28 is new: look a rule up before you report code as wrong. `blood guide TOPIC` and `blood show --docs SYM` answer most questions; run them inside `driver/`.
+- **Read the `blood` skill** (`.agents/skills/blood/SKILL.md` and its `references/traps.md`), then [blood.md](blood.md). Blood 0.0.30 is new: look a rule up before you report code as wrong. `blood guide TOPIC` and `blood show --docs SYM` answer most questions; run them inside `driver/`.
 - **A refusal can be the design.** `contract/differences.json` lists where Blood Drive differs from Cua Driver on purpose, each with its test. `docs/adr/` holds the decisions.
 - **`driver/script/psychoscript` and `driver/script/regex` are changed copies.** Review only what `driver/script/psychoscript/ORIGIN.md` lists as changed, and how `driver/script/engine.blood` uses them.
 - Prove a finding with a line of code and the input that leads there. A unit test in a scratch copy is good proof. Clicks and keys run only in the test machine.

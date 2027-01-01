@@ -11,7 +11,7 @@ Four marks say how sure a line is:
 
 ## The build
 
-Blood 0.0.28 makes programs for `windows-x64` and `windows-arm64` on any system. Only the link needs help: Microsoft gives its libraries with Visual Studio alone. So the test machine for Linux links with `lld-link` and the free import libraries of MinGW-w64, and `tests/windows/start.c` holds the four symbols that the C runtime of Microsoft adds to each program. (Tried: a program that lists windows through a callback and reads an element through UI Automation)
+Blood 0.0.30 makes programs for `windows-x64` and `windows-arm64` on any system. Only the link needs help: Microsoft gives its libraries with Visual Studio alone. So the test machine for Linux links with `lld-link` and the free import libraries of MinGW-w64, and `tests/windows/start.c` holds the four symbols that the C runtime of Microsoft adds to each program. (Tried: a program that lists windows through a callback and reads an element through UI Automation)
 
 - The import libraries of the build machine are for x86-64 only, and `start.c` has assembly for that processor. So Blood compiles for `windows-arm64`, and nothing links it yet.
 - `ar` of GNU makes no index for these objects. `lld-link -lib` does.

@@ -1,6 +1,6 @@
 # Blood in this driver
 
-What cost us time with Blood 0.0.28. `blood guide` and the `blood` skill cover the language itself. Run `blood` inside `driver/`.
+What cost us time with Blood 0.0.30. `blood guide` and the `blood` skill cover the language itself. Run `blood` inside `driver/`.
 
 ## Numbers from outside
 
