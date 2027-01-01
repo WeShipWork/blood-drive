@@ -234,6 +234,7 @@ TEXT
 
 maybe_connect() {
   if [ $no_connect = no ] && [ -z "${CI:-}" ] && [ -z "${BLOOD_DRIVE_NO_PROMPT:-}" ] && [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    trap - HUP INT TERM
     say ""
     PATH=$your_path "$program" connect </dev/tty || true
   fi

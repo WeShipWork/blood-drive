@@ -150,10 +150,6 @@
         Say "`nNext: connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):`n     & `"$program`" connect`nOr add this block manually in your agent's MCP settings:`n     $block"
         if (-not $works) { Say "Then run this once, in a terminal on your desktop that is not one of an administrator:`n     & `"$program`" permissions" }
         Say "`nTo remove Blood Drive:`n     powershell -c `"& ([scriptblock]::Create((irm $place/install.ps1))) -Uninstall`""
-        if (-not $NoConnect -and -not $env:CI -and -not $env:BLOOD_DRIVE_NO_PROMPT -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) {
-            Say ""
-            try { & $program connect } catch { }
-        }
     }
 
     function Remove-Program {
@@ -199,6 +195,7 @@
     # A program in a folder with such a name starts no app: driver/base/one_app.blood.
     $work = "$bin\.blood-drive.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
     $turn = $null
+    $installed = $false
     try {
         try {
             [void][IO.Directory]::CreateDirectory($bin)
@@ -211,7 +208,7 @@
             try { [IO.Directory]::Delete($old, $true) } catch { Say "An agent still uses the old program in $old. A later run removes it." }
         }
         [void][IO.Directory]::CreateDirectory($work)
-        if ($Uninstall) { Remove-Program } else { Install-Program }
+        if ($Uninstall) { Remove-Program } else { Install-Program; $installed = $true }
     } finally {
         # After an error and after Ctrl+C the old program comes back, when no new one stands in its place.
         if ($turn) {
@@ -223,5 +220,9 @@
             $turn.Dispose()
         }
         if ([IO.Directory]::Exists($bin) -and -not [IO.Directory]::GetFileSystemEntries($bin)) { [IO.Directory]::Delete($bin) }
+    }
+    if ($installed -and -not $NoConnect -and -not $env:CI -and -not $env:BLOOD_DRIVE_NO_PROMPT -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) {
+        Say ""
+        try { & $program connect } catch { }
     }
 } @args

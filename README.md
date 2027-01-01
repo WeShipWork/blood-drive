@@ -271,7 +271,9 @@ blood-drive connect
 
 It detects installed clients and wires up whichever ones you pick (`antigravity`, `claude-code`, `codex`, `cursor`, `vs-code`, `claude-desktop`, `opencode`, or `all`). Pass `--print` to show the command or JSON without modifying any file.
 
-Or configure a client manually (macOS path shown; on Linux use `~/.local/bin/blood-drive`, on Windows use `%LOCALAPPDATA%\Programs\blood-drive\blood-drive.exe` — see the [full client guide](https://blood-drive.weship.work/docs/start/connect/)):
+Or configure a client manually (macOS path shown; in JSON config files do not use `~` or `%LOCALAPPDATA%` — write the full absolute path such as `/home/ada/.local/bin/blood-drive` on Linux or `C:\\Users\\ada\\AppData\\Local\\Programs\\blood-drive\\blood-drive.exe` on Windows with your username in place of `ada`, or run `blood-drive connect --print` for your exact path; see the [full client guide](https://blood-drive.weship.work/docs/start/connect/)):
+
+<!-- from connect_cli_display and connect_config_path in driver/connect.blood -->
 
 | Client | Command or config file |
 | --- | --- |
