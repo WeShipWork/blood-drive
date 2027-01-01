@@ -99,6 +99,8 @@ install() {
   mkdir -p "$data"
   mv -f "$work/LICENSES.txt" "$data/LICENSES.txt"
   mv -f "$work/blood-drive" "$program"
+  rm -rf "$work"
+  trap - EXIT
   say "Blood Drive $version is in $program."
 }
 

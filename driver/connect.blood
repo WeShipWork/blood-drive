@@ -152,8 +152,8 @@ pub fn connect_parse_choice(line: str, detected: Vec<ConnectClient>) -> Option<V
 }
 
 /// Quotes a shell token for display in copyable commands on the target platform.
-/// On POSIX shells, wraps unsafe tokens in single quotes so `$`, backticks, quotes, and globs never expand.
-/// On Windows, wraps unsafe tokens in double quotes with inner quotes escaped.
+/// On POSIX shells, uses single quotes (`'...'` with `'\''`) so `$`, backticks, quotes, and globs never expand.
+/// On Windows (PowerShell), uses single quotes (`'...'` with `''`) so `$` and backticks stay literal.
 pub fn connect_quote_arg_for(s: str, is_windows: bool) -> str {
     let safe = !s.is_empty() && {
         let bs = std.bytes.of_str(s)
@@ -168,7 +168,7 @@ pub fn connect_quote_arg_for(s: str, is_windows: bool) -> str {
     }
     if safe { return s.clone() }
     if is_windows {
-        "\"${s.replace("\"", "\\\"")}\""
+        "'${s.replace("'", "''")}'"
     } else {
         "'${s.replace("'", "'\\''")}'"
     }
@@ -179,10 +179,10 @@ pub fn connect_quote_arg(s: str) -> str {
     connect_quote_arg_for(s, std.os.target() is .Windows)
 }
 
-/// Builds the copyable CLI command for CLI-backed clients, or empty string for JSON-only clients.
-pub fn connect_cli_display(c: ConnectClient, program: str, mcp_args: Vec<str>) -> str {
-    let tail = connect_quote_arg(program)
-    for a in mcp_args { tail.push(" "); tail.push(connect_quote_arg(a)) }
+/// Builds the copyable CLI command for a specific platform (`is_windows`), or empty string for JSON-only clients.
+pub fn connect_cli_display_for(c: ConnectClient, program: str, mcp_args: Vec<str>, is_windows: bool) -> str {
+    let tail = connect_quote_arg_for(program, is_windows)
+    for a in mcp_args { tail.push(" "); tail.push(connect_quote_arg_for(a, is_windows)) }
     match c {
         .Antigravity => "agy mcp add blood-drive -- $tail"
         .ClaudeCode => "claude mcp add --scope user blood-drive -- $tail"
@@ -190,6 +190,11 @@ pub fn connect_cli_display(c: ConnectClient, program: str, mcp_args: Vec<str>) -
         .OpenCode => "opencode mcp add --global blood-drive -- $tail"
         .Cursor | .VsCode | .ClaudeDesktop => ""
     }
+}
+
+/// Builds the copyable CLI command for CLI-backed clients, or empty string for JSON-only clients.
+pub fn connect_cli_display(c: ConnectClient, program: str, mcp_args: Vec<str>) -> str {
+    connect_cli_display_for(c, program, mcp_args, std.os.target() is .Windows)
 }
 
 /// Builds the standalone JSON snippet for a JSON-configured client.
@@ -287,12 +292,119 @@ priv fn connect_obj_keys(v: std.json.Value) -> Vec<str> {
 /// Target JSON path inside a client config file (`section`, plus optional `nested` object key).
 pub struct ConnectJsonTarget { pub section: str, pub nested: str = "" }
 
+/// Returns true if any JSON object in the tree contains duplicate keys (fail-closed against shadowed limits).
+pub fn connect_has_duplicate_keys(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { return true }
+                if connect_has_duplicate_keys(values[i]) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if connect_has_duplicate_keys(items[i]) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing commas outside string literals.
+pub fn connect_strip_jsonc(s: str) -> str {
+    let bs = std.bytes.of_str(s)
+    let no_comments = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let in_str = false
+    let esc = false
+    while i < bs.len() {
+        let b = bs[i]
+        if in_str {
+            no_comments.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            no_comments.push_byte(b)
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < bs.len() && bs[i + 1] == '/' {
+            i += 2
+            while i < bs.len() && bs[i] != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < bs.len() && bs[i + 1] == '*' {
+            i += 2
+            while i + 1 < bs.len() && !(bs[i] == '*' && bs[i + 1] == '/') { i += 1 }
+            if i + 1 < bs.len() { i += 2 } else { i = bs.len() }
+            continue
+        }
+        no_comments.push_byte(b)
+        i += 1
+    }
+    let cleaned_bytes = std.bytes.Bytes.into_vec(move no_comments)
+    let out = std.bytes.Bytes.new()
+    let j: u64 = 0
+    in_str = false
+    esc = false
+    while j < cleaned_bytes.len() {
+        let b = cleaned_bytes[j]
+        if in_str {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+            j += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            j += 1
+            continue
+        }
+        if b == ',' {
+            let k = j + 1
+            while k < cleaned_bytes.len() && (cleaned_bytes[k] == ' ' || cleaned_bytes[k] == '\t' || cleaned_bytes[k] == '\r' || cleaned_bytes[k] == '\n') {
+                k += 1
+            }
+            if k < cleaned_bytes.len() && (cleaned_bytes[k] == '}' || cleaned_bytes[k] == ']') {
+                j += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        j += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
 /// Extracts previously saved MCP args from a JSON config object (handles `args` and OpenCode's `command` array).
-pub fn connect_existing_json_args(existing: str, target: ConnectJsonTarget) -> Vec<str> {
+/// Returns `.Err(why)` if the file is malformed or contains duplicate JSON keys.
+pub fn connect_existing_json_args_checked(existing: str, target: ConnectJsonTarget) -> Result<Option<Vec<str>>, str> {
     let trimmed = existing.trim()
-    if trimmed.is_empty() { return [] }
-    let root = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return [] }
-    if !root.is_object() { return [] }
+    if trimmed.is_empty() { return .Ok(.None) }
+    let root = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { .. } => return .Err("existing file is not plain JSON (it may contain comments or syntax errors)")
+    }
+    if !root.is_object() { return .Err("existing config root is not a JSON object") }
+    if connect_has_duplicate_keys(root) { return .Err("existing config has duplicate JSON keys") }
     let entry_opt: Option<std.json.Value> = if target.nested.is_empty() {
         match try root.get(target.section) {
             .Ok(sec) => try sec.get("blood-drive")
@@ -310,14 +422,14 @@ pub fn connect_existing_json_args(existing: str, target: ConnectJsonTarget) -> V
             .Err(_) => .None
         }
     }
-    let .Some(entry) = entry_opt else { return [] }
-    if !entry.is_object() { return [] }
+    let .Some(entry) = entry_opt else { return .Ok(.None) }
+    if !entry.is_object() { return .Ok(.Some([])) }
     let args_val = Args { value: entry }
     let std_args = args_val.texts("args")
-    if !std_args.is_empty() { return std_args }
+    if !std_args.is_empty() { return .Ok(.Some(std_args)) }
     let cmd_arr = args_val.texts("command")
-    if cmd_arr.len() > 1 { return cmd_arr.slice(1, cmd_arr.len()) }
-    []
+    if cmd_arr.len() > 1 { return .Ok(.Some(cmd_arr.slice(1, cmd_arr.len()))) }
+    .Ok(.Some([]))
 }
 
 /// Which flags the user explicitly supplied on the command line (others are preserved from an existing entry).
@@ -407,6 +519,7 @@ pub fn connect_merge_json(existing: str, target: ConnectJsonTarget, entry_json: 
         }
     }
     if !root.is_object() { return .Err("existing config root is not a JSON object") }
+    if connect_has_duplicate_keys(root) { return .Err("existing config has duplicate JSON keys") }
 
     let section = target.section
     let nested_section = target.nested
@@ -610,7 +723,14 @@ priv fn connect_apply_json(
         .OpenCode => ConnectJsonTarget { section: "mcp", nested: "servers" }
         _ => ConnectJsonTarget { section: "mcpServers" }
     }
-    let existing_args = connect_existing_json_args(existing, target)
+    let existing_args = match connect_existing_json_args_checked(existing, target) {
+        .Ok(.Some(args)) => args
+        .Ok(.None) => []
+        .Err(why) => {
+            std.sys.Stdio.eprintln("${c.label()}: skipped $path ($why). Add this manually:\n${connect_json_snippet(c, program, mcp_args)}")
+            return false
+        }
+    }
     let (effective_args, kept_limits) = connect_preserve_saved_args(existing_args, mcp_args, overrides)
     let entry = connect_entry_json(c, program, effective_args)
     let merged = match connect_merge_json(existing, target, entry) {
@@ -656,17 +776,52 @@ priv fn connect_codex_existing_args(bin: str) -> Option<Vec<str>> needs { std.sy
     .Some([])
 }
 
-priv fn connect_claude_existing_args() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+priv fn connect_claude_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("CLAUDE_CONFIG_DIR") is .Some(dir) {
+        if !dir.is_empty() { return .Some(std.path.join(dir, ".claude.json")) }
+    }
     let home = connect_home()
-    if home.is_empty() { return .None }
-    let path = std.path.join(home, ".claude.json")
+    if home.is_empty() { .None } else { .Some(std.path.join(home, ".claude.json")) }
+}
+
+priv fn connect_claude_existing_args() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = connect_claude_config_path() else { return .None }
     if !(std.sys.Fs.exists(path) ?? false) { return .None }
     let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
-    let root = std.json.Value.parse(text.trim()) catch { std.json.Bad { .. } => return .None }
-    if !root.is_object() { return .None }
-    let sec = root.get("mcpServers") catch { NotFound => return .None }
-    let _ = sec.get("blood-drive") catch { NotFound => return .None }
-    .Some(connect_existing_json_args(text, ConnectJsonTarget { section: "mcpServers" }))
+    match connect_existing_json_args_checked(text, ConnectJsonTarget { section: "mcpServers" }) {
+        .Ok(.Some(args)) => .Some(args)
+        _ => .None
+    }
+}
+
+/// Inspects an `agy mcp list` output line for `blood-drive` and extracts only flags appearing after the `mcp` token.
+pub fn connect_agy_list_flags(listing: str) -> (bool, bool) {
+    for line in listing.lines() {
+        let t = line.trim()
+        if !(t.starts_with("blood-drive ") || t.starts_with("blood-drive\t")) { continue }
+        let normalized = t.replace("\t", " ")
+        let toks: Vec<str> = []
+        for raw in normalized.split(" ") {
+            if !raw.is_empty() { toks.push(raw.clone()) }
+        }
+        // Columns: NAME TYPE STATUS COMMAND...
+        let after_mcp = false
+        let has_limits = false
+        let has_full = false
+        let i: u64 = 3
+        while i < toks.len() {
+            let tok = toks[i]
+            i += 1
+            if !after_mcp {
+                if tok == "mcp" { after_mcp = true }
+                continue
+            }
+            if tok == "--limits" || tok.starts_with("--limits=") { has_limits = true }
+            if tok == "--full" { has_full = true }
+        }
+        return (has_limits, has_full)
+    }
+    (false, false)
 }
 
 priv fn connect_apply_one(
@@ -684,18 +839,17 @@ priv fn connect_apply_one(
             let effective_args = mcp_args.clone()
             if !overrides.limits {
                 if connect_run_cli(bin, ["mcp", "list"]) is .Ok(listing) {
-                    for line in listing.lines() {
-                        let t = line.trim()
-                        if t.starts_with("blood-drive ") || t.starts_with("blood-drive\t") {
-                            if t.contains("--limits") {
-                                say("Antigravity already has blood-drive configured with --limits; kept existing settings (pass --limits FILE to replace).")
-                                return true
-                            }
-                            if !overrides.full && t.contains("--full") {
-                                effective_args = connect_mcp_args(true, .None)
-                            }
-                            break
+                    let (has_limits, has_full) = connect_agy_list_flags(listing)
+                    if has_limits {
+                        if overrides.full {
+                            std.sys.Stdio.eprintln("Antigravity already has blood-drive configured with --limits; pass --limits FILE together with --full so existing limits are not dropped.")
+                            return false
                         }
+                        say("Antigravity already has blood-drive configured with --limits; kept existing settings (pass --limits FILE to replace).")
+                        return true
+                    }
+                    if !overrides.full && has_full {
+                        effective_args = connect_mcp_args(true, .None)
                     }
                 }
             }
@@ -793,26 +947,33 @@ priv fn connect_apply_one(
             if connect_find_binary("opencode") is .Some(bin) {
                 let effective_args = mcp_args.clone()
                 let kept_limits: Option<str> = .None
-                if !overrides.limits {
+                if !overrides.limits || !overrides.full {
+                    let inspected_path: Option<str> = .None
                     if oc_jsonc is .Some(jc) {
-                        if std.sys.Fs.exists(jc) ?? false {
-                            let jctext_opt: Option<str> = try std.sys.Fs.read_text(jc)
-                            if jctext_opt is .Some(jctext) {
-                                if jctext.contains("\"blood-drive\"") && jctext.contains("--limits") {
-                                    say("OpenCode already has blood-drive configured with --limits in $jc; kept existing settings (pass --limits FILE to replace).")
-                                    return true
-                                }
-                            }
+                        if std.sys.Fs.exists(jc) ?? false { inspected_path = .Some(jc.clone()) }
+                    }
+                    if inspected_path.is_none() {
+                        if oc_json is .Some(jp) {
+                            if std.sys.Fs.exists(jp) ?? false { inspected_path = .Some(jp.clone()) }
                         }
                     }
-                    if oc_json is .Some(jp) {
-                        if std.sys.Fs.exists(jp) ?? false {
-                            let jtext_opt: Option<str> = try std.sys.Fs.read_text(jp)
-                            if jtext_opt is .Some(jtext) {
-                                let existing_args = connect_existing_json_args(jtext, ConnectJsonTarget { section: "mcp", nested: "servers" })
+                    if inspected_path is .Some(cfg_path) {
+                        let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+                        let .Some(raw_text) = raw_opt else {
+                            std.sys.Stdio.eprintln("OpenCode: could not read $cfg_path to preserve existing settings. Run manually:\n  ${connect_cli_display(c, program, mcp_args)}")
+                            return false
+                        }
+                        let normalized_json = if cfg_path.ends_with(".jsonc") { connect_strip_jsonc(raw_text) } else { raw_text }
+                        match connect_existing_json_args_checked(normalized_json, ConnectJsonTarget { section: "mcp", nested: "servers" }) {
+                            .Ok(.Some(existing_args)) => {
                                 let (merged_args, kept) = connect_preserve_saved_args(existing_args, mcp_args, overrides)
                                 effective_args = merged_args
                                 kept_limits = kept
+                            }
+                            .Ok(.None) => ()
+                            .Err(why) => {
+                                std.sys.Stdio.eprintln("OpenCode: could not inspect $cfg_path ($why); refusing to overwrite blindly. Run manually:\n  ${connect_cli_display(c, program, mcp_args)}")
+                                return false
                             }
                         }
                     }

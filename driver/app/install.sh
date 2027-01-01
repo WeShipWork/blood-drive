@@ -149,6 +149,8 @@ install() {
   trap '' HUP INT TERM
   "$new/Contents/MacOS/blood-drive" put-in-place "$new" "$app" </dev/null ||
     fail "macOS did not let this program put the app into $folder. If macOS asked about changes to apps, allow them in System Settings, Privacy & Security, App Management, and run this again. Nothing changed."
+  rm -rf "$work"
+  trap - EXIT
   say "Blood Drive $version is in $app."
 }
 
