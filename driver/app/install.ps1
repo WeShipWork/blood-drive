@@ -147,7 +147,7 @@
         $works = if ($ready) { try { Ask $program 'permissions' } catch { '' } }
         if ($works) { Say $works }
         $block = '{"mcpServers": {"blood-drive": {"command": "' + $program.Replace('\', '\\') + '", "args": ["mcp"]}}}'
-        Say "`nNext: connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):`n     & `"$program`" connect`nOr add this block manually in your agent's MCP settings:`n     $block"
+        Say "`nNext: connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):`n     & `"$program`" connect`nOr print the exact command or JSON for each client:`n     & `"$program`" connect --print`nFor clients using mcpServers JSON (Cursor, Claude Desktop):`n     $block"
         if (-not $works) { Say "Then run this once, in a terminal on your desktop that is not one of an administrator:`n     & `"$program`" permissions" }
         Say "`nTo remove Blood Drive:`n     powershell -c `"& ([scriptblock]::Create((irm $place/install.ps1))) -Uninstall`""
     }

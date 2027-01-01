@@ -21,6 +21,8 @@ test "connect interactive choice parser handles numbers, names, all, and skip" {
     assert (connect_parse_choice("all", detected) catch { BadWords { .. } => { assert false; return } }) == .Some([.Antigravity, .ClaudeCode])
     assert (connect_parse_choice("1, 3 7", detected) catch { BadWords { .. } => { assert false; return } }) == .Some([.Antigravity, .Codex, .OpenCode])
     assert (connect_parse_choice("cursor, claude-desktop", detected) catch { BadWords { .. } => { assert false; return } }) == .Some([.Cursor, .ClaudeDesktop])
+    // "all" when nothing was detected fails cleanly instead of fabricating configs for uninstalled clients.
+    assert (try connect_parse_choice("all", [])).is_err()
     assert (try connect_parse_choice("0", detected)).is_err()
     assert (try connect_parse_choice("99", detected)).is_err()
     assert (try connect_parse_choice("bogus", detected)).is_err()
@@ -49,12 +51,26 @@ test "connect renders CLI commands and JSON snippets for all 7 clients" {
     assert oc.contains("\"type\": \"local\"")
 }
 
-test "connect quoting protects shell punctuation on POSIX and Windows PowerShell" {
+test "connect quoting protects shell punctuation on POSIX, PowerShell, and Windows cmd shims" {
     assert connect_quote_arg_for("/usr/local/bin/blood-drive", false) == "/usr/local/bin/blood-drive"
     assert connect_quote_arg_for("/tmp/O'Brien/$$HOME/`id`/limits.json", false) == "'/tmp/O'\\''Brien/$$HOME/`id`/limits.json'"
     assert connect_quote_arg_for("C:\\Users\\Ada Smith\\limits.json", true) == "'C:\\Users\\Ada Smith\\limits.json'"
     assert connect_quote_arg_for("C:\\tmp\\$$HOME\\`id`\\O'Brien.json", true) == "'C:\\tmp\\$$HOME\\`id`\\O''Brien.json'"
     assert connect_quote_arg_for("C:\\Users\\O\u{2019}Brien\\limits.json", true) == "'C:\\Users\\O\u{2019}\u{2019}Brien\\limits.json'"
+
+    // Windows .cmd/.bat shim invocation quotes spaces/backslashes safely and rejects cmd metacharacters.
+    match connect_win_cmd_line("C:\\Program Files\\npm\\codex.cmd", ["mcp", "add", "blood-drive", "--", "C:\\Users\\Ada Smith\\blood-drive.exe", "mcp"]) {
+        .Ok(line) => assert line == "\"C:\\Program Files\\npm\\codex.cmd\" \"mcp\" \"add\" \"blood-drive\" \"--\" \"C:\\Users\\Ada Smith\\blood-drive.exe\" \"mcp\""
+        .Err(_) => assert false
+    }
+    match connect_win_cmd_line("C:\\npm\\codex.cmd", ["C:\\dir\\"]) {
+        .Ok(line) => assert line == "\"C:\\npm\\codex.cmd\" \"C:\\dir\\\\\""
+        .Err(_) => assert false
+    }
+    assert connect_win_cmd_line("C:\\npm\\codex.cmd", ["%TEMP%\\evil"]).is_err()
+    assert connect_win_cmd_line("C:\\npm\\codex.cmd", ["!VAR!"]).is_err()
+    assert connect_win_cmd_line("C:\\npm\\codex.cmd", ["bad\"arg"]).is_err()
+    assert connect_win_cmd_line("C:\\npm\\codex.cmd", ["line1\nline2"]).is_err()
 }
 
 test "connect strips JSONC comments and trailing commas and rejects duplicate keys" {
@@ -100,23 +116,34 @@ test "connect strips JSONC comments and trailing commas and rejects duplicate ke
 
 test "connect parses agy mcp list flags only after mcp token" {
     let listing = "NAME        TYPE   STATUS   COMMAND/URL\nblood-drive stdio  enabled  /Users/ada/--limits/blood-drive mcp --full\n"
-    let (has_lim, has_full) = connect_agy_list_flags(listing)
-    assert !has_lim
-    assert has_full
+    let info = connect_agy_list_info(listing)
+    assert info.present
+    assert !info.has_limits
+    assert info.has_full
 
     let listing2 = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp --limits /etc/bd.json\n"
-    let (has_lim2, has_full2) = connect_agy_list_flags(listing2)
-    assert has_lim2
-    assert !has_full2
+    let info2 = connect_agy_list_info(listing2)
+    assert info2.present
+    assert info2.has_limits
+    assert !info2.has_full
+
+    let listing3 = "other-mcp stdio enabled /usr/bin/other mcp --limits /x\n"
+    assert !connect_agy_list_info(listing3).present
 }
 
-test "connect merges all with explicit clients instead of ignoring all" {
+test "connect target resolution never expands all to uninstalled clients for writing" {
     let opts = ConnectOptions.read(["all", "cursor"]) catch { BadWords { .. } => { assert false; return } }
     let detected: Vec<ConnectClient> = [.Antigravity, .ClaudeCode]
     assert connect_resolve_targets(opts, detected) == [.Antigravity, .ClaudeCode, .Cursor]
+
+    let all_write = ConnectOptions.read(["all"]) catch { BadWords { .. } => { assert false; return } }
+    assert connect_resolve_targets(all_write, []).is_empty()
+
+    let all_print = ConnectOptions.read(["all", "--print"]) catch { BadWords { .. } => { assert false; return } }
+    assert connect_resolve_targets(all_print, []).len() == 7u64
 }
 
-test "connect preserves saved limits and full flags when reconnecting without overrides" {
+test "connect preserves valid saved limits/full and refuses invalid saved arguments" {
     let existing = """
     {
       "mcpServers": {
@@ -133,46 +160,46 @@ test "connect preserves saved limits and full flags when reconnecting without ov
     }
     assert existing_args == ["mcp", "--full", "--limits", "/etc/blood-drive/limits.json"]
 
-    let (kept_args, kept_lim) = connect_preserve_saved_args(existing_args, connect_mcp_args(false, .None), ConnectOverrides {})
-    assert kept_args == ["mcp", "--full", "--limits", "/etc/blood-drive/limits.json"]
-    assert kept_lim == .Some("/etc/blood-drive/limits.json")
+    match connect_preserve_saved_args_checked(existing_args, connect_mcp_args(false, .None), ConnectOverrides {}) {
+        .Ok((kept_args, kept_lim)) => {
+            assert kept_args == ["mcp", "--full", "--limits", "/etc/blood-drive/limits.json"]
+            assert kept_lim == .Some("/etc/blood-drive/limits.json")
+        }
+        .Err(_) => assert false
+    }
 
     // Explicit --limits replaces the previous limits file while keeping --full if not changed.
-    let (replaced_args, replaced_kept) = connect_preserve_saved_args(existing_args, connect_mcp_args(false, .Some("/tmp/new.json")), ConnectOverrides { limits: true })
-    assert replaced_args == ["mcp", "--full", "--limits", "/tmp/new.json"]
-    assert replaced_kept.is_none()
-
-    // OpenCode command array (both nested mcp.servers and direct mcp formats).
-    let oc_existing = """
-    {
-      "mcp": {
-        "blood-drive": {
-          "type": "local",
-          "command": ["/bin/blood-drive", "mcp", "--limits=/etc/oc.json"]
+    match connect_preserve_saved_args_checked(existing_args, connect_mcp_args(false, .Some("/tmp/new.json")), ConnectOverrides { limits: true }) {
+        .Ok((replaced_args, replaced_kept)) => {
+            assert replaced_args == ["mcp", "--full", "--limits", "/tmp/new.json"]
+            assert replaced_kept.is_none()
         }
-      }
+        .Err(_) => assert false
     }
-    """
-    let oc_args = match connect_existing_json_args_checked(oc_existing, ConnectJsonTarget { section: "mcp", nested: "servers" }) {
-        .Ok(.Some(args)) => args
-        _ => { assert false; return }
-    }
-    let (oc_merged, oc_kept) = connect_preserve_saved_args(oc_args, connect_mcp_args(false, .None), ConnectOverrides {})
-    assert oc_merged == ["mcp", "--limits", "/etc/oc.json"]
-    assert oc_kept == .Some("/etc/oc.json")
+
+    // Invalid saved args (missing limits value, typoed flag, duplicate limits, wrong subcommand) MUST fail closed.
+    assert connect_preserve_saved_args_checked(["mcp", "--limits"], connect_mcp_args(false, .None), ConnectOverrides {}).is_err()
+    assert connect_preserve_saved_args_checked(["mcp", "--limit", "/etc/a.json"], connect_mcp_args(false, .None), ConnectOverrides {}).is_err()
+    assert connect_preserve_saved_args_checked(["mcp", "--limits", "/a", "--limits", "/b"], connect_mcp_args(false, .None), ConnectOverrides {}).is_err()
+    assert connect_preserve_saved_args_checked(["serve"], connect_mcp_args(false, .None), ConnectOverrides {}).is_err()
 }
 
-test "connect JSON merge preserves existing servers and refuses malformed JSON" {
+test "connect JSON merge preserves existing servers and custom blood-drive entry fields" {
     let existing = """
     {
       "theme": "dark",
       "mcpServers": {
         "other": { "url": "https://example.com/mcp" },
-        "blood-drive": { "command": "/old/path", "args": ["mcp"] }
+        "blood-drive": {
+          "command": "/old/path",
+          "args": ["mcp", "--limits", "/etc/lim.json"],
+          "env": { "BLOOD_DRIVE_HOME": "/custom/bd-home" },
+          "disabled": false
+        }
       }
     }
     """
-    let entry = "{\"command\":\"/new/path\",\"args\":[\"mcp\",\"--full\"]}"
+    let entry = "{\"command\":\"/new/path\",\"args\":[\"mcp\",\"--full\",\"--limits\",\"/etc/lim.json\"]}"
     let merged = match connect_merge_json(existing, ConnectJsonTarget { section: "mcpServers" }, entry) {
         .Ok(text) => text
         .Err(_) => { assert false; return }
@@ -181,20 +208,120 @@ test "connect JSON merge preserves existing servers and refuses malformed JSON" 
     let root = Args { value: parsed }
     assert root.text("theme") == "dark"
     assert root.part("mcpServers").part("other").text("url") == "https://example.com/mcp"
-    assert root.part("mcpServers").part("blood-drive").text("command") == "/new/path"
-    assert root.part("mcpServers").part("blood-drive").texts("args") == ["mcp", "--full"]
+    let bd = root.part("mcpServers").part("blood-drive")
+    assert bd.text("command") == "/new/path"
+    assert bd.texts("args") == ["mcp", "--full", "--limits", "/etc/lim.json"]
+    assert bd.part("env").text("BLOOD_DRIVE_HOME") == "/custom/bd-home"
 
-    // Nested merge for OpenCode (`mcp.servers.blood-drive`).
-    let oc_merged = match connect_merge_json("{\"model\":\"x\"}", ConnectJsonTarget { section: "mcp", nested: "servers" }, "{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\"]}") {
+    // Nested merge for OpenCode (`mcp.servers.blood-drive`) also preserves extra entry fields.
+    let oc_existing = "{\"model\":\"x\",\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/old\",\"mcp\"],\"environment\":{\"BLOOD_DRIVE_HOME\":\"/oc-bd\"},\"pool\":true}}}}"
+    let oc_merged = match connect_merge_json(oc_existing, ConnectJsonTarget { section: "mcp", nested: "servers" }, "{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--full\"]}") {
         .Ok(text) => text
         .Err(_) => { assert false; return }
     }
     let oc_parsed = std.json.Value.parse(oc_merged) catch { std.json.Bad { .. } => { assert false; return } }
-    let oc_root = Args { value: oc_parsed }
-    assert oc_root.text("model") == "x"
-    assert oc_root.part("mcp").part("servers").part("blood-drive").text("type") == "local"
+    let oc_bd = Args { value: oc_parsed }.part("mcp").part("servers").part("blood-drive")
+    assert oc_bd.text("type") == "local"
+    assert oc_bd.texts("command") == ["/bin/bd", "mcp", "--full"]
+    assert oc_bd.part("environment").text("BLOOD_DRIVE_HOME") == "/oc-bd"
 
-    // Malformed / commented JSON is refused cleanly.
+    // Malformed / commented JSON, non-object section, and non-object blood-drive entry are refused cleanly.
     assert connect_merge_json("{ // comment\n }", ConnectJsonTarget { section: "mcpServers" }, entry).is_err()
     assert connect_merge_json("{\"mcpServers\": []}", ConnectJsonTarget { section: "mcpServers" }, entry).is_err()
+    assert connect_merge_json("{\"mcpServers\": {\"blood-drive\": []}}", ConnectJsonTarget { section: "mcpServers" }, entry).is_err()
+}
+
+test "connect inspects Codex and OpenCode configs safely before overwriting" {
+    let codex_ok = """
+    {
+      "name": "blood-drive",
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "/bin/bd",
+        "args": ["mcp", "--limits", "/etc/c.json"],
+        "env": { "BLOOD_DRIVE_HOME": "/tmp/bd" },
+        "env_vars": [],
+        "cwd": null
+      },
+      "enabled_tools": null,
+      "disabled_tools": null,
+      "startup_timeout_sec": null,
+      "tool_timeout_sec": null
+    }
+    """
+    match connect_codex_inspect(codex_ok) {
+        .Ok(x) => {
+            assert x.args == ["mcp", "--limits", "/etc/c.json"]
+            assert x.env == [("BLOOD_DRIVE_HOME", "/tmp/bd")]
+        }
+        .Err(_) => assert false
+    }
+
+    let codex_with_cwd = "{\"name\":\"blood-drive\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\"],\"cwd\":\"/tmp\"}}"
+    assert connect_codex_inspect(codex_with_cwd).is_err()
+    let codex_disabled = "{\"name\":\"blood-drive\",\"enabled\":false,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\"]}}"
+    assert connect_codex_inspect(codex_disabled).is_err()
+
+    let oc_ok = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\",\"--limits\",\"/etc/o.json\"],\"environment\":{\"BLOOD_DRIVE_HOME\":\"/tmp/oc\"}}}}}"
+    match connect_opencode_inspect(oc_ok) {
+        .Ok(.Some(x)) => {
+            assert x.args == ["mcp", "--limits", "/etc/o.json"]
+            assert x.env == [("BLOOD_DRIVE_HOME", "/tmp/oc")]
+        }
+        _ => assert false
+    }
+    let oc_custom = "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/bin/bd\",\"mcp\"],\"pool\":true}}}}"
+    assert connect_opencode_inspect(oc_custom).is_err()
+    let oc_both = "{\"mcp\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/a\",\"mcp\"]},\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/b\",\"mcp\"]}}}}"
+    assert connect_opencode_inspect(oc_both).is_err()
+}
+
+test "connect rejects relative XDG paths and follows OpenCode file precedence" {
+    assert !connect_is_abs_path_for("relative/dir", false)
+    assert !connect_is_abs_path_for("", false)
+    assert connect_is_abs_path_for("/home/ada/.config", false)
+    assert !connect_is_abs_path_for("relative\\dir", true)
+    assert connect_is_abs_path_for("C:\\Users\\ada\\.config", true)
+    assert connect_is_abs_path_for("\\\\server\\share\\cfg", true)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bd-connect-oc-") catch { std.sys.IoError { .. } => { assert false; return } }
+        let root = td.path()
+        let jsonc = std.path.join(root, "opencode.jsonc")
+        let json = std.path.join(root, "opencode.json")
+        std.sys.write_text(jsonc, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+        assert connect_opencode_active_file(root) == .Some((jsonc.clone(), true))
+        std.sys.write_text(json, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+        // OpenCode prefers opencode.json over opencode.jsonc when both exist.
+        assert connect_opencode_active_file(root) == .Some((json.clone(), false))
+        td.close_quiet()
+    }
+}
+
+test "connect atomic config write preserves 0600 permissions and symlinks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bd-connect-perm-") catch { std.sys.IoError { .. } => { assert false; return } }
+        let root = td.path()
+        let real_cfg = std.path.join(root, "real.json")
+        let link_cfg = std.path.join(root, "link.json")
+
+        // New file is created cleanly with 0600 permissions on POSIX.
+        assert connect_write_config_atomic(real_cfg, "{\"v\":1}\n").is_ok()
+        if !(std.os.target() is .Windows) {
+            let st1 = std.sys.Fs.lstat(real_cfg) catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+            assert (st1.mode.to_u32() & 0o777u32) == 0o600u32
+
+            // Rewriting through a symlink preserves both the symlink itself and the target's 0600 mode.
+            std.sys.Fs.symlink(real_cfg, link_cfg) catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+            assert connect_write_config_atomic(link_cfg, "{\"v\":2}\n").is_ok()
+            let link_st = std.sys.Fs.lstat(link_cfg) catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+            assert link_st.kind is .Symlink
+            let target_st = std.sys.Fs.lstat(real_cfg) catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
+            assert (target_st.mode.to_u32() & 0o777u32) == 0o600u32
+            let text = std.sys.Fs.read_text(real_cfg) catch { std.sys.IoError { .. } | std.Malformed { .. } => { td.close_quiet(); assert false; return } }
+            assert text == "{\"v\":2}\n"
+        }
+        td.close_quiet()
+    }
 }

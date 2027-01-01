@@ -225,7 +225,9 @@ Next:
      $command permissions
 2. Connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):
      $command connect
-   Or add this block manually in your agent's MCP settings:
+   Or print the exact command or JSON for each client:
+     $command connect --print
+   For clients using mcpServers JSON (Cursor, Claude Desktop):
      {"mcpServers": {"blood-drive": {"command": "$program", "args": ["mcp"]}}}
 
 To remove Blood Drive:

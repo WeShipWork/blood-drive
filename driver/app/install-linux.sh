@@ -161,7 +161,9 @@ Next:
 1. Open the apps again that ran before this. Some of them show their controls only when they start after Blood Drive.
 2. Connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):
      $command connect
-   Or add this block manually in your agent's MCP settings:
+   Or print the exact command or JSON for each client:
+     $command connect --print
+   For clients using mcpServers JSON (Cursor, Claude Desktop):
      {"mcpServers": {"blood-drive": {"command": "$program", "args": ["mcp"]}}}
 TEXT
   if [ -z "${DISPLAY:-}" ]; then say "3. Run this once in a terminal on your desktop: $command permissions"; fi
