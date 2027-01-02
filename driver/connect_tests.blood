@@ -177,6 +177,10 @@ test "connect parses agy mcp list flags only after mcp token" {
     assert info_spaced.present && info_spaced.has_limits && info_spaced.has_full && !info_spaced.invalid_args
     let listing_ambiguous = "blood-drive stdio  enabled  /bin/bd mcp --limits /etc/blood-drive mcp\n"
     assert connect_agy_list_info(listing_ambiguous).invalid_args
+    let listing_ambiguous2 = "blood-drive stdio  enabled  /bin/bd mcp extra --limit /etc/blood-drive mcp\n"
+    assert connect_agy_list_info(listing_ambiguous2).invalid_args
+    let listing_ambiguous3 = "blood-drive stdio  enabled  /bin/bd mcp extra /etc/blood-drive mcp\n"
+    assert connect_agy_list_info(listing_ambiguous3).invalid_args
     let listing_bare_dash = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp -\n"
     assert connect_agy_list_info(listing_bare_dash).invalid_args
 
@@ -293,7 +297,7 @@ test "connect inspects Codex TOML (including Windows escaped paths and multiline
     }
 
     // Real blood-drive entries after multiline strings or with custom fields and trailing comments are detected reliably.
-    let toml_after_ml = "[mcp_servers.other]\nargs = [\"\"\"foo\n]\nbar\"\"\"]\n[mcp_servers.blood-drive]\ncommand = \"/bin/bd\" # local binary\nargs = [\"mcp\"] # default\nrequired = true\n"
+    let toml_after_ml = "[mcp_servers.other]\nargs = [\"\"\"foo\n]\nbar\"\"\"]\n[mcp_servers.blood-drive]\ncommand = \"/bin/bd\" # local binary\nargs = [\"mcp\"] # default\nrequired = true\n[mcp_servers.blood-drive.env]\nFOO = \"bar\"\n"
     match connect_codex_toml_inspect(toml_after_ml) {
         .Ok(info) => {
             assert info.present && info.can_verify_match && !info.disabled
@@ -302,6 +306,17 @@ test "connect inspects Codex TOML (including Windows escaped paths and multiline
         }
         .Err(_) => assert false
     }
+    // Invalid value types Codex rejects (e.g. `required = "yes"`) MUST NOT pass `can_verify_match`.
+    match connect_codex_toml_inspect("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\nrequired = \"yes\"\n") {
+        .Ok(info) => assert info.present && !info.can_verify_match
+        .Err(_) => assert false
+    }
+    // Exact Codex absence error check rejects prefix names like `blood-drive-backup`.
+    assert connect_codex_absent_error("Error: No MCP server named 'blood-drive' found.")
+    assert connect_codex_absent_error("no mcp server named blood-drive.")
+    assert !connect_codex_absent_error("Error: No MCP server named 'blood-drive-backup' found.")
+    assert !connect_codex_absent_error("Error: No MCP server named blood-drive-backup found.")
+    assert !connect_codex_absent_error("Error: No MCP server named 'other' found.")
     match connect_codex_toml_inspect("[mcp_servers.\"blood-drive\"]\ncommand = \"/bin/bd\"\nargs = [\n  \"mcp\" # comment without comma\n  \"--full\"\n]\n") {
         .Ok(info) => assert info.present && !info.can_verify_match
         .Err(_) => assert false
@@ -377,7 +392,10 @@ test "connect normalizes XDG/Windows paths and scans all 4 regular OpenCode glob
         std.sys.write_text(jsonc, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
         std.sys.write_text(dot_json, "{}\n") catch { std.sys.IoError { .. } => { td.close_quiet(); assert false; return } }
         let found = connect_opencode_existing_files(root)
-        assert found == [(jsonc.clone(), true), (dot_json.clone(), false)]
+        assert found == [
+            ConnectOpenCodeFile { path: jsonc.clone(), is_jsonc: true, is_nested: false },
+            ConnectOpenCodeFile { path: dot_json.clone(), is_jsonc: false, is_nested: true },
+        ]
         td.close_quiet()
     }
 }
@@ -416,23 +434,44 @@ test "connect cross-platform orchestration protects existing entries on all OSes
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .None, false, prog, base_args, ConnectOverrides {})
         assert !connect_apply_opencode_with(.Some("nonexistent-opencode"), .None, .None, prog, base_args, ConnectOverrides {})
 
-        // 3. Codex existing entries: idempotent reconnect succeeds ONLY when enabled, valid, and matching `program`; disabled/moved/override entries fail closed without calling CLI.
+        // 3. Codex existing entries: idempotent reconnect succeeds ONLY when authoritative (`!verify_cli_absent`), enabled, well-typed, and matching `program` (flag-order independent).
         let codex_cfg = std.path.join(root, "codex.toml")
-        std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\", \"--limits\", \"/etc/keep.json\"]\nrequired = true\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\", \"--limits\", \"/etc/keep.json\", \"--full\"]\nrequired = true\n") catch { std.sys.IoError { .. } => { assert false; return } }
         assert connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, base_args, ConnectOverrides {})
-        assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, connect_mcp_args(true, .None), ConnectOverrides { full: true })
+        assert connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, connect_mcp_args(true, .None), ConnectOverrides { full: true })
+        // When `verify_cli_absent` is true (Windows without CODEX_HOME), a match in redirected USERPROFILE MUST NOT bypass profile verification.
+        assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), true, prog, base_args, ConnectOverrides {})
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, "/moved/blood-drive", base_args, ConnectOverrides {})
+        // Invalid Codex field (`required = "yes"`) or `enabled = false` MUST fail closed.
+        std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\"]\nrequired = \"yes\"\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, base_args, ConnectOverrides {})
         std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\"]\nenabled = false\n") catch { std.sys.IoError { .. } => { assert false; return } }
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, base_args, ConnectOverrides {})
 
-        // 4. OpenCode in-place update on `.opencode/opencode.json` preserves environment without invoking CLI; opencode.jsonc blocks competing write.
-        let oc_dir = std.path.join(root, "oc-plain")
-        std.sys.Fs.make_dir_all(std.path.join(oc_dir, ".opencode")) catch { std.sys.IoError { .. } => { assert false; return } }
-        let oc_file = std.path.join(oc_dir, ".opencode/opencode.json")
-        std.sys.write_text(oc_file, "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/old\",\"mcp\",\"--limits\",\"/etc/oc.json\"],\"environment\":{\"BLOOD_DRIVE_HOME\":\"/secret\"}}}}}\n") catch { std.sys.IoError { .. } => { assert false; return } }
-        assert connect_apply_opencode_with(.Some("nonexistent-opencode"), .Some(oc_dir.clone()), .Some(oc_dir.clone()), prog, base_args, ConnectOverrides {})
-        let oc_after = std.sys.Fs.read_text(oc_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
+        // 4. OpenCode: top-level `opencode.json` updates in place preserving environment; nested `.opencode/opencode.json`
+        // with blood-drive refuses (not loaded globally in unrelated projects); nested without blood-drive writes top-level `opencode.json`.
+        let oc_top = std.path.join(root, "oc-top")
+        std.sys.Fs.make_dir_all(oc_top) catch { std.sys.IoError { .. } => { assert false; return } }
+        let oc_top_file = std.path.join(oc_top, "opencode.json")
+        std.sys.write_text(oc_top_file, "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"/old\",\"mcp\",\"--limits\",\"/etc/oc.json\"],\"environment\":{\"BLOOD_DRIVE_HOME\":\"/secret\"}}}}}\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        assert connect_apply_opencode_with(.Some("nonexistent-opencode"), .Some(oc_top.clone()), .Some(oc_top.clone()), prog, base_args, ConnectOverrides {})
+        let oc_after = std.sys.Fs.read_text(oc_top_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
         assert oc_after.contains(prog) && oc_after.contains("/etc/oc.json") && oc_after.contains("/secret")
+
+        let oc_nested_bd = std.path.join(root, "oc-nested-bd")
+        std.sys.Fs.make_dir_all(std.path.join(oc_nested_bd, ".opencode")) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text(std.path.join(oc_nested_bd, ".opencode/opencode.json"), "{\"mcp\":{\"servers\":{\"blood-drive\":{\"type\":\"local\",\"command\":[\"$prog\",\"mcp\",\"--limits\",\"/etc/oc.json\"]}}}}\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        assert !connect_apply_opencode_with(.Some("nonexistent-opencode"), .Some(oc_nested_bd.clone()), .Some(oc_nested_bd.clone()), prog, base_args, ConnectOverrides {})
+
+        let oc_nested_other = std.path.join(root, "oc-nested-other")
+        std.sys.Fs.make_dir_all(std.path.join(oc_nested_other, ".opencode")) catch { std.sys.IoError { .. } => { assert false; return } }
+        let nested_other_file = std.path.join(oc_nested_other, ".opencode/opencode.json")
+        std.sys.write_text(nested_other_file, "{\"theme\":\"dark\"}\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        assert connect_apply_opencode_with(.Some("nonexistent-opencode"), .Some(oc_nested_other.clone()), .Some(oc_nested_other.clone()), prog, base_args, ConnectOverrides {})
+        let top_created = std.path.join(oc_nested_other, "opencode.json")
+        assert (std.sys.Fs.exists(top_created) ?? false)
+        let nested_untouched = std.sys.Fs.read_text(nested_other_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
+        assert nested_untouched == "{\"theme\":\"dark\"}\n"
 
         let oc_both = std.path.join(root, "oc-both")
         std.sys.Fs.make_dir_all(oc_both) catch { std.sys.IoError { .. } => { assert false; return } }
@@ -452,14 +491,20 @@ test "connect CLI subprocess orchestration protects existing entries across plat
         let prog = if is_win { "C:\\Users\\Ada\\my mcp tools\\blood-drive.exe" } else { "/Users/ada/my mcp tools/blood-drive" }
         let base_args = connect_mcp_args(false, .None)
 
-        // 1. Claude Code: fresh install calls `claude mcp add`; reconnect NEVER calls `claude mcp remove`.
+        // 1. Claude Code: fresh install calls `claude mcp add --scope user blood-drive -- <prog> mcp`; reconnect NEVER calls `claude mcp remove`.
         let claude_log = std.path.join(root, "claude.log")
         let fake_claude = std.path.join(root, "fake-claude$ext")
-        connect_test_write_script(fake_claude, "echo \"$$*\" >> '$claude_log'", "echo %* >> \"$claude_log\"") catch { std.sys.IoError { .. } => { assert false; return } }
+        connect_test_write_script(
+            fake_claude,
+            "printf '%s\\n' \"$$@\" >> '$claude_log'",
+            "for %%A in (%*) do echo %%~A>>\"$claude_log\"",
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
         let claude_cfg = std.path.join(root, ".claude.json")
         assert connect_apply_claude_with(.Some(fake_claude.clone()), .Some(claude_cfg.clone()), prog, base_args, ConnectOverrides {})
         let clog1 = std.sys.Fs.read_text(claude_log) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
-        assert clog1.contains("mcp") && clog1.contains("add") && clog1.contains("blood-drive")
+        let claude_lines: Vec<str> = []
+        for ln in clog1.lines() { if !ln.trim().is_empty() { claude_lines.push(ln.trim().clone()) } }
+        assert claude_lines == ["mcp", "add", "--scope", "user", "blood-drive", "--", prog.clone(), "mcp"]
 
         let escaped_prog = prog.replace("\\", "\\\\")
         std.sys.write_text(claude_cfg, "{\"mcpServers\":{\"blood-drive\":{\"type\":\"stdio\",\"command\":\"$escaped_prog\",\"args\":[\"mcp\",\"--limits\",\"/etc/keep.json\"],\"env\":{\"BLOOD_DRIVE_HOME\":\"/secret\"}}}}\n") catch { std.sys.IoError { .. } => { assert false; return } }
@@ -485,12 +530,12 @@ test "connect CLI subprocess orchestration protects existing entries across plat
         let xlog0 = std.sys.Fs.read_text(codex_log) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
         assert xlog0.contains("get") && !xlog0.contains("add")
 
-        // A generic error naming a different server MUST NOT be treated as permission to overwrite.
+        // A generic error naming a prefix-colliding server (`blood-drive-backup`) MUST NOT be treated as permission to overwrite.
         let fake_codex_other_err = std.path.join(root, "fake-codex-other$ext")
         connect_test_write_script(
             fake_codex_other_err,
-            "echo \"$$*\" >> '$codex_log'\nif [ \"$$1 $$2\" = \"mcp get\" ]; then echo \"Error: No MCP server named 'other' found.\" >&2; exit 1; fi",
-            "echo %* >> \"$codex_log\"\r\nif \"%~1\"==\"mcp\" if \"%~2\"==\"get\" (echo Error: No MCP server named 'other' found. 1>&2 & exit /b 1)",
+            "echo \"$$*\" >> '$codex_log'\nif [ \"$$1 $$2\" = \"mcp get\" ]; then echo \"Error: No MCP server named blood-drive-backup found.\" >&2; exit 1; fi",
+            "echo %* >> \"$codex_log\"\r\nif \"%~1\"==\"mcp\" if \"%~2\"==\"get\" (echo Error: No MCP server named blood-drive-backup found. 1>&2 & exit /b 1)",
         ) catch { std.sys.IoError { .. } => { assert false; return } }
         std.sys.write_text(codex_log, "") catch { std.sys.IoError { .. } => { assert false; return } }
         assert !connect_apply_codex_with(.Some(fake_codex_other_err.clone()), .Some(codex_cfg.clone()), true, prog, base_args, ConnectOverrides {})

@@ -850,24 +850,10 @@ pub fn connect_resolve_dir_for(raw: str, cwd: str, is_windows: bool) -> Option<s
     .Some(connect_normalize_path_for(std.path.join(cwd, raw), false))
 }
 
-/// Resolves the OpenCode config directory for direct Blood Drive reads/writes, honoring `OPENCODE_CONFIG_DIR` and absolute `XDG_CONFIG_HOME`.
-/// Fails closed (`.None`) if `OPENCODE_CONFIG_DIR` is explicitly set to a non-absolute path rather than silently falling back to `XDG_CONFIG_HOME`.
-pub fn connect_opencode_dir() -> Option<str> needs { std.sys.Env } {
-    let is_win = std.os.target() is .Windows
-    if std.sys.Env.var("OPENCODE_CONFIG_DIR") is .Some(dir) {
-        if !dir.is_empty() {
-            if connect_is_abs_path_for(dir, is_win) {
-                return .Some(connect_normalize_path_for(dir, is_win))
-            }
-            return .None
-        }
-    }
-    let xdg = connect_xdg_config()
-    if xdg.is_empty() { .None } else { .Some(connect_normalize_path_for(std.path.join(xdg, "opencode"), is_win)) }
-}
-
-/// Resolves `OPENCODE_CONFIG_DIR` (if set, including relative/Windows drive-rooted paths via `cwd`) or XDG-safe config dir for direct reads/writes.
-priv fn connect_opencode_fallback_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+/// Resolves the OpenCode config directory for direct Blood Drive reads/writes, honoring `OPENCODE_CONFIG_DIR`
+/// (including relative and Windows drive-rooted paths via `cwd`) and absolute `XDG_CONFIG_HOME`.
+/// Fails closed (`.None`) if `OPENCODE_CONFIG_DIR` is explicitly set to an unresolvable path (such as Windows drive-relative `C:rel`).
+pub fn connect_opencode_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let is_win = std.os.target() is .Windows
     if std.sys.Env.var("OPENCODE_CONFIG_DIR") is .Some(dir) {
         if !dir.is_empty() {
@@ -899,7 +885,7 @@ priv fn connect_opencode_cli_dir() -> Option<str> needs { std.sys.Env, std.sys.F
 }
 
 /// Returns the user-level JSON config path for clients that use a config file.
-pub fn connect_config_path(c: ConnectClient) -> Option<str> needs { std.sys.Env } {
+pub fn connect_config_path(c: ConnectClient) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if c is .OpenCode {
         let .Some(oc_dir) = connect_opencode_dir() else { return .None }
         return .Some(std.path.join(oc_dir, "opencode.json"))
@@ -983,7 +969,7 @@ priv fn connect_program() -> str needs { System, std.sys.Process, std.sys.Fs } {
     if resolved.is_empty() { raw } else { resolved }
 }
 
-priv fn connect_print_client(c: ConnectClient, program: str, mcp_args: Vec<str>) needs { std.sys.Stdio, std.sys.Env } {
+priv fn connect_print_client(c: ConnectClient, program: str, mcp_args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let cli = connect_cli_display(c, program, mcp_args)
     if !cli.is_empty() {
         say("${c.label()}:")
@@ -1495,16 +1481,40 @@ priv fn connect_toml_parse_simple_string_array(raw: str) -> Option<Vec<str>> {
     .Some(out)
 }
 
+priv fn connect_toml_is_nonneg_number(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() { return false }
+    let bs = std.bytes.of_str(t)
+    let seen_dot = false
+    let seen_digit = false
+    for idx in 0..bs.len() {
+        let b = bs[idx]
+        if b >= '0' && b <= '9' {
+            seen_digit = true
+        } else if b == '.' && !seen_dot && idx > 0 && idx + 1 < bs.len() {
+            seen_dot = true
+        } else {
+            return false
+        }
+    }
+    seen_digit
+}
+
 /// Inspects a Codex `config.toml` for any `mcp_servers.blood-drive` entry (table, subtable, dotted key, or inline table).
-/// Accurately tracks multiline TOML strings and extracts plain `command`/`args`/`enabled` for safe idempotent reconnects.
+/// Accurately tracks multiline TOML strings and validates known `[mcp_servers.blood-drive]` keys for safe idempotent reconnects.
 pub fn connect_codex_toml_inspect(toml_text: str) -> Result<ConnectCodexTomlInfo, str> {
     let bs = std.bytes.of_str(toml_text)
     let i: u64 = if bs.len() >= 3 && bs[0] == 0xEFu8 && bs[1] == 0xBBu8 && bs[2] == 0xBFu8 { 3u64 } else { 0u64 }
     let in_root = true
     let in_mcp_servers = false
     let in_bd = false
+    let in_bd_env = false
     let info = ConnectCodexTomlInfo { can_verify_match: true }
     let bd_table_count: u64 = 0
+    let bd_env_table_count: u64 = 0
+    let seen_enabled = false
+    let seen_required = false
+    let seen_cwd = false
     while i < bs.len() {
         while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r' || bs[i] == '\n') { i += 1 }
         if i >= bs.len() { break }
@@ -1569,14 +1579,20 @@ pub fn connect_codex_toml_inspect(toml_text: str) -> Result<ConnectCodexTomlInfo
             in_root = false
             in_mcp_servers = parts.len() == 1 && parts[0] == "mcp_servers"
             in_bd = false
+            in_bd_env = false
             if parts.len() == 2 && parts[0] == "mcp_servers" && parts[1] == "blood-drive" && !is_array {
                 info.present = true
                 in_bd = true
                 bd_table_count += 1
                 if bd_table_count > 1u64 { info.can_verify_match = false }
+            } else if parts.len() == 3 && parts[0] == "mcp_servers" && parts[1] == "blood-drive" && parts[2] == "env" && !is_array {
+                info.present = true
+                in_bd_env = true
+                bd_env_table_count += 1
+                if bd_env_table_count > 1u64 { info.can_verify_match = false }
             } else if parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == "blood-drive" {
                 info.present = true
-                if is_array { info.can_verify_match = false }
+                info.can_verify_match = false
             }
             continue
         }
@@ -1634,10 +1650,28 @@ pub fn connect_codex_toml_inspect(toml_text: str) -> Result<ConnectCodexTomlInfo
                 else if connect_toml_parse_simple_string_array(raw_val) is .Some(a) { info.args = .Some(a) }
                 else { info.can_verify_match = false }
             } else if key_parts.len() == 1 && key_parts[0] == "enabled" {
+                if seen_enabled { info.can_verify_match = false }
+                seen_enabled = true
                 if raw_val == "false" { info.disabled = true }
                 else if raw_val != "true" { info.can_verify_match = false }
-            } else if key_parts.len() == 1 && key_parts[0] == "url" {
-                // Streamable HTTP transport instead of stdio.
+            } else if key_parts.len() == 1 && key_parts[0] == "required" {
+                if seen_required || (raw_val != "true" && raw_val != "false") { info.can_verify_match = false }
+                seen_required = true
+            } else if key_parts.len() == 1 && key_parts[0] == "cwd" {
+                if seen_cwd || connect_toml_parse_simple_string(raw_val).is_none() { info.can_verify_match = false }
+                seen_cwd = true
+            } else if key_parts.len() == 1 && (key_parts[0] == "env_vars" || key_parts[0] == "enabled_tools" || key_parts[0] == "disabled_tools") {
+                if connect_toml_parse_simple_string_array(raw_val).is_none() { info.can_verify_match = false }
+            } else if key_parts.len() == 1 && (key_parts[0] == "startup_timeout_sec" || key_parts[0] == "tool_timeout_sec") {
+                if !connect_toml_is_nonneg_number(raw_val) { info.can_verify_match = false }
+            } else if key_parts.len() == 2 && key_parts[0] == "env" {
+                if connect_toml_parse_simple_string(raw_val).is_none() { info.can_verify_match = false }
+            } else {
+                // Any unknown, malformed, HTTP (`url`), or inline-table key fails closed for idempotent verification.
+                info.can_verify_match = false
+            }
+        } else if in_bd_env {
+            if key_parts.len() != 1 || connect_toml_parse_simple_string(raw_val).is_none() {
                 info.can_verify_match = false
             }
         } else if in_mcp_servers && key_parts.len() >= 1 && key_parts[0] == "blood-drive" {
@@ -1693,19 +1727,31 @@ pub fn connect_opencode_inspect(raw_text: str) -> Result<Option<ConnectOpenCodeE
     .Ok(.Some(ConnectOpenCodeExisting { program: program, args: args, has_custom_fields: has_custom }))
 }
 
-/// Lists existing regular OpenCode global config files matching OpenCode v2.7.0's 4-file global search order
-/// (`opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`), ignoring directories.
-pub fn connect_opencode_existing_files(dir: str) -> Vec<(str, bool)> needs { std.sys.Fs } {
-    let candidates: [(str, bool); 4] = [
-        ("opencode.json", false),
-        ("opencode.jsonc", true),
-        (".opencode/opencode.json", false),
-        (".opencode/opencode.jsonc", true),
+/// An existing regular OpenCode config file discovered under a global config directory.
+/// `is_nested` distinguishes `.opencode/opencode.json{,c}` (which `opencode mcp add --global` searches/modifies
+/// but OpenCode v2.7.0 does NOT load globally in unrelated projects) from top-level `opencode.json{,c}`.
+@derive(Eq)
+pub struct ConnectOpenCodeFile {
+    pub path: str
+    pub is_jsonc: bool
+    pub is_nested: bool
+}
+
+/// Lists existing regular OpenCode config files matching OpenCode v2.7.0's 4-file search order
+/// (`opencode.json`, `opencode.jsonc`, `.opencode/opencode.json`, `.opencode/opencode.jsonc`), separating top-level global targets from nested `.opencode/` files.
+pub fn connect_opencode_existing_files(dir: str) -> Vec<ConnectOpenCodeFile> needs { std.sys.Fs } {
+    let candidates: [(str, bool, bool); 4] = [
+        ("opencode.json", false, false),
+        ("opencode.jsonc", true, false),
+        (".opencode/opencode.json", false, true),
+        (".opencode/opencode.jsonc", true, true),
     ]
-    let out: Vec<(str, bool)> = []
-    for (rel, is_jsonc) in candidates {
+    let out: Vec<ConnectOpenCodeFile> = []
+    for (rel, is_jsonc, is_nested) in candidates {
         let p = std.path.join(dir, rel)
-        if connect_is_regular_file(p) { out.push((p, is_jsonc)) }
+        if connect_is_regular_file(p) {
+            out.push(ConnectOpenCodeFile { path: p, is_jsonc: is_jsonc, is_nested: is_nested })
+        }
     }
     out
 }
@@ -1768,18 +1814,21 @@ pub fn connect_agy_list_info(listing: str) -> ConnectAgyInfo {
             }
             if bd_matches.len() == 1u64 {
                 let chosen = bd_matches[0]
-                let earlier_flag = false
-                for p in mcp_positions {
-                    if p < chosen && p + 1 < toks.len() && toks[p + 1].starts_with("-") {
-                        earlier_flag = true
-                    }
-                }
+                let earlier_suspicious = false
                 for m in 3..chosen {
-                    if toks[m] == "--limits" || toks[m].starts_with("--limits=") || toks[m] == "--full" {
-                        earlier_flag = true
+                    let t_m = toks[m]
+                    if t_m.starts_with("-") {
+                        earlier_suspicious = true
+                    } else if m > 3u64 {
+                        // A separate path argument (e.g. `/etc/blood-drive`, `~/...`, `./...`, `C:\...`) after an earlier `mcp` is ambiguous.
+                        let bs_m = std.bytes.of_str(t_m)
+                        let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && (bs_m[2] == '\\' || bs_m[2] == '/')
+                        if t_m.starts_with("/") || t_m.starts_with("\\") || t_m.starts_with("~/") || t_m.starts_with("./") || t_m.starts_with("../") || has_drive {
+                            earlier_suspicious = true
+                        }
                     }
                 }
-                if earlier_flag { .None } else { .Some(chosen) }
+                if earlier_suspicious { .None } else { .Some(chosen) }
             } else {
                 .None
             }
@@ -1972,9 +2021,28 @@ pub fn connect_apply_claude_with(
     }
 }
 
+/// Returns true only when a `codex mcp get --json blood-drive` error specifically states that `blood-drive` is absent
+/// (never matching prefix names like `blood-drive-backup` or other servers).
+pub fn connect_codex_absent_error(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    if low.contains("no mcp server named 'blood-drive'") || low.contains("no mcp server named \"blood-drive\"") {
+        return true
+    }
+    let needle = "no mcp server named blood-drive"
+    let pos: u64 = 0
+    while (try low.find_from(needle, pos)) is .Ok(hit) {
+        let after = hit + needle.len()
+        if after >= low.len() { return true }
+        let b = low.byte(after)
+        if b == ' ' || b == '.' || b == ':' || b == ',' || b == '\n' || b == '\r' { return true }
+        pos = after
+    }
+    false
+}
+
 /// Applies Codex setup non-destructively by inspecting user `config.toml` directly (immune to trusted project overrides and omitted `mcp get --json` fields).
 /// When `verify_cli_absent` is true (Windows without `CODEX_HOME`, where Codex reads `FOLDERID_Profile` instead of a redirected `USERPROFILE`),
-/// also runs `codex mcp get --json blood-drive` from the OS temp directory before calling `codex mcp add` so an existing user entry is never overwritten.
+/// skips any early idempotent return from `USERPROFILE` and runs `codex mcp get --json blood-drive` from the OS temp directory before calling `codex mcp add`.
 pub fn connect_apply_codex_with(
     bin_opt: Option<str>,
     cfg_path_opt: Option<str>,
@@ -1999,15 +2067,22 @@ pub fn connect_apply_codex_with(
         }
         match connect_codex_toml_inspect(toml_text) {
             .Ok(info) => if info.present {
-                // Allow idempotent success ONLY when the existing entry is verified enabled, points to this `program`,
-                // has valid `args` via `Options.read`, and already matches any requested `--full`/`--limits` overrides.
-                if info.can_verify_match && !info.disabled && info.command == .Some(program.clone()) {
+                // Allow idempotent success ONLY when we inspected the authoritative profile (`!verify_cli_absent`),
+                // the existing entry is verified enabled and well-typed, points to this `program`,
+                // has valid `args` via `Options.read`, and semantically matches any requested `--full`/`--limits` overrides
+                // regardless of flag ordering (`--limits FILE --full` vs `--full --limits FILE`).
+                if !verify_cli_absent && info.can_verify_match && !info.disabled && info.command == .Some(program.clone()) {
                     if info.args is .Some(saved_args) {
-                        if connect_preserve_saved_args_checked(saved_args, mcp_args, overrides) is .Ok((effective_args, kept_limits)) {
-                            if effective_args == saved_args {
-                                let note = match kept_limits { .Some(lim) => " (with --limits $lim)", .None => "" }
-                                say("Codex already has blood-drive configured in $cfg_path$note; kept existing settings.")
-                                return true
+                        if saved_args.len() >= 1 && saved_args[0] == "mcp" {
+                            if (try Options.read(saved_args.slice(1, saved_args.len()))) is .Ok(saved_opts) {
+                                let canonical_saved = connect_mcp_args(saved_opts.full, saved_opts.limits)
+                                if connect_preserve_saved_args_checked(saved_args, mcp_args, overrides) is .Ok((effective_args, kept_limits)) {
+                                    if effective_args == canonical_saved {
+                                        let note = match kept_limits { .Some(lim) => " (with --limits $lim)", .None => "" }
+                                        say("Codex already has blood-drive configured in $cfg_path$note; kept existing settings.")
+                                        return true
+                                    }
+                                }
                             }
                         }
                     }
@@ -2038,11 +2113,7 @@ pub fn connect_apply_codex_with(
                 return false
             }
             .Err(get_why) => {
-                let low = std.text.ascii_lower_str(get_why)
-                let exact_absent = low.contains("no mcp server named 'blood-drive'")
-                    || low.contains("no mcp server named \"blood-drive\"")
-                    || low.contains("no mcp server named blood-drive")
-                if !exact_absent {
+                if !connect_codex_absent_error(get_why) {
                     std.sys.Stdio.eprintln("Codex: could not verify whether blood-drive is already configured ($get_why); refusing to overwrite blindly. Run manually:\n  ${connect_cli_display(.Codex, program, mcp_args)}")
                     return false
                 }
@@ -2080,20 +2151,29 @@ pub fn connect_apply_opencode_with(
     }
 
     let existing_files = connect_opencode_existing_files(dir)
-    let with_bd: Vec<(str, bool, ConnectOpenCodeExisting)> = []
-    let first_plain_json: Option<str> = .None
-    let first_jsonc: Option<str> = .None
+    let top_with_bd: Vec<(str, bool, ConnectOpenCodeExisting)> = []
+    let nested_with_bd: Vec<str> = []
+    let first_top_plain_json: Option<str> = .None
+    let first_top_jsonc: Option<str> = .None
+    let has_nested_file = false
 
-    for (cfg_path, is_jsonc) in existing_files {
-        if !is_jsonc && first_plain_json.is_none() { first_plain_json = .Some(cfg_path.clone()) }
-        if is_jsonc && first_jsonc.is_none() { first_jsonc = .Some(cfg_path.clone()) }
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+    for f in existing_files {
+        if f.is_nested {
+            has_nested_file = true
+        } else {
+            if !f.is_jsonc && first_top_plain_json.is_none() { first_top_plain_json = .Some(f.path.clone()) }
+            if f.is_jsonc && first_top_jsonc.is_none() { first_top_jsonc = .Some(f.path.clone()) }
+        }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(f.path)
         let .Some(raw_text) = raw_opt else {
-            std.sys.Stdio.eprintln("OpenCode: could not read $cfg_path to preserve existing settings; refusing to overwrite blindly.")
+            std.sys.Stdio.eprintln("OpenCode: could not read ${f.path} to preserve existing settings; refusing to overwrite blindly.")
             return false
         }
         match connect_opencode_inspect(raw_text) {
-            .Ok(.Some(inspected)) => with_bd.push((cfg_path.clone(), is_jsonc, inspected))
+            .Ok(.Some(inspected)) => {
+                if f.is_nested { nested_with_bd.push(f.path.clone()) }
+                else { top_with_bd.push((f.path.clone(), f.is_jsonc, inspected)) }
+            }
             .Ok(.None) => ()
             .Err(why) => {
                 let snippet_args = match connect_find_entry_object_readonly(connect_strip_jsonc(raw_text), ConnectJsonTarget { section: "mcp", nested: "servers" }) {
@@ -2106,21 +2186,29 @@ pub fn connect_apply_opencode_with(
                     }
                     _ => mcp_args.clone()
                 }
-                std.sys.Stdio.eprintln("OpenCode: could not safely inspect $cfg_path ($why); refusing to overwrite blindly. Keep any existing --limits/--full flags when updating manually:\n${connect_json_snippet(.OpenCode, program, snippet_args)}")
+                std.sys.Stdio.eprintln("OpenCode: could not safely inspect ${f.path} ($why); refusing to overwrite blindly. Keep any existing --limits/--full flags when updating manually:\n${connect_json_snippet(.OpenCode, program, snippet_args)}")
                 return false
             }
         }
     }
 
-    if with_bd.len() > 1u64 {
+    if !nested_with_bd.is_empty() {
+        // OpenCode v2.7.0 does not load nested `.opencode/opencode.json{,c}` globally in unrelated projects,
+        // yet `opencode mcp add --global` searches and overwrites them. Refuse rather than claiming global success or clobbering them.
+        let top_target = std.path.join(dir, "opencode.json")
+        std.sys.Stdio.eprintln("OpenCode: blood-drive is defined in nested config ${std.text.join(nested_with_bd, ", ")}, which OpenCode does not load globally in unrelated projects; left it untouched. Move or consolidate it into $top_target (keeping any existing --limits and custom fields).")
+        return false
+    }
+
+    if top_with_bd.len() > 1u64 {
         let names: Vec<str> = []
-        for (p, _, _) in with_bd { names.push(p.clone()) }
+        for (p, _, _) in top_with_bd { names.push(p.clone()) }
         std.sys.Stdio.eprintln("OpenCode: multiple config files define blood-drive (${std.text.join(names, ", ")}); refusing to overwrite only one so a higher-priority file does not shadow it. Consolidate them manually.")
         return false
     }
 
-    if with_bd.len() == 1u64 {
-        let (cfg_path, is_jsonc, inspected) = with_bd[0]
+    if top_with_bd.len() == 1u64 {
+        let (cfg_path, is_jsonc, inspected) = top_with_bd[0]
         let (effective_args, kept_limits) = match connect_preserve_saved_args_checked(inspected.args, mcp_args, overrides) {
             .Ok(res) => res
             .Err(why) => {
@@ -2143,12 +2231,17 @@ pub fn connect_apply_opencode_with(
             }
             return false
         }
-        // Single plain JSON file (and no JSONC overrides it): update in place atomically so custom fields (`environment`, `cwd`, `pool`), 0600 permissions, and symlinks survive without putting env on argv.
+        // Single top-level plain JSON file (and no JSONC overrides it): update in place atomically so custom fields (`environment`, `cwd`, `pool`), 0600 permissions, and symlinks survive without putting env on argv.
         return connect_apply_json(.OpenCode, cfg_path, program, mcp_args, overrides)
     }
 
     // No existing file defines blood-drive, and every existing file passed inspection cleanly.
     if bin_opt is .Some(bin) {
+        // If only a nested `.opencode/opencode.json{,c}` exists (no top-level file), `opencode mcp add --global`
+        // would write into that nested file instead of a globally loaded top-level `opencode.json`. Write top-level directly.
+        if first_top_plain_json.is_none() && first_top_jsonc.is_none() && has_nested_file {
+            return connect_apply_json(.OpenCode, std.path.join(dir, "opencode.json"), program, mcp_args, overrides)
+        }
         let add_args: Vec<str> = ["mcp", "add", "--global", "blood-drive", "--", program.clone()]
         for a in mcp_args { add_args.push(a.clone()) }
         return match connect_run_cli(bin, add_args) {
@@ -2160,12 +2253,13 @@ pub fn connect_apply_opencode_with(
         }
     }
 
-    // `opencode` is not on PATH: avoid creating a separate opencode.json when only JSONC exists.
-    if first_plain_json.is_none() && first_jsonc is .Some(jc) {
+    // `opencode` is not on PATH: avoid creating a separate opencode.json when only top-level JSONC exists,
+    // and never write global settings into a nested `.opencode/opencode.json`.
+    if first_top_plain_json.is_none() && first_top_jsonc is .Some(jc) {
         std.sys.Stdio.eprintln("OpenCode: found $jc (JSONC) and `opencode` is not on PATH; skipped writing a separate opencode.json. Add this block to $jc:\n${connect_json_snippet(.OpenCode, program, mcp_args)}")
         return false
     }
-    let target_json = first_plain_json ?? std.path.join(dir, "opencode.json")
+    let target_json = first_top_plain_json ?? std.path.join(dir, "opencode.json")
     connect_apply_json(.OpenCode, target_json, program, mcp_args, overrides)
 }
 
@@ -2182,7 +2276,7 @@ priv fn connect_apply_one(
             let win_no_codex_home = (std.os.target() is .Windows) && (std.sys.Env.var("CODEX_HOME") ?? "").is_empty()
             connect_apply_codex_with(connect_find_binary("codex"), connect_codex_config_path(), win_no_codex_home, program, mcp_args, overrides)
         }
-        .OpenCode => connect_apply_opencode_with(connect_find_binary("opencode"), connect_opencode_cli_dir(), connect_opencode_fallback_dir(), program, mcp_args, overrides)
+        .OpenCode => connect_apply_opencode_with(connect_find_binary("opencode"), connect_opencode_cli_dir(), connect_opencode_dir(), program, mcp_args, overrides)
         .Cursor | .VsCode | .ClaudeDesktop => {
             let .Some(path) = connect_config_path(c) else {
                 std.sys.Stdio.eprintln("${c.label()}: could not find home directory. Add this manually:\n${connect_json_snippet(c, program, mcp_args)}")
