@@ -141,6 +141,7 @@ You need a Mac with Apple silicon and macOS 15 or newer, a computer with Linux o
 curl -fsSL https://github.com/WeShipWork/blood-drive/releases/latest/download/install.sh | sh
 ```
 
+<!-- from help_with_permissions in driver/mac/mac_app.blood and driver/app/install.sh -->
 On macOS, this puts `Blood Drive.app` into `/Applications` without `sudo`, links `blood-drive` into `~/.local/bin`, and offers to connect your MCP clients ([read install.sh](driver/app/install.sh)). **Run `blood-drive permissions` first** — macOS does not list Blood Drive in System Settings until it asks for **Accessibility** and **Screen & System Audio Recording** (or you manually click `+` and pick `/Applications/Blood Drive.app`):
 
 ```sh
