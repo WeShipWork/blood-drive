@@ -171,8 +171,8 @@ test "connect parses agy mcp list flags only after mcp token" {
     assert connect_agy_list_info(listing_trailing_flag).invalid_args
     let listing_trailing_pos = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp --limits /a.json --full extra\n"
     assert connect_agy_list_info(listing_trailing_pos).invalid_args
-    // Spaces and standalone `-` inside a --limits file path, and `/opt/my mcp tools/blood-drive mcp`, remain valid; ambiguous rows fail closed.
-    let listing_spaced = "blood-drive stdio  enabled  /opt/my mcp tools/blood-drive mcp --limits /Users/Ada/Team - Shared/limits.json --full\n"
+    // Spaces and standalone `-` inside both executable paths (`/opt/Team - Shared/my mcp tools/blood-drive`) and --limits paths remain valid; ambiguous rows (including Windows `.\`) fail closed.
+    let listing_spaced = "blood-drive stdio  enabled  /opt/Team - Shared/my mcp tools/blood-drive mcp --limits /Users/Ada/Team - Shared/limits.json --full\n"
     let info_spaced = connect_agy_list_info(listing_spaced)
     assert info_spaced.present && info_spaced.has_limits && info_spaced.has_full && !info_spaced.invalid_args
     let listing_ambiguous = "blood-drive stdio  enabled  /bin/bd mcp --limits /etc/blood-drive mcp\n"
@@ -181,6 +181,8 @@ test "connect parses agy mcp list flags only after mcp token" {
     assert connect_agy_list_info(listing_ambiguous2).invalid_args
     let listing_ambiguous3 = "blood-drive stdio  enabled  /bin/bd mcp extra /etc/blood-drive mcp\n"
     assert connect_agy_list_info(listing_ambiguous3).invalid_args
+    let listing_ambiguous4 = "blood-drive stdio  enabled  bd.exe mcp extra .\\blood-drive.exe mcp\n"
+    assert connect_agy_list_info(listing_ambiguous4).invalid_args
     let listing_bare_dash = "blood-drive stdio  enabled  /usr/local/bin/blood-drive mcp -\n"
     assert connect_agy_list_info(listing_bare_dash).invalid_args
 
@@ -296,8 +298,8 @@ test "connect inspects Codex TOML (including Windows escaped paths and multiline
         .Err(_) => assert false
     }
 
-    // Real blood-drive entries after multiline strings or with custom fields and trailing comments are detected reliably.
-    let toml_after_ml = "[mcp_servers.other]\nargs = [\"\"\"foo\n]\nbar\"\"\"]\n[mcp_servers.blood-drive]\ncommand = \"/bin/bd\" # local binary\nargs = [\"mcp\"] # default\nrequired = true\n[mcp_servers.blood-drive.env]\nFOO = \"bar\"\n"
+    // Real blood-drive entries after multiline strings, with inline `env = { ... }`, `1_000` timeouts, and trailing comments are detected reliably.
+    let toml_after_ml = "[mcp_servers.other]\nargs = [\"\"\"foo\n]\nbar\"\"\"]\n[mcp_servers.blood-drive]\ncommand = \"/bin/bd\" # local binary\nargs = [\"mcp\"] # default\nrequired = true\ntool_timeout_sec = 1_000\nenv = { FOO = \"bar\", BAZ = 'qux' }\n"
     match connect_codex_toml_inspect(toml_after_ml) {
         .Ok(info) => {
             assert info.present && info.can_verify_match && !info.disabled
@@ -306,17 +308,33 @@ test "connect inspects Codex TOML (including Windows escaped paths and multiline
         }
         .Err(_) => assert false
     }
-    // Invalid value types Codex rejects (e.g. `required = "yes"`) MUST NOT pass `can_verify_match`.
+    // Invalid value types, leading-zero numbers (`0010`), or duplicate keys MUST NOT pass `can_verify_match`.
     match connect_codex_toml_inspect("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\nrequired = \"yes\"\n") {
         .Ok(info) => assert info.present && !info.can_verify_match
         .Err(_) => assert false
     }
-    // Exact Codex absence error check rejects prefix names like `blood-drive-backup`.
+    match connect_codex_toml_inspect("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\nstartup_timeout_sec = 0010\n") {
+        .Ok(info) => assert info.present && !info.can_verify_match
+        .Err(_) => assert false
+    }
+    match connect_codex_toml_inspect("[mcp_servers.blood-drive]\ncommand = \"/bin/bd\"\nargs = [\"mcp\"]\ntool_timeout_sec = 30\ntool_timeout_sec = 60\n") {
+        .Ok(info) => assert info.present && !info.can_verify_match
+        .Err(_) => assert false
+    }
+    // Exact Codex absence error check rejects prefix names (`blood-drive.backup`, `blood-drive-backup`) and embedded substrings in config errors.
     assert connect_codex_absent_error("Error: No MCP server named 'blood-drive' found.")
     assert connect_codex_absent_error("no mcp server named blood-drive.")
     assert !connect_codex_absent_error("Error: No MCP server named 'blood-drive-backup' found.")
-    assert !connect_codex_absent_error("Error: No MCP server named blood-drive-backup found.")
+    assert !connect_codex_absent_error("Error: No MCP server named blood-drive.backup found.")
+    assert !connect_codex_absent_error("Error: failed to load config.toml (no mcp server named 'blood-drive' found)")
     assert !connect_codex_absent_error("Error: No MCP server named 'other' found.")
+
+    // Codex CLI JSON match helper verifies enabled stdio command and order-independent args.
+    let cli_ok = "{\"name\":\"blood-drive\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\",\"--limits\",\"/etc/k.json\",\"--full\"]}}"
+    assert connect_codex_cli_matches(cli_ok, "/bin/bd", ["mcp", "--full", "--limits", "/etc/k.json"])
+    assert !connect_codex_cli_matches(cli_ok, "/other/bd", ["mcp", "--full", "--limits", "/etc/k.json"])
+    let cli_disabled = "{\"name\":\"blood-drive\",\"enabled\":false,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/bd\",\"args\":[\"mcp\"]}}"
+    assert !connect_codex_cli_matches(cli_disabled, "/bin/bd", ["mcp"])
     match connect_codex_toml_inspect("[mcp_servers.\"blood-drive\"]\ncommand = \"/bin/bd\"\nargs = [\n  \"mcp\" # comment without comma\n  \"--full\"\n]\n") {
         .Ok(info) => assert info.present && !info.can_verify_match
         .Err(_) => assert false
@@ -434,14 +452,19 @@ test "connect cross-platform orchestration protects existing entries on all OSes
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .None, false, prog, base_args, ConnectOverrides {})
         assert !connect_apply_opencode_with(.Some("nonexistent-opencode"), .None, .None, prog, base_args, ConnectOverrides {})
 
-        // 3. Codex existing entries: idempotent reconnect succeeds ONLY when authoritative (`!verify_cli_absent`), enabled, well-typed, and matching `program` (flag-order independent).
+        // 3. Codex existing entries: idempotent reconnect succeeds when enabled, well-typed, and matching `program` (flag-order independent);
+        // mismatched overrides, moved binaries, redirected Windows profiles, invalid types, and disabled entries all fail closed.
         let codex_cfg = std.path.join(root, "codex.toml")
         std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\", \"--limits\", \"/etc/keep.json\", \"--full\"]\nrequired = true\n") catch { std.sys.IoError { .. } => { assert false; return } }
         assert connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, base_args, ConnectOverrides {})
         assert connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, connect_mcp_args(true, .None), ConnectOverrides { full: true })
-        // When `verify_cli_absent` is true (Windows without CODEX_HOME), a match in redirected USERPROFILE MUST NOT bypass profile verification.
+        // Override mismatch (requesting a different --limits file, or --full when saved entry does not have --full) MUST fail closed.
+        assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, connect_mcp_args(false, .Some("/etc/other.json")), ConnectOverrides { limits: true })
+        // When `verify_cli_absent` is true (Windows without CODEX_HOME) and CLI cannot verify the real profile, redirected USERPROFILE MUST NOT bypass profile verification.
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), true, prog, base_args, ConnectOverrides {})
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, "/moved/blood-drive", base_args, ConnectOverrides {})
+        std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\"]\nrequired = true\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, connect_mcp_args(true, .None), ConnectOverrides { full: true })
         // Invalid Codex field (`required = "yes"`) or `enabled = false` MUST fail closed.
         std.sys.write_text(codex_cfg, "[mcp_servers.blood-drive]\ncommand = \"$prog\"\nargs = [\"mcp\"]\nrequired = \"yes\"\n") catch { std.sys.IoError { .. } => { assert false; return } }
         assert !connect_apply_codex_with(.Some("nonexistent-codex"), .Some(codex_cfg.clone()), false, prog, base_args, ConnectOverrides {})
@@ -553,6 +576,24 @@ test "connect CLI subprocess orchestration protects existing entries across plat
         assert connect_apply_codex_with(.Some(fake_codex_absent.clone()), .Some(codex_cfg.clone()), true, prog, base_args, ConnectOverrides {})
         let xlog1 = std.sys.Fs.read_text(codex_log) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
         assert xlog1.contains("get") && xlog1.contains("add")
+
+        // Standard Windows profile without CODEX_HOME (`verify_cli_absent = true`): when both config.toml and `codex mcp get --json` match,
+        // idempotent reconnect succeeds cleanly without calling `codex mcp add`; if `codex mcp get` says disabled/absent, it fails closed.
+        let codex_win_cfg = std.path.join(root, "codex-win.toml")
+        std.sys.write_text(codex_win_cfg, "[mcp_servers.blood-drive]\ncommand = \"$escaped_prog\"\nargs = [\"mcp\"]\nrequired = true\n") catch { std.sys.IoError { .. } => { assert false; return } }
+        let fake_codex_match = std.path.join(root, "fake-codex-match$ext")
+        let match_json = "{\"name\":\"blood-drive\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"$escaped_prog\",\"args\":[\"mcp\"]}}"
+        connect_test_write_script(
+            fake_codex_match,
+            "echo \"$$*\" >> '$codex_log'\nif [ \"$$1 $$2\" = \"mcp get\" ]; then printf '%s\\n' '$match_json'; exit 0; fi",
+            "echo %* >> \"$codex_log\"\r\nif \"%~1\"==\"mcp\" if \"%~2\"==\"get\" (echo $match_json & exit /b 0)",
+        ) catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.write_text(codex_log, "") catch { std.sys.IoError { .. } => { assert false; return } }
+        assert connect_apply_codex_with(.Some(fake_codex_match.clone()), .Some(codex_win_cfg.clone()), true, prog, base_args, ConnectOverrides {})
+        let xlog_win_ok = std.sys.Fs.read_text(codex_log) catch { std.sys.IoError { .. } | std.Malformed { .. } => { assert false; return } }
+        assert xlog_win_ok.contains("get") && !xlog_win_ok.contains("add")
+        // Redirected USERPROFILE where real OS profile lacks blood-drive (`fake_codex_absent`) fails closed.
+        assert !connect_apply_codex_with(.Some(fake_codex_absent.clone()), .Some(codex_win_cfg.clone()), true, prog, base_args, ConnectOverrides {})
 
         // 3. Antigravity: always runs `agy mcp list` even when BOTH --limits and --full are passed, refusing invalid/ambiguous existing args.
         let agy_log = std.path.join(root, "agy.log")

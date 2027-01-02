@@ -1485,19 +1485,128 @@ priv fn connect_toml_is_nonneg_number(raw: str) -> bool {
     let t = raw.trim()
     if t.is_empty() { return false }
     let bs = std.bytes.of_str(t)
-    let seen_dot = false
-    let seen_digit = false
+    let dot_idx: Option<u64> = .None
     for idx in 0..bs.len() {
         let b = bs[idx]
-        if b >= '0' && b <= '9' {
-            seen_digit = true
-        } else if b == '.' && !seen_dot && idx > 0 && idx + 1 < bs.len() {
-            seen_dot = true
-        } else {
+        if b == '.' {
+            if dot_idx.is_some() || idx == 0 || idx + 1 >= bs.len() { return false }
+            dot_idx = .Some(idx)
+        } else if b == '_' {
+            // TOML 1.0 requires every underscore to sit directly between two ASCII digits.
+            if idx == 0 || idx + 1 >= bs.len() { return false }
+            let prev = bs[idx - 1]
+            let next = bs[idx + 1]
+            if prev < '0' || prev > '9' || next < '0' || next > '9' { return false }
+        } else if b < '0' || b > '9' {
             return false
         }
     }
-    seen_digit
+    // TOML 1.0 forbids leading zeros on multi-digit integer parts (`0010`, `01`, `00.5`).
+    let int_len = dot_idx ?? bs.len()
+    if int_len > 1u64 && bs[0] == '0' { return false }
+    true
+}
+
+priv fn connect_toml_parse_inline_string_map(raw: str, mut seen_env_keys: Set<str>) -> bool {
+    let t = raw.trim()
+    if !(t.starts_with("{") && t.ends_with("}")) { return false }
+    let inner = t[1..(t.len() - 1)].trim()
+    if inner.is_empty() { return true }
+    let bs = std.bytes.of_str(inner)
+    let i: u64 = 0
+    while i < bs.len() {
+        while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        if i >= bs.len() { break }
+        let k_start = i
+        let in_dq = false
+        let in_sq = false
+        let found_eq = false
+        let k_end = i
+        while i < bs.len() {
+            let b = bs[i]
+            if in_dq {
+                if b == '\\' {
+                    if i + 1 >= bs.len() { return false }
+                    i += 2
+                    continue
+                }
+                if b == '\n' || b == '\r' { return false }
+                if b == '"' { in_dq = false }
+                i += 1
+            } else if in_sq {
+                if b == '\n' || b == '\r' { return false }
+                if b == '\'' { in_sq = false }
+                i += 1
+            } else if b == '"' {
+                in_dq = true
+                i += 1
+            } else if b == '\'' {
+                in_sq = true
+                i += 1
+            } else if b == '=' {
+                k_end = i
+                i += 1
+                found_eq = true
+                break
+            } else if b == '\n' || b == '\r' || b == ',' {
+                return false
+            } else {
+                i += 1
+            }
+        }
+        if !found_eq { return false }
+        let k_parts = match connect_toml_parse_key_parts(inner[k_start..k_end]) {
+            .Ok(ps) => ps
+            .Err(_) => return false
+        }
+        if k_parts.len() != 1u64 { return false }
+        if !seen_env_keys.insert(k_parts[0].clone()) { return false }
+        while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        if i >= bs.len() { return false }
+        let v_start = i
+        if bs[i] == '"' {
+            if i + 2 < bs.len() && bs[i + 1] == '"' && bs[i + 2] == '"' { return false }
+            i += 1
+            let closed = false
+            while i < bs.len() {
+                let b = bs[i]
+                i += 1
+                if b == '\\' {
+                    if i >= bs.len() { return false }
+                    i += 1
+                } else if b == '\n' || b == '\r' {
+                    return false
+                } else if b == '"' {
+                    closed = true
+                    break
+                }
+            }
+            if !closed { return false }
+        } else if bs[i] == '\'' {
+            if i + 2 < bs.len() && bs[i + 1] == '\'' && bs[i + 2] == '\'' { return false }
+            i += 1
+            let closed = false
+            while i < bs.len() {
+                let b = bs[i]
+                i += 1
+                if b == '\n' || b == '\r' { return false }
+                if b == '\'' { closed = true; break }
+            }
+            if !closed { return false }
+        } else {
+            return false
+        }
+        if connect_toml_parse_simple_string(inner[v_start..i]).is_none() { return false }
+        while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        if i < bs.len() {
+            if bs[i] != ',' { return false }
+            i += 1
+            while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+            // TOML 1.0 forbids trailing commas in inline tables.
+            if i >= bs.len() { return false }
+        }
+    }
+    true
 }
 
 /// Inspects a Codex `config.toml` for any `mcp_servers.blood-drive` entry (table, subtable, dotted key, or inline table).
@@ -1512,9 +1621,10 @@ pub fn connect_codex_toml_inspect(toml_text: str) -> Result<ConnectCodexTomlInfo
     let info = ConnectCodexTomlInfo { can_verify_match: true }
     let bd_table_count: u64 = 0
     let bd_env_table_count: u64 = 0
-    let seen_enabled = false
-    let seen_required = false
-    let seen_cwd = false
+    let seen_bd_keys: Set<str> = Set.new()
+    let seen_env_keys: Set<str> = Set.new()
+    let seen_env_inline = false
+    let seen_env_dotted = false
     while i < bs.len() {
         while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r' || bs[i] == '\n') { i += 1 }
         if i >= bs.len() { break }
@@ -1589,7 +1699,7 @@ pub fn connect_codex_toml_inspect(toml_text: str) -> Result<ConnectCodexTomlInfo
                 info.present = true
                 in_bd_env = true
                 bd_env_table_count += 1
-                if bd_env_table_count > 1u64 { info.can_verify_match = false }
+                if bd_env_table_count > 1u64 || seen_env_inline || seen_env_dotted { info.can_verify_match = false }
             } else if parts.len() >= 2 && parts[0] == "mcp_servers" && parts[1] == "blood-drive" {
                 info.present = true
                 info.can_verify_match = false
@@ -1641,37 +1751,46 @@ pub fn connect_codex_toml_inspect(toml_text: str) -> Result<ConnectCodexTomlInfo
         i = val_end
 
         if in_bd {
-            if key_parts.len() == 1 && key_parts[0] == "command" {
-                if info.command.is_some() { info.can_verify_match = false }
-                else if connect_toml_parse_simple_string(raw_val) is .Some(s) { info.command = .Some(s) }
-                else { info.can_verify_match = false }
-            } else if key_parts.len() == 1 && key_parts[0] == "args" {
-                if info.args.is_some() { info.can_verify_match = false }
-                else if connect_toml_parse_simple_string_array(raw_val) is .Some(a) { info.args = .Some(a) }
-                else { info.can_verify_match = false }
-            } else if key_parts.len() == 1 && key_parts[0] == "enabled" {
-                if seen_enabled { info.can_verify_match = false }
-                seen_enabled = true
-                if raw_val == "false" { info.disabled = true }
-                else if raw_val != "true" { info.can_verify_match = false }
-            } else if key_parts.len() == 1 && key_parts[0] == "required" {
-                if seen_required || (raw_val != "true" && raw_val != "false") { info.can_verify_match = false }
-                seen_required = true
-            } else if key_parts.len() == 1 && key_parts[0] == "cwd" {
-                if seen_cwd || connect_toml_parse_simple_string(raw_val).is_none() { info.can_verify_match = false }
-                seen_cwd = true
-            } else if key_parts.len() == 1 && (key_parts[0] == "env_vars" || key_parts[0] == "enabled_tools" || key_parts[0] == "disabled_tools") {
-                if connect_toml_parse_simple_string_array(raw_val).is_none() { info.can_verify_match = false }
-            } else if key_parts.len() == 1 && (key_parts[0] == "startup_timeout_sec" || key_parts[0] == "tool_timeout_sec") {
-                if !connect_toml_is_nonneg_number(raw_val) { info.can_verify_match = false }
+            if key_parts.len() == 1 {
+                let k = key_parts[0]
+                if !seen_bd_keys.insert(k.clone()) {
+                    info.can_verify_match = false
+                } else if k == "command" {
+                    if connect_toml_parse_simple_string(raw_val) is .Some(s) { info.command = .Some(s) }
+                    else { info.can_verify_match = false }
+                } else if k == "args" {
+                    if connect_toml_parse_simple_string_array(raw_val) is .Some(a) { info.args = .Some(a) }
+                    else { info.can_verify_match = false }
+                } else if k == "enabled" {
+                    if raw_val == "false" { info.disabled = true }
+                    else if raw_val != "true" { info.can_verify_match = false }
+                } else if k == "required" {
+                    if raw_val != "true" && raw_val != "false" { info.can_verify_match = false }
+                } else if k == "cwd" {
+                    if connect_toml_parse_simple_string(raw_val).is_none() { info.can_verify_match = false }
+                } else if k == "env_vars" || k == "enabled_tools" || k == "disabled_tools" {
+                    if connect_toml_parse_simple_string_array(raw_val).is_none() { info.can_verify_match = false }
+                } else if k == "startup_timeout_sec" || k == "tool_timeout_sec" {
+                    if !connect_toml_is_nonneg_number(raw_val) { info.can_verify_match = false }
+                } else if k == "env" {
+                    seen_env_inline = true
+                    if bd_env_table_count > 0u64 || seen_env_dotted || !connect_toml_parse_inline_string_map(raw_val, mut seen_env_keys) {
+                        info.can_verify_match = false
+                    }
+                } else {
+                    // Any unknown, malformed, or HTTP (`url`) key fails closed for idempotent verification.
+                    info.can_verify_match = false
+                }
             } else if key_parts.len() == 2 && key_parts[0] == "env" {
-                if connect_toml_parse_simple_string(raw_val).is_none() { info.can_verify_match = false }
+                seen_env_dotted = true
+                if seen_env_inline || bd_env_table_count > 0u64 || !seen_env_keys.insert(key_parts[1].clone()) || connect_toml_parse_simple_string(raw_val).is_none() {
+                    info.can_verify_match = false
+                }
             } else {
-                // Any unknown, malformed, HTTP (`url`), or inline-table key fails closed for idempotent verification.
                 info.can_verify_match = false
             }
         } else if in_bd_env {
-            if key_parts.len() != 1 || connect_toml_parse_simple_string(raw_val).is_none() {
+            if key_parts.len() != 1 || !seen_env_keys.insert(key_parts[0].clone()) || connect_toml_parse_simple_string(raw_val).is_none() {
                 info.can_verify_match = false
             }
         } else if in_mcp_servers && key_parts.len() >= 1 && key_parts[0] == "blood-drive" {
@@ -1814,16 +1933,17 @@ pub fn connect_agy_list_info(listing: str) -> ConnectAgyInfo {
             }
             if bd_matches.len() == 1u64 {
                 let chosen = bd_matches[0]
+                let first_mcp = mcp_positions[0]
                 let earlier_suspicious = false
-                for m in 3..chosen {
-                    let t_m = toks[m]
-                    if t_m.starts_with("-") {
-                        earlier_suspicious = true
-                    } else if m > 3u64 {
-                        // A separate path argument (e.g. `/etc/blood-drive`, `~/...`, `./...`, `C:\...`) after an earlier `mcp` is ambiguous.
-                        let bs_m = std.bytes.of_str(t_m)
-                        let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && (bs_m[2] == '\\' || bs_m[2] == '/')
-                        if t_m.starts_with("/") || t_m.starts_with("\\") || t_m.starts_with("~/") || t_m.starts_with("./") || t_m.starts_with("../") || has_drive {
+                // Tokens before the first `mcp` belong to the executable path (which may contain spaces or ` - `, e.g. `/opt/Team - Shared/my mcp tools/blood-drive`).
+                // Tokens strictly between the first `mcp` and `chosen` must not contain any flag (`-...`) or separate path token (`/`, `\`, `./`, `.\`, `../`, `..\`, `~/`, `~\`, `X:\`, `X:/`).
+                if first_mcp < chosen {
+                    for m in (first_mcp + 1)..chosen {
+                        let t_m = toks[m]
+                        let norm_m = t_m.replace("\\", "/")
+                        let bs_m = std.bytes.of_str(norm_m)
+                        let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && bs_m[2] == '/'
+                        if norm_m.starts_with("-") || norm_m.starts_with("/") || norm_m.starts_with("~/") || norm_m.starts_with("./") || norm_m.starts_with("../") || has_drive {
                             earlier_suspicious = true
                         }
                     }
@@ -2021,28 +2141,70 @@ pub fn connect_apply_claude_with(
     }
 }
 
-/// Returns true only when a `codex mcp get --json blood-drive` error specifically states that `blood-drive` is absent
-/// (never matching prefix names like `blood-drive-backup` or other servers).
+/// Returns true only when a `codex mcp get --json blood-drive` error is the complete standalone diagnostic
+/// stating that `blood-drive` is absent (never matching prefix names like `blood-drive.backup` or embedded substrings in config errors).
 pub fn connect_codex_absent_error(msg: str) -> bool {
-    let low = std.text.ascii_lower_str(msg)
-    if low.contains("no mcp server named 'blood-drive'") || low.contains("no mcp server named \"blood-drive\"") {
-        return true
+    let norm = std.text.ascii_lower_str(msg.trim())
+    if norm.contains("\n") || norm.contains("\r") { return false }
+    if norm.starts_with("error:") {
+        norm = norm[6..norm.len()].trim()
     }
-    let needle = "no mcp server named blood-drive"
-    let pos: u64 = 0
-    while (try low.find_from(needle, pos)) is .Ok(hit) {
-        let after = hit + needle.len()
-        if after >= low.len() { return true }
-        let b = low.byte(after)
-        if b == ' ' || b == '.' || b == ':' || b == ',' || b == '\n' || b == '\r' { return true }
-        pos = after
+    if norm.ends_with(".") {
+        norm = norm[0..(norm.len() - 1)].trim()
     }
-    false
+    norm == "no mcp server named 'blood-drive' found"
+        || norm == "no mcp server named \"blood-drive\" found"
+        || norm == "no mcp server named 'blood-drive'"
+        || norm == "no mcp server named \"blood-drive\""
+        || norm == "no mcp server named blood-drive found"
+        || norm == "no mcp server named blood-drive"
+}
+
+/// Verifies that a `codex mcp get --json blood-drive` JSON payload matches an enabled stdio `blood-drive`
+/// server with `expected_program` and semantically identical canonical `expected_canonical_args`.
+pub fn connect_codex_cli_matches(json_text: str, expected_program: str, expected_canonical_args: Vec<str>) -> bool {
+    let parsed = match try std.json.Value.parse(json_text) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    if !(parsed is .Object { .. }) || connect_has_duplicate_keys(parsed) { return false }
+    let name_ok = match try parsed.get("name") {
+        .Ok(.Str { value }) => value == "blood-drive"
+        _ => false
+    }
+    let enabled_ok = match try parsed.get("enabled") {
+        .Ok(.Bool { value }) => value
+        _ => false
+    }
+    if !name_ok || !enabled_ok { return false }
+    let transport = match try parsed.get("transport") {
+        .Ok(v) if v is .Object { .. } => v
+        _ => return false
+    }
+    let type_ok = match try transport.get("type") {
+        .Ok(.Str { value }) => value == "stdio"
+        _ => false
+    }
+    let cmd_ok = match try transport.get("command") {
+        .Ok(.Str { value }) => value == expected_program
+        _ => false
+    }
+    if !type_ok || !cmd_ok { return false }
+    let cli_args = match connect_json_string_array(transport, "args") {
+        .Ok(.Some(a)) => a
+        _ => return false
+    }
+    if cli_args.len() < 1 || cli_args[0] != "mcp" { return false }
+    let cli_opts = match try Options.read(cli_args.slice(1, cli_args.len())) {
+        .Ok(o) => o
+        .Err(_) => return false
+    }
+    connect_mcp_args(cli_opts.full, cli_opts.limits) == expected_canonical_args
 }
 
 /// Applies Codex setup non-destructively by inspecting user `config.toml` directly (immune to trusted project overrides and omitted `mcp get --json` fields).
 /// When `verify_cli_absent` is true (Windows without `CODEX_HOME`, where Codex reads `FOLDERID_Profile` instead of a redirected `USERPROFILE`),
-/// skips any early idempotent return from `USERPROFILE` and runs `codex mcp get --json blood-drive` from the OS temp directory before calling `codex mcp add`.
+/// verifies Codex's active OS profile via `codex mcp get --json blood-drive` from the OS temp directory both before reporting idempotent success and before calling `codex mcp add`.
 pub fn connect_apply_codex_with(
     bin_opt: Option<str>,
     cfg_path_opt: Option<str>,
@@ -2067,20 +2229,30 @@ pub fn connect_apply_codex_with(
         }
         match connect_codex_toml_inspect(toml_text) {
             .Ok(info) => if info.present {
-                // Allow idempotent success ONLY when we inspected the authoritative profile (`!verify_cli_absent`),
-                // the existing entry is verified enabled and well-typed, points to this `program`,
+                // Allow idempotent success ONLY when the inspected entry is verified enabled and well-typed, points to this `program`,
                 // has valid `args` via `Options.read`, and semantically matches any requested `--full`/`--limits` overrides
                 // regardless of flag ordering (`--limits FILE --full` vs `--full --limits FILE`).
-                if !verify_cli_absent && info.can_verify_match && !info.disabled && info.command == .Some(program.clone()) {
+                // On Windows without `CODEX_HOME` (`verify_cli_absent`), ALSO confirm Codex's actual OS profile via `codex mcp get --json`.
+                if info.can_verify_match && !info.disabled && info.command == .Some(program.clone()) {
                     if info.args is .Some(saved_args) {
                         if saved_args.len() >= 1 && saved_args[0] == "mcp" {
                             if (try Options.read(saved_args.slice(1, saved_args.len()))) is .Ok(saved_opts) {
                                 let canonical_saved = connect_mcp_args(saved_opts.full, saved_opts.limits)
                                 if connect_preserve_saved_args_checked(saved_args, mcp_args, overrides) is .Ok((effective_args, kept_limits)) {
                                     if effective_args == canonical_saved {
-                                        let note = match kept_limits { .Some(lim) => " (with --limits $lim)", .None => "" }
-                                        say("Codex already has blood-drive configured in $cfg_path$note; kept existing settings.")
-                                        return true
+                                        let cli_verified = if verify_cli_absent {
+                                            match connect_run_cli_in(bin, ["mcp", "get", "--json", "blood-drive"], std.sys.temp_dir()) {
+                                                .Ok(cli_json) => connect_codex_cli_matches(cli_json, program, canonical_saved)
+                                                .Err(_) => false
+                                            }
+                                        } else {
+                                            true
+                                        }
+                                        if cli_verified {
+                                            let note = match kept_limits { .Some(lim) => " (with --limits $lim)", .None => "" }
+                                            say("Codex already has blood-drive configured in $cfg_path$note; kept existing settings.")
+                                            return true
+                                        }
                                     }
                                 }
                             }
