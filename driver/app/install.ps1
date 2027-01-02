@@ -14,11 +14,12 @@
 #   -Purge           with -Uninstall: removes your settings and your limits too, in %LOCALAPPDATA%\Blood Drive
 #   -NoAutostart     does not start it when you log in
 #   -NoModifyPath    does not change your Path
+#   -NoConnect       skips the interactive MCP client setup prompt
 # The variable BLOOD_DRIVE_DOWNLOADS=ADDRESS loads the archive from a mirror. The hash below must fit all the same.
 
 # The brackets around everything keep the names in here out of your terminal, and a script that arrived only in part does nothing.
 & {
-    param([switch]$Uninstall, [switch]$Purge, [switch]$NoAutostart, [switch]$NoModifyPath)
+    param([switch]$Uninstall, [switch]$Purge, [switch]$NoAutostart, [switch]$NoModifyPath, [switch]$NoConnect)
 
     Set-StrictMode -Version Latest
     $ErrorActionPreference = 'Stop'
@@ -146,7 +147,7 @@
         $works = if ($ready) { try { Ask $program 'permissions' } catch { '' } }
         if ($works) { Say $works }
         $block = '{"mcpServers": {"blood-drive": {"command": "' + $program.Replace('\', '\\') + '", "args": ["mcp"]}}}'
-        Say "`nNext: connect your agent. Most agents take this block in their settings for MCP servers:`n     $block"
+        Say "`nNext: connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):`n     & `"$program`" connect`nOr print the exact command or JSON for each client:`n     & `"$program`" connect --print`nFor clients using mcpServers JSON (Cursor, Claude Desktop):`n     $block"
         if (-not $works) { Say "Then run this once, in a terminal on your desktop that is not one of an administrator:`n     & `"$program`" permissions" }
         Say "`nTo remove Blood Drive:`n     powershell -c `"& ([scriptblock]::Create((irm $place/install.ps1))) -Uninstall`""
     }
@@ -194,6 +195,7 @@
     # A program in a folder with such a name starts no app: driver/base/one_app.blood.
     $work = "$bin\.blood-drive.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
     $turn = $null
+    $installed = $false
     try {
         try {
             [void][IO.Directory]::CreateDirectory($bin)
@@ -206,7 +208,7 @@
             try { [IO.Directory]::Delete($old, $true) } catch { Say "An agent still uses the old program in $old. A later run removes it." }
         }
         [void][IO.Directory]::CreateDirectory($work)
-        if ($Uninstall) { Remove-Program } else { Install-Program }
+        if ($Uninstall) { Remove-Program } else { Install-Program; $installed = $true }
     } finally {
         # After an error and after Ctrl+C the old program comes back, when no new one stands in its place.
         if ($turn) {
@@ -218,5 +220,9 @@
             $turn.Dispose()
         }
         if ([IO.Directory]::Exists($bin) -and -not [IO.Directory]::GetFileSystemEntries($bin)) { [IO.Directory]::Delete($bin) }
+    }
+    if ($installed -and -not $NoConnect -and -not $env:CI -and -not $env:BLOOD_DRIVE_NO_PROMPT -and [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) {
+        Say ""
+        try { & $program connect } catch { }
     }
 } @args

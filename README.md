@@ -141,7 +141,8 @@ You need a Mac with Apple silicon and macOS 15 or newer, a computer with Linux o
 curl -fsSL https://github.com/WeShipWork/blood-drive/releases/latest/download/install.sh | sh
 ```
 
-On macOS, this puts `Blood Drive.app` into `/Applications` without `sudo` and links `blood-drive` into `~/.local/bin` ([read install.sh](driver/app/install.sh)). Then grant its two permissions, **Accessibility** and **Screen & System Audio Recording**:
+<!-- from help_with_permissions in driver/mac/mac_app.blood and driver/app/install.sh -->
+On macOS, this puts `Blood Drive.app` into `/Applications` without `sudo`, links `blood-drive` into `~/.local/bin`, and offers to connect your MCP clients ([read install.sh](driver/app/install.sh)). **Run `blood-drive permissions` first** — macOS does not list Blood Drive in System Settings until it asks for **Accessibility** and **Screen & System Audio Recording** (or you manually click `+` and pick `/Applications/Blood Drive.app`):
 
 ```sh
 ~/.local/bin/blood-drive permissions
@@ -165,7 +166,7 @@ This puts `blood-drive.exe` into `%LOCALAPPDATA%\Programs\blood-drive` without a
 
 ### Build from source
 
-You need a Mac with Apple silicon, macOS 15 or newer, the command line tools of Xcode, and [Blood](https://github.com/anomalyco/blood) 0.0.28.
+You need a Mac with Apple silicon, macOS 15 or newer, the command line tools of Xcode, and [Blood](https://github.com/anomalyco/blood) 0.0.30.
 
 <!-- version from `blood --version`; the command from ./drive help -->
 
@@ -196,7 +197,7 @@ The command starts the app in the background, so you do not have to. The app has
 
 <!-- docs/linux.md says what works where; driver/linux/letting.blood holds the words of "permissions grant" -->
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and git. This makes one file without any library beside it:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30 and git. This makes one file without any library beside it:
 
 ```sh
 git clone https://github.com/WeShipWork/blood-drive
@@ -263,7 +264,29 @@ Windows asks you for no permission. How much stays in the background depends on 
 
 ### Connect your agent
 
-Blood Drive speaks MCP over standard input and output. Most agents take a block like this one:
+<!-- from HELP in driver/main.blood and ConnectOptions.read in driver/connect.blood -->
+
+Blood Drive speaks MCP over standard input and output. The fastest way is the interactive setup command (also offered at the end of the installer):
+
+```sh
+blood-drive connect
+```
+
+It detects installed clients and wires up whichever ones you pick (`antigravity`, `claude-code`, `codex`, `cursor`, `vs-code`, `claude-desktop`, `opencode`, or `all`). Pass `--print` to show the command or JSON without modifying any file.
+
+Or configure a client manually (macOS path shown; in JSON config files do not use `~` or `%LOCALAPPDATA%` — write the full absolute path such as `/home/ada/.local/bin/blood-drive` on Linux or `C:\\Users\\ada\\AppData\\Local\\Programs\\blood-drive\\blood-drive.exe` on Windows with your username in place of `ada`, or run `blood-drive connect --print` for your exact path; see the [full client guide](https://blood-drive.weship.work/docs/start/connect/)):
+
+<!-- from connect_cli_display and connect_config_path in driver/connect.blood -->
+
+| Client | Command or config file |
+| --- | --- |
+| **Antigravity** | `agy mcp add blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **Claude Code** | `claude mcp add --scope user blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **Codex** | `codex mcp add blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **OpenCode** | `opencode mcp add --global blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **Cursor** | `~/.cursor/mcp.json` (`mcpServers.blood-drive`, JSON below) |
+| **Claude Desktop** | `claude_desktop_config.json` (`mcpServers.blood-drive`, JSON below) |
+| **VS Code** | `.vscode/mcp.json` or user `mcp.json` (`servers.blood-drive` with `"type": "stdio"`) |
 
 ```json
 {
@@ -276,7 +299,7 @@ Blood Drive speaks MCP over standard input and output. Most agents take a block 
 }
 ```
 
-The agent then sees the two combined tools, which cost it little space. With `["mcp", "--full"]` it sees every single tool instead.
+The agent then sees the two combined tools, which cost it little space. With `["mcp", "--full"]` (or `blood-drive connect --full`) it sees every single tool instead.
 
 <details>
 <summary><b>Every command</b></summary>
@@ -295,7 +318,8 @@ The agent then sees the two combined tools, which cost it little space. With `["
 | `blood-drive recording start FOLDER [--video]` | Starts a recording of the steps of all agents in the folder. With `--video` it also films the main display |
 | `blood-drive recording stop` | Ends that recording |
 | `blood-drive recording` | Prints whether a recording runs, and where |
-| `blood-drive permissions` | Opens the dialogs of macOS for the two permissions, waits until you switched them on, and takes a test picture. On Linux, `permissions grant` lets it in on KDE, GNOME and COSMIC, and `permissions revoke` takes that back |
+| `blood-drive connect [CLIENT]` | Connects Blood Drive to Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, or OpenCode; asks interactively when no client is named |
+| `blood-drive permissions` | Prompts macOS for the two permissions (adding Blood Drive to System Settings), waits until you switch them on, and takes a test picture. On Linux, `permissions grant` lets it in on KDE, GNOME and COSMIC, and `permissions revoke` takes that back |
 | `blood-drive serve` | Runs the app in this terminal, with the permissions of the terminal |
 | `blood-drive stop` | Stops the app and the work of all agents. The next command starts it again |
 | `blood-drive version` | Prints the version |

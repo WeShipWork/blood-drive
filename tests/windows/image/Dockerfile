@@ -3,11 +3,11 @@
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git clang lld mingw-w64-ucrt64-dev && rm -rf /var/lib/apt/lists/*
 
-ARG BLOOD=0.0.28
+ARG BLOOD=0.0.30
 RUN set -eu; cd /tmp; \
     case $(uname -m) in \
-      aarch64) cpu=arm64; blood=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce;; \
-      x86_64) cpu=x86_64; blood=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b;; \
+      aarch64) cpu=arm64; blood=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387;; \
+      x86_64) cpu=x86_64; blood=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab;; \
     esac; \
     curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-$cpu.tar.gz"; \
     echo "$blood  blood-$BLOOD-linux-$cpu.tar.gz" | sha256sum -c -; \

@@ -16,6 +16,7 @@
 #   --bin-dir FOLDER   puts the program into FOLDER
 #   --no-autostart     does not start it when you log in
 #   --no-modify-path   never writes to ~/.bashrc or ~/.zshrc
+#   --no-connect       skips the interactive MCP client setup prompt
 # BLOOD_DRIVE_DOWNLOADS=ADDRESS loads the archive from a mirror. The hash below must fit all the same.
 
 # The shell runs nothing before it has read the bracket that closes this one, on the last line. So a script that arrived only in
@@ -32,8 +33,10 @@ main() {
   entry=$config/autostart/blood-drive.desktop
   modify_path=yes
   autostart=yes
+  no_connect=no
   uninstall=no
   purge=no
+  work=
 
   while [ $# -gt 0 ]; do
     case $1 in
@@ -41,6 +44,7 @@ main() {
       --purge) purge=yes ;;
       --no-autostart) autostart=no ;;
       --no-modify-path) modify_path=no ;;
+      --no-connect) no_connect=yes ;;
       --bin-dir) [ $# -gt 1 ] || fail "--bin-dir needs a folder."; bin=${2%/}; shift ;;
       *) fail "There is no option $1. The first lines of this script list the options." ;;
     esac
@@ -69,6 +73,7 @@ main() {
   restart
   make_path
   next_steps
+  maybe_connect
 }
 
 say() { printf '%s\n' "$*"; }
@@ -95,6 +100,9 @@ install() {
   mkdir -p "$data"
   mv -f "$work/LICENSES.txt" "$data/LICENSES.txt"
   mv -f "$work/blood-drive" "$program"
+  rm -rf "$work" 2>/dev/null || true
+  work=
+  trap - EXIT
   say "Blood Drive $version is in $program."
 }
 
@@ -151,7 +159,11 @@ next_steps() {
 
 Next:
 1. Open the apps again that ran before this. Some of them show their controls only when they start after Blood Drive.
-2. Connect your agent. Most agents take this block in their settings for MCP servers:
+2. Connect your agent (Antigravity, Claude Code, Codex, Cursor, VS Code, Claude Desktop, OpenCode):
+     $command connect
+   Or print the exact command or JSON for each client:
+     $command connect --print
+   For clients using mcpServers JSON (Cursor, Claude Desktop):
      {"mcpServers": {"blood-drive": {"command": "$program", "args": ["mcp"]}}}
 TEXT
   if [ -z "${DISPLAY:-}" ]; then say "3. Run this once in a terminal on your desktop: $command permissions"; fi
@@ -160,6 +172,14 @@ TEXT
 To remove Blood Drive:
      curl -fsSL $place/install.sh | sh -s -- --uninstall
 TEXT
+}
+
+maybe_connect() {
+  if [ $no_connect = no ] && [ -z "${CI:-}" ] && [ -z "${BLOOD_DRIVE_NO_PROMPT:-}" ] && [ -t 1 ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    trap - HUP INT TERM
+    say ""
+    "$program" connect </dev/tty || true
+  fi
 }
 
 remove() {

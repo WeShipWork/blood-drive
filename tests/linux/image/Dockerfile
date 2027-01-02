@@ -19,13 +19,13 @@ RUN other=$([ "$(dpkg --print-architecture)" = amd64 ] && echo arm64 || echo amd
 # Cua Driver reads pictures with an add-on, which a person installs with `cua-driver perception install`. Its release 0.2.1 has an
 # archive for Linux on x86_64 only, so on aarch64 Cua Driver stays without it. The command installs the archive into /opt/cua-addon,
 # and the Linux harness gives it to Cua Driver in each case that needs the add-on.
-ARG BLOOD=0.0.28
+ARG BLOOD=0.0.30
 ARG CUA=0.90.0
 ARG CUA_ADDON=0.2.1
 RUN set -eu; cd /tmp; \
     case $(uname -m) in \
-      aarch64) cpu=arm64; blood=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce; cua=4bd6947012dba2bb838f978f868078c470ed7e1eb3cd49129dbad2781422432a; addon=;; \
-      x86_64) cpu=x86_64; blood=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b; cua=da9faad6ae6d2feaa9706752774f1c12fdaefb11923d1857a89faed4c2fa83e1; addon=b4d76b626df9ce1a48b8036f7313412525295d0cb818d82ecbe3d9cca5fd1d08;; \
+      aarch64) cpu=arm64; blood=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387; cua=4bd6947012dba2bb838f978f868078c470ed7e1eb3cd49129dbad2781422432a; addon=;; \
+      x86_64) cpu=x86_64; blood=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab; cua=da9faad6ae6d2feaa9706752774f1c12fdaefb11923d1857a89faed4c2fa83e1; addon=b4d76b626df9ce1a48b8036f7313412525295d0cb818d82ecbe3d9cca5fd1d08;; \
     esac; \
     curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-$cpu.tar.gz"; \
     curl -fsSLO "https://github.com/trycua/cua/releases/download/cua-driver-rs-v$CUA/cua-driver-rs-$CUA-linux-$cpu.tar.gz"; \

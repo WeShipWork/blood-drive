@@ -1009,7 +1009,193 @@ priv fn dc_report_srv(name: str, res: Result<(), str>, mut failed: u64) needs { 
     }
 }
 
-/// Runs all 11 real-process server tests against dist/blood-drive (replaces tests/server.py).
+priv fn dc_srv_12_bare_command_prints_help_in_tty(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let td = std.r#test.TempDir.with_prefix("bd-tty-") catch { std.sys.IoError { .. } => return .Err("failed to create temp dir") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    // `script -q /dev/null <program>` runs <program> attached to a real PTY (isatty(0) == 1), isolated from developer HOME and bounded to 10s.
+    let cmd = std.sys.command("/usr/bin/script")
+    cmd.args = ["-q", "/dev/null", program.clone()]
+    cmd.timeout_ns = 10_000_000_000u64
+    cmd.env = .Some(["HOME=$home", "BLOOD_DRIVE_HOME=$home", "PATH=/usr/bin:/bin", "TERM=xterm"])
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("failed to run script PTY test") }
+    if !(out.status is .Code { code: 0 }) {
+        return .Err("bare blood-drive in PTY did not exit 0: stdout=${out.stdout} stderr=${out.stderr}")
+    }
+    if !out.stdout.contains("blood-drive connect [CLIENT]") {
+        return .Err("bare blood-drive in PTY did not print HELP: ${out.stdout}")
+    }
+    .Ok(())
+}
+
+priv fn dc_srv_13_help_aliases_print_help(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    let aliases: [str; 3] = ["--help", "-h", "help"]
+    for flag in aliases {
+        let cmd = std.sys.command(program)
+        cmd.args = [flag.clone()]
+        cmd.timeout_ns = 10_000_000_000u64
+        cmd.env = .Some(["HOME=$home", "BLOOD_DRIVE_HOME=$home", "PATH=/usr/bin:/bin"])
+        let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Err("failed to run $flag") }
+        if !(out.status is .Code { code: 0 }) {
+            return .Err("blood-drive $flag did not exit 0: stdout=${out.stdout} stderr=${out.stderr}")
+        }
+        if !out.stdout.contains("blood-drive connect [CLIENT]") || !out.stdout.contains("blood-drive permissions") {
+            return .Err("blood-drive $flag did not print HELP: ${out.stdout}")
+        }
+        if !out.stderr.trim().is_empty() {
+            return .Err("blood-drive $flag wrote unexpected stderr: ${out.stderr}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn dc_verify_cursor_mcp_json(raw: str, label: str) -> Result<(), str> {
+    let parsed = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return .Err("$label wrote invalid JSON: $raw")
+    }
+    let servers = parsed.get("mcpServers") catch {
+        std.NotFound {} => return .Err("$label JSON missing mcpServers: $raw")
+    }
+    let bd = servers.get("blood-drive") catch {
+        std.NotFound {} => return .Err("$label JSON missing blood-drive server: $raw")
+    }
+    let cmd_ok = match try bd.get("command") {
+        .Ok(.Str { value }) => !value.is_empty()
+        _ => false
+    }
+    if !cmd_ok { return .Err("$label JSON missing non-empty command: $raw") }
+    let args_ok = match try bd.get("args") {
+        .Ok(.List { items }) => items.len() == 1u64 && match items[0] { .Str { value } => value == "mcp", _ => false }
+        _ => false
+    }
+    if !args_ok { return .Err("$label JSON args are not [\"mcp\"]: $raw") }
+    .Ok(())
+}
+
+priv fn dc_srv_14_connect_cli_paths(program: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let td = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp failed") }
+    defer { td.close_quiet() }
+    let home = td.path()
+    // Empty PATH isolates this test from any host-installed CLI (`agy`, `claude`, `codex`, `opencode`, etc.).
+    let env: Vec<str> = ["HOME=$home", "BLOOD_DRIVE_HOME=$home", "PATH="]
+
+    // 1. `--list` prints all 7 clients and exits 0.
+    let c_list = std.sys.command(program)
+    c_list.args = ["connect", "--list"]
+    c_list.timeout_ns = 10_000_000_000u64
+    c_list.env = .Some(env.clone())
+    let out_list = std.sys.Process.run_status(c_list) catch { std.sys.IoError { .. } => return .Err("failed to run connect --list") }
+    if !(out_list.status is .Code { code: 0 }) {
+        return .Err("connect --list failed: stdout=${out_list.stdout} stderr=${out_list.stderr}")
+    }
+    for id in ["antigravity", "claude-code", "codex", "cursor", "vs-code", "claude-desktop", "opencode"] {
+        if !out_list.stdout.contains(id) { return .Err("connect --list missing $id: ${out_list.stdout}") }
+    }
+
+    // 2. `--print` prints a client snippet without writing any config file.
+    let c_print = std.sys.command(program)
+    c_print.args = ["connect", "cursor", "--print"]
+    c_print.timeout_ns = 10_000_000_000u64
+    c_print.env = .Some(env.clone())
+    let out_print = std.sys.Process.run_status(c_print) catch { std.sys.IoError { .. } => return .Err("failed to run connect cursor --print") }
+    if !(out_print.status is .Code { code: 0 }) || !out_print.stdout.contains("\"mcpServers\"") || !out_print.stdout.contains("\"blood-drive\"") {
+        return .Err("connect cursor --print failed: stdout=${out_print.stdout} stderr=${out_print.stderr}")
+    }
+    if std.sys.Fs.exists(std.path.join(home, ".cursor/mcp.json")) ?? false {
+        return .Err("connect --print unexpectedly wrote ~/.cursor/mcp.json")
+    }
+
+    // 3. Invalid `--limits` path exits 2 and reports the error on stderr.
+    let c_bad = std.sys.command(program)
+    c_bad.args = ["connect", "cursor", "--limits", std.path.join(home, "missing-limits.json")]
+    c_bad.timeout_ns = 10_000_000_000u64
+    c_bad.env = .Some(env.clone())
+    let out_bad = std.sys.Process.run_status(c_bad) catch { std.sys.IoError { .. } => return .Err("failed to run connect bad limits") }
+    if !(out_bad.status is .Code { code: 2 }) || !out_bad.stderr.contains("cannot use the limits") {
+        return .Err("connect bad limits did not exit 2 cleanly: stdout=${out_bad.stdout} stderr=${out_bad.stderr}")
+    }
+
+    // 4a. `connect all --print` with a seeded isolated `$HOME/.cursor` prints the Cursor JSON snippet without writing any config file.
+    let td_ap = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp all-print failed") }
+    defer { td_ap.close_quiet() }
+    let home_ap = td_ap.path()
+    std.sys.Fs.make_dir_all(std.path.join(home_ap, ".cursor")) catch { std.sys.IoError { .. } => return .Err("mkdir all-print .cursor failed") }
+    let c_all_print_real = std.sys.command(program)
+    c_all_print_real.args = ["connect", "all", "--print"]
+    c_all_print_real.timeout_ns = 10_000_000_000u64
+    c_all_print_real.env = .Some(["HOME=$home_ap", "BLOOD_DRIVE_HOME=$home_ap", "PATH="])
+    let out_all_print_real = std.sys.Process.run_status(c_all_print_real) catch { std.sys.IoError { .. } => return .Err("failed to run connect all --print") }
+    if !(out_all_print_real.status is .Code { code: 0 }) || !out_all_print_real.stdout.contains("Cursor (") || !out_all_print_real.stdout.contains("\"mcpServers\"") || !out_all_print_real.stdout.contains("\"blood-drive\"") {
+        return .Err("connect all --print did not print seeded Cursor snippet: stdout=${out_all_print_real.stdout} stderr=${out_all_print_real.stderr}")
+    }
+    if std.sys.Fs.exists(std.path.join(home_ap, ".cursor/mcp.json")) ?? false {
+        return .Err("connect all --print unexpectedly wrote ~/.cursor/mcp.json")
+    }
+
+    // 4b. Printing all 7 clients explicitly prints every snippet without writing any config file.
+    let c_all_print = std.sys.command(program)
+    c_all_print.args = ["connect", "antigravity", "claude-code", "codex", "cursor", "vs-code", "claude-desktop", "opencode", "--print"]
+    c_all_print.timeout_ns = 10_000_000_000u64
+    c_all_print.env = .Some(env.clone())
+    let out_all_print = std.sys.Process.run_status(c_all_print) catch { std.sys.IoError { .. } => return .Err("failed to run connect --print for all clients") }
+    if !(out_all_print.status is .Code { code: 0 }) {
+        return .Err("connect all-clients --print failed: stdout=${out_all_print.stdout} stderr=${out_all_print.stderr}")
+    }
+    for label in ["Antigravity:", "Claude Code:", "Codex:", "Cursor", "VS Code", "Claude Desktop", "OpenCode"] {
+        if !out_all_print.stdout.contains(label) { return .Err("connect all-clients --print missing $label: ${out_all_print.stdout}") }
+    }
+    if std.sys.Fs.exists(std.path.join(home, ".cursor/mcp.json")) ?? false {
+        return .Err("connect all-clients --print unexpectedly wrote ~/.cursor/mcp.json")
+    }
+
+    // 5. Bare `connect` with non-TTY stdin exits 0 and prints the menu + hint.
+    let c_notty = std.sys.command(program)
+    c_notty.args = ["connect"]
+    c_notty.timeout_ns = 10_000_000_000u64
+    c_notty.env = .Some(env.clone())
+    let out_notty = std.sys.Process.run_status(c_notty) catch { std.sys.IoError { .. } => return .Err("failed to run non-tty connect") }
+    if !(out_notty.status is .Code { code: 0 }) || !out_notty.stdout.contains("Pass a client name") {
+        return .Err("non-tty connect failed: stdout=${out_notty.stdout} stderr=${out_notty.stderr}")
+    }
+
+    // 6. Explicit `connect cursor` writes valid JSON to `$HOME/.cursor/mcp.json` inside the isolated temp HOME.
+    let c_write = std.sys.command(program)
+    c_write.args = ["connect", "cursor"]
+    c_write.timeout_ns = 10_000_000_000u64
+    c_write.env = .Some(env.clone())
+    let out_write = std.sys.Process.run_status(c_write) catch { std.sys.IoError { .. } => return .Err("failed to run connect cursor") }
+    if !(out_write.status is .Code { code: 0 }) {
+        return .Err("connect cursor failed: stdout=${out_write.stdout} stderr=${out_write.stderr}")
+    }
+    let cfg = std.sys.Fs.read_text(std.path.join(home, ".cursor/mcp.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("connect cursor did not create ~/.cursor/mcp.json")
+    }
+    dc_verify_cursor_mcp_json(cfg, "connect cursor")?
+
+    // 7. `connect all` with a seeded isolated `$HOME/.cursor` and empty `PATH` detects Cursor deterministically and writes valid JSON.
+    let td_all = dc_make_home() catch { std.sys.IoError { .. } => return .Err("mkdtemp all failed") }
+    defer { td_all.close_quiet() }
+    let home_all = td_all.path()
+    std.sys.Fs.make_dir_all(std.path.join(home_all, ".cursor")) catch { std.sys.IoError { .. } => return .Err("mkdir .cursor failed") }
+    let c_all = std.sys.command(program)
+    c_all.args = ["connect", "all"]
+    c_all.timeout_ns = 10_000_000_000u64
+    c_all.env = .Some(["HOME=$home_all", "BLOOD_DRIVE_HOME=$home_all", "PATH="])
+    let out_all = std.sys.Process.run_status(c_all) catch { std.sys.IoError { .. } => return .Err("failed to run connect all") }
+    if !(out_all.status is .Code { code: 0 }) {
+        return .Err("connect all failed: stdout=${out_all.stdout} stderr=${out_all.stderr}")
+    }
+    let cfg_all = std.sys.Fs.read_text(std.path.join(home_all, ".cursor/mcp.json")) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("connect all did not write seeded ~/.cursor/mcp.json")
+    }
+    dc_verify_cursor_mcp_json(cfg_all, "connect all")?
+    .Ok(())
+}
+
+/// Runs all real-process server tests against dist/blood-drive (replaces tests/server.py).
 pub fn run_server_tests() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     let program = std.path.join(dc_repo_root(), "dist/blood-drive")
     if !(std.sys.Fs.exists(program) ?? false) {
@@ -1028,6 +1214,13 @@ pub fn run_server_tests() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Proce
     dc_report_srv("no_command_speaks_to_a_program_that_listens_in_a_folder_others_can_write", dc_srv_09_no_command_speaks_in_writable_folder(program), mut failed)
     dc_report_srv("the_next_step_fits_the_reason_why_a_folder_is_refused", dc_srv_10_next_step_fits_reason(program), mut failed)
     dc_report_srv("a_command_takes_its_arguments_from_standard_input", dc_srv_11_arguments_from_stdin(program), mut failed)
+    if std.os.target() is .MacOs {
+        dc_report_srv("a_bare_command_in_a_terminal_prints_help", dc_srv_12_bare_command_prints_help_in_tty(program), mut failed)
+    } else {
+        std.sys.Stdio.write_out(std.bytes.of_str("skip: a_bare_command_in_a_terminal_prints_help (macOS PTY test)\n").view_of()) ?? ()
+    }
+    dc_report_srv("help_aliases_print_help_and_exit_zero", dc_srv_13_help_aliases_print_help(program), mut failed)
+    dc_report_srv("connect_cli_paths_work_end_to_end", dc_srv_14_connect_cli_paths(program), mut failed)
     if failed > 0 { 1u8 } else { 0u8 }
 }
 
