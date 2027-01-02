@@ -1917,14 +1917,24 @@ priv fn connect_claude_config_path() -> Option<str> needs { std.sys.Env } {
 }
 
 /// Result of inspecting an `agy mcp list` listing for `blood-drive`.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct ConnectAgyInfo {
     pub present: bool = false
     pub enabled_stdio: bool = false
     pub matches_program: bool = false
     pub has_limits: bool = false
+    pub limits_value: Option<str> = .None
     pub has_full: bool = false
     pub invalid_args: bool = false
+}
+
+priv fn connect_agy_strip_cr_and_leading(line: str) -> str {
+    let bs = std.bytes.of_str(line)
+    let start: u64 = 0
+    while start < bs.len() && (bs[start] == ' ' || bs[start] == '\t') { start += 1 }
+    let end = bs.len()
+    if end > start && bs[end - 1] == '\r' { end -= 1 }
+    line[start..end].clone()
 }
 
 priv fn connect_agy_parse_row(t: str) -> (str, str, str) {
@@ -1946,17 +1956,17 @@ priv fn connect_agy_parse_row(t: str) -> (str, str, str) {
 }
 
 /// Inspects an `agy mcp list` output for `blood-drive`.
-/// Matches ONLY `expected_program` verbatim followed by `mcp` and valid Blood Drive flags so wrappers,
-/// moved binaries, disabled entries, non-stdio servers, and ambiguous rows always fail closed.
+/// Matches ONLY `expected_program` verbatim followed by single-space-joined `mcp` and arguments accepted by `Options.read`
+/// so wrappers, moved binaries, disabled entries, non-stdio servers, stray positional args, and ambiguous unquoted paths always fail closed.
 pub fn connect_agy_list_info(listing: str, expected_program: str) -> ConnectAgyInfo {
     let matched_line: Option<str> = .None
     for line in listing.lines() {
-        let t = line.trim()
+        let t = connect_agy_strip_cr_and_leading(line)
         if !(t == "blood-drive" || t.starts_with("blood-drive ") || t.starts_with("blood-drive\t")) { continue }
         if matched_line.is_some() {
             return ConnectAgyInfo { present: true, invalid_args: true }
         }
-        matched_line = .Some(t.clone())
+        matched_line = .Some(t)
     }
     let .Some(t) = matched_line else {
         return ConnectAgyInfo {}
@@ -1966,19 +1976,13 @@ pub fn connect_agy_list_info(listing: str, expected_program: str) -> ConnectAgyI
 
     let after_opt: Option<Vec<str>> = .None
     if !expected_program.is_empty() && cmd_rest.starts_with(expected_program) && cmd_rest.len() > expected_program.len() {
-        let sep = cmd_rest.byte(expected_program.len())
-        if sep == ' ' || sep == '\t' {
-            let rem = cmd_rest[expected_program.len()..cmd_rest.len()].trim()
+        if cmd_rest.byte(expected_program.len()) == ' ' {
+            let rem = cmd_rest[(expected_program.len() + 1)..cmd_rest.len()].clone()
             if rem == "mcp" {
                 after_opt = .Some([])
-            } else if rem.starts_with("mcp ") || rem.starts_with("mcp\t") {
-                let tail_raw = rem[3..rem.len()].clone()
-                let tail_norm = tail_raw.replace("\t", " ")
-                let tail_toks: Vec<str> = []
-                for raw in tail_norm.split(" ") {
-                    if !raw.is_empty() { tail_toks.push(raw.clone()) }
-                }
-                after_opt = .Some(tail_toks)
+            } else if rem.starts_with("mcp ") {
+                let tail = rem[4..rem.len()].clone()
+                after_opt = .Some(tail.split(" "))
             }
         }
     }
@@ -1986,48 +1990,22 @@ pub fn connect_agy_list_info(listing: str, expected_program: str) -> ConnectAgyI
     let .Some(after_tokens) = after_opt else {
         return ConnectAgyInfo { present: true, enabled_stdio: enabled_stdio, matches_program: false, invalid_args: true }
     }
-    let has_limits = false
-    let has_full = false
-    let in_limits_value = false
-    let invalid = false
-    let j: u64 = 0
-    while j < after_tokens.len() {
-        let tok = after_tokens[j]
-        j += 1
-        if tok == "--full" {
-            has_full = true
-            in_limits_value = false
-        } else if tok == "--limits" {
-            if has_limits || j >= after_tokens.len() || (after_tokens[j].starts_with("-") && after_tokens[j].len() >= 2u64) {
-                invalid = true
-            } else {
-                has_limits = true
-                in_limits_value = true
-                j += 1
-            }
-        } else if tok.starts_with("--limits=") {
-            let val = tok[9..tok.len()]
-            if has_limits || val.is_empty() || (val.starts_with("-") && val.len() >= 2u64) {
-                invalid = true
-            } else {
-                has_limits = true
-                in_limits_value = true
-            }
-        } else if tok.starts_with("-") && tok.len() >= 2u64 {
-            // Any unrecognized flag (`--bogus`, `-x`, etc., even after `--limits <path>`) fails closed.
-            invalid = true
-        } else if !in_limits_value {
-            // Any stray positional token (including bare `-`) before `--limits` or after `--full` fails closed.
-            invalid = true
+    match try Options.read(after_tokens) {
+        .Ok(parsed) => ConnectAgyInfo {
+            present: true,
+            enabled_stdio: enabled_stdio,
+            matches_program: true,
+            has_limits: parsed.limits.is_some(),
+            limits_value: parsed.limits,
+            has_full: parsed.full,
+            invalid_args: false,
         }
-    }
-    ConnectAgyInfo {
-        present: true,
-        enabled_stdio: enabled_stdio,
-        matches_program: true,
-        has_limits: has_limits,
-        has_full: has_full,
-        invalid_args: invalid,
+        .Err(_) => ConnectAgyInfo {
+            present: true,
+            enabled_stdio: enabled_stdio,
+            matches_program: true,
+            invalid_args: true,
+        }
     }
 }
 
@@ -2053,12 +2031,25 @@ pub fn connect_apply_agy_with(
     }
     let info = connect_agy_list_info(listing, program)
     if info.present {
-        if info.enabled_stdio && info.matches_program && !info.invalid_args && !overrides.limits && (!overrides.full || info.has_full) {
-            let note = if info.has_limits { " (with --limits)" } else { "" }
+        let req_limits: Option<str> = if overrides.limits && mcp_args.len() > 1 && mcp_args[0] == "mcp" {
+            match try Options.read(mcp_args.slice(1, mcp_args.len())) {
+                .Ok(o) => o.limits
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        let limits_ok = !overrides.limits || (req_limits.is_some() && info.limits_value == req_limits)
+        if info.enabled_stdio && info.matches_program && !info.invalid_args && limits_ok && (!overrides.full || info.has_full) {
+            let note = match info.limits_value { .Some(lim) => " (with --limits $lim)", .None => "" }
             say("Antigravity already has blood-drive configured$note; kept existing settings.")
             return true
         }
-        std.sys.Stdio.eprintln("Antigravity: blood-drive is already configured; left it untouched so existing settings (such as --limits, wrappers, or -e environment variables) are preserved.\nTo replace it manually (preserving any existing --limits or -e flags), run:\n  ${connect_cli_display(.Antigravity, program, mcp_args)}")
+        let o_args = Out.new()
+        o_args.list("")
+        for a in mcp_args { o_args.put("", a) }
+        o_args.end_list()
+        std.sys.Stdio.eprintln("Antigravity: blood-drive is already configured; left it untouched so existing settings (such as --limits, wrappers, or -e environment variables) are preserved.\nTo update it manually, inspect `agy mcp list` and re-register with `agy mcp add blood-drive` while keeping any existing --limits and -e flags (target command: $program, requested args: ${o_args.done()}).")
         return false
     }
     let args: Vec<str> = ["mcp", "add", "blood-drive", "--", program.clone()]
