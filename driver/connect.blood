@@ -1925,72 +1925,120 @@ pub struct ConnectAgyInfo {
     pub invalid_args: bool = false
 }
 
+priv fn connect_agy_command_column(t: str) -> str {
+    let bs = std.bytes.of_str(t)
+    let i: u64 = 0
+    // Skip 3 whitespace-separated columns: NAME TYPE STATUS.
+    for _ in 0..3u64 {
+        while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        while i < bs.len() && bs[i] != ' ' && bs[i] != '\t' { i += 1 }
+    }
+    while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    if i >= bs.len() { "" } else { t[i..t.len()].clone() }
+}
+
+priv fn connect_agy_is_bd_path_suffix(tok: str) -> bool {
+    let low = std.text.ascii_lower_str(tok)
+    low.ends_with("/blood-drive") || low.ends_with("\\blood-drive") || low.ends_with("/blood-drive.exe") || low.ends_with("\\blood-drive.exe")
+}
+
+priv fn connect_agy_is_bd_name_or_path(tok: str) -> bool {
+    let low = std.text.ascii_lower_str(tok)
+    low == "blood-drive" || low == "blood-drive.exe" || connect_agy_is_bd_path_suffix(low)
+}
+
 /// Inspects an `agy mcp list` output line for `blood-drive` and validates flags appearing after the `mcp` token.
-pub fn connect_agy_list_info(listing: str) -> ConnectAgyInfo {
+/// Matches `expected_program` verbatim first (allowing any directory names such as `--nightly` or `-channel=nightly`
+/// when reconnecting the same binary) and otherwise accepts only an unambiguous `blood-drive` executable path without wrapper arguments.
+pub fn connect_agy_list_info(listing: str, expected_program: str) -> ConnectAgyInfo {
     for line in listing.lines() {
         let t = line.trim()
         if !(t.starts_with("blood-drive ") || t.starts_with("blood-drive\t")) { continue }
-        let normalized = t.replace("\t", " ")
-        let toks: Vec<str> = []
-        for raw in normalized.split(" ") {
-            if !raw.is_empty() { toks.push(raw.clone()) }
+        let cmd_rest = connect_agy_command_column(t)
+        let after_opt: Option<Vec<str>> = .None
+
+        // Fast exact match against the current binary path: zero ambiguity regardless of characters in parent directories.
+        if !expected_program.is_empty() && cmd_rest.starts_with(expected_program) && cmd_rest.len() > expected_program.len() {
+            let sep = cmd_rest.byte(expected_program.len())
+            if sep == ' ' || sep == '\t' {
+                let rem = cmd_rest[expected_program.len()..cmd_rest.len()].trim()
+                if rem == "mcp" {
+                    after_opt = .Some([])
+                } else if rem.starts_with("mcp ") || rem.starts_with("mcp\t") {
+                    let tail_raw = rem[3..rem.len()].clone()
+                    let tail_norm = tail_raw.replace("\t", " ")
+                    let tail_toks: Vec<str> = []
+                    for raw in tail_norm.split(" ") {
+                        if !raw.is_empty() { tail_toks.push(raw.clone()) }
+                    }
+                    after_opt = .Some(tail_toks)
+                }
+            }
         }
-        // Columns: NAME TYPE STATUS COMMAND...
-        // Locate the `mcp` subcommand cleanly: if only one `mcp` token appears, use it; if multiple appear,
-        // accept ONLY a unique `blood-drive mcp` pair when no earlier `mcp` is followed by a flag (`--...`) and no flag appears before it.
-        // Ambiguous rows (such as `/bin/bd mcp --limits /etc/blood-drive mcp`) fail closed so saved limits are never dropped.
-        let mcp_positions: Vec<u64> = []
-        for k in 3..toks.len() {
-            if toks[k] == "mcp" { mcp_positions.push(k) }
-        }
-        let candidate_idx: Option<u64> = if mcp_positions.len() == 1u64 {
-            .Some(mcp_positions[0])
-        } else if mcp_positions.len() > 1u64 {
-            let bd_matches: Vec<u64> = []
-            for p in mcp_positions {
-                if p >= 4u64 {
-                    let prev = std.text.ascii_lower_str(toks[p - 1])
-                    if prev == "blood-drive" || prev.ends_with("/blood-drive") || prev.ends_with("\\blood-drive") || prev == "blood-drive.exe" || prev.ends_with("/blood-drive.exe") || prev.ends_with("\\blood-drive.exe") {
+
+        if after_opt.is_none() {
+            let normalized = t.replace("\t", " ")
+            let toks: Vec<str> = []
+            for raw in normalized.split(" ") {
+                if !raw.is_empty() { toks.push(raw.clone()) }
+            }
+            // Columns: NAME TYPE STATUS COMMAND...
+            let mcp_positions: Vec<u64> = []
+            for k in 3..toks.len() {
+                if toks[k] == "mcp" { mcp_positions.push(k) }
+            }
+            let candidate_idx: Option<u64> = if mcp_positions.len() == 1u64 {
+                let p = mcp_positions[0]
+                if p >= 4u64 && connect_agy_is_bd_name_or_path(toks[p - 1]) { .Some(p) } else { .None }
+            } else if mcp_positions.len() > 1u64 {
+                let bd_matches: Vec<u64> = []
+                for p in mcp_positions {
+                    if p >= 4u64 && connect_agy_is_bd_name_or_path(toks[p - 1]) {
                         bd_matches.push(p)
                     }
                 }
+                if bd_matches.len() == 1u64 { .Some(bd_matches[0]) } else { .None }
+            } else {
+                .None
             }
-            if bd_matches.len() == 1u64 { .Some(bd_matches[0]) } else { .None }
-        } else {
-            .None
-        }
-        let mcp_idx: Option<u64> = match candidate_idx {
-            .Some(chosen) => {
-                let first_mcp = mcp_positions[0]
-                let earlier_suspicious = false
-                let root0 = toks[3].replace("\\", "/")
-                let root0_bs = std.bytes.of_str(root0)
-                let root0_drive = root0_bs.len() >= 3 && root0_bs[1] == ':' && root0_bs[2] == '/'
-                let root0_is_path = root0.starts_with("/") || root0.starts_with("~/") || root0.starts_with("./") || root0.starts_with("../") || root0_drive
-                // Reject any pre-`mcp` option flag (`--...`, `-c=...`, `-x`) or separate path token (`/etc/...`, `.\...`, `C:\...`),
-                // while permitting a standalone `-` or single-dash path continuation (`-nightly/bin/blood-drive`, no `=`) inside a rooted executable path.
-                for m in 3..chosen {
-                    let t_m = toks[m]
-                    let norm_m = t_m.replace("\\", "/")
-                    let bs_m = std.bytes.of_str(norm_m)
-                    let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && bs_m[2] == '/'
-                    if norm_m.starts_with("-") && norm_m.len() >= 2u64 {
-                        let is_path_segment = root0_is_path && m > 3u64 && !norm_m.starts_with("--") && !norm_m.contains("=") && norm_m.contains("/")
-                        if !is_path_segment { earlier_suspicious = true }
-                    } else if m > first_mcp && norm_m == "-" {
-                        earlier_suspicious = true
-                    } else if m > 3u64 && (norm_m.starts_with("/") || norm_m.starts_with("~/") || norm_m.starts_with("./") || norm_m.starts_with("../") || has_drive) {
-                        earlier_suspicious = true
+            if candidate_idx is .Some(chosen) {
+                let ok = if chosen == 4u64 {
+                    true
+                } else {
+                    // Multi-token prefix that does not match `expected_program`: accept ONLY a rooted path
+                    // ending in `/blood-drive(.exe)` or `\blood-drive(.exe)` with zero wrapper flags (`-...`),
+                    // zero `=` assignments, and zero separate path tokens.
+                    let first_mcp = mcp_positions[0]
+                    let root0 = toks[3].replace("\\", "/")
+                    let root0_bs = std.bytes.of_str(root0)
+                    let root0_drive = root0_bs.len() >= 3 && root0_bs[1] == ':' && root0_bs[2] == '/'
+                    let root0_is_path = root0.starts_with("/") || root0.starts_with("~/") || root0.starts_with("./") || root0.starts_with("../") || root0_drive
+                    let clean = root0_is_path && connect_agy_is_bd_path_suffix(toks[chosen - 1])
+                    if clean {
+                        for m in 3..chosen {
+                            let norm_m = toks[m].replace("\\", "/")
+                            let bs_m = std.bytes.of_str(norm_m)
+                            let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && bs_m[2] == '/'
+                            if (norm_m.starts_with("-") && norm_m.len() >= 2u64) || norm_m.contains("=") {
+                                clean = false
+                            } else if m > first_mcp && norm_m == "-" {
+                                clean = false
+                            } else if m > 3u64 && (norm_m.starts_with("/") || norm_m.starts_with("~/") || norm_m.starts_with("./") || norm_m.starts_with("../") || has_drive) {
+                                clean = false
+                            }
+                        }
                     }
+                    clean
                 }
-                if earlier_suspicious { .None } else { .Some(chosen) }
+                if ok {
+                    after_opt = .Some(toks.slice(chosen + 1, toks.len()))
+                }
             }
-            .None => .None
         }
-        let .Some(idx) = mcp_idx else {
+
+        let .Some(after_tokens) = after_opt else {
             return ConnectAgyInfo { present: true, invalid_args: true }
         }
-        let after_tokens: Vec<str> = toks.slice(idx + 1, toks.len())
         let has_limits = false
         let has_full = false
         let in_limits_value = false
@@ -2051,7 +2099,7 @@ pub fn connect_apply_agy_with(
             return false
         }
     }
-    let info = connect_agy_list_info(listing)
+    let info = connect_agy_list_info(listing, program)
     if info.present {
         if info.invalid_args {
             std.sys.Stdio.eprintln("Antigravity already has blood-drive configured with unrecognized or invalid arguments; refusing to overwrite automatically so saved limits are not dropped.")
