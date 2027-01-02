@@ -280,10 +280,10 @@ Or configure a client manually (macOS path shown; in JSON config files do not us
 
 | Client | Command or config file |
 | --- | --- |
-| **Antigravity** | `agy mcp add blood-drive -- "/Applications/Blood Drive.app/Contents/MacOS/blood-drive" mcp` |
-| **Claude Code** | `claude mcp add --scope user blood-drive -- "/Applications/Blood Drive.app/Contents/MacOS/blood-drive" mcp` |
-| **Codex** | `codex mcp add blood-drive -- "/Applications/Blood Drive.app/Contents/MacOS/blood-drive" mcp` |
-| **OpenCode** | `opencode mcp add --global blood-drive -- "/Applications/Blood Drive.app/Contents/MacOS/blood-drive" mcp` |
+| **Antigravity** | `agy mcp add blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **Claude Code** | `claude mcp add --scope user blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **Codex** | `codex mcp add blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
+| **OpenCode** | `opencode mcp add --global blood-drive -- '/Applications/Blood Drive.app/Contents/MacOS/blood-drive' mcp` |
 | **Cursor** | `~/.cursor/mcp.json` (`mcpServers.blood-drive`, JSON below) |
 | **Claude Desktop** | `claude_desktop_config.json` (`mcpServers.blood-drive`, JSON below) |
 | **VS Code** | `.vscode/mcp.json` or user `mcp.json` (`servers.blood-drive` with `"type": "stdio"`) |

@@ -1247,7 +1247,9 @@ priv fn connect_toml_parse_key_parts(raw: str) -> Result<Vec<str>, str> {
         } else {
             let start = i
             while i < bs.len() && bs[i] != '.' && bs[i] != ' ' && bs[i] != '\t' {
-                if bs[i] == '"' || bs[i] == '\'' || bs[i] == '\n' || bs[i] == '\r' {
+                let c = bs[i]
+                let bare_ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+                if !bare_ok {
                     return .Err("unexpected character in TOML bare key")
                 }
                 i += 1
@@ -1486,27 +1488,60 @@ priv fn connect_toml_is_nonneg_number(raw: str) -> bool {
     if t.is_empty() { return false }
     let bs = std.bytes.of_str(t)
     let dot_idx: Option<u64> = .None
+    let cleaned = std.bytes.Bytes.new()
     for idx in 0..bs.len() {
         let b = bs[idx]
         if b == '.' {
             if dot_idx.is_some() || idx == 0 || idx + 1 >= bs.len() { return false }
             dot_idx = .Some(idx)
+            cleaned.push_byte(b)
         } else if b == '_' {
             // TOML 1.0 requires every underscore to sit directly between two ASCII digits.
             if idx == 0 || idx + 1 >= bs.len() { return false }
             let prev = bs[idx - 1]
             let next = bs[idx + 1]
             if prev < '0' || prev > '9' || next < '0' || next > '9' { return false }
-        } else if b < '0' || b > '9' {
+        } else if b >= '0' && b <= '9' {
+            cleaned.push_byte(b)
+        } else {
             return false
         }
     }
     // TOML 1.0 forbids leading zeros on multi-digit integer parts (`0010`, `01`, `00.5`).
     let int_len = dot_idx ?? bs.len()
     if int_len > 1u64 && bs[0] == '0' { return false }
-    true
+    let clean_str = cleaned.to_str() ?? return false
+    if dot_idx.is_none() {
+        let v_opt: Option<i64> = try std.num.parse_i64(clean_str)
+        match v_opt {
+            .Some(v) => v >= 0i64
+            .None => false
+        }
+    } else {
+        let f_opt: Option<f64> = try std.num.parse_f64(clean_str)
+        match f_opt {
+            .Some(v) => v >= 0.0 && v <= 9_007_199_254_740_991.0
+            .None => false
+        }
+    }
 }
 
+priv fn connect_toml_skip_ws_and_comments(bs: Vec<u8>, start: u64) -> u64 {
+    let i = start
+    while i < bs.len() {
+        if bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r' || bs[i] == '\n' {
+            i += 1
+        } else if bs[i] == '#' {
+            while i < bs.len() && bs[i] != '\n' && bs[i] != '\r' { i += 1 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Validates a TOML 1.0/1.1 inline string map (`env = { K = "V", ... }`), allowing newlines, comments, and trailing commas
+/// (matching Codex's `toml_edit` TOML 1.1 parser) while enforcing valid TOML keys and rejecting duplicate keys.
 priv fn connect_toml_parse_inline_string_map(raw: str, mut seen_env_keys: Set<str>) -> bool {
     let t = raw.trim()
     if !(t.starts_with("{") && t.ends_with("}")) { return false }
@@ -1515,7 +1550,7 @@ priv fn connect_toml_parse_inline_string_map(raw: str, mut seen_env_keys: Set<st
     let bs = std.bytes.of_str(inner)
     let i: u64 = 0
     while i < bs.len() {
-        while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        i = connect_toml_skip_ws_and_comments(bs, i)
         if i >= bs.len() { break }
         let k_start = i
         let in_dq = false
@@ -1548,7 +1583,7 @@ priv fn connect_toml_parse_inline_string_map(raw: str, mut seen_env_keys: Set<st
                 i += 1
                 found_eq = true
                 break
-            } else if b == '\n' || b == '\r' || b == ',' {
+            } else if b == '\n' || b == '\r' || b == ',' || b == '#' {
                 return false
             } else {
                 i += 1
@@ -1597,13 +1632,11 @@ priv fn connect_toml_parse_inline_string_map(raw: str, mut seen_env_keys: Set<st
             return false
         }
         if connect_toml_parse_simple_string(inner[v_start..i]).is_none() { return false }
-        while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+        i = connect_toml_skip_ws_and_comments(bs, i)
         if i < bs.len() {
             if bs[i] != ',' { return false }
             i += 1
-            while i < bs.len() && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
-            // TOML 1.0 forbids trailing commas in inline tables.
-            if i >= bs.len() { return false }
+            // Trailing comma before closing `}` (TOML 1.1) is handled cleanly by the top-of-loop skip.
         }
     }
     true
@@ -1919,7 +1952,7 @@ pub fn connect_agy_list_info(listing: str) -> ConnectAgyInfo {
         for k in 3..toks.len() {
             if toks[k] == "mcp" { mcp_positions.push(k) }
         }
-        let mcp_idx: Option<u64> = if mcp_positions.len() == 1u64 {
+        let candidate_idx: Option<u64> = if mcp_positions.len() == 1u64 {
             .Some(mcp_positions[0])
         } else if mcp_positions.len() > 1u64 {
             let bd_matches: Vec<u64> = []
@@ -1931,29 +1964,32 @@ pub fn connect_agy_list_info(listing: str) -> ConnectAgyInfo {
                     }
                 }
             }
-            if bd_matches.len() == 1u64 {
-                let chosen = bd_matches[0]
+            if bd_matches.len() == 1u64 { .Some(bd_matches[0]) } else { .None }
+        } else {
+            .None
+        }
+        let mcp_idx: Option<u64> = match candidate_idx {
+            .Some(chosen) => {
                 let first_mcp = mcp_positions[0]
                 let earlier_suspicious = false
-                // Tokens before the first `mcp` belong to the executable path (which may contain spaces or ` - `, e.g. `/opt/Team - Shared/my mcp tools/blood-drive`).
-                // Tokens strictly between the first `mcp` and `chosen` must not contain any flag (`-...`) or separate path token (`/`, `\`, `./`, `.\`, `../`, `..\`, `~/`, `~\`, `X:\`, `X:/`).
-                if first_mcp < chosen {
-                    for m in (first_mcp + 1)..chosen {
-                        let t_m = toks[m]
-                        let norm_m = t_m.replace("\\", "/")
-                        let bs_m = std.bytes.of_str(norm_m)
-                        let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && bs_m[2] == '/'
-                        if norm_m.starts_with("-") || norm_m.starts_with("/") || norm_m.starts_with("~/") || norm_m.starts_with("./") || norm_m.starts_with("../") || has_drive {
-                            earlier_suspicious = true
-                        }
+                // Reject any pre-`mcp` flag (`--limits`, `-x`) or separate path token (`/etc/...`, `.\...`, `C:\...`),
+                // while still permitting a standalone `-` inside an executable path before the first `mcp` (`/opt/Team - Shared/...`).
+                for m in 3..chosen {
+                    let t_m = toks[m]
+                    let norm_m = t_m.replace("\\", "/")
+                    let bs_m = std.bytes.of_str(norm_m)
+                    let has_drive = bs_m.len() >= 3 && bs_m[1] == ':' && bs_m[2] == '/'
+                    if norm_m.starts_with("-") && norm_m.len() >= 2u64 {
+                        earlier_suspicious = true
+                    } else if m > first_mcp && norm_m == "-" {
+                        earlier_suspicious = true
+                    } else if m > 3u64 && (norm_m.starts_with("/") || norm_m.starts_with("~/") || norm_m.starts_with("./") || norm_m.starts_with("../") || has_drive) {
+                        earlier_suspicious = true
                     }
                 }
                 if earlier_suspicious { .None } else { .Some(chosen) }
-            } else {
-                .None
             }
-        } else {
-            .None
+            .None => .None
         }
         let .Some(idx) = mcp_idx else {
             return ConnectAgyInfo { present: true, invalid_args: true }
@@ -2142,22 +2178,25 @@ pub fn connect_apply_claude_with(
 }
 
 /// Returns true only when a `codex mcp get --json blood-drive` error is the complete standalone diagnostic
-/// stating that `blood-drive` is absent (never matching prefix names like `blood-drive.backup` or embedded substrings in config errors).
+/// stating that the exact lowercase server `blood-drive` is absent (never matching `Blood-Drive`, `blood-drive.backup`, or embedded substrings).
 pub fn connect_codex_absent_error(msg: str) -> bool {
-    let norm = std.text.ascii_lower_str(msg.trim())
-    if norm.contains("\n") || norm.contains("\r") { return false }
-    if norm.starts_with("error:") {
-        norm = norm[6..norm.len()].trim()
+    let s = msg.trim()
+    if s.contains("\n") || s.contains("\r") { return false }
+    if std.text.ascii_lower_str(s).starts_with("error:") {
+        s = s[6..s.len()].trim()
     }
-    if norm.ends_with(".") {
-        norm = norm[0..(norm.len() - 1)].trim()
+    if s.ends_with(".") {
+        s = s[0..(s.len() - 1)].trim()
     }
-    norm == "no mcp server named 'blood-drive' found"
-        || norm == "no mcp server named \"blood-drive\" found"
-        || norm == "no mcp server named 'blood-drive'"
-        || norm == "no mcp server named \"blood-drive\""
-        || norm == "no mcp server named blood-drive found"
-        || norm == "no mcp server named blood-drive"
+    let prefix = "no mcp server named "
+    if s.len() < prefix.len() { return false }
+    let head = s[0..prefix.len()].clone()
+    if std.text.ascii_lower_str(head) != prefix { return false }
+    let tail = s[prefix.len()..s.len()].clone()
+    if std.text.ascii_lower_str(tail).ends_with(" found") {
+        tail = tail[0..(tail.len() - 6)].clone()
+    }
+    tail == "'blood-drive'" || tail == "\"blood-drive\"" || tail == "blood-drive"
 }
 
 /// Verifies that a `codex mcp get --json blood-drive` JSON payload matches an enabled stdio `blood-drive`
